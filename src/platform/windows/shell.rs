@@ -1,4 +1,5 @@
 use super::wide;
+pub(super) mod context_menu;
 mod icons;
 mod namespace;
 pub(super) fn desktop_capabilities() -> crate::application::AppResult<serde_json::Value> {

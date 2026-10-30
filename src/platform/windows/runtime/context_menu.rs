@@ -118,7 +118,32 @@ unsafe fn show_at(
             classification_only: selection.classification_only,
             rate,
         };
+        let shell_item = !state.app.synthetic
+            && !paths.is_empty()
+            && (anchor.is_some() || matches!(state.view.hit(&state.app, x, y), Hit::Item(_)));
         drop(state);
+        if shell_item {
+            match shell::context_menu::show(window, &paths, anchor) {
+                Ok(shell::context_menu::Outcome::Cancelled) => return 0,
+                Ok(shell::context_menu::Outcome::Invoked) => {
+                    if let Some(port) = &port {
+                        port.send(workspace::Action::Refresh);
+                    } else if let Ok(state) = cell.try_borrow() {
+                        if let Some(feed) = &state.feed {
+                            feed.refresh();
+                        }
+                    }
+                    return 0;
+                }
+                Ok(shell::context_menu::Outcome::Manage) => {}
+                Err(error) => {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        state.app.status = format!("Shell 菜单：{error}");
+                        state.redraw();
+                    }
+                }
+            }
+        }
         let choice = menu::show(window, &targets, &context, anchor);
         if let Some(port) = &port {
             use crate::application::workspace::DisplayEdit;

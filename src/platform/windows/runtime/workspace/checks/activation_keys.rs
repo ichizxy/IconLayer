@@ -86,6 +86,7 @@ pub(super) fn run(first: &RefCell<State>, second: &RefCell<State>) -> AppResult<
     unsafe {
         SetFocus(window);
         let selected = input::selection(&first.borrow())?.targets;
+        drop(shell::context_menu::bind(&selected)?);
         for (message, key) in [(WM_KEYDOWN, VK_APPS), (WM_SYSKEYDOWN, VK_F10)] {
             let mut keys = [0u8; 256];
             if key == VK_F10 {
@@ -103,6 +104,7 @@ pub(super) fn run(first: &RefCell<State>, second: &RefCell<State>) -> AppResult<
             KillTimer(window, timer);
             if !MENU_SEEN.load(Ordering::Relaxed)
                 || input::selection(&first.borrow())?.targets != selected
+                || first.borrow().app.status.starts_with("Shell 菜单：")
             {
                 return Err(format!(
                     "键盘菜单 {key} 未显示或改变跨盒选择（菜单观察={}）",
@@ -115,7 +117,7 @@ pub(super) fn run(first: &RefCell<State>, second: &RefCell<State>) -> AppResult<
     }
     println!(
         "{}",
-        serde_json::json!({"enter_window_messages":"passed", "cross_box_selection":true, "repeat_gesture_focus_guards":true, "shell_backend":"recording fake", "real_app_launched":false, "apps_shift_f10_popup":"passed"})
+        serde_json::json!({"enter_window_messages":"passed", "cross_box_selection":true, "repeat_gesture_focus_guards":true, "shell_backend":"recording fake", "real_app_launched":false, "apps_shift_f10_popup":"passed", "real_shell_popup_cancel":"passed"})
     );
     Ok(())
 }
