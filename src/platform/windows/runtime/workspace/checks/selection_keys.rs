@@ -69,6 +69,11 @@ pub(super) fn run(first: &RefCell<State>, second: &RefCell<State>) -> AppResult<
         if first.borrow().app.keyboard_active || !second.borrow().app.keyboard_active {
             return Err("焦点切换未更新可见焦点状态".into());
         }
+        keys.fill(0);
+        if SetKeyboardState(keys.as_ptr()) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        super::gesture_cancel::run(first, second)?;
     }
     println!(
         "{}",

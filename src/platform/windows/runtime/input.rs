@@ -130,6 +130,12 @@ pub(super) unsafe fn handle(
             return 0;
         }
         match message {
+            WM_KEYDOWN if w == VK_ESCAPE as usize && state.has_gesture() => {
+                state.cancel_gesture();
+                state.schedule_save();
+                state.redraw();
+                return 0;
+            }
             WM_ERASEBKGND if state.region_input => return 1,
             WM_PAINT if state.region_input => {
                 // No redirection surface and no GDI paint: visual content lives
@@ -174,16 +180,6 @@ pub(super) unsafe fn handle(
                 }
                 return 0;
             }
-            WM_KEYDOWN
-                if w == VK_ESCAPE as usize
-                    && (state.free_move.is_some() || state.pending_item_drag.is_some()) =>
-            {
-                state.cancel_free_move();
-                state.pending_item_drag = None;
-                ReleaseCapture();
-                state.redraw();
-                return 0;
-            }
             WM_SETFOCUS => {
                 state.app.keyboard_active = true;
                 state.redraw();
@@ -191,10 +187,8 @@ pub(super) unsafe fn handle(
             }
             WM_KILLFOCUS => {
                 state.app.keyboard_active = false;
-                state.cancel_free_move();
-                if GetCapture() == window {
-                    ReleaseCapture();
-                }
+                state.cancel_gesture();
+                state.schedule_save();
                 state.redraw();
                 return 0;
             }

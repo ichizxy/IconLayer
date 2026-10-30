@@ -7,6 +7,7 @@ mod dock;
 mod file_sync;
 pub(super) mod fixture;
 mod folders;
+mod gesture_cancel;
 mod images;
 mod layers;
 mod native_references;

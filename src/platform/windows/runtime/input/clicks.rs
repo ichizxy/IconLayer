@@ -297,13 +297,10 @@ pub(super) unsafe fn handle(
             }
 
             WM_CAPTURECHANGED => {
-                let free_preview = state.app.free_preview.is_some();
-                state.cancel_free_move();
-                state.pending_folder = None;
-                state.pending_item_drag = None;
-                state.drag = None;
-                state.marquee = None;
-                let redraw = state.app.selection_box.take().is_some() || free_preview;
+                let redraw = state.has_gesture()
+                    || state.app.selection_box.is_some()
+                    || state.app.free_preview.is_some();
+                state.cancel_gesture();
                 state.schedule_save();
                 if redraw {
                     state.redraw();
@@ -311,13 +308,7 @@ pub(super) unsafe fn handle(
                 true
             }
             WM_CANCELMODE => {
-                state.cancel_free_move();
-                state.pending_folder = None;
-                state.pending_item_drag = None;
-                state.drag = None;
-                state.marquee = None;
-                state.app.selection_box = None;
-                ReleaseCapture();
+                state.cancel_gesture();
                 state.schedule_save();
                 state.redraw();
                 true

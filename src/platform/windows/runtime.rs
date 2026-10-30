@@ -197,8 +197,33 @@ impl State {
         self.free_source = None;
         crate::ui::free_move::FreeMove::cancel(&mut self.app);
     }
-    fn destroy_surfaces(&mut self) {
+    fn has_gesture(&self) -> bool {
+        self.drag.is_some()
+            || self.free_move.is_some()
+            || self.pending_item_drag.is_some()
+            || self.pending_folder.is_some()
+            || self.marquee.is_some()
+    }
+    fn cancel_gesture(&mut self) {
         self.cancel_free_move();
+        self.pending_item_drag = None;
+        self.pending_folder = None;
+        self.marquee = None;
+        self.app.selection_box = None;
+        if let Some(drag) = self.drag.take() {
+            self.app.layout.rect = drag.rect;
+            self.update_display(false);
+        }
+        // Clear state before ReleaseCapture: its synchronous callback may be
+        // unable to borrow this RefCell while the caller is still handling input.
+        unsafe {
+            if !self.front.is_null() && GetCapture() == self.front {
+                ReleaseCapture();
+            }
+        }
+    }
+    fn destroy_surfaces(&mut self) {
+        self.cancel_gesture();
         self.renderer = render::Renderer::default();
         self.stop_scroll();
         self.app.dock_hover = Default::default();
@@ -280,7 +305,7 @@ impl State {
     fn set_shown(&mut self, shown: bool) {
         self.shown = shown;
         if !shown {
-            self.cancel_free_move();
+            self.cancel_gesture();
             self.app.folder_drop_marker = None;
             self.icon_demand.clear();
             self.stop_scroll();
@@ -707,6 +732,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             return DefWindowProcW(window, message, w, l);
         };
         if message == WM_CLOSE {
+            state.cancel_gesture();
             PostQuitMessage(0);
             return 0;
         }
