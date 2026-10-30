@@ -1,7 +1,9 @@
-//! Disposable native Shell experiments. Never mutates Explorer or user files.
+//! Disposable native Shell experiments. Explicit --live-desktop modes position
+//! only their newly created shortcuts in Explorer; other modes use owned views.
 mod capture;
 mod cases;
 mod host;
+mod live;
 mod preview;
 mod suppression;
 
@@ -26,6 +28,28 @@ fn run() -> Result<()> {
         }
     }
     let _ole = Ole;
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--desktop-snapshot") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&host::desktop_snapshot()?)?
+        );
+        return Ok(());
+    }
+    if let Some(index) = args.iter().position(|arg| arg == "--live-cleanup-watch") {
+        let journal = args.get(index + 1).ok_or("Missing cleanup journal")?;
+        let pid = args
+            .get(index + 2)
+            .ok_or("Missing controller PID")?
+            .parse()?;
+        return live::watch(std::path::Path::new(journal), pid);
+    }
+    if args
+        .iter()
+        .any(|arg| arg == "--live-desktop" || arg == "--live-desktop-check")
+    {
+        return live::run(args.iter().any(|arg| arg == "--live-desktop-check"));
+    }
     if std::env::args().any(|arg| arg == "--preview" || arg == "--preview-check") {
         return preview::run(std::env::args().any(|arg| arg == "--preview-check"));
     }
