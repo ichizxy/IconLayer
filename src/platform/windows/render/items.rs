@@ -19,6 +19,9 @@ pub(super) fn draw(
             break;
         };
         let bounds = view.item_bounds(app, slot);
+        if !bounds.intersects(viewport) {
+            continue;
+        }
         if app.selected.contains(&index) {
             let accent = app.appearance.accent;
             front.fill(

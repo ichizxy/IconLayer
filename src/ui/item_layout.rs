@@ -27,6 +27,9 @@ impl BoxView {
         .max(1)
     }
     pub fn first_index(&self, app: &BoxSession) -> usize {
+        if app.presentation.free_active() {
+            return 0;
+        }
         if app.presentation.desktop.is_some() {
             return 0;
         }
@@ -34,6 +37,13 @@ impl BoxView {
     }
     /// Number of potentially visible items, including partially clipped rows.
     pub fn rows(&self, app: &BoxSession) -> usize {
+        if app.presentation.free_active() {
+            return if app.layout.collapsed && !self.titleless(app) {
+                0
+            } else {
+                app.entry_count()
+            };
+        }
         if let Some(dock) = &app.presentation.dock {
             let viewport = self.viewport(app);
             let length = if dock.options.vertical() {
@@ -56,6 +66,14 @@ impl BoxView {
             .saturating_mul(self.columns(app))
     }
     pub fn maximum_scroll(&self, app: &BoxSession) -> f64 {
+        if app.presentation.free_active() {
+            let bottom = (0..app.entry_count())
+                .map(|i| self.free_origin(app, i).1 + self.stride(app))
+                .max()
+                .unwrap_or(0);
+            return ((bottom - self.viewport(app).height).max(0) as f64 / self.stride(app) as f64)
+                .max(0.);
+        }
         if let Some(dock) = &app.presentation.dock {
             let viewport = self.viewport(app);
             let length = if dock.options.vertical() {
@@ -76,6 +94,20 @@ impl BoxView {
             .max(0.0)
     }
     pub fn item_bounds(&self, app: &BoxSession, slot: usize) -> Rect {
+        if app.presentation.free_active() {
+            let viewport = self.viewport(app);
+            let (x, y) = self.free_origin(app, slot);
+            return Rect {
+                x: viewport.x + x,
+                y: viewport.y + y
+                    - (app.scroll_position() * self.stride(app) as f64).round() as i32,
+                width: self
+                    .px(app.presentation.view.icon_size() + 48)
+                    .min(viewport.width)
+                    .max(1),
+                height: self.stride(app) - self.px(8),
+            };
+        }
         if app.presentation.dock.is_some() {
             return self.dock_item(app, slot);
         }
@@ -111,6 +143,36 @@ impl BoxView {
             },
             height: self.stride(app) - self.px(8),
         }
+    }
+    /// Physical position relative to the content origin, before scrolling.
+    pub fn free_origin(&self, app: &BoxSession, slot: usize) -> (i32, i32) {
+        let position = app.items.get(slot).and_then(|item| {
+            app.free_preview
+                .as_ref()
+                .and_then(|p| p.iter().find(|p| p.target == item.target))
+                .or_else(|| {
+                    app.presentation
+                        .free
+                        .positions
+                        .iter()
+                        .find(|p| p.target == item.target)
+                })
+        });
+        let columns = self.columns(app).max(1);
+        let origin = position.map_or(
+            (
+                (slot % columns) as i32 * self.px(app.presentation.view.icon_size() + 48),
+                (slot / columns) as i32 * self.stride(app),
+            ),
+            |p| (self.px(p.x), self.px(p.y)),
+        );
+        (
+            origin.0.clamp(
+                0,
+                (self.viewport(app).width - self.px(app.presentation.view.icon_size() + 48)).max(0),
+            ),
+            origin.1,
+        )
     }
     pub fn item_rect(&self, app: &BoxSession, slot: usize) -> Rect {
         self.item_bounds(app, slot).intersection(self.viewport(app))

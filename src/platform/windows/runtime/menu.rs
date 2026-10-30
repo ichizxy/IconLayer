@@ -44,6 +44,9 @@ pub(super) unsafe fn show(window: HWND, targets: &[(u64, String)], context: &Con
                 add(views, 50 + i, mode.label(), context.display.view == mode);
             }
         }
+        if context.display.desktop.is_none() && context.display.dock.is_none() {
+            add(views, 86, "盒内自由布局", context.display.free.enabled);
+        }
         attach(views, "查看");
         if !targets.is_empty() {
             let sorts = CreatePopupMenu();

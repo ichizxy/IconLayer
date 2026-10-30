@@ -29,7 +29,13 @@ impl State {
             .iter()
             .skip(self.view.first_index(&self.app))
             .take(self.view.rows(&self.app))
-            .map(|item| item.target.clone())
+            .enumerate()
+            .filter(|(slot, _)| {
+                self.view
+                    .item_rect(&self.app, *slot)
+                    .intersects(self.view.viewport(&self.app))
+            })
+            .map(|(_, item)| item.target.clone())
             .collect();
         self.icon_demand.retain_visible(&visible);
         for target in visible {

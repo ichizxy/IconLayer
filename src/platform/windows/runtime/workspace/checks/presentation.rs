@@ -95,6 +95,7 @@ pub(super) fn run(manager: &RefCell<Manager>) -> AppResult<()> {
         if source.borrow().app.presentation.view != ViewMode::List {
             return Err("视图撤销未同步窗口".into());
         }
+        super::presentation_free::run(manager, id)?;
         apply(manager, id, DisplayEdit::Lock)?;
         let before = serde_json::to_value(&source.borrow().app.layout)?;
         unsafe {

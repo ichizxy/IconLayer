@@ -373,3 +373,226 @@ fn real_fixture_metadata_and_saved_display_settings_survive_repository_reload() 
     assert_eq!(loaded.presentation, model.config().presentation);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn free_positions_survive_view_sort_config_and_path_migration_without_changing_membership() {
+    use desktop_organizer::domain::{
+        desktop_surface::DesktopPosition,
+        path_changes::{PathChange, PathChanges},
+    };
+    let mut model = workspace();
+    model
+        .edit_display(2, DisplayEdit::FreeLayout(true))
+        .unwrap();
+    let before_membership = model.config().manual.clone();
+    let expected = model.config().presentation[&2].free.clone();
+    let target = root().join("a.txt");
+    model
+        .edit_display(
+            2,
+            DisplayEdit::Place {
+                expected,
+                positions: vec![DesktopPosition {
+                    target: target.clone().into(),
+                    x: 37,
+                    y: 59,
+                }],
+            },
+        )
+        .unwrap();
+    let free = model.config().presentation[&2].free.clone();
+    model
+        .edit_display(2, DisplayEdit::View(ViewMode::Details))
+        .unwrap();
+    assert!(!model.config().presentation[&2].free_active());
+    model
+        .edit_display(2, DisplayEdit::View(ViewMode::LargeIcons))
+        .unwrap();
+    assert!(model.config().presentation[&2].free_active());
+    assert_eq!(model.config().presentation[&2].free, free);
+    model
+        .edit_display(2, DisplayEdit::Sort(SortKey::Name))
+        .unwrap();
+    assert!(!model.config().presentation[&2].free.enabled);
+    model
+        .edit_display(2, DisplayEdit::FreeLayout(true))
+        .unwrap();
+    assert_eq!(model.config().presentation[&2].free, free);
+    assert_eq!(model.config().manual, before_membership);
+    let mut restored: Config =
+        serde_json::from_slice(&serde_json::to_vec(model.config()).unwrap()).unwrap();
+    assert_eq!(restored.presentation[&2].free, free);
+    let renamed = root().join("renamed.txt");
+    PathChanges(vec![PathChange {
+        from: target,
+        to: renamed.clone(),
+        directory: false,
+    }])
+    .config(&mut restored)
+    .unwrap();
+    assert_eq!(
+        restored.presentation[&2].free.positions[0].target,
+        renamed.into()
+    );
+}
+
+#[test]
+fn free_move_preview_cancel_stale_commit_and_dpi_geometry_are_consistent() {
+    use desktop_organizer::ui::free_move::FreeMove;
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut model = workspace();
+        model
+            .edit_display(2, DisplayEdit::FreeLayout(true))
+            .unwrap();
+        let mut app = BoxSession::preview("free".into());
+        app.layout.rect.width = 900;
+        app.layout.rect.height = 650;
+        app.apply_projection(
+            model
+                .project()
+                .into_iter()
+                .find(|p| p.group.id == 2)
+                .unwrap(),
+        );
+        let view = BoxView { scale };
+        let target = app.items[0].target.clone();
+        let original = app.presentation.free.clone();
+        let drag =
+            FreeMove::begin(&mut app, &view, std::slice::from_ref(&target), (100, 100)).unwrap();
+        assert!(drag.update(&mut app, &view, (100 + view.px(37), 100 + view.px(59))));
+        assert_eq!(app.presentation.free, original, "preview must not persist");
+        let rect = view.item_rect(&app, 0);
+        assert_eq!(view.hit(&app, rect.x + 3, rect.y + 3), Hit::Item(0));
+        let edit = drag.finish(&mut app, &view).unwrap();
+        assert!(app.free_preview.is_none());
+        model.edit_display(2, edit.clone()).unwrap();
+        assert!(
+            model.edit_display(2, edit).is_err(),
+            "stale baseline must fail"
+        );
+        app.apply_projection(
+            model
+                .project()
+                .into_iter()
+                .find(|p| p.group.id == 2)
+                .unwrap(),
+        );
+        let saved = app.presentation.clone();
+        let drag =
+            FreeMove::begin(&mut app, &view, std::slice::from_ref(&target), (100, 100)).unwrap();
+        drag.update(&mut app, &view, (130, 140));
+        FreeMove::cancel(&mut app);
+        assert!(drag.finish(&mut app, &view).is_none());
+        assert_eq!(app.presentation, saved);
+        let drag = FreeMove::begin(&mut app, &view, &[target], (100, 100)).unwrap();
+        app.apply_projection(
+            model
+                .project()
+                .into_iter()
+                .find(|p| p.group.id == 2)
+                .unwrap(),
+        );
+        assert!(
+            !drag.update(&mut app, &view, (140, 140)),
+            "refresh cancels pending preview"
+        );
+    }
+}
+
+#[test]
+fn malformed_free_coordinates_are_atomic_and_old_config_defaults_to_sorted_layout() {
+    use desktop_organizer::domain::desktop_surface::DesktopPosition;
+    let mut model = workspace();
+    model
+        .edit_display(2, DisplayEdit::FreeLayout(true))
+        .unwrap();
+    let expected = model.config().presentation[&2].free.clone();
+    let baseline = serde_json::to_vec(model.config()).unwrap();
+    for (x, y) in [(-1, 0), (0, -1), (65537, 0), (0, i32::MAX)] {
+        assert!(
+            model
+                .edit_display(
+                    2,
+                    DisplayEdit::Place {
+                        expected: expected.clone(),
+                        positions: vec![DesktopPosition {
+                            target: root().join("a.txt").into(),
+                            x,
+                            y
+                        }]
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(serde_json::to_vec(model.config()).unwrap(), baseline);
+    }
+    let old: BoxPresentation = serde_json::from_str(r#"{"view":"MediumIcons"}"#).unwrap();
+    assert!(!old.free_active());
+    assert!(old.free.positions.is_empty());
+}
+
+#[test]
+fn free_layout_overlap_marquee_and_pass_through_use_the_same_geometry() {
+    use desktop_organizer::domain::desktop_surface::DesktopPosition;
+    let mut model = workspace();
+    model
+        .edit_display(2, DisplayEdit::FreeLayout(true))
+        .unwrap();
+    let projection = model
+        .project()
+        .into_iter()
+        .find(|p| p.group.id == 2)
+        .unwrap();
+    let positions = projection
+        .items
+        .iter()
+        .map(|i| DesktopPosition {
+            target: i.target.clone(),
+            x: 31,
+            y: 43,
+        })
+        .collect();
+    model
+        .edit_display(
+            2,
+            DisplayEdit::Place {
+                expected: model.config().presentation[&2].free.clone(),
+                positions,
+            },
+        )
+        .unwrap();
+    let mut app = BoxSession::preview("overlap".into());
+    app.apply_projection(
+        model
+            .project()
+            .into_iter()
+            .find(|p| p.group.id == 2)
+            .unwrap(),
+    );
+    for scale in [1., 1.25, 1.5, 2.] {
+        let view = BoxView { scale };
+        let r = view.item_rect(&app, 0);
+        assert_eq!(
+            view.hit(&app, r.x + 1, r.y + 1),
+            Hit::Item(app.items.len() - 1)
+        );
+        Marquee {
+            origin: (r.x, r.y),
+            baseline: vec![],
+        }
+        .update(&view, &mut app, r.x + r.width, r.y + r.height);
+        assert_eq!(app.selected, vec![app.items.len() - 1]);
+        for pass in [true, false] {
+            app.layout.pass_blank = pass;
+            for y in (0..view.height(&app)).step_by(5) {
+                let spans = view.interactive_spans(&app, y);
+                for x in (0..app.layout.rect.width).step_by(5) {
+                    assert_eq!(
+                        view.interactive(&app, x, y),
+                        spans.iter().any(|(a, b)| x >= *a && x < *b)
+                    );
+                }
+            }
+        }
+    }
+}

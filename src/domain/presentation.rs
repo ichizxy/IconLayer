@@ -81,6 +81,7 @@ impl ViewMode {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BoxPresentation {
+    pub free: super::free_layout::FreeLayout,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub appearance: Option<super::appearance::Appearance>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,7 +98,11 @@ pub struct BoxPresentation {
     pub snapping: super::layout_snap::SnapOptions,
 }
 impl BoxPresentation {
+    pub fn free_active(&self) -> bool {
+        self.free.enabled && self.view.grid() && self.dock.is_none() && self.desktop.is_none()
+    }
     pub fn validate(&self) -> Result<(), String> {
+        self.free.validate()?;
         if let Some(style) = &self.appearance {
             style.validate()?;
         }

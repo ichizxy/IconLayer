@@ -103,6 +103,11 @@ impl PathChanges {
                     paths.insert(path.to_owned());
                 }
             }
+            for entry in &presentation.free.positions {
+                if let Some(path) = entry.target.file_path() {
+                    paths.insert(path.to_owned());
+                }
+            }
             if let Some(desktop) = &presentation.desktop {
                 for entry in &desktop.positions {
                     if let Some(path) = entry.target.file_path() {
@@ -139,6 +144,9 @@ impl PathChanges {
         for presentation in next.presentation.values_mut() {
             presentation.hidden = presentation.hidden.iter().map(|t| self.target(t)).collect();
             presentation.order = presentation.order.iter().map(|t| self.target(t)).collect();
+            for entry in &mut presentation.free.positions {
+                entry.target = self.target(&entry.target);
+            }
             if let Some(desktop) = &mut presentation.desktop {
                 for entry in &mut desktop.positions {
                     entry.target = self.target(&entry.target);

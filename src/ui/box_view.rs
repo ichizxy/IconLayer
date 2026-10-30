@@ -37,7 +37,7 @@ impl Marquee {
         for row in 0..view.rows(app) {
             let index = view.first_index(app) + row;
             if index < app.items.len()
-                && view.item_rect(app, row).intersects(rect)
+                && view.marquee_hits(app, row, rect)
                 && !app.selected.contains(&index)
             {
                 app.selected.push(index);
@@ -47,6 +47,61 @@ impl Marquee {
 }
 
 impl BoxView {
+    fn marquee_hits(&self, app: &BoxSession, slot: usize, marquee: Rect) -> bool {
+        let area = self.item_rect(app, slot).intersection(marquee);
+        if area.width <= 0 || area.height <= 0 {
+            return false;
+        }
+        if !app.presentation.free_active() {
+            return true;
+        }
+        let mut visible = vec![area];
+        // Items are painted in slot order and hit in reverse order. Subtract
+        // higher items so an overlapping marquee cannot select a covered item.
+        for above in slot + 1..app.entry_count() {
+            let cover = self.item_rect(app, above);
+            let mut next = Vec::new();
+            for r in visible {
+                let cut = r.intersection(cover);
+                if cut.width <= 0 || cut.height <= 0 {
+                    next.push(r);
+                    continue;
+                }
+                for part in [
+                    Rect {
+                        height: cut.y - r.y,
+                        ..r
+                    },
+                    Rect {
+                        y: cut.y + cut.height,
+                        height: r.y + r.height - cut.y - cut.height,
+                        ..r
+                    },
+                    Rect {
+                        x: r.x,
+                        y: cut.y,
+                        width: cut.x - r.x,
+                        height: cut.height,
+                    },
+                    Rect {
+                        x: cut.x + cut.width,
+                        y: cut.y,
+                        width: r.x + r.width - cut.x - cut.width,
+                        height: cut.height,
+                    },
+                ] {
+                    if part.width > 0 && part.height > 0 {
+                        next.push(part);
+                    }
+                }
+            }
+            visible = next;
+            if visible.is_empty() {
+                return false;
+            }
+        }
+        true
+    }
     pub(super) fn entry_hit(&self, app: &BoxSession, index: usize) -> Hit {
         app.folder_at(index)
             .map_or(Hit::Item(index), |f| Hit::Folder(f.id))
@@ -141,7 +196,9 @@ impl BoxView {
                 boundaries.extend([rect.x, rect.x + rect.width]);
             }
         }
-        for slot in 0..if app.presentation.desktop.is_some() {
+        for slot in 0..if app.presentation.free_active() {
+            app.entry_count()
+        } else if app.presentation.desktop.is_some() {
             app.items.len()
         } else if app.presentation.dock.is_some() {
             self.rows(app)
@@ -235,6 +292,14 @@ impl BoxView {
         }
         let viewport = self.viewport(app);
         if viewport.contains(x, y) {
+            if app.presentation.free_active() {
+                for slot in (0..app.entry_count()).rev() {
+                    if self.item_rect(app, slot).contains(x, y) {
+                        return self.entry_hit(app, slot);
+                    }
+                }
+                return Hit::Blank;
+            }
             let columns = self.columns(app);
             let width = (viewport.width / columns as i32).max(1);
             let column = ((x - viewport.x) / width) as usize;

@@ -170,11 +170,69 @@ pub(super) unsafe fn handle(
                 }
                 return 0;
             }
+            WM_KEYDOWN
+                if w == VK_ESCAPE as usize
+                    && (state.free_move.is_some() || state.pending_item_drag.is_some()) =>
+            {
+                state.cancel_free_move();
+                state.pending_item_drag = None;
+                ReleaseCapture();
+                state.redraw();
+                return 0;
+            }
+            WM_KILLFOCUS if state.free_move.is_some() => {
+                state.cancel_free_move();
+                ReleaseCapture();
+                state.redraw();
+                return 0;
+            }
+            WM_MOUSEMOVE if state.free_move.is_some() => {
+                let drag = state.free_move.take().unwrap();
+                if !state.view.viewport(&state.app).contains(x, y) {
+                    crate::ui::free_move::FreeMove::cancel(&mut state.app);
+                    state.pending_item_drag = state.free_source.take();
+                    state.redraw();
+                    // Hand off to the existing OLE path only after leaving the
+                    // content. Metadata preview is discarded before Shell sees it.
+                    PostMessageW(window, WM_MOUSEMOVE, w, l);
+                } else {
+                    let view = BoxView {
+                        scale: state.view.scale,
+                    };
+                    if drag.update(&mut state.app, &view, (x, y)) {
+                        state.free_move = Some(drag);
+                    } else {
+                        state.free_source = None;
+                        ReleaseCapture();
+                    }
+                    state.redraw();
+                }
+                return 0;
+            }
             WM_MOUSEMOVE if state.pending_item_drag.is_some() => {
                 let pending = state.pending_item_drag.as_ref().unwrap();
                 if (x - pending.start.0).abs() >= GetSystemMetrics(SM_CXDRAG)
                     || (y - pending.start.1).abs() >= GetSystemMetrics(SM_CYDRAG)
                 {
+                    if state.view.viewport(&state.app).contains(x, y) {
+                        let targets = pending.targets.clone();
+                        let start = pending.start;
+                        let view = BoxView {
+                            scale: state.view.scale,
+                        };
+                        if let Some(drag) = crate::ui::free_move::FreeMove::begin(
+                            &mut state.app,
+                            &view,
+                            &targets,
+                            start,
+                        ) {
+                            drag.update(&mut state.app, &view, (x, y));
+                            state.free_move = Some(drag);
+                            state.free_source = state.pending_item_drag.take();
+                            state.redraw();
+                            return 0;
+                        }
+                    }
                     let pending = state.pending_item_drag.take().unwrap();
                     if let Some(tip) = &mut state.tooltip {
                         tip.clear();

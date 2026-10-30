@@ -238,6 +238,7 @@ pub fn launch() -> AppResult<()> {
   --dialog-preview            依次预览命名/设置/规则窗口，不保存任何更改
   --legacy-layered-input      单盒诊断：旧 alpha=1 输入方案，默认采用完全透明输入表面
   --workspace-check PATH      检查多盒子创建/重命名/归属/移除；须指定测试配置
+  --free-layout-check PATH    检查视图及自由布局窗口消息；须指定测试配置
   --icon-check PATH           只读检查系统图标与资源释放
   --transfer-check            仅在工程 test/output 夹具内验证复制/移动及混合链接
   --scan-directory PATH       输出目录快照
@@ -274,15 +275,18 @@ pub fn launch() -> AppResult<()> {
         || (args.len() == 2
             && matches!(
                 args[0].as_str(),
-                "--workspace-directory" | "--workspace-check"
+                "--workspace-directory" | "--workspace-check" | "--free-layout-check"
             ))
     {
-        let native_check = args[0] == "--workspace-check";
+        let native_check = matches!(
+            args[0].as_str(),
+            "--workspace-check" | "--free-layout-check"
+        );
         if !region_input {
             return Err("--legacy-layered-input 仅用于单盒诊断".into());
         }
         if native_check && config_path.is_none() {
-            return Err("--workspace-check 需要用 --config 指定测试配置路径".into());
+            return Err("原生工作区检查需要用 --config 指定测试配置路径".into());
         }
         let roots = if args.len() == 2 {
             vec![std::path::absolute(&args[1])?]

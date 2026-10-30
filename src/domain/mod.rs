@@ -5,6 +5,7 @@ pub mod desktop_gesture;
 pub mod desktop_surface;
 pub mod dock;
 pub mod folders;
+pub mod free_layout;
 pub mod layers;
 pub mod layout;
 pub mod layout_snap;

@@ -74,6 +74,10 @@ pub(super) unsafe fn show(window: HWND, cell: &RefCell<State>, x: i32, y: i32) -
             use crate::application::workspace::DisplayEdit;
             use crate::domain::presentation::{FilenameVisibility, SortKey, ViewMode};
             let action = match choice {
+                86 => Some(workspace::Action::Display(
+                    group,
+                    DisplayEdit::FreeLayout(!context.display.free.enabled),
+                )),
                 85 => Some(workspace::Action::EditAppearance(group)),
                 80 => Some(workspace::Action::EditDock(group)),
                 81 => Some(workspace::Action::NewDock),
@@ -178,6 +182,14 @@ pub(super) unsafe fn show(window: HWND, cell: &RefCell<State>, x: i32, y: i32) -
                 3 => state.app.layout.opacity = 130,
                 4 => state.app.layout.opacity = 220,
                 45 => state.app.presentation.locked = !state.app.presentation.locked,
+                86 => {
+                    state.app.presentation.free.enabled = !state.app.presentation.free.enabled;
+                    if state.app.presentation.free.enabled && !state.app.presentation.view.grid() {
+                        state.app.presentation.view =
+                            crate::domain::presentation::ViewMode::MediumIcons;
+                    }
+                    state.app.set_scroll_position(0.0);
+                }
                 49 => {
                     state.app.presentation = Default::default();
                     state.app.set_scroll_position(0.0);

@@ -10,6 +10,7 @@ mod images;
 mod layers;
 mod native_references;
 mod presentation;
+mod presentation_free;
 mod selection;
 mod shell_drag;
 mod shortcut_targets;
@@ -20,6 +21,9 @@ mod undo;
 /// Exercises actual workspace-to-window reconciliation without input injection,
 /// shell opens or filesystem mutations. Restores the complete model on failure.
 pub(super) fn run(cell: &RefCell<Manager>) -> AppResult<()> {
+    if std::env::args().any(|arg| arg == "--free-layout-check") {
+        return presentation::run(cell);
+    }
     let mut manager = cell.borrow_mut();
     manager.capture_layouts()?;
     let saved = manager.model.clone();
@@ -120,6 +124,16 @@ fn check_mapping_drop(cell: &RefCell<Manager>) -> AppResult<()> {
         System::{Ole::*, SystemServices::*},
     };
     let saved = cell.borrow().model.clone();
+    let directory_fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test/output")
+        .join(format!(
+            "ole-directory-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+    std::fs::create_dir_all(&directory_fixture)?;
     let result = (|| -> AppResult<()> {
         let path = cell
             .borrow()
@@ -226,8 +240,7 @@ fn check_mapping_drop(cell: &RefCell<Manager>) -> AppResult<()> {
         }
         // Exercise the directory adapter's modifier negotiation without copying
         // anything; the separate transfer check owns all real file fixtures.
-        let root =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test/fixtures/sample-desktop/文件夹");
+        let root = directory_fixture.clone();
         let id = cell.borrow_mut().model.create_group(
             "OLE 目录检查".into(),
             GroupKind::Directory { root },
@@ -276,6 +289,7 @@ fn check_mapping_drop(cell: &RefCell<Manager>) -> AppResult<()> {
     })();
     cell.borrow_mut().model = saved;
     cell.borrow_mut().sync_boxes(true)?;
+    std::fs::remove_dir(directory_fixture)?;
     result?;
     println!(
         "{}",

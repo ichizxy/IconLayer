@@ -3,6 +3,11 @@ use crate::domain::presentation::{BoxPresentation, FilenameVisibility, SortKey, 
 
 #[derive(Clone, Debug)]
 pub enum DisplayEdit {
+    FreeLayout(bool),
+    Place {
+        expected: crate::domain::free_layout::FreeLayout,
+        positions: Vec<crate::domain::desktop_surface::DesktopPosition>,
+    },
     Sort(SortKey),
     Reverse,
     View(ViewMode),
@@ -27,7 +32,33 @@ impl Workspace {
         self.edit(|config| {
             let display = config.presentation.entry(id).or_default();
             match change {
-                DisplayEdit::Sort(key) => display.sort = key,
+                DisplayEdit::Sort(key) => {
+                    display.sort = key;
+                    display.free.enabled = false;
+                }
+                DisplayEdit::FreeLayout(enabled) => {
+                    if display.desktop.is_some() || display.dock.is_some() {
+                        return Err("此视图不能启用盒内自由布局".into());
+                    }
+                    display.free.enabled = enabled;
+                    if enabled && !display.view.grid() {
+                        display.view = ViewMode::MediumIcons;
+                    }
+                }
+                DisplayEdit::Place {
+                    expected,
+                    positions,
+                } => {
+                    if !display.free_active()
+                        || display.locked
+                        || display.free != expected
+                        || positions.is_empty()
+                        || positions.iter().any(|p| !visible.contains(&p.target))
+                    {
+                        return Err("自由布局项目或视图已改变，请重试".into());
+                    }
+                    display.free.place(positions)?;
+                }
                 DisplayEdit::Reverse => display.descending = !display.descending,
                 DisplayEdit::View(mode) => display.view = mode,
                 DisplayEdit::Lock => display.locked = !display.locked,

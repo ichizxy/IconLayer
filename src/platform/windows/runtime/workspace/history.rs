@@ -32,6 +32,7 @@ impl Manager {
             .collect();
         for (id, cell) in &self.boxes {
             let mut state = cell.borrow_mut();
+            state.cancel_free_move();
             state.pending_item_drag = None;
             state.marquee = None;
             state.app.selection_box = None;

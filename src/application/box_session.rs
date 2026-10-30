@@ -13,6 +13,7 @@ pub use dock_hover::DockHover;
 /// Presentation session shared by synthetic diagnostics and real read-only previews.
 /// Only the explicit synthetic flag allows test items; it is never persisted as files.
 pub struct BoxSession {
+    pub free_preview: Option<Vec<crate::domain::desktop_surface::DesktopPosition>>,
     pub folder_drop_marker: Option<Rect>,
     pub folders: Vec<crate::domain::folders::FolderLink>,
     pub folder_parent: Option<crate::domain::organizer::GroupId>,
@@ -42,6 +43,7 @@ pub struct BoxSession {
 impl Default for BoxSession {
     fn default() -> Self {
         Self {
+            free_preview: None,
             folder_drop_marker: None,
             folders: Vec::new(),
             folder_parent: None,
@@ -89,6 +91,7 @@ impl BoxSession {
         self.scroll_fraction = position.fract();
     }
     pub fn apply_projection(&mut self, projection: super::workspace::GroupProjection) {
+        self.free_preview = None;
         self.folder_drop_marker = None;
         self.folders = projection.folders;
         self.folder_parent = projection.folder_parent;
@@ -178,6 +181,7 @@ impl BoxSession {
         config: &Config,
         classify: bool,
     ) {
+        self.free_preview = None;
         let anchor = self
             .selection_anchor
             .and_then(|i| self.items.get(i))

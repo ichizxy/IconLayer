@@ -204,6 +204,22 @@ pub(super) unsafe fn handle(
             }
 
             WM_LBUTTONUP => {
+                if let Some(drag) = state.free_move.take() {
+                    state.free_source = None;
+                    if let Some(edit) = drag.finish(&mut state.app, &state.view) {
+                        if let Some(port) = &state.workspace {
+                            port.send(workspace::Action::Display(state.group_id, edit));
+                        } else if let crate::application::workspace::DisplayEdit::Place {
+                            positions,
+                            ..
+                        } = edit
+                        {
+                            if let Err(error) = state.app.presentation.free.place(positions) {
+                                state.app.status = error;
+                            }
+                        }
+                    }
+                }
                 if let Some(press) = state.pending_folder.take() {
                     if !press.dragged
                         && state.view.hit(&state.app, x, y) == Hit::Folder(press.id)
@@ -267,11 +283,13 @@ pub(super) unsafe fn handle(
             }
 
             WM_CAPTURECHANGED => {
+                let free_preview = state.app.free_preview.is_some();
+                state.cancel_free_move();
                 state.pending_folder = None;
                 state.pending_item_drag = None;
                 state.drag = None;
                 state.marquee = None;
-                let redraw = state.app.selection_box.take().is_some();
+                let redraw = state.app.selection_box.take().is_some() || free_preview;
                 state.schedule_save();
                 if redraw {
                     state.redraw();
@@ -279,6 +297,7 @@ pub(super) unsafe fn handle(
                 true
             }
             WM_CANCELMODE => {
+                state.cancel_free_move();
                 state.pending_folder = None;
                 state.pending_item_drag = None;
                 state.drag = None;

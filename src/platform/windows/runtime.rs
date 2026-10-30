@@ -100,6 +100,8 @@ struct State {
     group_kind: Option<crate::domain::organizer::GroupKind>,
     drop_registration: Option<ole::Registration>,
     pending_item_drag: Option<drag_drop::PendingDrag>,
+    free_move: Option<crate::ui::free_move::FreeMove>,
+    free_source: Option<drag_drop::PendingDrag>,
     pending_folder: Option<folders::Press>,
 }
 pub struct PreviewOptions {
@@ -156,6 +158,8 @@ impl State {
             group_kind: None,
             drop_registration: None,
             pending_item_drag: None,
+            free_move: None,
+            free_source: None,
             pending_folder: None,
         }
     }
@@ -187,7 +191,13 @@ impl State {
             shell.discard_pending_icons(self.owner);
         }
     }
+    fn cancel_free_move(&mut self) {
+        self.free_move = None;
+        self.free_source = None;
+        crate::ui::free_move::FreeMove::cancel(&mut self.app);
+    }
     fn destroy_surfaces(&mut self) {
+        self.cancel_free_move();
         self.renderer = render::Renderer::default();
         self.stop_scroll();
         self.app.dock_hover = Default::default();
@@ -269,6 +279,7 @@ impl State {
     fn set_shown(&mut self, shown: bool) {
         self.shown = shown;
         if !shown {
+            self.cancel_free_move();
             self.app.folder_drop_marker = None;
             self.icon_demand.clear();
             self.stop_scroll();
