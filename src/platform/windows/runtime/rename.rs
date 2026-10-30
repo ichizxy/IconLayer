@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn start(window: HWND, cell: &RefCell<State>) {
     let result = (|| -> Result<(), String> {
-        let (target, identity, initial) = {
+        let (target, identity, initial, directory) = {
             let state = cell.try_borrow().map_err(|_| "视图正在更新")?;
             if state.app.synthetic {
                 return Ok(());
@@ -28,18 +28,27 @@ pub(super) fn start(window: HWND, cell: &RefCell<State>) {
                 .to_str()
                 .ok_or("名称不是有效 Unicode")?
                 .to_owned();
-            (target, item.metadata.identity.clone(), initial)
+            (
+                target,
+                item.metadata.identity.clone(),
+                initial,
+                item.kind == crate::domain::catalog::ItemKind::Folder,
+            )
         };
         // Native Unicode edit control supplies IME composition; no application
         // borrow is held while its nested dialog loop dispatches file updates.
-        let Some(name) = crate::platform::windows::dialog::text(
-            "重命名文件或目录",
-            "完整名称（包含扩展名）：",
-            &initial,
-            255,
-        )
-        .map_err(|e| e.to_string())?
-        else {
+        let (name, return_focus) = crate::platform::windows::dialog::filename(&initial, directory)
+            .map_err(|e| e.to_string())?;
+        let origin_alive = cell
+            .try_borrow()
+            .is_ok_and(|state| state.shown && state.owns_surface(window));
+        if return_focus && origin_alive {
+            // SetFocus dispatches synchronously; hold no State borrow here.
+            unsafe {
+                SetFocus(window);
+            }
+        }
+        let Some(name) = name else {
             return Ok(());
         };
         crate::domain::filename::validate(&name)?;
@@ -63,10 +72,6 @@ pub(super) fn start(window: HWND, cell: &RefCell<State>) {
             .ok_or("Shell 服务不可用")?
             .rename(target.clone(), name)?;
         if state.workspace.is_none() {
-            let directory =
-                state.app.items.iter().any(|i| {
-                    i.target == target && i.kind == crate::domain::catalog::ItemKind::Folder
-                });
             state.pending_rename = Some((target, directory));
         }
         Ok(())

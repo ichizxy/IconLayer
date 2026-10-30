@@ -42,6 +42,16 @@ struct TextDialog {
 pub fn text(title: &str, label: &str, initial: &str, limit: usize) -> AppResult<Option<String>> {
     edit_text(title, label, initial, limit, false)
 }
+pub(super) fn filename(initial: &str, directory: bool) -> AppResult<(Option<String>, bool)> {
+    edit_text_selected(
+        "重命名文件或目录",
+        "完整名称（包含扩展名）：",
+        initial,
+        255,
+        false,
+        Some(crate::domain::filename::selection_end(initial, directory)),
+    )
+}
 fn edit_text(
     title: &str,
     label: &str,
@@ -49,11 +59,22 @@ fn edit_text(
     limit: usize,
     check: bool,
 ) -> AppResult<Option<String>> {
+    edit_text_selected(title, label, initial, limit, check, None).map(|(text, _)| text)
+}
+fn edit_text_selected(
+    title: &str,
+    label: &str,
+    initial: &str,
+    limit: usize,
+    check: bool,
+    selection_end: Option<usize>,
+) -> AppResult<(Option<String>, bool)> {
     let data = TextDialog {
         edit: Cell::new(null_mut()),
         result: RefCell::new(None),
         done: Cell::new(false),
     };
+    let return_focus;
     {
         let window = window::Window::new(
             &data,
@@ -88,15 +109,22 @@ fn edit_text(
         data.edit.set(edit);
         unsafe {
             SendMessageW(edit, EM_SETLIMITTEXT, limit, 0);
-            SendMessageW(edit, EM_SETSEL, 0, -1);
+            SendMessageW(
+                edit,
+                EM_SETSEL,
+                0,
+                selection_end.map_or(-1, |end| end as isize),
+            );
         }
         if check {
             window.verify_layout()?;
         } else {
             window.run(&data.done, edit)?;
         }
+        // Do not reactivate the origin if the user switched to another app.
+        return_focus = !check && unsafe { GetForegroundWindow() == window.handle };
     }
-    Ok(data.result.into_inner())
+    Ok((data.result.into_inner(), return_focus))
 }
 unsafe extern "system" fn proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {

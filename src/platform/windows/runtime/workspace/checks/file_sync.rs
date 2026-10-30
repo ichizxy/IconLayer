@@ -6,6 +6,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 struct Fixture(PathBuf);
+static RENAME_SELECTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RENAME_FOREGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 unsafe extern "system" fn finish_rename_dialog(window: HWND, _: u32, timer: usize, _: u32) {
     unsafe {
         KillTimer(window, timer);
@@ -17,6 +19,19 @@ unsafe extern "system" fn finish_rename_dialog(window: HWND, _: u32, timer: usiz
         {
             return;
         }
+        let mut start = 0u32;
+        let mut end = 0u32;
+        SendMessageW(
+            GetDlgItem(dialog, 4),
+            windows_sys::Win32::UI::Controls::EM_GETSEL,
+            (&mut start as *mut u32) as usize,
+            (&mut end as *mut u32) as isize,
+        );
+        RENAME_SELECTION.store(start == 0 && end == 7, std::sync::atomic::Ordering::Relaxed);
+        RENAME_FOREGROUND.store(
+            GetForegroundWindow() == dialog,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if timer == 0x7a13 {
             SetWindowTextW(GetDlgItem(dialog, 4), wide("中文重命名.txt").as_ptr());
         }
@@ -192,11 +207,20 @@ pub(super) fn run(cell: &RefCell<Manager>) -> AppResult<()> {
         unsafe {
             SetFocus(front);
             for timer in [0x7a12, 0x7a13] {
+                RENAME_SELECTION.store(false, std::sync::atomic::Ordering::Relaxed);
                 if SetTimer(front, timer, 100, Some(finish_rename_dialog)) == 0 {
                     return Err("重命名测试计时器失败".into());
                 }
                 SendMessageW(front, WM_KEYDOWN, VK_F2 as usize, 0);
                 KillTimer(front, timer);
+                if !RENAME_SELECTION.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("F2 未仅选中 renamed 主文件名".into());
+                }
+                if RENAME_FOREGROUND.load(std::sync::atomic::Ordering::Relaxed)
+                    && GetFocus() != front
+                {
+                    return Err("F2 前台编辑结束未恢复原视图焦点".into());
+                }
                 if timer == 0x7a12 && (!new.exists() || renamed.exists()) {
                     return Err("F2 取消改变了文件".into());
                 }
@@ -215,7 +239,8 @@ pub(super) fn run(cell: &RefCell<Manager>) -> AppResult<()> {
             return Err("F2 中文重命名未保持文件内容、归属、窗口或选择".into());
         }
         println!(
-            "{{\"f2_unicode_dialog_shell_rename_watcher\":true,\"cancel_unchanged\":true,\"physical_ime\":\"not tested\"}}"
+            "{{\"f2_unicode_dialog_shell_rename_watcher\":true,\"cancel_unchanged\":true,\"stem_selection\":true,\"focus_restoration_checked\":{},\"physical_ime\":\"not tested\"}}",
+            RENAME_FOREGROUND.load(std::sync::atomic::Ordering::Relaxed)
         );
         Ok(())
     })();

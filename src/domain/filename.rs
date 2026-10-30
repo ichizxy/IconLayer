@@ -1,4 +1,15 @@
 //! A rename is one leaf component, never an implicit move or stream operation.
+/// EDIT uses UTF-16 offsets. File renames select the stem, folders the full name.
+pub fn selection_end(name: &str, directory: bool) -> usize {
+    let selected = if directory {
+        name
+    } else {
+        name.rsplit_once('.')
+            .filter(|(stem, _)| !stem.is_empty())
+            .map_or(name, |(stem, _)| stem)
+    };
+    selected.encode_utf16().count()
+}
 pub fn validate(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.encode_utf16().count() > 255
@@ -34,6 +45,14 @@ pub fn validate(name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rename_selection_excludes_only_final_extension_and_counts_utf16() {
+        assert_eq!(selection_end("中文😀.txt", false), 4);
+        assert_eq!(selection_end("archive.tar.gz", false), 11);
+        assert_eq!(selection_end(".gitignore", false), 10);
+        assert_eq!(selection_end("folder.v1", true), 9);
+        assert_eq!(selection_end("无扩展名", false), 4);
+    }
     #[test]
     fn leaf_names_preserve_unicode_and_reject_path_stream_device_and_truncation() {
         for name in ["中文 文档.txt", ".gitignore", "emoji😀.txt", "COM10.txt"] {
