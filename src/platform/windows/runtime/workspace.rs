@@ -100,6 +100,7 @@ pub(super) enum Action {
 }
 
 struct Manager {
+    diagnostic_fixture: Option<checks::fixture::Fixture>,
     folder_tracker: crate::application::folder_drag::FolderDragTracker,
     folder_open: BTreeSet<GroupId>,
     blank: Option<crate::platform::windows::blank_input::Feature>,

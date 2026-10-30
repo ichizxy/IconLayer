@@ -183,12 +183,10 @@ pub(super) fn run(
                     && drop_at(&sub, &data, point)? == DROPEFFECT_NONE,
                 "接受自身后代形成循环",
             )?;
+            let root = fixture_root(cell)?;
             let directory = cell.borrow_mut().model.create_group(
                 "目录隔离".into(),
-                GroupKind::Directory {
-                    root: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("test/fixtures/sample-desktop"),
-                },
+                GroupKind::Directory { root },
                 BoxLayout::default(),
             )?;
             cell.borrow_mut().sync_boxes(false)?;

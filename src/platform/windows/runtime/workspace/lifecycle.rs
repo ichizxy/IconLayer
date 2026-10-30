@@ -17,6 +17,12 @@ pub(super) fn run(
     real_desktop: bool,
 ) -> AppResult<()> {
     let _ole = ole::Apartment::new()?;
+    let diagnostic_fixture = native_check
+        .then(checks::fixture::Fixture::create)
+        .transpose()?;
+    let roots = diagnostic_fixture
+        .as_ref()
+        .map_or(roots, |f| vec![f.root.clone()]);
     desktop::find_host().ok_or("未找到 Explorer 桌面宿主")?;
     let path = config_path.unwrap_or_else(|| {
         std::env::var_os("LOCALAPPDATA")
@@ -50,6 +56,7 @@ pub(super) fn run(
     let config = loaded.map_or_else(Config::default, |loaded| loaded.config);
     let model = Workspace::new(config, roots)?;
     let manager = Rc::new(RefCell::new(Manager {
+        diagnostic_fixture,
         folder_tracker: Default::default(),
         folder_open: BTreeSet::new(),
         blank: real_desktop.then(Default::default),

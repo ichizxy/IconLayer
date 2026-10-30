@@ -238,8 +238,8 @@ pub fn launch() -> AppResult<()> {
   --dialog-check              检查真实表单的模拟 DPI、滚动可达性与资源释放
   --dialog-preview            依次预览命名/设置/规则窗口，不保存任何更改
   --legacy-layered-input      单盒诊断：旧 alpha=1 输入方案，默认采用完全透明输入表面
-  --workspace-check PATH      检查多盒子创建/重命名/归属/移除；须指定测试配置
-  --free-layout-check PATH    检查视图及自由布局窗口消息；须指定测试配置
+  --workspace-check           使用本次独立夹具检查完整工作区；须指定测试配置
+  --free-layout-check         使用本次独立夹具检查视图及自由布局；须指定测试配置
   --icon-check PATH           只读检查系统图标与资源释放
   --transfer-check            仅在工程 test/output 夹具内验证复制/移动及混合链接
   --scan-directory PATH       输出目录快照
@@ -273,6 +273,8 @@ pub fn launch() -> AppResult<()> {
         return Ok(());
     }
     if args == ["--workspace"]
+        || args == ["--workspace-check"]
+        || args == ["--free-layout-check"]
         || (args.len() == 2
             && matches!(
                 args[0].as_str(),
@@ -289,7 +291,11 @@ pub fn launch() -> AppResult<()> {
         if native_check && config_path.is_none() {
             return Err("原生工作区检查需要用 --config 指定测试配置路径".into());
         }
-        let roots = if args.len() == 2 {
+        // Legacy diagnostic PATH arguments remain accepted, but diagnostics
+        // always own their generated data. Normal workspace roots are unchanged.
+        let roots = if native_check {
+            Vec::new()
+        } else if args.len() == 2 {
             vec![std::path::absolute(&args[1])?]
         } else {
             shell::desktop_roots()?

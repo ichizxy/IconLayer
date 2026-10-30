@@ -145,6 +145,9 @@ pub(super) fn run(cell: &RefCell<Manager>) -> AppResult<()> {
                 .cloned()
                 .ok_or("Dock 单击没有打开文件夹")?;
             let child_front = child_state.borrow().front;
+            if !child_state.borrow().app.keyboard_active {
+                return Err("虚拟目录打开后未收到键盘焦点状态".into());
+            }
             let grand_rect = {
                 let s = child_state.borrow();
                 let index = s.app.folder_index(grand).ok_or("子文件夹入口缺失")?;

@@ -20,7 +20,7 @@ fn apply(manager: &RefCell<Manager>, id: GroupId, change: DisplayEdit) -> AppRes
 
 pub(super) fn run(manager: &RefCell<Manager>) -> AppResult<()> {
     let saved = manager.borrow().model.clone();
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test/fixtures/sample-desktop");
+    let root = fixture_root(manager)?;
     let snapshot = FsCatalog.scan(&root);
     let targets: Vec<_> = snapshot.items.iter().map(|i| i.target.clone()).collect();
     let contents: Vec<_> = snapshot

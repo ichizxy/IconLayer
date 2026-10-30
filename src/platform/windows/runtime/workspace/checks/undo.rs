@@ -267,8 +267,7 @@ pub(super) fn run(cell: &RefCell<Manager>) -> AppResult<()> {
         // selection by identity; no cached or fabricated directory entries.
         {
             use crate::application::ports::FileCatalog;
-            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("test/fixtures/sample-desktop/文件夹");
+            let root = fixture_root(cell)?.join("文件夹");
             commands::apply(
                 &mut cell.borrow_mut(),
                 Edit::Create(

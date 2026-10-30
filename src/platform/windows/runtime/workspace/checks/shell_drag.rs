@@ -23,8 +23,7 @@ fn target(cell: &RefCell<Manager>, id: u64) -> AppResult<(IDropTarget, POINTL)> 
 }
 pub(super) fn run(cell: &RefCell<Manager>) -> AppResult<()> {
     let saved = cell.borrow().model.clone();
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test/fixtures/sample-desktop/计划.txt");
+    let path = fixture_root(cell)?.join("计划.txt");
     let contents = std::fs::read(&path)?;
     let computer = ItemTarget::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".into());
     let items = vec![ItemTarget::FileSystem(path.clone()), computer.clone()];

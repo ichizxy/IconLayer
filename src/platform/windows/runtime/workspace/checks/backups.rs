@@ -113,7 +113,7 @@ pub(super) fn run(manager: &RefCell<Manager>) -> AppResult<()> {
         {
             return Err("异步恢复拒绝后仍修改工作区".into());
         }
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test/fixtures/sample-desktop");
+        let root = fixture_root(manager)?;
         let missing = root.join(format!(
             "missing-backup-diagnostic-{}.lnk",
             std::process::id()

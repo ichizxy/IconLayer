@@ -18,7 +18,8 @@ impl Manager {
         self.sync_boxes(false).map_err(|e| e.to_string())?;
         if let Some(cell) = self.boxes.get(&id) {
             unsafe {
-                SetFocus(cell.borrow().front);
+                let window = cell.borrow().front;
+                SetFocus(window);
             }
         }
         Ok(())

@@ -5,6 +5,7 @@ mod desktop_release;
 mod dissolve;
 mod dock;
 mod file_sync;
+pub(super) mod fixture;
 mod folders;
 mod images;
 mod layers;
@@ -12,18 +13,45 @@ mod native_references;
 mod presentation;
 mod presentation_free;
 mod selection;
+mod selection_keys;
 mod shell_drag;
 mod shortcut_targets;
 mod shortcuts;
 mod snapping;
 mod undo;
 
-/// Exercises actual workspace-to-window reconciliation without input injection,
-/// shell opens or filesystem mutations. Restores the complete model on failure.
+/// Exercises actual workspace-to-window reconciliation without global input
+/// injection or Shell opens. File-operation cases own separate generated data;
+/// the baseline fixture is checked byte-for-byte even when a case fails.
 pub(super) fn run(cell: &RefCell<Manager>) -> AppResult<()> {
-    if std::env::args().any(|arg| arg == "--free-layout-check") {
-        return presentation::run(cell);
-    }
+    let result = if std::env::args().any(|arg| arg == "--free-layout-check") {
+        presentation::run(cell)
+    } else {
+        run_all(cell)
+    };
+    let manager = cell.borrow();
+    let fixture = manager
+        .diagnostic_fixture
+        .as_ref()
+        .ok_or("缺少独立测试夹具")?;
+    let integrity = fixture.verify();
+    println!(
+        "{}",
+        serde_json::json!({"isolated_fixture":fixture.root,"fixture_integrity":integrity.is_ok(),"suite_passed":result.is_ok(),"shared_demo_modified":false})
+    );
+    result?;
+    integrity
+}
+fn fixture_root(cell: &RefCell<Manager>) -> AppResult<PathBuf> {
+    Ok(cell
+        .borrow()
+        .diagnostic_fixture
+        .as_ref()
+        .ok_or("缺少独立测试夹具")?
+        .root
+        .clone())
+}
+fn run_all(cell: &RefCell<Manager>) -> AppResult<()> {
     let mut manager = cell.borrow_mut();
     manager.capture_layouts()?;
     let saved = manager.model.clone();
@@ -263,8 +291,7 @@ fn check_mapping_drop(cell: &RefCell<Manager>) -> AppResult<()> {
                 },
             )
         };
-        let source =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test/fixtures/sample-desktop/计划.txt");
+        let source = fixture_root(cell)?.join("计划.txt");
         let data = ole::file_data(&[source])?;
         unsafe {
             let mut effect = all;

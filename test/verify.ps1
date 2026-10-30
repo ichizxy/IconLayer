@@ -39,7 +39,7 @@ try {
         Invoke-NativeCheck -Name icon -Arguments '--icon-check','test/fixtures/sample-desktop/计划.txt'
         Invoke-NativeCheck -Name namespace -Arguments '--shell-items-check'
         Invoke-NativeCheck -Name workspace -Arguments '--workspace-directory','test/fixtures/sample-desktop','--smoke-test','--config','test/output/verify-workspace.json'
-        Invoke-NativeCheck -Name lifecycle -Arguments '--workspace-check','test/fixtures/sample-desktop','--config','test/output/verify-workspace.json'
+        Invoke-NativeCheck -Name lifecycle -Arguments '--workspace-check','--config','test/output/verify-workspace.json'
         Invoke-NativeCheck -Name transfer -Arguments '--transfer-check'
         Invoke-NativeCheck -Name desktop-view -Arguments '--desktop-view-check'
         Invoke-NativeCheck -Name desktop-position -Arguments '--desktop-position-check'

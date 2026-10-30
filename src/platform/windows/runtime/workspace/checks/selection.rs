@@ -202,6 +202,7 @@ pub(super) fn run(manager: &RefCell<Manager>) -> AppResult<()> {
         up(second, 0);
         selected(first, &[])?;
         selected(second, &[0])?;
+        super::selection_keys::run(first, second)?;
         Ok(())
     })();
     for (cell, layout) in boxes.iter().zip(layouts) {
