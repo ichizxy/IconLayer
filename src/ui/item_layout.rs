@@ -83,7 +83,18 @@ impl BoxView {
             };
             return (app.entry_count() as f64 - length as f64 / self.stride(app) as f64).max(0.0);
         }
-        if app.presentation.desktop.is_some() {
+        if let Some(desktop) = &app.presentation.desktop {
+            if app.desktop_preview {
+                let bottom = desktop
+                    .positions
+                    .iter()
+                    .map(|p| self.px(p.y) + self.stride(app))
+                    .max()
+                    .unwrap_or(0);
+                return (f64::from((bottom - self.viewport(app).height).max(0))
+                    / f64::from(self.stride(app)))
+                .max(0.);
+            }
             return 0.0;
         }
         let rows = app.entry_count().div_ceil(self.columns(app));
@@ -112,20 +123,27 @@ impl BoxView {
             return self.dock_item(app, slot);
         }
         if let Some(desktop) = &app.presentation.desktop {
+            let viewport = self.viewport(app);
             let width = self.px(app.presentation.view.icon_size() + 48).max(1);
             let height = self.px(app.presentation.view.icon_size() + 52).max(1);
-            let columns = (app.layout.rect.width / width).max(1);
-            let position = app
-                .items
-                .get(slot)
-                .and_then(|item| desktop.positions.iter().find(|p| p.target == item.target));
+            let columns = (viewport.width / width).max(1);
+            let position = app.items.get(slot).and_then(|item| {
+                app.free_preview
+                    .as_ref()
+                    .and_then(|preview| preview.iter().find(|p| p.target == item.target))
+                    .or_else(|| desktop.positions.iter().find(|p| p.target == item.target))
+            });
             let x = position.map_or(slot as i32 % columns * width, |p| self.px(p.x));
             let y = position.map_or(slot as i32 / columns * height, |p| self.px(p.y));
             return Rect {
-                x: x.clamp(0, (app.layout.rect.width - width).max(0)),
-                y: y.clamp(0, (app.layout.rect.height - height).max(0)),
-                width: width.min(app.layout.rect.width),
-                height: height.min(app.layout.rect.height),
+                x: viewport.x + x.clamp(0, (viewport.width - width).max(0)),
+                y: if app.desktop_preview {
+                    viewport.y + y - (app.scroll_position() * f64::from(height)).round() as i32
+                } else {
+                    y.clamp(0, (app.layout.rect.height - height).max(0))
+                },
+                width: width.min(viewport.width),
+                height: height.min(viewport.height),
             };
         }
 

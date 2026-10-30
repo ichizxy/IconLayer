@@ -452,6 +452,7 @@ pub(super) unsafe fn handle(
                     } else {
                         state.app.presentation.view = mode;
                         state.app.set_scroll_position(0.0);
+                        state.update_display(false);
                         state.schedule_save();
                         state.redraw();
                     }

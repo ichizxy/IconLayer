@@ -667,3 +667,142 @@ fn list_keyboard_reveals_last_item_without_changing_layout_or_membership() {
     assert_eq!(app.layout, layout);
     assert_eq!(app.items.len(), 50);
 }
+
+#[test]
+fn desktop_grid_reserves_saved_cells_resolves_collisions_and_rejects_atomically() {
+    use desktop_organizer::domain::desktop_surface::{DesktopPosition, DesktopSurface};
+    let targets: Vec<_> = (0..8)
+        .map(|i| item(&format!("grid-{i}.txt"), None, None).target)
+        .collect();
+    let mut grid = DesktopSurface {
+        positions: vec![
+            DesktopPosition {
+                target: targets[0].clone(),
+                x: 158,
+                y: 3,
+            },
+            DesktopPosition {
+                target: targets[1].clone(),
+                x: 160,
+                y: 0,
+            },
+        ],
+    };
+    grid.reflow(&targets, 3, (80, 84)).unwrap();
+    assert_eq!((grid.positions[0].x, grid.positions[0].y), (160, 0));
+    assert_eq!((grid.positions[1].x, grid.positions[1].y), (0, 84));
+    assert_eq!(
+        grid.positions
+            .iter()
+            .map(|p| (p.x, p.y))
+            .collect::<BTreeSet<_>>()
+            .len(),
+        8
+    );
+    let before = grid.clone();
+    assert!(grid.reflow(&targets, 0, (80, 84)).is_err());
+    assert_eq!(grid, before);
+    assert!(
+        grid.reflow(&[targets[0].clone(), targets[0].clone()], 3, (80, 84))
+            .is_err()
+    );
+    assert_eq!(grid, before);
+    grid.reflow(&targets, 2, (80, 84)).unwrap();
+    assert!(
+        grid.positions
+            .iter()
+            .all(|p| p.x % 80 == 0 && p.y % 84 == 0 && p.x < 160)
+    );
+    assert_eq!(
+        grid.positions
+            .iter()
+            .map(|p| (p.x, p.y))
+            .collect::<BTreeSet<_>>()
+            .len(),
+        8
+    );
+}
+
+#[test]
+fn self_draw_grid_preview_shares_drag_hit_scroll_and_preserves_box_free_coordinates() {
+    use desktop_organizer::{
+        domain::desktop_surface::DesktopSurface,
+        ui::{free_move::FreeMove, navigation::Direction},
+    };
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut app = BoxSession {
+            desktop_preview: true,
+            items: (0..20)
+                .map(|i| item(&format!("grid-{i}.txt"), None, None))
+                .collect(),
+            ..Default::default()
+        };
+        app.presentation.view = ViewMode::MediumIcons;
+        app.presentation.desktop = Some(DesktopSurface::default());
+        app.layout.rect.width = (360. * scale) as i32;
+        app.layout.rect.height = (300. * scale) as i32;
+        let view = BoxView { scale };
+        let targets: Vec<_> = app.items.iter().map(|i| i.target.clone()).collect();
+        let columns = view.columns(&app) as i32;
+        let grid_cell = (
+            app.presentation.view.icon_size() + 48,
+            app.presentation.view.icon_size() + 52,
+        );
+        app.presentation
+            .desktop
+            .as_mut()
+            .unwrap()
+            .reflow(&targets, columns, grid_cell)
+            .unwrap();
+        let original = app.presentation.desktop.clone();
+        let free = app.presentation.free.clone();
+        let r = view.item_rect(&app, 0);
+        assert_eq!(view.hit(&app, r.x + 10, r.y + 10), Hit::Item(0));
+        assert_eq!(
+            view.hit(&app, app.layout.rect.width - view.px(15), view.px(15)),
+            Hit::Close
+        );
+        let start = (r.x + 10, r.y + 10);
+        let drag = FreeMove::begin(&mut app, &view, &targets[..1], start).unwrap();
+        assert!(drag.update(
+            &mut app,
+            &view,
+            (start.0 + view.px(115), start.1 + view.px(20))
+        ));
+        assert_eq!(app.presentation.desktop, original);
+        let DisplayEdit::DesktopPositions {
+            expected,
+            positions,
+        } = drag.finish(&mut app, &view).unwrap()
+        else {
+            panic!("grid edit")
+        };
+        assert_eq!(Some(expected), original);
+        assert!(
+            positions
+                .iter()
+                .all(|p| p.x % grid_cell.0 == 0 && p.y % grid_cell.1 == 0)
+        );
+        assert_eq!(
+            positions
+                .iter()
+                .map(|p| (p.x, p.y))
+                .collect::<BTreeSet<_>>()
+                .len(),
+            20
+        );
+        app.presentation.desktop = Some(DesktopSurface { positions });
+        assert_eq!(app.presentation.free, free);
+        assert_eq!(view.navigate(&app, Direction::End), Some(19));
+        view.reveal_item(&mut app, 19);
+        assert!(app.scroll_position() > 0.);
+        assert!(view.item_rect(&app, 19).height > 0);
+        assert_eq!(
+            app.items
+                .iter()
+                .map(|i| i.target.clone())
+                .collect::<Vec<_>>(),
+            targets
+        );
+    }
+}

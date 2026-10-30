@@ -123,7 +123,7 @@ impl BoxView {
         if app.presentation.dock.is_some() {
             return self.dock_viewport(app);
         }
-        if app.presentation.desktop.is_some() {
+        if app.presentation.desktop.is_some() && !app.desktop_preview {
             return Rect {
                 x: 0,
                 y: 0,
@@ -273,6 +273,15 @@ impl BoxView {
                 if self.item_rect(app, slot).contains(x, y) {
                     return Hit::Item(slot);
                 }
+            }
+            if app.desktop_preview && self.has_title(app) && y < self.px(40) {
+                return if x > app.layout.rect.width - self.px(38) {
+                    Hit::Close
+                } else if x > app.layout.rect.width - self.px(76) {
+                    Hit::Collapse
+                } else {
+                    Hit::Title
+                };
             }
             return Hit::Blank;
         }

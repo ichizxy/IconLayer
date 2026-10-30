@@ -27,7 +27,7 @@ pub(super) unsafe fn handle(window: HWND, key: usize, cell: &RefCell<State>) -> 
                 return true;
             };
             if !state.shown
-                || state.app.presentation.desktop.is_some()
+                || (state.app.presentation.desktop.is_some() && !state.app.desktop_preview)
                 || state.app.layout.collapsed
                 || state.free_move.is_some()
                 || state.pending_item_drag.is_some()

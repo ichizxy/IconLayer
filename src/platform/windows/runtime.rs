@@ -105,6 +105,7 @@ struct State {
     pending_folder: Option<folders::Press>,
 }
 pub struct PreviewOptions {
+    pub desktop_grid: bool,
     pub roots: Vec<PathBuf>,
     pub title: String,
     pub classify: bool,
@@ -322,6 +323,32 @@ impl State {
             self.view.scale = monitor.dpi as f32 / 96.0;
             self.app.layout.monitor.clone_from(&monitor.name);
         }
+        if self.app.desktop_preview && self.feed.is_some() {
+            if !self.app.presentation.view.grid() {
+                self.app.presentation.view = crate::domain::presentation::ViewMode::SmallIcons;
+            }
+            self.app
+                .presentation
+                .desktop
+                .get_or_insert_with(Default::default);
+            let columns = self.view.columns(&self.app) as i32;
+            let cell = (
+                self.app.presentation.view.icon_size() + 48,
+                self.app.presentation.view.icon_size() + 52,
+            );
+            let targets: Vec<_> = self.app.items.iter().map(|i| i.target.clone()).collect();
+            if let Some(desktop) = &mut self.app.presentation.desktop {
+                if let Err(error) = desktop.reflow(&targets, columns, cell) {
+                    self.error = Some(error);
+                    if !self.controller.is_null() {
+                        unsafe {
+                            PostMessageW(self.controller, WM_CLOSE, 0, 0);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         if !self.app.layout.collapsed {
             self.app.set_scroll_position(
                 self.app
@@ -390,8 +417,25 @@ pub fn run(
         .get(&config.fallback)
         .cloned()
         .unwrap_or_default();
+    if preview.as_ref().is_some_and(|p| p.desktop_grid) {
+        app.desktop_preview = true;
+        app.presentation
+            .desktop
+            .get_or_insert_with(Default::default);
+        app.presentation.dock = None;
+        if !app.presentation.view.grid() {
+            app.presentation.view = crate::domain::presentation::ViewMode::MediumIcons;
+        }
+        app.presentation.locked = false;
+        app.layout.pass_blank = false;
+        app.layout.opacity = 0;
+        app.layout.collapsed = false;
+    }
     app.filenames = config.preferences.filenames.clone();
     app.appearance = config.effective_appearance(config.fallback);
+    if app.desktop_preview {
+        app.appearance.title_visible = true;
+    }
     let state = Rc::new(RefCell::new(State::new(
         app,
         parent,
@@ -625,7 +669,7 @@ pub fn run(
         println!(
             "{}",
             serde_json::to_string_pretty(
-                &serde_json::json!({"synthetic": state.app.synthetic, "item_count": state.app.items.len(), "system_icons": state.app.icons.len(), "status": state.app.status})
+                &serde_json::json!({"synthetic": state.app.synthetic, "item_count": state.app.items.len(), "system_icons": state.app.icons.len(), "status": state.app.status, "desktop_grid_preview": state.app.desktop_preview, "desktop_positions": state.app.presentation.desktop.as_ref().map(|d| d.positions.len())})
             )?
         );
     }

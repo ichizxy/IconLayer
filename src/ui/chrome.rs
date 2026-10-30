@@ -3,7 +3,7 @@ use crate::application::box_session::BoxSession;
 impl BoxView {
     pub fn has_title(&self, app: &BoxSession) -> bool {
         app.presentation.dock.is_none()
-            && app.presentation.desktop.is_none()
+            && (app.presentation.desktop.is_none() || app.desktop_preview)
             && app.appearance.title_visible
     }
     pub fn has_status(&self, app: &BoxSession) -> bool {

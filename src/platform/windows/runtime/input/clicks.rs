@@ -209,13 +209,27 @@ pub(super) unsafe fn handle(
                     if let Some(edit) = drag.finish(&mut state.app, &state.view) {
                         if let Some(port) = &state.workspace {
                             port.send(workspace::Action::Display(state.group_id, edit));
-                        } else if let crate::application::workspace::DisplayEdit::Place {
-                            positions,
-                            ..
-                        } = edit
-                        {
-                            if let Err(error) = state.app.presentation.free.place(positions) {
-                                state.app.status = error;
+                        } else {
+                            match edit {
+                                crate::application::workspace::DisplayEdit::Place {
+                                    positions,
+                                    ..
+                                } => {
+                                    if let Err(error) = state.app.presentation.free.place(positions)
+                                    {
+                                        state.app.status = error;
+                                    }
+                                }
+                                crate::application::workspace::DisplayEdit::DesktopPositions {
+                                    positions,
+                                    ..
+                                } => {
+                                    state.app.presentation.desktop =
+                                        Some(crate::domain::desktop_surface::DesktopSurface {
+                                            positions,
+                                        });
+                                }
+                                _ => {}
                             }
                         }
                     }

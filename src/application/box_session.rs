@@ -13,6 +13,8 @@ pub use dock_hover::DockHover;
 /// Presentation session shared by synthetic diagnostics and real read-only previews.
 /// Only the explicit synthetic flag allows test items; it is never persisted as files.
 pub struct BoxSession {
+    /// M0 desktop grid uses this same session in a standalone window.
+    pub desktop_preview: bool,
     pub focused: Option<ItemTarget>,
     pub keyboard_active: bool,
     pub free_preview: Option<Vec<crate::domain::desktop_surface::DesktopPosition>>,
@@ -45,6 +47,7 @@ pub struct BoxSession {
 impl Default for BoxSession {
     fn default() -> Self {
         Self {
+            desktop_preview: false,
             focused: None,
             keyboard_active: false,
             free_preview: None,

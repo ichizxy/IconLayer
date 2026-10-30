@@ -214,6 +214,7 @@ pub(super) unsafe fn show(window: HWND, cell: &RefCell<State>, x: i32, y: i32) -
                 _ => return 0,
             }
             state.schedule_save();
+            state.update_display(false);
             state.redraw();
         }
         0

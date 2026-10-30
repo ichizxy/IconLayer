@@ -36,7 +36,7 @@ impl Renderer {
         view: &BoxView,
         region_input: bool,
     ) -> AppResult<()> {
-        if app.presentation.desktop.is_some() {
+        if app.presentation.desktop.is_some() && !app.desktop_preview {
             // M0 keeps native ownership until the M1 takeover transaction is
             // validated. Temporary drop receivers still have no visible content.
             return Ok(());

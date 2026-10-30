@@ -27,7 +27,8 @@ impl BoxView {
                     .filter(|i| *i < app.items.len())
             });
         let eligible = |i: usize| {
-            !app.presentation.free_active() || self.uncovered(app, i, self.item_bounds(app, i))
+            (!app.presentation.free_active() && !app.desktop_preview)
+                || self.uncovered(app, i, self.item_bounds(app, i))
         };
         if matches!(direction, Direction::End) {
             return (0..app.items.len()).rev().find(|i| eligible(*i));
@@ -36,7 +37,7 @@ impl BoxView {
             return (0..app.items.len()).find(|i| eligible(*i));
         }
         let current = current.unwrap();
-        if !app.presentation.free_active() {
+        if !app.presentation.free_active() && !app.desktop_preview {
             let columns = self.columns(app);
             let step = match direction {
                 Direction::Left => -1,
@@ -96,7 +97,19 @@ impl BoxView {
         }
         let viewport = self.viewport(app);
         let stride = f64::from(self.stride(app));
-        let (start, end, extent) = if app.presentation.free_active() {
+        let (start, end, extent) = if app.desktop_preview {
+            let y = app
+                .presentation
+                .desktop
+                .as_ref()
+                .and_then(|d| {
+                    d.positions
+                        .iter()
+                        .find(|p| p.target == app.items[index].target)
+                })
+                .map_or(0., |p| f64::from(self.px(p.y)));
+            (y, y + stride, f64::from(viewport.height))
+        } else if app.presentation.free_active() {
             let y = f64::from(self.free_origin(app, index).1);
             (y, y + stride, f64::from(viewport.height))
         } else if let Some(dock) = &app.presentation.dock {

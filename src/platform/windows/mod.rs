@@ -212,6 +212,7 @@ pub fn launch() -> AppResult<()> {
   --workspace-directory PATH  把指定目录作为桌面来源，验证分类工作区
   --prototype                 合成项目透明原型
   --self-draw-preview PATH     独立 D2D/DWrite 目录预览，不接管桌面图标
+  --self-draw-grid-preview PATH 独立自绘散放网格，文件原地、不接管原生图标
   --preview-desktop           用户/公共桌面单盒预览
   --preview-directory PATH    指定目录单盒预览
   --smoke-test                与运行模式组合，三秒后退出
@@ -302,9 +303,14 @@ pub fn launch() -> AppResult<()> {
             args == ["--workspace"],
         );
     }
-    let standalone = args.len() == 2 && args[0] == "--self-draw-preview";
+    let standalone = args.len() == 2
+        && matches!(
+            args[0].as_str(),
+            "--self-draw-preview" | "--self-draw-grid-preview"
+        );
     let preview = if args == ["--preview-desktop"] {
         Some(runtime::PreviewOptions {
+            desktop_grid: false,
             roots: shell::desktop_roots()?,
             title: "桌面文件 · 分类预览".into(),
             classify: true,
@@ -318,6 +324,7 @@ pub fn launch() -> AppResult<()> {
                 .to_string_lossy()
         );
         Some(runtime::PreviewOptions {
+            desktop_grid: args[0] == "--self-draw-grid-preview",
             roots: vec![root],
             title,
             classify: false,

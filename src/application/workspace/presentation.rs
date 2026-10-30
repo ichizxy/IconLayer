@@ -3,6 +3,10 @@ use crate::domain::presentation::{BoxPresentation, FilenameVisibility, SortKey, 
 
 #[derive(Clone, Debug)]
 pub enum DisplayEdit {
+    DesktopPositions {
+        expected: crate::domain::desktop_surface::DesktopSurface,
+        positions: Vec<crate::domain::desktop_surface::DesktopPosition>,
+    },
     FreeLayout(bool),
     Place {
         expected: crate::domain::free_layout::FreeLayout,
@@ -32,6 +36,18 @@ impl Workspace {
         self.edit(|config| {
             let display = config.presentation.entry(id).or_default();
             match change {
+                DisplayEdit::DesktopPositions {
+                    expected,
+                    positions,
+                } => {
+                    if display.desktop.as_ref() != Some(&expected)
+                        || positions.iter().any(|p| !visible.contains(&p.target))
+                    {
+                        return Err("散放项目或坐标已改变，请重试".into());
+                    }
+                    display.desktop =
+                        Some(crate::domain::desktop_surface::DesktopSurface { positions });
+                }
                 DisplayEdit::Sort(key) => {
                     display.sort = key;
                     display.free.enabled = false;

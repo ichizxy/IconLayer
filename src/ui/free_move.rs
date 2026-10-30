@@ -6,6 +6,8 @@ use crate::{
 };
 
 pub struct FreeMove {
+    mode: crate::domain::presentation::ViewMode,
+    desktop: Option<crate::domain::desktop_surface::DesktopSurface>,
     expected: FreeLayout,
     initial: Vec<DesktopPosition>,
     entries: Vec<ItemTarget>,
@@ -19,7 +21,7 @@ impl FreeMove {
         targets: &[ItemTarget],
         start: (i32, i32),
     ) -> Option<Self> {
-        if !app.presentation.free_active()
+        if (!app.presentation.free_active() && !app.desktop_preview)
             || app.presentation.locked
             || targets.is_empty()
             || !view.scale.is_finite()
@@ -31,7 +33,17 @@ impl FreeMove {
             .iter()
             .map(|target| {
                 let slot = app.items.iter().position(|i| &i.target == target)?;
-                let (x, y) = view.free_origin(app, slot);
+                let (x, y) = if app.desktop_preview {
+                    let r = view.item_bounds(app, slot);
+                    let v = view.viewport(app);
+                    (
+                        r.x - v.x,
+                        r.y - v.y
+                            + (app.scroll_position() * f64::from(view.stride(app))).round() as i32,
+                    )
+                } else {
+                    view.free_origin(app, slot)
+                };
                 Some(DesktopPosition {
                     target: target.clone(),
                     x: (x as f32 / view.scale).round() as i32,
@@ -42,6 +54,12 @@ impl FreeMove {
         let initial = initial?;
         app.free_preview = Some(initial.clone());
         Some(Self {
+            mode: app.presentation.view,
+            desktop: if app.desktop_preview {
+                app.presentation.desktop.clone()
+            } else {
+                None
+            },
             expected: app.presentation.free.clone(),
             initial,
             entries: app.items.iter().map(|i| i.target.clone()).collect(),
@@ -51,9 +69,15 @@ impl FreeMove {
     }
     fn valid(&self, app: &BoxSession, view: &BoxView) -> bool {
         app.free_preview.is_some()
-            && app.presentation.free_active()
+            && self.mode == app.presentation.view
+            && self.desktop.is_some() == app.desktop_preview
+            && (app.presentation.free_active() || app.desktop_preview)
             && !app.presentation.locked
             && app.presentation.free == self.expected
+            && self
+                .desktop
+                .as_ref()
+                .is_none_or(|d| app.presentation.desktop.as_ref() == Some(d))
             && view.scale == self.scale
             && app.items.iter().map(|i| &i.target).eq(self.entries.iter())
     }
@@ -89,6 +113,35 @@ impl FreeMove {
     pub fn finish(self, app: &mut BoxSession, view: &BoxView) -> Option<DisplayEdit> {
         let valid = self.valid(app, view);
         let positions = app.free_preview.take()?;
+        if valid && positions != self.initial {
+            if let Some(expected) = self.desktop {
+                let mut next = expected.clone();
+                for p in &positions {
+                    next.positions.retain(|old| old.target != p.target);
+                    next.positions.push(p.clone());
+                }
+                // Existing stationary cells win collisions. Moved items then
+                // occupy a free cell, without moving any file contents.
+                let mut targets: Vec<_> = self
+                    .entries
+                    .iter()
+                    .filter(|t| !positions.iter().any(|p| &p.target == *t))
+                    .cloned()
+                    .collect();
+                targets.extend(positions.iter().map(|p| p.target.clone()));
+                let icon = app.presentation.view.icon_size();
+                if let Err(error) =
+                    next.reflow(&targets, view.columns(app) as i32, (icon + 48, icon + 52))
+                {
+                    app.status = error;
+                    return None;
+                }
+                return Some(DisplayEdit::DesktopPositions {
+                    expected,
+                    positions: next.positions,
+                });
+            }
+        }
         (valid && positions != self.initial).then_some(DisplayEdit::Place {
             expected: self.expected,
             positions,
