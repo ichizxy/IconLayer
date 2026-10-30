@@ -15,6 +15,7 @@ mod checks;
 mod folders;
 mod font;
 mod items;
+mod recovery;
 mod surface;
 
 fn color(r: u32, g: u32, b: u32, alpha: u32) -> u32 {
@@ -52,14 +53,9 @@ impl Renderer {
             // validated. Temporary drop receivers still have no visible content.
             return Ok(());
         }
-        let result = compose_cached(app, view, region_input, &mut self.cache);
-        let (back, front) = match result {
-            Ok(frame) => frame,
-            Err(error) => {
-                self.cache.reset();
-                return Err(error);
-            }
-        };
+        let (back, front) = recovery::compose(&mut self.cache, |cache| {
+            compose_cached(app, view, region_input, cache)
+        })?;
         back.upload(background, app.layout.rect.x, app.layout.rect.y)?;
         if region_input {
             super::input_region::update(foreground, app, view)?;
