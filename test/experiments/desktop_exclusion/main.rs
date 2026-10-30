@@ -1,0 +1,98 @@
+//! Disposable native Shell experiments. Never mutates Explorer or user files.
+mod capture;
+mod cases;
+mod host;
+mod preview;
+mod suppression;
+
+use std::{path::PathBuf, time::SystemTime};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    unsafe { OleInitialize(None)? };
+    struct Ole;
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() }
+        }
+    }
+    let _ole = Ole;
+    if std::env::args().any(|arg| arg == "--preview" || arg == "--preview-check") {
+        return preview::run(std::env::args().any(|arg| arg == "--preview-check"));
+    }
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_millis();
+    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "test/output/desktop-exclusion-{stamp}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&output)?;
+    let fixture = output.join("fixture");
+    std::fs::create_dir(&fixture)?;
+    for name in ["inside.txt", "outside.txt", "outside-second.txt"] {
+        std::fs::write(fixture.join(name), format!("disposable probe: {name}\n"))?;
+    }
+    let before = host::desktop_snapshot()?;
+    let mut reports = Vec::new();
+    let mut resources = Vec::new();
+    // Each case gets a new view, so a broken removal/position cannot taint the next case.
+    for round in 1..=2 {
+        let round_output = output.join(format!("round-{round}"));
+        std::fs::create_dir(&round_output)?;
+        for mode in ["remove", "suppress", "parking", "native_fence"] {
+            eprintln!("probe: round {round}, {mode}");
+            let result = cases::run(mode, &fixture, &round_output);
+            let mut report = match result {
+                Ok(report) => report,
+                Err(error) => serde_json::json!({"case": mode, "harness_error": error.to_string()}),
+            };
+            report["round"] = serde_json::json!(round);
+            host::pump(100);
+            report["resources_after_case"] = serde_json::json!(host::resources());
+            report["owned_windows_after_case"] = serde_json::json!(host::owned_windows());
+            reports.push(report);
+        }
+        host::pump(200);
+        resources.push(host::resources());
+    }
+    let after = host::desktop_snapshot()?;
+    let files_unchanged = ["inside.txt", "outside.txt", "outside-second.txt"]
+        .iter()
+        .all(|name| {
+            std::fs::read(fixture.join(name)).ok()
+                == Some(format!("disposable probe: {name}\n").into_bytes())
+        });
+    let clean = before == after && files_unchanged;
+    let no_errors = reports.iter().all(|r| r.get("harness_error").is_none());
+    let report = serde_json::json!({
+        "scope": "own-process Shell views over three disposable files; no Explorer injection",
+        "real_desktop_unchanged": before == after,
+        "fixture_contents_unchanged": files_unchanged,
+        "desktop_before": before, "desktop_after": after,
+        "cases": reports,
+        "gdi_user_after_each_round": resources,
+        "resources_stable_between_rounds": resources[0] == resources[1],
+        "production_enabled": false,
+        "harness_completed": no_errors && clean,
+        "note": "Completion does not mean every candidate works. Inspect observations and limitations. WM_PRINT is not a physical desktop or DWM test."
+    });
+    std::fs::write(
+        output.join("result.json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    println!("{}", output.join("result.json").display());
+    if !clean || !no_errors {
+        return Err("Probe incomplete or preservation check failed; inspect result.json".into());
+    }
+    Ok(())
+}

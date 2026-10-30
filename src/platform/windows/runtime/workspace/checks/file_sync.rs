@@ -1,0 +1,176 @@
+//! Actual watcher -> controller -> existing HWND/selection/history regression.
+//! The only move is between directories created exclusively by this fixture.
+use super::*;
+use std::{
+    fs,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> AppResult<Self> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("test/output")
+            .join(format!(
+                "file-sync-window-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            ));
+        fs::create_dir_all(root.join("from"))?;
+        fs::create_dir(root.join("to"))?;
+        Ok(Self(root))
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test/output");
+        if let (Ok(root), Ok(base)) = (self.0.canonicalize(), base.canonicalize()) {
+            if root.parent() == Some(base.as_path())
+                && root
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("file-sync-window-")
+            {
+                let _ = fs::remove_dir_all(root);
+            }
+        }
+    }
+}
+fn pump(cell: &RefCell<Manager>, ready: impl Fn(&Manager) -> bool) -> AppResult<()> {
+    let controller = cell.borrow().controller;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready(&cell.borrow()) {
+        if Instant::now() >= deadline {
+            return Err("文件变化未到达实际控制器/窗口".into());
+        }
+        unsafe {
+            let mut message = MSG::default();
+            while PeekMessageW(
+                &mut message,
+                controller,
+                CATALOG_READY,
+                CATALOG_READY,
+                PM_REMOVE,
+            ) != 0
+            {
+                if message.message == WM_QUIT {
+                    PostQuitMessage(message.wParam as i32);
+                    return Err("文件同步检查收到退出".into());
+                }
+                DispatchMessageW(&message);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+pub(super) fn run(cell: &RefCell<Manager>) -> AppResult<()> {
+    let fixture = Fixture::new()?;
+    let old = fixture.0.join("from/original.txt");
+    let new = fixture.0.join("to/renamed.txt");
+    fs::write(&old, b"window fixture bytes")?;
+    let saved = cell.borrow().model.clone();
+    let selection = cell.borrow().selection_snapshot()?;
+    let history = std::mem::take(&mut cell.borrow_mut().history);
+    let result = (|| -> AppResult<()> {
+        let id = cell
+            .borrow()
+            .boxes
+            .keys()
+            .copied()
+            .find(|id| cell.borrow().model.config().is_classification(*id))
+            .ok_or("文件变化检查需要分类盒子")?;
+        {
+            let mut manager = cell.borrow_mut();
+            manager.model.assign(std::slice::from_ref(&old), id)?;
+            manager.model.create_group(
+                "同步目标目录".into(),
+                GroupKind::Directory {
+                    root: fixture.0.join("to"),
+                },
+                Default::default(),
+            )?;
+            manager.sync_boxes(false)?;
+            manager
+                .feed
+                .as_ref()
+                .ok_or("目录观察未启动")?
+                .set_roots(manager.model.scan_roots().into_iter().collect());
+        }
+        pump(cell, |m| {
+            m.boxes[&id].borrow().app.items.iter().any(|i| {
+                i.target.file_path() == Some(old.as_path()) && i.metadata.identity.is_some()
+            })
+        })?;
+        let source = cell.borrow().boxes[&id].clone();
+        let front = source.borrow().front;
+        {
+            let mut state = source.borrow_mut();
+            let index = state
+                .app
+                .items
+                .iter()
+                .position(|i| i.target.file_path() == Some(old.as_path()))
+                .ok_or("缺少原夹具")?;
+            state.app.selected = vec![index];
+            state.app.selection_anchor = Some(index);
+        }
+        {
+            let mut manager = cell.borrow_mut();
+            let before = manager.model.config().clone();
+            let selected = manager.selection_snapshot()?;
+            manager.model.rename_group(id, "文件同步回归".into())?;
+            manager.record_organization(before, selected);
+            manager.sync_boxes(false)?;
+        }
+        let scope = cell.borrow().port.begin_drag(id, vec![old.clone().into()]);
+        fs::rename(&old, &new)?;
+        pump(cell, |m| m.deferred_catalog.is_some())?;
+        if cell.borrow().model.config().manual.get(&old) != Some(&id)
+            || cell.borrow().model.config().manual.contains_key(&new)
+        {
+            return Err("OLE 会话结束前目录通知改变了拖动源路径".into());
+        }
+        drop(scope);
+        pump(cell, |m| m.model.config().manual.get(&new) == Some(&id))?;
+        {
+            let state = source.borrow();
+            if state.front != front
+                || state.app.selected.len() != 1
+                || state.app.items[state.app.selected[0]].target.file_path() != Some(new.as_path())
+                || state
+                    .app
+                    .selection_anchor
+                    .and_then(|i| state.app.items.get(i))
+                    .and_then(|i| i.target.file_path())
+                    != Some(new.as_path())
+            {
+                return Err("文件重命名丢失实际窗口、选择或锚点".into());
+            }
+        }
+        cell.borrow_mut().undo()?;
+        if cell.borrow().model.config().manual.get(&new) != Some(&id)
+            || cell.borrow().model.config().references.contains(&old)
+            || old.exists()
+            || fs::read(&new)? != b"window fixture bytes"
+        {
+            return Err("整理撤销恢复了旧路径或改变了已移动文件".into());
+        }
+        println!(
+            "{{\"file_identity_watcher_controller_selection_undo\":true,\"drag_catalog_deferred_until_scope_end\":true,\"fixture_only_move\":true,\"user_files_changed\":false}}"
+        );
+        Ok(())
+    })();
+    {
+        let mut manager = cell.borrow_mut();
+        manager.model = saved;
+        manager.history = history;
+        manager.sync_boxes(false)?;
+        manager.deferred_selection = selection;
+        manager.restore_deferred_selection();
+        if let Some(feed) = &manager.feed {
+            feed.set_roots(manager.model.scan_roots().into_iter().collect());
+        }
+    }
+    result
+}

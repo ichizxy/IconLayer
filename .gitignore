@@ -1,0 +1,32 @@
+# Only source code, documentation and text configuration are versioned.
+# New text file types should be explicitly added to this allowlist.
+*
+!*/
+!*.rs
+!*.toml
+!Cargo.lock
+!*.md
+!*.txt
+!*.ps1
+!*.manifest
+!*.json
+!*.yaml
+!*.yml
+!*.ini
+!*.cfg
+!*.xml
+!*.sh
+!*.bat
+!*.cmd
+!.gitignore
+!.gitattributes
+!.gitkeep
+
+# Plain-text fixture with an intentionally unknown extension.
+!/test/fixtures/sample-desktop/unknown.example
+
+# Generated files and third-party reference trees stay outside version control,
+# including text files under these directories.
+/target/
+/test/output/
+/参考代码/

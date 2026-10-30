@@ -1,0 +1,144 @@
+[package]
+name = "desktop-organizer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Windows desktop boxes that preserve original file locations"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+notify = "8.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62.2"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole", "Win32_System_Memory", "Win32_System_DataExchange",
+    "Win32_System_SystemServices", "Win32_System_Variant", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_UI_Shell",
+    "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_Storage_FileSystem"
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader",
+    "Win32_System_Threading", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Console", "Win32_System_Time", "Win32_System_WindowsProgramming",
+    "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Shell_Common",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Accessibility", "Win32_UI_Controls",
+    "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Environment", "Win32_System_SystemInformation"
+] }
+
+[[test]]
+name = "contracts"
+path = "test/integration/contracts.rs"
+
+[[test]]
+name = "files"
+path = "test/integration/files.rs"
+
+[[test]]
+name = "windows_resources"
+path = "test/integration/windows_resources.rs"
+
+[[test]]
+name = "shell_worker"
+path = "test/integration/shell_worker.rs"
+
+[[test]]
+name = "workspace"
+path = "test/integration/workspace.rs"
+
+[[test]]
+name = "icon_cache"
+path = "test/integration/icon_cache.rs"
+
+[[test]]
+name = "catalog_feed"
+path = "test/integration/catalog_feed.rs"
+
+[[test]]
+name = "launch"
+path = "test/integration/launch.rs"
+
+[[test]]
+name = "history"
+path = "test/integration/history.rs"
+
+[[test]]
+name = "presentation"
+path = "test/integration/presentation.rs"
+
+[[test]]
+name = "backups"
+path = "test/integration/backups.rs"
+
+[[test]]
+name = "desktop_release"
+path = "test/integration/desktop_release.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+[[example]]
+name = "desktop_exclusion_probe"
+path = "test/experiments/desktop_exclusion/main.rs"
+
+[[test]]
+name = "native_references"
+path = "test/integration/native_references.rs"
+
+[[test]]
+name = "snapping"
+path = "test/integration/snapping.rs"
+
+[[test]]
+name = "shortcuts"
+path = "test/integration/shortcuts.rs"
+
+[[test]]
+name = "layers"
+path = "test/integration/layers.rs"
+
+[[test]]
+name = "dock"
+path = "test/integration/dock.rs"
+
+[[test]]
+name = "appearance"
+path = "test/integration/appearance.rs"
+
+[[test]]
+name = "themes"
+path = "test/integration/themes.rs"
+
+[[test]]
+name = "images"
+path = "test/integration/images.rs"
+
+[[test]]
+name = "file_sync"
+path = "test/integration/file_sync.rs"
+
+[[test]]
+name = "shortcut_targets"
+path = "test/integration/shortcut_targets.rs"
+
+[[test]]
+name = "dock_zoom"
+path = "test/integration/dock_zoom.rs"
+
+[[test]]
+name = "desktop_toggle"
+path = "test/integration/desktop_toggle.rs"
+
+[[test]]
+name = "folders"
+path = "test/integration/folders.rs"
+
+[[test]]
+name = "folder_drag"
+path = "test/integration/folder_drag.rs"
+
+[[test]]
+name = "folder_visibility"
+path = "test/integration/folder_visibility.rs"

@@ -1,0 +1,219 @@
+use desktop_organizer::{
+    application::{
+        history::{UndoHistory, UndoStep},
+        workspace::Workspace,
+    },
+    domain::{
+        catalog::*,
+        layout::{BoxLayout, Monitor, Rect},
+        organizer::{Config, GroupKind},
+    },
+};
+use std::path::PathBuf;
+
+#[test]
+fn temporary_receiver_never_accepts_native_icon_or_label_regions() {
+    use desktop_organizer::{
+        application::box_session::BoxSession,
+        ui::box_view::{BoxView, Hit},
+    };
+    let mut app = BoxSession::preview(String::new());
+    app.capture_desktop_drop = true;
+    app.presentation.desktop = Some(Default::default());
+    app.layout.rect = Rect {
+        x: 0,
+        y: 0,
+        width: 420,
+        height: 350,
+    };
+    app.desktop_drop_holes = vec![
+        Rect {
+            x: -20,
+            y: 30,
+            width: 120,
+            height: 70,
+        },
+        Rect {
+            x: 80,
+            y: 60,
+            width: 150,
+            height: 100,
+        },
+    ];
+    let view = BoxView { scale: 1.5 };
+    for y in (0..350).step_by(5) {
+        let spans = view.interactive_spans(&app, y);
+        for x in (0..420).step_by(7) {
+            let native = app
+                .desktop_drop_holes
+                .iter()
+                .any(|rect| rect.contains(x, y));
+            assert_eq!(
+                view.hit(&app, x, y),
+                if native { Hit::Outside } else { Hit::Blank }
+            );
+            assert_eq!(view.interactive(&app, x, y), !native);
+            assert_eq!(spans.iter().any(|(l, r)| x >= *l && x < *r), !native);
+        }
+    }
+}
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test/fixtures/sample-desktop")
+}
+fn item() -> Item {
+    Item {
+        target: root().join("计划.txt").into(),
+        name: "计划.txt".into(),
+        kind: ItemKind::File,
+        availability: Availability::Available,
+        metadata: Default::default(),
+    }
+}
+fn monitor() -> Monitor {
+    let work = Rect {
+        x: -2560,
+        y: 0,
+        width: 2560,
+        height: 1394,
+    };
+    Monitor {
+        name: "left".into(),
+        bounds: work,
+        work,
+        dpi: 144,
+        primary: true,
+    }
+}
+fn model() -> Workspace {
+    let mut model = Workspace::new(Config::default(), vec![root()]).unwrap();
+    model.refresh(vec![DirectorySnapshot {
+        root: root(),
+        state: DirectoryState::Ready,
+        items: vec![item()],
+    }]);
+    model
+}
+
+#[test]
+fn external_reference_dissolves_without_creating_a_fake_native_desktop_item() {
+    let mut model = model();
+    let path = std::path::absolute("README.md").unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let target: ItemTarget = path.clone().into();
+    model.map_drop(std::slice::from_ref(&target), 2).unwrap();
+    let before = serde_json::to_value(model.config()).unwrap();
+    assert!(!model.belongs_to_native_desktop(&target));
+    assert!(
+        model
+            .release_to_desktop(std::slice::from_ref(&target), &monitor(), (-1300, 600))
+            .is_err()
+    );
+    assert_eq!(serde_json::to_value(model.config()).unwrap(), before);
+    model.dissolve_group(2, &[monitor()]).unwrap();
+    assert!(!model.config().references.contains(&path));
+    assert!(
+        model
+            .project()
+            .iter()
+            .flat_map(|group| &group.items)
+            .all(|item| item.target != target)
+    );
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn drag_to_desktop_is_only_membership_and_can_return_to_a_box_or_undo() {
+    let mut model = model();
+    let target = item().target;
+    let monitor = monitor();
+    let before = model.config().clone();
+    let bytes = std::fs::read(target.file_path().unwrap()).unwrap();
+    let id = model
+        .release_to_desktop(std::slice::from_ref(&target), &monitor, (-1300, 600))
+        .unwrap();
+    assert_eq!(model.config().classify(&item()), id);
+    assert!(model.config().presentation[&id].desktop.is_some());
+    assert_eq!(std::fs::read(target.file_path().unwrap()).unwrap(), bytes);
+    let config: Config =
+        serde_json::from_slice(&serde_json::to_vec(model.config()).unwrap()).unwrap();
+    config.validate().unwrap();
+    let mut history = UndoHistory::default();
+    history
+        .record_organization(before, Default::default(), model.config())
+        .unwrap();
+    let UndoStep::Organization { config, .. } = history.latest().unwrap().unwrap() else {
+        panic!()
+    };
+    model.restore_organization(*config).unwrap();
+    assert_eq!(model.config().classify(&item()), 2);
+    model
+        .release_to_desktop(std::slice::from_ref(&target), &monitor, (-1300, 600))
+        .unwrap();
+    model.map_drop(&[target], 3).unwrap();
+    assert_eq!(model.config().classify(&item()), 3);
+}
+
+#[test]
+fn native_desktop_membership_does_not_generate_custom_grid_positions() {
+    let mut model = model();
+    let monitor = monitor();
+    let id = model
+        .release_to_desktop(&[item().target], &monitor, (-8, 1380))
+        .unwrap();
+    // Explorer owns coordinates. Persistence contains an ownership marker and
+    // no newly generated bitmap/grid positions for a replacement desktop.
+    assert!(
+        model.config().presentation[&id]
+            .desktop
+            .as_ref()
+            .unwrap()
+            .positions
+            .is_empty()
+    );
+    assert_eq!(model.config().classify(&item()), id);
+    let reloaded: Config =
+        serde_json::from_value(serde_json::to_value(model.config()).unwrap()).unwrap();
+    reloaded.validate().unwrap();
+}
+
+#[test]
+fn dissolving_a_classification_scatters_all_items_and_directory_dissolution_only_unmaps() {
+    let mut model = model();
+    model.dissolve_group(2, &[monitor()]).unwrap();
+    let group = model.config().classify(&item());
+    assert!(model.config().presentation[&group].desktop.is_some());
+    assert!(model.config().groups.iter().all(|g| g.id != 2));
+    let directory = model
+        .create_group(
+            "目录".into(),
+            GroupKind::Directory { root: root() },
+            BoxLayout::default(),
+        )
+        .unwrap();
+    let config = model.config().manual.clone();
+    model.dissolve_group(directory, &[]).unwrap();
+    assert_eq!(model.config().manual, config);
+}
+
+#[test]
+fn invalid_native_desktop_batch_does_not_partially_change_the_workspace() {
+    let mut model = model();
+    let before = serde_json::to_value(model.config()).unwrap();
+    let mut monitor = monitor();
+    monitor.work.width = 1;
+    monitor.work.height = 1;
+    assert!(
+        model
+            .release_to_desktop(
+                &[
+                    item().target,
+                    std::path::absolute("README.md").unwrap().into()
+                ],
+                &monitor,
+                (0, 0)
+            )
+            .is_err()
+    );
+    assert_eq!(serde_json::to_value(model.config()).unwrap(), before);
+    assert!(model.release_to_desktop(&[], &monitor, (0, 0)).is_err());
+}

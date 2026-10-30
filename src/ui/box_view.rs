@@ -1,0 +1,269 @@
+use crate::application::box_session::BoxSession;
+use crate::domain::layout::Rect;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Outside,
+    Blank,
+    Title,
+    Collapse,
+    Close,
+    Resize,
+    Item(usize),
+    Folder(u64),
+    Status,
+}
+
+pub struct BoxView {
+    pub scale: f32,
+}
+
+pub struct Marquee {
+    pub origin: (i32, i32),
+    pub baseline: Vec<usize>,
+}
+impl Marquee {
+    pub fn update(&self, view: &BoxView, app: &mut BoxSession, x: i32, y: i32) {
+        let x = x.clamp(0, app.layout.rect.width);
+        let y = y.clamp(view.viewport(app).y.min(view.height(app)), view.height(app));
+        let rect = Rect {
+            x: self.origin.0.min(x),
+            y: self.origin.1.min(y),
+            width: (self.origin.0 - x).abs(),
+            height: (self.origin.1 - y).abs(),
+        };
+        app.selection_box = Some(rect);
+        app.selected.clone_from(&self.baseline);
+        for row in 0..view.rows(app) {
+            let index = view.first_index(app) + row;
+            if index < app.items.len()
+                && view.item_rect(app, row).intersects(rect)
+                && !app.selected.contains(&index)
+            {
+                app.selected.push(index);
+            }
+        }
+    }
+}
+
+impl BoxView {
+    pub(super) fn entry_hit(&self, app: &BoxSession, index: usize) -> Hit {
+        app.folder_at(index)
+            .map_or(Hit::Item(index), |f| Hit::Folder(f.id))
+    }
+    pub fn px(&self, value: i32) -> i32 {
+        (value as f32 * self.scale).round() as i32
+    }
+    pub fn height(&self, app: &BoxSession) -> i32 {
+        if app.layout.collapsed && !self.titleless(app) && app.presentation.dock.is_none() {
+            self.px(crate::domain::layout::COLLAPSED_LOGICAL_HEIGHT)
+        } else {
+            app.layout.rect.height
+        }
+    }
+    pub fn viewport(&self, app: &BoxSession) -> Rect {
+        if app.presentation.dock.is_some() {
+            return self.dock_viewport(app);
+        }
+        if app.presentation.desktop.is_some() {
+            return Rect {
+                x: 0,
+                y: 0,
+                width: app.layout.rect.width,
+                height: app.layout.rect.height,
+            };
+        }
+        Rect {
+            x: self.px(12),
+            y: self.px(if self.has_title(app) { 48 } else { 12 }),
+            width: (app.layout.rect.width - self.px(24)).max(0),
+            height: if app.layout.collapsed && self.has_title(app) {
+                0
+            } else {
+                (self.height(app)
+                    - self.px(if self.has_title(app) { 48 } else { 12 })
+                    - self.px(if self.has_status(app) { 36 } else { 12 }))
+                .max(0)
+            },
+        }
+    }
+    /// Rounded visible span, shared by rendering and input-region construction.
+    pub fn visible_span(&self, app: &BoxSession, y: i32) -> Option<(i32, i32)> {
+        if app.presentation.dock.is_some() {
+            let rect = self.dock_visible_rect(app);
+            if y < rect.y || y >= rect.y + rect.height {
+                return None;
+            }
+            let radius = self
+                .px(i32::from(app.appearance.corner_radius))
+                .max(0)
+                .min((rect.width - 1).max(0) / 2)
+                .min((rect.height - 1).max(0) / 2);
+            let cy = y.clamp(rect.y + radius, rect.y + rect.height - radius - 1);
+            let left =
+                (0..=radius).find(|x| (x - radius).pow(2) + (y - cy).pow(2) <= radius.pow(2))?;
+            return Some((rect.x + left, rect.x + rect.width - left));
+        }
+        if y < 0 || y >= self.height(app) {
+            return None;
+        }
+        let width = app.layout.rect.width;
+        let left = (0..=self
+            .px(i32::from(app.appearance.corner_radius))
+            .min((width - 1).max(0) / 2))
+            .find(|x| self.inside(app, *x, y))?;
+        Some((left, width - left))
+    }
+    /// Hit state only changes at an edge or item-column boundary on this row.
+    pub fn interactive_spans(&self, app: &BoxSession, y: i32) -> Vec<(i32, i32)> {
+        if app.presentation.dock.is_some() {
+            return self.dock_spans(app, y, &self.dock_interactive_rects(app));
+        }
+        let Some((left, right)) = self.visible_span(app, y) else {
+            return Vec::new();
+        };
+        let width = app.layout.rect.width;
+        let mut boundaries = vec![
+            left,
+            right,
+            self.px(6),
+            self.px(12),
+            width - self.px(12),
+            width - self.px(6),
+        ];
+        if app.presentation.dock.is_some() {
+            boundaries.push(self.px(30));
+            let viewport = self.viewport(app);
+            boundaries.extend([viewport.x, viewport.x + viewport.width]);
+        }
+        for rect in &app.desktop_drop_holes {
+            if y >= rect.y && y < rect.y + rect.height {
+                boundaries.extend([rect.x, rect.x + rect.width]);
+            }
+        }
+        for slot in 0..if app.presentation.desktop.is_some() {
+            app.items.len()
+        } else if app.presentation.dock.is_some() {
+            self.rows(app)
+        } else {
+            self.columns(app)
+        } {
+            let rect = self.item_bounds(app, slot);
+            boundaries.extend([rect.x, rect.x + rect.width]);
+        }
+        for boundary in &mut boundaries {
+            *boundary = (*boundary).clamp(left, right);
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        let mut spans: Vec<(i32, i32)> = Vec::new();
+        for pair in boundaries.windows(2) {
+            if self.interactive(app, pair[0], y) {
+                if let Some(last) = spans.last_mut().filter(|last| last.1 == pair[0]) {
+                    last.1 = pair[1];
+                } else {
+                    spans.push((pair[0], pair[1]));
+                }
+            }
+        }
+        spans
+    }
+    pub fn inside(&self, app: &BoxSession, x: i32, y: i32) -> bool {
+        if app.presentation.dock.is_some() {
+            return self
+                .visible_span(app, y)
+                .is_some_and(|(a, b)| x >= a && x < b);
+        }
+        let w = app.layout.rect.width;
+        let h = self.height(app);
+        if x < 0 || y < 0 || x >= w || y >= h {
+            return false;
+        }
+        if app.presentation.desktop.is_some() {
+            return true;
+        }
+        let radius = self
+            .px(i32::from(app.appearance.corner_radius))
+            .max(0)
+            .min((w - 1) / 2)
+            .min((h - 1) / 2);
+        let cx = x.clamp(radius, w - radius - 1);
+        let cy = y.clamp(radius, h - radius - 1);
+        (x - cx).pow(2) + (y - cy).pow(2) <= radius.pow(2)
+    }
+    pub fn hit(&self, app: &BoxSession, x: i32, y: i32) -> Hit {
+        if !self.inside(app, x, y) {
+            return Hit::Outside;
+        }
+        if app.capture_desktop_drop {
+            if app
+                .desktop_drop_holes
+                .iter()
+                .any(|rect| rect.contains(x, y))
+            {
+                return Hit::Outside;
+            }
+            return Hit::Blank;
+        }
+        if app.presentation.dock.is_some() {
+            return self.dock_hit(app, x, y);
+        }
+        if app.presentation.desktop.is_some() {
+            for slot in (0..app.items.len()).rev() {
+                if self.item_rect(app, slot).contains(x, y) {
+                    return Hit::Item(slot);
+                }
+            }
+            return Hit::Blank;
+        }
+        let w = app.layout.rect.width;
+        let h = self.height(app);
+        if x < self.px(6)
+            || x >= w - self.px(6)
+            || (!app.layout.collapsed && (y < self.px(6) || y >= h - self.px(6)))
+        {
+            return Hit::Resize;
+        }
+        if self.has_title(app) && y < self.px(40) {
+            return if x > w - self.px(38) {
+                Hit::Close
+            } else if x > w - self.px(76) {
+                Hit::Collapse
+            } else {
+                Hit::Title
+            };
+        }
+        let viewport = self.viewport(app);
+        if viewport.contains(x, y) {
+            let columns = self.columns(app);
+            let width = (viewport.width / columns as i32).max(1);
+            let column = ((x - viewport.x) / width) as usize;
+            let row = ((y - viewport.y
+                + (app.scroll_fraction * self.stride(app) as f64).round() as i32)
+                / self.stride(app)) as usize;
+            let slot = row * columns + column;
+            let index = self.first_index(app) + slot;
+            if column < columns
+                && index < app.entry_count()
+                && self.item_rect(app, slot).contains(x, y)
+            {
+                return self.entry_hit(app, index);
+            }
+        }
+        if self.has_status(app) && y >= h - self.px(28) {
+            Hit::Status
+        } else {
+            Hit::Blank
+        }
+    }
+    pub fn interactive(&self, app: &BoxSession, x: i32, y: i32) -> bool {
+        match self.hit(app, x, y) {
+            Hit::Outside => false,
+            Hit::Blank => {
+                app.capture_desktop_drop
+                    || (app.presentation.desktop.is_none() && !app.layout.pass_blank)
+            }
+            _ => true,
+        }
+    }
+}
