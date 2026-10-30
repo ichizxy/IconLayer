@@ -110,7 +110,7 @@ fn apply(window: HWND, app: &BoxSession, view: &BoxView, region: HRGN) -> AppRes
             x: app.layout.rect.x,
             y: app.layout.rect.y,
         };
-        if ScreenToClient(GetParent(window), &mut position) == 0 {
+        if !GetParent(window).is_null() && ScreenToClient(GetParent(window), &mut position) == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         if SetWindowPos(

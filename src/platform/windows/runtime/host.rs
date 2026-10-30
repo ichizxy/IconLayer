@@ -3,6 +3,9 @@ use super::*;
 /// Recreate only our child surfaces after a shell-host change. Never spawn WorkerW,
 /// restart Explorer, hide wallpaper windows, or fall back to a topmost app window.
 pub(super) fn recover(cell: &RefCell<State>) {
+    if cell.borrow().standalone {
+        return;
+    }
     let Some(desktop) = desktop::find_host() else {
         let mut state = cell.borrow_mut();
         state.recovery_attempt += 1;

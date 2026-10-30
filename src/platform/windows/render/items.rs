@@ -2,12 +2,18 @@ use super::*;
 use crate::domain::{catalog::Item, presentation::ViewMode};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
-pub(super) fn draw(front: &mut Surface, dc: HDC, app: &BoxSession, view: &BoxView, viewport: Rect) {
+pub(super) fn draw(
+    front: &mut Canvas,
+    app: &BoxSession,
+    view: &BoxView,
+    viewport: Rect,
+    ink: u32,
+) -> AppResult<()> {
     for slot in 0..view.rows(app) {
         let index = slot + view.first_index(app);
         let Some(item) = app.items.get(index) else {
             if let Some(folder) = app.folder_at(index) {
-                super::folders::draw(front, dc, app, view, viewport, slot, folder);
+                super::folders::draw(front, app, view, viewport, slot, folder, ink)?;
                 continue;
             }
             break;
@@ -28,7 +34,7 @@ pub(super) fn draw(front: &mut Surface, dc: HDC, app: &BoxSession, view: &BoxVie
         let icon_rect = view.icon_rect(app, slot);
         let muted = item.display_warning() || app.presentation.hidden.contains(&item.target);
         if let Some(icon) = app.icons.get(&item.target) {
-            front.blend_image(&icon, icon_rect, viewport, muted);
+            front.blend_image(&icon, icon_rect, viewport, muted)?;
         } else {
             front.fill(
                 icon_rect.intersection(viewport),
@@ -44,35 +50,36 @@ pub(super) fn draw(front: &mut Surface, dc: HDC, app: &BoxSession, view: &BoxVie
             name = format!("◌ {name}");
         }
         let mut name_rect = view.label_rect(app, slot);
-        unsafe {
+        {
             if app.presentation.view == ViewMode::Details && app.presentation.dock.is_none() {
                 let size_width = view.px(82).min(bounds.width / 4);
                 let time_width = view.px(144).min(bounds.width / 3);
                 name_rect.width = (name_rect.width - size_width - time_width).max(0);
-                label(
-                    dc,
+                front.label(
                     &size_label(item),
                     Rect {
                         x: bounds.x + bounds.width - size_width - time_width,
                         width: size_width,
                         ..name_rect
                     },
-                );
-                label(
-                    dc,
+                    ink,
+                )?;
+                front.label(
                     &modified_label(item.metadata.modified_ms),
                     Rect {
                         x: bounds.x + bounds.width - time_width,
                         width: time_width,
                         ..name_rect
                     },
-                );
+                    ink,
+                )?;
             }
             if name_rect.height > 0 {
-                label(dc, &name, name_rect);
+                front.label(&name, name_rect, ink)?;
             }
         }
     }
+    Ok(())
 }
 fn size_label(item: &Item) -> String {
     let Some(bytes) = item.metadata.size_bytes else {

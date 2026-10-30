@@ -1,14 +1,14 @@
-use super::wide;
 use crate::{
     application::{AppResult, box_session::BoxSession},
     domain::layout::Rect,
     ui::box_view::BoxView,
 };
-use std::ptr::null_mut;
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 use super::bitmap::Bitmap as Surface;
 mod background;
+mod canvas;
+use canvas::{Canvas, CanvasCache};
 #[cfg(test)]
 mod checks;
 mod folders;
@@ -19,28 +19,51 @@ fn color(r: u32, g: u32, b: u32, alpha: u32) -> u32 {
     (alpha << 24) | ((r * alpha / 255) << 16) | ((g * alpha / 255) << 8) | (b * alpha / 255)
 }
 
-pub fn draw(
-    background: HWND,
-    foreground: HWND,
+#[derive(Default)]
+pub(super) struct Renderer {
+    cache: CanvasCache,
+}
+impl Renderer {
+    pub fn draw(
+        &mut self,
+        background: HWND,
+        foreground: HWND,
+        app: &BoxSession,
+        view: &BoxView,
+        region_input: bool,
+    ) -> AppResult<()> {
+        if app.presentation.desktop.is_some() {
+            // M0 keeps native ownership until the M1 takeover transaction is
+            // validated. Temporary drop receivers still have no visible content.
+            return Ok(());
+        }
+        let result = compose_cached(app, view, region_input, &mut self.cache);
+        let (back, front) = match result {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.cache.reset();
+                return Err(error);
+            }
+        };
+        back.upload(background, app.layout.rect.x, app.layout.rect.y)?;
+        if region_input {
+            super::input_region::update(foreground, app, view)?;
+        } else {
+            front.upload(foreground, app.layout.rect.x, app.layout.rect.y)?;
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+fn compose(app: &BoxSession, view: &BoxView, region_input: bool) -> AppResult<(Surface, Surface)> {
+    compose_cached(app, view, region_input, &mut CanvasCache::default())
+}
+fn compose_cached(
     app: &BoxSession,
     view: &BoxView,
     region_input: bool,
-) -> AppResult<()> {
-    if app.presentation.desktop.is_some() {
-        // Temporary drop receivers have no visible content. Loose desktop icons
-        // are rendered and operated by Explorer, never by our bitmap renderer.
-        return Ok(());
-    }
-    let (back, front) = compose(app, view, region_input)?;
-    back.upload(background, app.layout.rect.x, app.layout.rect.y)?;
-    if region_input {
-        super::input_region::update(foreground, app, view)?;
-    } else {
-        front.upload(foreground, app.layout.rect.x, app.layout.rect.y)?;
-    }
-    Ok(())
-}
-fn compose(app: &BoxSession, view: &BoxView, region_input: bool) -> AppResult<(Surface, Surface)> {
+    cache: &mut CanvasCache,
+) -> AppResult<(Surface, Surface)> {
     let w = app.layout.rect.width;
     let h = view.height(app);
     let mut back = Surface::new(w, h)?;
@@ -59,139 +82,99 @@ fn compose(app: &BoxSession, view: &BoxView, region_input: bool) -> AppResult<(S
                 u32::from(fill.alpha(app.layout.opacity)),
             ));
         }
-        // The legacy input mode also uses the exact clipped item regions.
-        if !region_input {
-            for (left, right) in view.interactive_spans(app, y) {
-                front.pixels()[(y * w + left) as usize..(y * w + right) as usize].fill(0x01000000);
-            }
-        }
     }
     background::draw(&mut back, app, view);
-    let mut text = Surface::new(w, h)?;
-    // SAFETY: font selected only into owned DC; all UTF-16 buffers live through DrawTextW.
-    unsafe {
-        let font = CreateFontW(
-            -view.px(app
-                .presentation
-                .dock
-                .as_ref()
-                .map_or(14, |d| i32::from(d.options.name_size))),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            ANTIALIASED_QUALITY as u32,
-            DEFAULT_PITCH as u32,
-            wide("Microsoft YaHei UI").as_ptr(),
-        );
-        if font.is_null() {
-            return Err(std::io::Error::last_os_error().into());
+    let mut canvas = cache.begin(
+        &front,
+        view.px(app
+            .presentation
+            .dock
+            .as_ref()
+            .map_or(14, |d| i32::from(d.options.name_size))) as f32,
+    )?;
+    let text_color = app.appearance.text;
+    let ink = color(
+        u32::from(text_color.r),
+        u32::from(text_color.g),
+        u32::from(text_color.b),
+        255,
+    );
+    let title_color = app.appearance.title_text;
+    let title_ink = color(
+        u32::from(title_color.r),
+        u32::from(title_color.g),
+        u32::from(title_color.b),
+        255,
+    );
+    if let Some(dock) = &app.presentation.dock {
+        let tray = view.dock_visible_rect(app);
+        for offset in [-6, 0, 6] {
+            let (x, y) = if dock.options.vertical() {
+                (
+                    tray.x + tray.width / 2 + view.px(offset),
+                    tray.y + view.px(14),
+                )
+            } else {
+                (
+                    tray.x + view.px(14),
+                    tray.y + tray.height / 2 + view.px(offset),
+                )
+            };
+            canvas.fill(
+                Rect {
+                    x,
+                    y,
+                    width: view.px(2).max(1),
+                    height: view.px(2).max(1),
+                }
+                .intersection(tray),
+                ink,
+            );
         }
-        let old = SelectObject(text.dc, font);
-        SetBkMode(text.dc, TRANSPARENT as i32);
-        SetTextColor(text.dc, 0x00ffffff);
-        if let Some(dock) = &app.presentation.dock {
-            // Keep the grip inside the currently visible tray; its shape and
-            // size are independent of the configurable item-name font.
-            let tray = view.dock_visible_rect(app);
-            let ink = app.appearance.text;
-            for offset in [-6, 0, 6] {
-                let (x, y) = if dock.options.vertical() {
-                    (
-                        tray.x + tray.width / 2 + view.px(offset),
-                        tray.y + view.px(14),
-                    )
-                } else {
-                    (
-                        tray.x + view.px(14),
-                        tray.y + tray.height / 2 + view.px(offset),
-                    )
-                };
-                front.fill(
-                    Rect {
-                        x,
-                        y,
-                        width: view.px(2).max(1),
-                        height: view.px(2).max(1),
-                    }
-                    .intersection(tray),
-                    color(u32::from(ink.r), u32::from(ink.g), u32::from(ink.b), 220),
-                );
-            }
-        } else if view.has_title(app) {
-            label(
-                text.dc,
-                &app.title,
+    } else if view.has_title(app) {
+        for (text, x, width) in [
+            (&*app.title, view.px(14), w - view.px(100)),
+            (
+                if app.layout.collapsed { "+" } else { "−" },
+                w - view.px(66),
+                view.px(25),
+            ),
+            ("×", w - view.px(30), view.px(25)),
+        ] {
+            canvas.label(
+                text,
+                Rect {
+                    x,
+                    y: view.px(9),
+                    width,
+                    height: view.px(26),
+                },
+                title_ink,
+            )?;
+        }
+    }
+    if !app.layout.collapsed {
+        let viewport = view.viewport(app);
+        canvas.clip(viewport);
+        let result = items::draw(&mut canvas, app, view, viewport, ink);
+        canvas.unclip();
+        result?;
+        folders::marker(&mut canvas, app, view, viewport);
+        if view.has_status(app) {
+            canvas.label(
+                &app.status,
                 Rect {
                     x: view.px(14),
-                    y: view.px(9),
-                    width: w - view.px(100),
-                    height: view.px(26),
+                    y: h - view.px(26),
+                    width: w - view.px(28),
+                    height: view.px(22),
                 },
-            );
-            label(
-                text.dc,
-                if app.layout.collapsed { "+" } else { "−" },
-                Rect {
-                    x: w - view.px(66),
-                    y: view.px(9),
-                    width: view.px(25),
-                    height: view.px(26),
-                },
-            );
-            label(
-                text.dc,
-                "×",
-                Rect {
-                    x: w - view.px(30),
-                    y: view.px(9),
-                    width: view.px(25),
-                    height: view.px(26),
-                },
-            );
+                ink,
+            )?;
         }
-        if !app.layout.collapsed {
-            let viewport = view.viewport(app);
-            let saved_dc = SaveDC(text.dc);
-            IntersectClipRect(
-                text.dc,
-                viewport.x,
-                viewport.y,
-                viewport.x + viewport.width,
-                viewport.y + viewport.height,
-            );
-            items::draw(&mut front, text.dc, app, view, viewport);
-            folders::marker(&mut front, app, view, viewport);
-            if saved_dc != 0 {
-                RestoreDC(text.dc, saved_dc);
-            } else {
-                SelectClipRgn(text.dc, null_mut());
-            }
-            if view.has_status(app) {
-                label(
-                    text.dc,
-                    &app.status,
-                    Rect {
-                        x: view.px(14),
-                        y: h - view.px(26),
-                        width: w - view.px(28),
-                        height: view.px(22),
-                    },
-                );
-            }
-        }
-        GdiFlush();
-        SelectObject(text.dc, old);
-        DeleteObject(font);
     }
     if let Some(rect) = app.selection_box {
-        front.fill(
+        canvas.fill(
             Rect {
                 x: rect.x,
                 y: rect.y,
@@ -200,7 +183,7 @@ fn compose(app: &BoxSession, view: &BoxView, region_input: bool) -> AppResult<(S
             },
             color(120, 210, 245, 255),
         );
-        front.fill(
+        canvas.fill(
             Rect {
                 x: rect.x,
                 y: rect.y + rect.height - 2,
@@ -209,7 +192,7 @@ fn compose(app: &BoxSession, view: &BoxView, region_input: bool) -> AppResult<(S
             },
             color(120, 210, 245, 255),
         );
-        front.fill(
+        canvas.fill(
             Rect {
                 x: rect.x,
                 y: rect.y,
@@ -218,7 +201,7 @@ fn compose(app: &BoxSession, view: &BoxView, region_input: bool) -> AppResult<(S
             },
             color(120, 210, 245, 255),
         );
-        front.fill(
+        canvas.fill(
             Rect {
                 x: rect.x + rect.width - 2,
                 y: rect.y,
@@ -228,31 +211,18 @@ fn compose(app: &BoxSession, view: &BoxView, region_input: bool) -> AppResult<(S
             color(120, 210, 245, 255),
         );
     }
-    // GDI text is rendered to a separate white mask; tint coverage separately
-    // premultiplied pixels, preserving alpha on untouched interactive areas.
-    let header_end = if view.has_title(app) {
-        (view.px(40) * w) as usize
-    } else {
-        0
-    };
-    for (index, (destination, mask)) in front.pixels().iter_mut().zip(text.pixels()).enumerate() {
-        let coverage = (*mask & 255)
-            .max((*mask >> 8) & 255)
-            .max((*mask >> 16) & 255);
-        if coverage != 0 {
-            let ink = if index < header_end {
-                app.appearance.title_text
-            } else {
-                app.appearance.text
-            };
-            let inverse = 255 - coverage;
-            let a = coverage + ((*destination >> 24) * inverse / 255);
-            let r =
-                u32::from(ink.r) * coverage / 255 + (((*destination >> 16) & 255) * inverse / 255);
-            let g =
-                u32::from(ink.g) * coverage / 255 + (((*destination >> 8) & 255) * inverse / 255);
-            let b = u32::from(ink.b) * coverage / 255 + ((*destination & 255) * inverse / 255);
-            *destination = (a << 24) | (r << 16) | (g << 8) | b;
+    canvas.finish()?;
+    // D2D clears the frame; add the legacy input alpha only after drawing.
+    if !region_input {
+        for y in 0..h {
+            for (left, right) in view.interactive_spans(app, y) {
+                for pixel in &mut front.pixels()[(y * w + left) as usize..(y * w + right) as usize]
+                {
+                    if *pixel == 0 {
+                        *pixel = 0x01000000;
+                    }
+                }
+            }
         }
     }
     if app.presentation.dock.is_some() {
@@ -277,24 +247,4 @@ fn compose(app: &BoxSession, view: &BoxView, region_input: bool) -> AppResult<(S
         }
     }
     Ok((back, front))
-}
-
-unsafe fn label(dc: HDC, value: &str, r: Rect) {
-    let mut bounds = RECT {
-        left: r.x,
-        top: r.y,
-        right: r.x + r.width,
-        bottom: r.y + r.height,
-    };
-    let value = wide(value);
-    // SAFETY: bounds/value/DC valid for synchronous call, -1 uses terminating NUL.
-    unsafe {
-        DrawTextW(
-            dc,
-            value.as_ptr(),
-            -1,
-            &mut bounds,
-            DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-    }
 }

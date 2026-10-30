@@ -27,6 +27,11 @@ pub(super) fn run(cell: &RefCell<State>) -> AppResult<()> {
             for collapsed in [false, true] {
                 state.app.layout.collapsed = collapsed;
                 state.redraw();
+                // Translation must update both surfaces without recomposing
+                // the frame, including the collapsed case on every monitor.
+                state.app.layout.rect.x += 23;
+                state.app.layout.rect.y += 17;
+                super::layout_drag::translate(&state)?;
                 let expected = state.app.layout.rect;
                 let height = state.view.height(&state.app);
                 for window in [state.back, state.front] {
@@ -163,6 +168,7 @@ pub(super) fn run(cell: &RefCell<State>) -> AppResult<()> {
                 "average_redraw_microseconds": redraw_micros,
                 "user_before": before_user, "user_after": after_user, "own_surface_recreation": true,
                 "recycled_handle_isolation": true,
+                "cached_surface_translation": true,
                 "smooth_scroll_and_fractional_input": true,
                 "wallpaper_animation": "requires human verification", "mouse_passthrough": "requires human verification",
                 "explorer_restart": "not performed"

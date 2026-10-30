@@ -164,7 +164,7 @@ fn title_and_body_fills_use_separate_colors_and_strengths_with_box_opacity() {
     assert_eq!(surface.pixels()[80 * 160 + 80], color(0, 120, 0, 128));
 }
 #[test]
-fn text_mask_tints_header_and_body_without_losing_antialias_alpha() {
+fn directwrite_tints_header_and_body_without_losing_antialias_alpha() {
     use crate::domain::appearance::Rgb;
     let mut app = BoxSession::default();
     app.items.clear();
@@ -190,6 +190,74 @@ fn text_mask_tints_header_and_body_without_losing_antialias_alpha() {
     assert!(pixels.iter().all(|p| ((p >> 16) & 255) <= p >> 24
         && ((p >> 8) & 255) <= p >> 24
         && (p & 255) <= p >> 24));
+}
+
+#[test]
+fn cached_target_rebinds_new_dibs_and_releases_before_thread_exit() {
+    // Regression for the abandoned TLS cache: joining must not hang while
+    // Windows tears down per-thread state. The cache is an ordinary local.
+    let worker = std::thread::spawn(|| {
+        let mut cache = CanvasCache::default();
+        for scale in [1., 1.25, 1.5, 2.] {
+            let mut app = BoxSession {
+                title: "中文测试：透明边缘".into(),
+                ..Default::default()
+            };
+            app.layout.opacity = 0;
+            app.layout.rect.width = 500;
+            app.layout.rect.height = 400;
+            for _ in 0..4 {
+                let (mut back, _) =
+                    compose_cached(&app, &BoxView { scale }, true, &mut cache).unwrap();
+                assert!(back.pixels().iter().any(|p| *p >> 24 > 0));
+                assert!(back.pixels().iter().all(|p| ((p >> 16) & 255) <= p >> 24
+                    && ((p >> 8) & 255) <= p >> 24
+                    && (p & 255) <= p >> 24));
+            }
+        }
+        cache.reset();
+    });
+    worker.join().unwrap();
+}
+
+#[test]
+fn clearing_marquee_restores_identical_pixels_with_reused_target() {
+    let mut app = BoxSession::default();
+    let view = BoxView { scale: 1.25 };
+    let mut cache = CanvasCache::default();
+    let (mut first, _) = compose_cached(&app, &view, true, &mut cache).unwrap();
+    let original = first.pixels().to_vec();
+    app.selection_box = Some(Rect {
+        x: 30,
+        y: 60,
+        width: 130,
+        height: 150,
+    });
+    let (mut marked, _) = compose_cached(&app, &view, true, &mut cache).unwrap();
+    assert_ne!(original, marked.pixels());
+    app.selection_box = None;
+    let (mut restored, _) = compose_cached(&app, &view, true, &mut cache).unwrap();
+    assert_eq!(original, restored.pixels());
+}
+
+#[test]
+fn legacy_input_alpha_survives_direct2d_clear_without_filling_outside_shape() {
+    let mut app = BoxSession::default();
+    app.items.clear();
+    app.layout.pass_blank = false;
+    let view = BoxView { scale: 1.0 };
+    let (_, mut front) = compose(&app, &view, false).unwrap();
+    let w = app.layout.rect.width;
+    for y in 0..view.height(&app) {
+        for (left, right) in view.interactive_spans(&app, y) {
+            assert!(
+                front.pixels()[(y * w + left) as usize..(y * w + right) as usize]
+                    .iter()
+                    .all(|p| *p >> 24 > 0)
+            );
+        }
+    }
+    assert_eq!(front.pixels()[0], 0);
 }
 #[test]
 fn titleless_empty_content_has_no_hidden_header_or_status_pixels() {

@@ -1,5 +1,7 @@
 use super::*;
+use std::ptr::null_mut;
 impl Surface {
+    #[cfg(test)]
     pub(super) fn blend_image(
         &mut self,
         image: &crate::application::ports::IconImage,
@@ -52,16 +54,6 @@ impl Surface {
                 let g = ((source >> 8) & 255) + ((*pixel >> 8) & 255) * inverse / 255;
                 let b = (source & 255) + (*pixel & 255) * inverse / 255;
                 *pixel = (a << 24) | (r << 16) | (g << 8) | b;
-            }
-        }
-    }
-    pub(super) fn fill(&mut self, rect: Rect, pixel: u32) {
-        let w = self.width;
-        let h = self.height;
-        let pixels = self.pixels();
-        for y in rect.y.max(0)..(rect.y + rect.height).min(h) {
-            for x in rect.x.max(0)..(rect.x + rect.width).min(w) {
-                pixels[(y * w + x) as usize] = pixel;
             }
         }
     }

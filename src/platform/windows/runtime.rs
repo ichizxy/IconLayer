@@ -59,6 +59,8 @@ struct Drag {
 }
 struct State {
     shown: bool,
+    standalone: bool,
+    renderer: render::Renderer,
     region_input: bool,
     identity: *const RefCell<State>,
     weak: Weak<RefCell<State>>,
@@ -113,6 +115,8 @@ impl State {
     fn new(app: BoxSession, host: HWND, config: Config, classify: bool) -> Self {
         Self {
             shown: true,
+            standalone: false,
+            renderer: render::Renderer::default(),
             region_input: true,
             identity: null(),
             weak: Weak::new(),
@@ -162,13 +166,15 @@ impl State {
             && unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) == self.identity as isize }
     }
     fn front_style(&self) -> u32 {
-        WS_EX_NOACTIVATE
-            | WS_EX_TOOLWINDOW
-            | if self.region_input {
-                WS_EX_NOREDIRECTIONBITMAP
-            } else {
-                WS_EX_LAYERED
-            }
+        (if self.standalone {
+            WS_EX_APPWINDOW
+        } else {
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        }) | if self.region_input {
+            WS_EX_NOREDIRECTIONBITMAP
+        } else {
+            WS_EX_LAYERED
+        }
     }
     fn invalidate_icons(&mut self) {
         self.icon_generation = self.icon_generation.wrapping_add(1);
@@ -182,6 +188,7 @@ impl State {
         }
     }
     fn destroy_surfaces(&mut self) {
+        self.renderer = render::Renderer::default();
         self.stop_scroll();
         self.app.dock_hover = Default::default();
         self.drop_registration = None;
@@ -244,7 +251,7 @@ impl State {
             return;
         }
         self.request_visible_icons();
-        if let Err(error) = render::draw(
+        if let Err(error) = self.renderer.draw(
             self.back,
             self.front,
             &self.app,
@@ -320,10 +327,16 @@ pub fn run(
     preview: Option<PreviewOptions>,
     config_path: Option<PathBuf>,
     region_input: bool,
+    standalone: bool,
 ) -> AppResult<()> {
     let _ole = ole::Apartment::new()?;
-    let host =
-        desktop::find_host().ok_or("未找到 Explorer 桌面宿主；未创建普通置顶窗口作为替代")?;
+    let parent = if standalone {
+        null_mut()
+    } else {
+        desktop::find_host()
+            .ok_or("未找到 Explorer 桌面宿主；未创建普通置顶窗口作为替代")?
+            .parent
+    };
     let displays = desktop::monitors();
     let repository = if preview.is_some() || config_path.is_some() {
         let path = config_path.unwrap_or_else(|| {
@@ -370,7 +383,7 @@ pub fn run(
     app.appearance = config.effective_appearance(config.fallback);
     let state = Rc::new(RefCell::new(State::new(
         app,
-        host.parent,
+        parent,
         config,
         preview.as_ref().is_some_and(|p| p.classify),
     )));
@@ -379,6 +392,7 @@ pub fn run(
     state.borrow_mut().identity = pointer;
     state.borrow_mut().weak = Rc::downgrade(&state);
     state.borrow_mut().region_input = region_input;
+    state.borrow_mut().standalone = standalone;
     // SAFETY: all HWNDs and state live on this thread. Windows are destroyed before
     // state is dropped. Callbacks use try_borrow_mut to avoid reentrant Rust aliases.
     unsafe {
@@ -431,17 +445,21 @@ pub fn run(
             }
         }
         // Match the external desktop parent's DPI context at child creation time.
-        let previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(host.parent));
+        let previous = if standalone {
+            null_mut()
+        } else {
+            SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(parent))
+        };
         let back = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             class_name.as_ptr(),
             wide("Desktop Organizer visual").as_ptr(),
-            WS_CHILD,
+            if standalone { WS_POPUP } else { WS_CHILD },
             0,
             0,
             420,
             440,
-            host.parent,
+            parent,
             null_mut(),
             instance,
             pointer.cast(),
@@ -449,13 +467,18 @@ pub fn run(
         let front = CreateWindowExW(
             state.borrow().front_style(),
             class_name.as_ptr(),
-            wide("桌面整理 · 原型").as_ptr(),
-            WS_CHILD,
+            wide(if standalone {
+                "统一自绘 · M0 验证"
+            } else {
+                "桌面整理 · 原型"
+            })
+            .as_ptr(),
+            if standalone { WS_POPUP } else { WS_CHILD },
             0,
             0,
             420,
             440,
-            host.parent,
+            parent,
             null_mut(),
             instance,
             pointer.cast(),

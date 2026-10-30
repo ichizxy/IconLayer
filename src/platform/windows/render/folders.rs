@@ -2,7 +2,7 @@
 use super::*;
 #[cfg(test)]
 mod checks;
-pub(super) fn marker(front: &mut Surface, app: &BoxSession, view: &BoxView, viewport: Rect) {
+pub(super) fn marker(front: &mut Canvas, app: &BoxSession, view: &BoxView, viewport: Rect) {
     let Some(rect) = app.folder_drop_marker else {
         return;
     };
@@ -39,14 +39,14 @@ pub(super) fn marker(front: &mut Surface, app: &BoxSession, view: &BoxView, view
     }
 }
 pub(super) fn draw(
-    front: &mut Surface,
-    dc: HDC,
+    front: &mut Canvas,
     app: &BoxSession,
     view: &BoxView,
     viewport: Rect,
     slot: usize,
     folder: &crate::domain::folders::FolderLink,
-) {
+    ink: u32,
+) -> AppResult<()> {
     let rect = view.icon_rect(app, slot);
     let tab = Rect {
         x: rect.x,
@@ -77,11 +77,9 @@ pub(super) fn draw(
         },
     );
     let name = folder.hidden.then(|| format!("◌ {}", folder.name));
-    unsafe {
-        label(
-            dc,
-            name.as_deref().unwrap_or(&folder.name),
-            view.label_rect(app, slot),
-        );
-    }
+    front.label(
+        name.as_deref().unwrap_or(&folder.name),
+        view.label_rect(app, slot),
+        ink,
+    )
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::domain::layout_snap::{GridStep, SnapEnvironment, SnapMode};
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 
 pub(super) fn update(state: &mut State) {
     let mut point = POINT::default();
@@ -46,8 +47,58 @@ pub(super) fn update(state: &mut State) {
     } else {
         state.app.layout.rect.x = rect.x.saturating_add(dx);
         state.app.layout.rect.y = rect.y.saturating_add(dy);
+        // The compositor already owns the pixels. Translate both sibling
+        // surfaces in one window batch; local hit geometry stays unchanged.
+        // No text rasterization, bitmap allocation or icon request on a move.
+        if let Err(error) = translate(state) {
+            state.error = Some(error.to_string());
+            state.redraw();
+        }
+        return;
     }
     state.redraw();
+}
+
+pub(super) fn translate(state: &State) -> AppResult<()> {
+    if !state.shown || !state.owns_surface(state.front) || !state.owns_surface(state.back) {
+        return Err("移动时绘制表面已失效".into());
+    }
+    // SAFETY: both windows are owned on this UI thread. Convert screen layout
+    // to each actual parent before applying; no Explorer state is modified.
+    unsafe {
+        let mut batch = BeginDeferWindowPos(2);
+        if batch.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        for window in [state.back, state.front] {
+            let mut point = POINT {
+                x: state.app.layout.rect.x,
+                y: state.app.layout.rect.y,
+            };
+            let parent = GetParent(window);
+            if !parent.is_null() && ScreenToClient(parent, &mut point) == 0 {
+                EndDeferWindowPos(batch);
+                return Err(std::io::Error::last_os_error().into());
+            }
+            batch = DeferWindowPos(
+                batch,
+                window,
+                null_mut(),
+                point.x,
+                point.y,
+                0,
+                0,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+            );
+            if batch.is_null() {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        if EndDeferWindowPos(batch) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn finish(state: &mut State, drag: &Drag, bypass: bool) {

@@ -347,8 +347,21 @@ fn reset_display_restores_box_and_native_desktop_cannot_also_be_a_dock() {
 #[test]
 fn directory_dock_stays_a_faithful_directory_and_rejects_external_reference_assignment() {
     use desktop_organizer::domain::organizer::GroupKind;
+    // This directory is also used for interactive previews. Do not assume its
+    // user-editable contents are unchanged while the test suite is running.
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("test/fixtures/sample-desktop/文件夹");
+        .join("test/output")
+        .join(format!(
+            "dock-directory-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("内部文件.txt");
+    std::fs::write(&file, b"directory fixture").unwrap();
     let mut model = model();
     let id = model
         .create_group(
@@ -380,4 +393,7 @@ fn directory_dock_stays_a_faithful_directory_and_rejects_external_reference_assi
             .is_err()
     );
     assert_eq!(encoded(&model), before);
+    assert_eq!(std::fs::read(&file).unwrap(), b"directory fixture");
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
