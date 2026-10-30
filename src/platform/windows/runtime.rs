@@ -20,6 +20,7 @@ mod input;
 mod layering;
 mod layout_drag;
 mod menu;
+mod rename;
 mod scroll_check;
 mod scrolling;
 pub(super) mod workspace;

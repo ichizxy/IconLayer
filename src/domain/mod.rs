@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod desktop_gesture;
 pub mod desktop_surface;
 pub mod dock;
+pub mod filename;
 pub mod folders;
 pub mod free_layout;
 pub mod layers;

@@ -62,6 +62,9 @@ pub struct IconImage {
 pub trait ShellAccess {
     fn icon(&mut self, target: &ItemTarget, size: u32) -> AppResult<IconImage>;
     fn open(&mut self, target: &ItemTarget) -> AppResult<()>;
+    fn rename(&mut self, _: &ItemTarget, _: &str) -> AppResult<ItemTarget> {
+        Err("此 Shell 适配器不支持重命名".into())
+    }
     fn desktop_items(&mut self) -> AppResult<Vec<Item>> {
         Ok(Vec::new())
     }

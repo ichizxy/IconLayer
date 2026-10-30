@@ -6,6 +6,28 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 struct Fixture(PathBuf);
+unsafe extern "system" fn finish_rename_dialog(window: HWND, _: u32, timer: usize, _: u32) {
+    unsafe {
+        KillTimer(window, timer);
+        let dialog = FindWindowW(wide("DesktopOrganizer.TextDialog.v1").as_ptr(), null());
+        let mut process = 0;
+        if dialog.is_null()
+            || GetWindowThreadProcessId(dialog, &mut process) == 0
+            || process != std::process::id()
+        {
+            return;
+        }
+        if timer == 0x7a13 {
+            SetWindowTextW(GetDlgItem(dialog, 4), wide("中文重命名.txt").as_ptr());
+        }
+        SendMessageW(
+            dialog,
+            WM_COMMAND,
+            if timer == 0x7a13 { IDOK } else { IDCANCEL } as usize,
+            0,
+        );
+    }
+}
 impl Fixture {
     fn new() -> AppResult<Self> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -158,6 +180,39 @@ pub(super) fn run(cell: &RefCell<Manager>) -> AppResult<()> {
         }
         println!(
             "{{\"file_identity_watcher_controller_selection_undo\":true,\"drag_catalog_deferred_until_scope_end\":true,\"fixture_only_move\":true,\"user_files_changed\":false}}"
+        );
+        for (other, state) in &cell.borrow().boxes {
+            if *other != id {
+                state.borrow_mut().app.selected.clear();
+            }
+        }
+        let renamed = fixture.0.join("to/中文重命名.txt");
+        unsafe {
+            SetFocus(front);
+            for timer in [0x7a12, 0x7a13] {
+                if SetTimer(front, timer, 100, Some(finish_rename_dialog)) == 0 {
+                    return Err("重命名测试计时器失败".into());
+                }
+                SendMessageW(front, WM_KEYDOWN, VK_F2 as usize, 0);
+                KillTimer(front, timer);
+                if timer == 0x7a12 && (!new.exists() || renamed.exists()) {
+                    return Err("F2 取消改变了文件".into());
+                }
+                SetFocus(front);
+            }
+        }
+        pump(cell, |m| m.model.config().manual.get(&renamed) == Some(&id))?;
+        let state = source.borrow();
+        if new.exists()
+            || fs::read(&renamed)? != b"window fixture bytes"
+            || state.front != front
+            || state.app.selected.len() != 1
+            || state.app.items[state.app.selected[0]].target.file_path() != Some(renamed.as_path())
+        {
+            return Err("F2 中文重命名未保持文件内容、归属、窗口或选择".into());
+        }
+        println!(
+            "{{\"f2_unicode_dialog_shell_rename_watcher\":true,\"cancel_unchanged\":true,\"physical_ime\":\"not tested\"}}"
         );
         Ok(())
     })();

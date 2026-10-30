@@ -70,6 +70,14 @@ impl State {
     }
     pub(super) fn apply_shell_event(&mut self, event: ShellEvent) {
         match event {
+            ShellEvent::Renamed { result, .. } => match result {
+                Ok(_) => {
+                    if let Some(feed) = &self.feed {
+                        feed.refresh();
+                    }
+                }
+                Err(error) => self.app.status = format!("重命名失败：{error}"),
+            },
             ShellEvent::Icon { request, result } => {
                 self.pending_icons.remove(&request);
                 if request.generation != self.icon_generation || request.size != self.icon_size {

@@ -14,6 +14,7 @@ pub(super) unsafe fn handle(
         let control = GetKeyState(VK_CONTROL as i32) < 0;
         let shift = GetKeyState(VK_SHIFT as i32) < 0;
         let open = key == VK_RETURN as usize && !control && !shift;
+        let rename = key == VK_F2 as usize && !control && !shift;
         let menu = !control && (key == VK_APPS as usize || (key == VK_F10 as usize && shift));
         let direction = match key as u16 {
             VK_LEFT => Some(Direction::Left),
@@ -26,7 +27,7 @@ pub(super) unsafe fn handle(
         };
         let all = control && key == b'A' as usize;
         let space = key == VK_SPACE as usize;
-        if direction.is_none() && !all && !space && !open && !menu {
+        if direction.is_none() && !all && !space && !open && !menu && !rename {
             return false;
         }
         let (port, group) = {
@@ -42,12 +43,14 @@ pub(super) unsafe fn handle(
             }
             (state.workspace.clone(), state.group_id)
         };
-        if open || menu {
+        if open || menu || rename {
             // Activation is one command per press. Navigation still repeats.
             if flags & (1 << 30) != 0 {
                 return true;
             }
-            if menu {
+            if rename {
+                super::super::rename::start(window, cell);
+            } else if menu {
                 super::super::context_menu::keyboard(window, cell);
             } else if let Ok(mut state) = cell.try_borrow_mut() {
                 if !state.app.synthetic {

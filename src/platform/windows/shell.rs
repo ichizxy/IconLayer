@@ -2,6 +2,7 @@ use super::wide;
 pub(super) mod context_menu;
 mod icons;
 mod namespace;
+mod rename;
 pub(super) fn desktop_capabilities() -> crate::application::AppResult<serde_json::Value> {
     std::thread::spawn(|| {
         let _shell = WindowsShell::create()?;
@@ -113,6 +114,9 @@ impl WindowsShell {
     }
 }
 impl ShellAccess for WindowsShell {
+    fn rename(&mut self, target: &ItemTarget, name: &str) -> AppResult<ItemTarget> {
+        rename::apply(target, name)
+    }
     fn icon(&mut self, target: &ItemTarget, size: u32) -> AppResult<IconImage> {
         match target {
             ItemTarget::FileSystem(path) => icons::load(path, size),

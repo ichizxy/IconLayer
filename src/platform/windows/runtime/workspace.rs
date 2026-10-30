@@ -373,6 +373,14 @@ impl Manager {
         let mut dirty = BTreeSet::new();
         for event in events {
             match &event {
+                ShellEvent::Renamed { result, .. } => match result {
+                    Ok(_) => {
+                        if let Some(feed) = &self.feed {
+                            feed.refresh();
+                        }
+                    }
+                    Err(error) => self.report(&format!("重命名失败：{error}")),
+                },
                 ShellEvent::DesktopPositioned(Err(error)) => {
                     self.report(&format!("已解除盒内归属，Windows 桌面定位未完成：{error}"))
                 }

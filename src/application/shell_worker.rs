@@ -20,6 +20,10 @@ pub struct IconRequest {
     pub generation: u64,
 }
 pub enum ShellEvent {
+    Renamed {
+        target: ItemTarget,
+        result: Result<ItemTarget, String>,
+    },
     Icon {
         request: IconRequest,
         result: Result<IconImage, String>,
@@ -34,6 +38,7 @@ pub enum ShellEvent {
 }
 #[derive(Default)]
 struct Pending {
+    renames: VecDeque<(ItemTarget, String)>,
     icons: VecDeque<IconRequest>,
     opens: VecDeque<ItemTarget>,
     stop: bool,
@@ -45,6 +50,7 @@ struct Shared {
     wake: Condvar,
 }
 enum Job {
+    Rename(ItemTarget, String),
     Icon(IconRequest),
     Open(ItemTarget),
     DesktopItems,
@@ -88,6 +94,7 @@ impl ShellWorker {
                         while !pending.stop
                             && pending.icons.is_empty()
                             && pending.opens.is_empty()
+                            && pending.renames.is_empty()
                             && !pending.desktop_refresh
                             && pending.positions.is_empty()
                         {
@@ -100,9 +107,10 @@ impl ShellWorker {
                             return;
                         }
                         pending
-                            .opens
+                            .renames
                             .pop_front()
-                            .map(Job::Open)
+                            .map(|(target, name)| Job::Rename(target, name))
+                            .or_else(|| pending.opens.pop_front().map(Job::Open))
                             .or_else(|| {
                                 pending
                                     .positions
@@ -119,6 +127,10 @@ impl ShellWorker {
                         continue;
                     };
                     let event = match job {
+                        Job::Rename(target, name) => ShellEvent::Renamed {
+                            result: backend.rename(&target, &name).map_err(|e| e.to_string()),
+                            target,
+                        },
                         Job::Position(targets, point) => ShellEvent::DesktopPositioned(
                             backend
                                 .position_desktop(&targets, point)
@@ -193,6 +205,16 @@ impl ShellWorker {
     pub fn open(&self, target: ItemTarget) -> Result<(), String> {
         self.open_many(vec![target])
     }
+    pub fn rename(&self, target: ItemTarget, name: String) -> Result<(), String> {
+        crate::domain::filename::validate(&name)?;
+        let mut pending = self.shared.pending.lock().map_err(|_| "Shell 服务不可用")?;
+        if pending.stop || pending.renames.len() >= 16 {
+            return Err("重命名操作繁忙，请稍后重试".into());
+        }
+        pending.renames.push_back((target, name));
+        self.shared.wake.notify_one();
+        Ok(())
+    }
     pub fn open_many(&self, targets: Vec<ItemTarget>) -> Result<(), String> {
         if targets.is_empty() {
             return Ok(());
@@ -221,6 +243,7 @@ impl Drop for ShellWorker {
             pending.stop = true;
             pending.icons.clear();
             pending.opens.clear();
+            pending.renames.clear();
             pending.positions.clear();
         }
         self.shared.wake.notify_one();
