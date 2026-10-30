@@ -55,11 +55,14 @@ impl BoxView {
         if !app.presentation.free_active() {
             return true;
         }
+        self.uncovered(app, slot, area)
+    }
+    pub(crate) fn uncovered(&self, app: &BoxSession, slot: usize, area: Rect) -> bool {
         let mut visible = vec![area];
         // Items are painted in slot order and hit in reverse order. Subtract
         // higher items so an overlapping marquee cannot select a covered item.
         for above in slot + 1..app.entry_count() {
-            let cover = self.item_rect(app, above);
+            let cover = self.item_bounds(app, above);
             let mut next = Vec::new();
             for r in visible {
                 let cut = r.intersection(cover);

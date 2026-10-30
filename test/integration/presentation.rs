@@ -596,3 +596,74 @@ fn free_layout_overlap_marquee_and_pass_through_use_the_same_geometry() {
         }
     }
 }
+
+#[test]
+fn free_layout_keyboard_follows_geometry_and_skips_covered_items_at_every_dpi() {
+    use desktop_organizer::{domain::desktop_surface::DesktopPosition, ui::navigation::Direction};
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut app = BoxSession {
+            items: (0..4)
+                .map(|i| item(&format!("key-{i}.txt"), None, None))
+                .collect(),
+            ..Default::default()
+        };
+        app.presentation.view = ViewMode::MediumIcons;
+        app.presentation.free.enabled = true;
+        app.layout.rect.width = (600. * scale) as i32;
+        app.layout.rect.height = (300. * scale) as i32;
+        app.presentation.free.positions = [(0, 0), (200, 0), (0, 200), (200, 0)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (x, y))| DesktopPosition {
+                target: app.items[i].target.clone(),
+                x,
+                y,
+            })
+            .collect();
+        let view = BoxView { scale };
+        app.select(0, false);
+        assert_eq!(view.navigate(&app, Direction::Right), Some(3));
+        assert_eq!(view.navigate(&app, Direction::Down), Some(2));
+        assert_eq!(view.navigate(&app, Direction::Left), Some(0));
+        app.navigate_selection(3, true, false, false);
+        assert_eq!(app.selected, vec![0]);
+        assert_eq!(app.focused, Some(app.items[3].target.clone()));
+        app.navigate_selection(3, true, false, true);
+        assert_eq!(app.selected, vec![0, 3]);
+        app.navigate_selection(2, false, true, false);
+        assert_eq!(app.selected, vec![2, 3]);
+        view.reveal_item(&mut app, 2);
+        let visible = view.item_rect(&app, 2);
+        assert!(visible.height > 0);
+        assert!(visible.y >= view.viewport(&app).y);
+        app.focused = None;
+        app.selected.clear();
+        assert_eq!(view.navigate(&app, Direction::End), Some(3));
+        app.layout.collapsed = true;
+        assert_eq!(view.navigate(&app, Direction::Home), None);
+    }
+}
+
+#[test]
+fn list_keyboard_reveals_last_item_without_changing_layout_or_membership() {
+    use desktop_organizer::ui::navigation::Direction;
+    let mut app = BoxSession {
+        items: (0..50)
+            .map(|i| item(&format!("key-{i}.txt"), None, None))
+            .collect(),
+        ..Default::default()
+    };
+    app.presentation.view = ViewMode::List;
+    let view = BoxView { scale: 1.25 };
+    let layout = app.layout.clone();
+    assert_eq!(view.navigate(&app, Direction::End), Some(49));
+    view.reveal_item(&mut app, 49);
+    assert!(app.scroll_position() > 0.);
+    assert!(view.first_index(&app) <= 49);
+    assert!(view.first_index(&app) + view.rows(&app) > 49);
+    app.select(49, false);
+    assert_eq!(view.navigate(&app, Direction::Down), Some(49));
+    assert_eq!(view.navigate(&app, Direction::Up), Some(48));
+    assert_eq!(app.layout, layout);
+    assert_eq!(app.items.len(), 50);
+}

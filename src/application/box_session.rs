@@ -13,6 +13,8 @@ pub use dock_hover::DockHover;
 /// Presentation session shared by synthetic diagnostics and real read-only previews.
 /// Only the explicit synthetic flag allows test items; it is never persisted as files.
 pub struct BoxSession {
+    pub focused: Option<ItemTarget>,
+    pub keyboard_active: bool,
     pub free_preview: Option<Vec<crate::domain::desktop_surface::DesktopPosition>>,
     pub folder_drop_marker: Option<Rect>,
     pub folders: Vec<crate::domain::folders::FolderLink>,
@@ -43,6 +45,8 @@ pub struct BoxSession {
 impl Default for BoxSession {
     fn default() -> Self {
         Self {
+            focused: None,
+            keyboard_active: false,
             free_preview: None,
             folder_drop_marker: None,
             folders: Vec::new(),
@@ -116,6 +120,7 @@ impl BoxSession {
             .collect();
         self.title = projection.group.name;
         self.items = projection.items;
+        self.reconcile_focus();
         if self.presentation.view != projection.presentation.view
             || self.presentation.dock != projection.presentation.dock
         {
@@ -218,6 +223,7 @@ impl BoxSession {
                 self.items.push(item);
             }
         }
+        self.reconcile_focus();
         self.selection_anchor =
             anchor.and_then(|target| self.items.iter().position(|item| item.target == target));
         self.selected = self
@@ -235,6 +241,7 @@ impl BoxSession {
         self.append_item_warnings();
     }
     pub fn select(&mut self, index: usize, extend: bool) {
+        self.focused = self.items.get(index).map(|item| item.target.clone());
         self.selection_anchor = (index < self.items.len()).then_some(index);
         if !extend {
             self.selected.clear();
@@ -245,12 +252,34 @@ impl BoxSession {
             self.selected.push(index);
         }
     }
+    fn reconcile_focus(&mut self) {
+        if self
+            .focused
+            .as_ref()
+            .is_some_and(|t| !self.items.iter().any(|i| &i.target == t))
+        {
+            self.focused = None;
+        }
+    }
+    pub fn navigate_selection(&mut self, index: usize, control: bool, shift: bool, toggle: bool) {
+        if index >= self.items.len() {
+            return;
+        }
+        if shift {
+            self.select_range(index, control);
+        } else if toggle || !control {
+            self.select(index, control && toggle);
+        } else {
+            self.focused = Some(self.items[index].target.clone());
+        }
+    }
     /// Shift changes the range endpoint without moving its original anchor.
     /// Ctrl+Shift adds the range to the selection already present in this box.
     pub fn select_range(&mut self, index: usize, extend: bool) {
         if index >= self.items.len() {
             return;
         }
+        self.focused = Some(self.items[index].target.clone());
         let anchor = self
             .selection_anchor
             .filter(|i| *i < self.items.len())

@@ -1,5 +1,6 @@
 use super::*;
 mod clicks;
+mod keys;
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 
@@ -49,6 +50,9 @@ pub(super) unsafe fn handle(
                 port.send(workspace::Action::Undo);
                 return 0;
             }
+        }
+        if message == WM_KEYDOWN && keys::handle(window, w, cell) {
+            return 0;
         }
         let _gesture = workspace::history::SelectionGesture::new(cell, message, x, y);
         if matches!(
@@ -148,7 +152,7 @@ pub(super) unsafe fn handle(
                 }
                 return 0;
             }
-            WM_CHAR if w == 26 => return 0,
+            WM_CHAR if matches!(w, 1 | 26 | 32) => return 0,
             WM_MOUSEMOVE if state.pending_folder.is_some() => {
                 let press = state.pending_folder.as_mut().unwrap();
                 press.dragged |= (i64::from(x) - i64::from(press.start.0)).abs()
@@ -180,9 +184,17 @@ pub(super) unsafe fn handle(
                 state.redraw();
                 return 0;
             }
-            WM_KILLFOCUS if state.free_move.is_some() => {
+            WM_SETFOCUS => {
+                state.app.keyboard_active = true;
+                state.redraw();
+                return 0;
+            }
+            WM_KILLFOCUS => {
+                state.app.keyboard_active = false;
                 state.cancel_free_move();
-                ReleaseCapture();
+                if GetCapture() == window {
+                    ReleaseCapture();
+                }
                 state.redraw();
                 return 0;
             }

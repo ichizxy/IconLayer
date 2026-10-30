@@ -34,6 +34,31 @@ pub(super) fn draw(
                 ),
             );
         }
+        if app.keyboard_active && app.focused.as_ref() == Some(&item.target) {
+            let thickness = view.px(1).max(1);
+            for edge in [
+                Rect {
+                    height: thickness,
+                    ..bounds
+                },
+                Rect {
+                    y: bounds.y + bounds.height - thickness,
+                    height: thickness,
+                    ..bounds
+                },
+                Rect {
+                    width: thickness,
+                    ..bounds
+                },
+                Rect {
+                    x: bounds.x + bounds.width - thickness,
+                    width: thickness,
+                    ..bounds
+                },
+            ] {
+                front.fill(edge.intersection(viewport), ink);
+            }
+        }
         let icon_rect = view.icon_rect(app, slot);
         let muted = item.display_warning() || app.presentation.hidden.contains(&item.target);
         if let Some(icon) = app.icons.get(&item.target) {

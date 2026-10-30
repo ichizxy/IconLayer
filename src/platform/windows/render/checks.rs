@@ -1,6 +1,33 @@
 use super::*;
 use crate::application::ports::IconImage;
 #[test]
+fn focus_outline_is_local_and_disappears_without_changing_selection() {
+    let mut app = BoxSession::default();
+    app.items.truncate(1);
+    app.select(0, false);
+    let view = BoxView { scale: 1.5 };
+    let bounds = view.item_bounds(&app, 0).intersection(view.viewport(&app));
+    let (mut normal, _) = compose(&app, &view, true).unwrap();
+    let baseline = normal.pixels().to_vec();
+    app.keyboard_active = true;
+    let (mut focused, _) = compose(&app, &view, true).unwrap();
+    let mut changed = false;
+    for (i, pixel) in focused.pixels().iter().enumerate() {
+        if *pixel != baseline[i] {
+            changed = true;
+            assert!(bounds.contains(
+                i as i32 % app.layout.rect.width,
+                i as i32 / app.layout.rect.width
+            ));
+        }
+    }
+    assert!(changed);
+    app.keyboard_active = false;
+    let (mut restored, _) = compose(&app, &view, true).unwrap();
+    assert_eq!(restored.pixels(), baseline);
+    assert_eq!(app.selected, vec![0]);
+}
+#[test]
 fn wrapped_labels_keep_two_lines_and_shadow_inside_shared_bounds_at_each_dpi() {
     for scale in [1., 1.25, 1.5, 2.] {
         let view = BoxView { scale };

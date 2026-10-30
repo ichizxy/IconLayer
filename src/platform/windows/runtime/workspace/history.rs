@@ -197,6 +197,7 @@ impl SelectionGesture {
 }
 
 fn apply_selection(app: &mut BoxSession, selected: Option<&SelectedItems>) {
+    app.focused = selected.and_then(|s| s.anchor.clone().or_else(|| s.targets.last().cloned()));
     app.selected.clear();
     app.selection_anchor = None;
     if let Some(selected) = selected {

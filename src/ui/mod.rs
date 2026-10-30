@@ -9,5 +9,6 @@ mod dock_zoom;
 pub mod folder_drop;
 pub mod free_move;
 mod item_layout;
+pub mod navigation;
 pub mod scroll;
 pub mod settings;
