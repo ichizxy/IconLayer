@@ -664,6 +664,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             PostQuitMessage(0);
             return 0;
         }
+        if message == WM_SETTINGCHANGE || message == WM_THEMECHANGED {
+            state.renderer.settings_changed();
+            state.redraw();
+            return 0;
+        }
         if window == state.controller {
             if message == state.taskbar_created
                 || message == recovery::HOST_CHANGED

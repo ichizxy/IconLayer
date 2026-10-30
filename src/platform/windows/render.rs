@@ -12,6 +12,7 @@ use canvas::{Canvas, CanvasCache};
 #[cfg(test)]
 mod checks;
 mod folders;
+mod font;
 mod items;
 mod surface;
 
@@ -24,6 +25,9 @@ pub(super) struct Renderer {
     cache: CanvasCache,
 }
 impl Renderer {
+    pub fn settings_changed(&mut self) {
+        self.cache.reset();
+    }
     pub fn draw(
         &mut self,
         background: HWND,
@@ -84,14 +88,11 @@ fn compose_cached(
         }
     }
     background::draw(&mut back, app, view);
-    let mut canvas = cache.begin(
-        &front,
-        view.px(app
-            .presentation
-            .dock
-            .as_ref()
-            .map_or(14, |d| i32::from(d.options.name_size))) as f32,
-    )?;
+    let font_size = app.presentation.dock.as_ref().map_or_else(
+        || cache.font_size() * view.scale,
+        |d| view.px(i32::from(d.options.name_size)) as f32,
+    );
+    let mut canvas = cache.begin(&front, font_size)?;
     let text_color = app.appearance.text;
     let ink = color(
         u32::from(text_color.r),

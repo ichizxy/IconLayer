@@ -1,6 +1,49 @@
 use super::*;
 use crate::application::ports::IconImage;
 #[test]
+fn wrapped_labels_keep_two_lines_and_shadow_inside_shared_bounds_at_each_dpi() {
+    for scale in [1., 1.25, 1.5, 2.] {
+        let view = BoxView { scale };
+        let width = view.px(140);
+        let mut surface = Surface::new(width, view.px(90)).unwrap();
+        let mut cache = CanvasCache::default();
+        let mut canvas = cache.begin(&surface, 12. * scale).unwrap();
+        let bounds = Rect {
+            x: view.px(10),
+            y: view.px(10),
+            width: view.px(120),
+            height: view.px(60),
+        };
+        canvas
+            .item_label(
+                "中文第一行\n中文第二行\n不应显示的第三行",
+                bounds,
+                0xffffffff,
+                true,
+            )
+            .unwrap();
+        canvas.finish().unwrap();
+        let pixels = surface.pixels();
+        let mut second_line = false;
+        let mut shadow = false;
+        for (i, pixel) in pixels.iter().copied().enumerate() {
+            let (x, y) = (i as i32 % width, i as i32 / width);
+            if !bounds.contains(x, y) || y >= bounds.y + view.px(30) {
+                assert_eq!(pixel, 0, "outside two-line text at {scale}: {x},{y}");
+            }
+            second_line |= y >= bounds.y + view.px(15) && pixel >> 24 > 0;
+            shadow |= pixel >> 24 > (pixel & 255);
+            assert!(((pixel >> 16) & 255) <= pixel >> 24);
+            assert!(((pixel >> 8) & 255) <= pixel >> 24);
+            assert!((pixel & 255) <= pixel >> 24);
+        }
+        assert!(
+            second_line && shadow,
+            "missing second line or shadow at {scale}"
+        );
+    }
+}
+#[test]
 fn dock_grip_and_names_never_paint_reserved_space_or_rounded_corners_during_zoom() {
     use crate::domain::dock::{DockAnchor, DockOptions, DockPresentation};
     for anchor in DockAnchor::ALL {

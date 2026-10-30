@@ -78,7 +78,12 @@ pub(super) fn draw(
                 )?;
             }
             if name_rect.height > 0 {
-                front.label(&name, name_rect, ink)?;
+                front.item_label(
+                    &name,
+                    name_rect,
+                    ink,
+                    app.presentation.dock.is_none() && app.presentation.view.grid(),
+                )?;
             }
         }
     }

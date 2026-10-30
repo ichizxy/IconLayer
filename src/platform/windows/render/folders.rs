@@ -77,9 +77,10 @@ pub(super) fn draw(
         },
     );
     let name = folder.hidden.then(|| format!("◌ {}", folder.name));
-    front.label(
+    front.item_label(
         name.as_deref().unwrap_or(&folder.name),
         view.label_rect(app, slot),
         ink,
+        app.presentation.dock.is_none() && app.presentation.view.grid(),
     )
 }

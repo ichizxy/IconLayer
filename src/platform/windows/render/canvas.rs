@@ -16,7 +16,7 @@ use windows::{
             Gdi::HDC,
         },
     },
-    core::w,
+    core::{PCWSTR, w},
 };
 
 #[derive(Clone)]
@@ -35,8 +35,12 @@ pub(super) struct Canvas {
 #[derive(Default)]
 pub(super) struct CanvasCache {
     resources: Option<(f32, Resources)>,
+    font: Option<super::font::Font>,
 }
 impl CanvasCache {
+    pub fn font_size(&mut self) -> f32 {
+        self.font.get_or_insert_with(Default::default).size
+    }
     pub fn begin(&mut self, surface: &Surface, size: f32) -> AppResult<Canvas> {
         let result =
             if let Some((_, resources)) = self.resources.as_ref().filter(|(s, _)| *s == size) {
@@ -46,7 +50,11 @@ impl CanvasCache {
                 };
                 canvas.begin(surface).map(|()| canvas)
             } else {
-                Canvas::new(surface, size)
+                Canvas::new(
+                    surface,
+                    size,
+                    self.font.get_or_insert_with(Default::default),
+                )
             };
         match result {
             Ok(canvas) => {
@@ -61,6 +69,7 @@ impl CanvasCache {
     }
     pub fn reset(&mut self) {
         self.resources = None;
+        self.font = None;
     }
 }
 impl std::ops::Deref for Canvas {
@@ -70,7 +79,7 @@ impl std::ops::Deref for Canvas {
     }
 }
 impl Canvas {
-    pub fn new(surface: &Surface, font_size: f32) -> AppResult<Self> {
+    fn new(surface: &Surface, font_size: f32, font: &super::font::Font) -> AppResult<Self> {
         // SAFETY: factories and target stay on the calling UI thread; the DC
         // remains live through finish. No COM object crosses a worker boundary.
         unsafe {
@@ -89,10 +98,14 @@ impl Canvas {
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let writing: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let format = writing.CreateTextFormat(
-                w!("Microsoft YaHei UI"),
+                PCWSTR(font.family.as_ptr()),
                 None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_WEIGHT(font.weight),
+                if font.italic {
+                    DWRITE_FONT_STYLE_ITALIC
+                } else {
+                    DWRITE_FONT_STYLE_NORMAL
+                },
                 DWRITE_FONT_STRETCH_NORMAL,
                 font_size,
                 w!("zh-CN"),
@@ -178,6 +191,12 @@ impl Canvas {
         }
     }
     pub fn label(&self, value: &str, r: Rect, pixel: u32) -> AppResult<()> {
+        self.text(value, r, pixel, false, false)
+    }
+    pub fn item_label(&self, value: &str, r: Rect, pixel: u32, grid: bool) -> AppResult<()> {
+        self.text(value, r, pixel, grid, true)
+    }
+    fn text(&self, value: &str, r: Rect, pixel: u32, grid: bool, shadow: bool) -> AppResult<()> {
         if r.width <= 0 || r.height <= 0 || value.is_empty() {
             return Ok(());
         }
@@ -189,6 +208,32 @@ impl Canvas {
                 r.width as f32,
                 r.height as f32,
             )?;
+            if grid {
+                layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                let line = self.format.GetFontSize() * 1.15;
+                layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line, line * 0.8)?;
+                // Two complete lines at most; oversized system fonts fall back
+                // to one clipped line rather than painting outside hit bounds.
+                layout.SetMaxHeight((line * 2.).min(r.height as f32))?;
+            }
+            self.clip(r);
+            if shadow {
+                let luminance =
+                    ((pixel >> 16) & 255) * 77 + ((pixel >> 8) & 255) * 150 + (pixel & 255) * 29;
+                let shade = if luminance > 128 * 256 { 0 } else { 255 };
+                self.ink(color(shade, shade, shade, 170));
+                let offset = (self.format.GetFontSize() / 12.).round().max(1.);
+                self.target.DrawTextLayout(
+                    windows_numerics::Vector2 {
+                        X: r.x as f32 + offset,
+                        Y: r.y as f32 + offset,
+                    },
+                    &layout,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
             self.ink(pixel);
             self.target.DrawTextLayout(
                 windows_numerics::Vector2 {
@@ -199,6 +244,7 @@ impl Canvas {
                 &self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
+            self.unclip();
         }
         Ok(())
     }
@@ -277,5 +323,30 @@ fn rect(r: Rect) -> D2D_RECT_F {
         top: r.y as f32,
         right: (r.x + r.width) as f32,
         bottom: (r.y + r.height) as f32,
+    }
+}
+
+#[cfg(test)]
+mod checks {
+    use super::*;
+    #[test]
+    fn cached_format_uses_the_system_font_and_can_be_invalidated() {
+        let font = super::super::font::Font::default();
+        let surface = Surface::new(100, 60).unwrap();
+        let mut cache = CanvasCache::default();
+        assert_eq!(cache.font_size(), font.size);
+        let mut canvas = cache.begin(&surface, font.size * 1.5).unwrap();
+        unsafe {
+            let mut family = vec![0; canvas.format.GetFontFamilyNameLength() as usize + 1];
+            canvas.format.GetFontFamilyName(&mut family).unwrap();
+            assert_eq!(family, font.family);
+            assert_eq!(canvas.format.GetFontSize(), font.size * 1.5);
+            assert_eq!(canvas.format.GetFontWeight().0, font.weight);
+        }
+        canvas.finish().unwrap();
+        drop(canvas);
+        cache.reset();
+        assert!(cache.resources.is_none() && cache.font.is_none());
+        assert_eq!(cache.font_size(), font.size);
     }
 }

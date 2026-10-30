@@ -218,6 +218,14 @@ pub(super) unsafe extern "system" fn controller_proc(
                 manager.recover();
                 return 0;
             }
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                for cell in manager.boxes.values() {
+                    let mut state = cell.borrow_mut();
+                    state.renderer.settings_changed();
+                    state.redraw();
+                }
+                return 0;
+            }
             WM_HOTKEY => {
                 use crate::domain::shortcuts::ShortcutAction;
                 // Recording a key in a settings dialog must not execute it too.
