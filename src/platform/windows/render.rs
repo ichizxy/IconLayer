@@ -7,6 +7,7 @@ use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessagin
 
 use super::bitmap::Bitmap as Surface;
 mod background;
+mod bitmaps;
 mod canvas;
 use canvas::{Canvas, CanvasCache};
 #[cfg(test)]
@@ -24,7 +25,17 @@ fn color(r: u32, g: u32, b: u32, alpha: u32) -> u32 {
 pub(super) struct Renderer {
     cache: CanvasCache,
 }
+#[derive(Default, serde::Serialize)]
+pub(super) struct BitmapMetrics {
+    pub uploads: u64,
+    pub hits: u64,
+    pub entries: usize,
+    pub charged_bytes: usize,
+}
 impl Renderer {
+    pub fn bitmap_metrics(&self) -> BitmapMetrics {
+        self.cache.bitmap_metrics()
+    }
     pub fn settings_changed(&mut self) {
         self.cache.reset();
     }

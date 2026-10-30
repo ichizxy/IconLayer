@@ -6,6 +6,7 @@ use crate::{
     application::{AppResult, ports::IconImage},
     domain::layout::Rect,
 };
+use std::{cell::RefCell, rc::Rc};
 use windows::{
     Win32::{
         Foundation::RECT,
@@ -21,6 +22,7 @@ use windows::{
 
 #[derive(Clone)]
 pub(super) struct Resources {
+    bitmaps: Rc<RefCell<super::bitmaps::BitmapCache>>,
     target: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
     format: IDWriteTextFormat,
@@ -38,6 +40,11 @@ pub(super) struct CanvasCache {
     font: Option<super::font::Font>,
 }
 impl CanvasCache {
+    pub fn bitmap_metrics(&self) -> super::BitmapMetrics {
+        self.resources
+            .as_ref()
+            .map_or_else(Default::default, |(_, r)| r.bitmaps.borrow().metrics())
+    }
     pub fn font_size(&mut self) -> f32 {
         self.font.get_or_insert_with(Default::default).size
     }
@@ -123,6 +130,7 @@ impl Canvas {
             let brush = target.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
             let mut canvas = Self {
                 resources: Resources {
+                    bitmaps: Rc::new(RefCell::new(Default::default())),
                     target,
                     brush,
                     format,
@@ -135,6 +143,7 @@ impl Canvas {
         }
     }
     fn begin(&mut self, surface: &Surface) -> AppResult<()> {
+        self.bitmaps.borrow_mut().retire_unowned();
         unsafe {
             self.target.BindDC(
                 HDC(surface.dc),
@@ -250,7 +259,7 @@ impl Canvas {
     }
     pub fn blend_image(
         &mut self,
-        image: &IconImage,
+        image: &Rc<IconImage>,
         r: Rect,
         clip: Rect,
         grayscale: bool,
@@ -262,38 +271,11 @@ impl Canvas {
         {
             return Ok(());
         }
-        let gray;
-        let pixels = if grayscale {
-            gray = image
-                .pixels
-                .iter()
-                .map(|p| {
-                    let g =
-                        (((p >> 16) & 255) * 77 + ((p >> 8) & 255) * 150 + (p & 255) * 29) / 256;
-                    color(g, g, g, 255) & 0x00ffffff | (p & 0xff000000)
-                })
-                .collect::<Vec<_>>();
-            &gray
-        } else {
-            &image.pixels
-        };
+        let bitmap = self
+            .bitmaps
+            .borrow_mut()
+            .get(&self.target, image, grayscale)?;
         unsafe {
-            let bitmap = self.target.CreateBitmap(
-                D2D_SIZE_U {
-                    width: image.size,
-                    height: image.size,
-                },
-                Some(pixels.as_ptr().cast()),
-                image.size * 4,
-                &D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.,
-                    dpiY: 96.,
-                },
-            )?;
             self.clip(clip);
             self.target.DrawBitmap(
                 &bitmap,
@@ -329,6 +311,107 @@ fn rect(r: Rect) -> D2D_RECT_F {
 #[cfg(test)]
 mod checks {
     use super::*;
+    fn draw_icon(cache: &mut CanvasCache, image: &Rc<IconImage>, gray: bool, size: f32) -> u32 {
+        let mut surface = Surface::new(16, 16).unwrap();
+        let mut canvas = cache.begin(&surface, size).unwrap();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16,
+        };
+        canvas.blend_image(image, rect, rect, gray).unwrap();
+        canvas.finish().unwrap();
+        surface.pixels()[8 * 16 + 8]
+    }
+    #[test]
+    fn bitmap_uploads_are_reused_but_gray_replacement_and_new_target_are_distinct() {
+        let red = Rc::new(IconImage {
+            size: 2,
+            pixels: vec![0xffff0000; 4],
+        });
+        let blue = Rc::new(IconImage {
+            size: 2,
+            pixels: vec![0xff0000ff; 4],
+        });
+        let mut cache = CanvasCache::default();
+        for _ in 0..20 {
+            assert_eq!(draw_icon(&mut cache, &red, false, 12.), 0xffff0000);
+        }
+        {
+            let bitmaps = cache.resources.as_ref().unwrap().1.bitmaps.borrow();
+            assert_eq!((bitmaps.uploads, bitmaps.hits), (1, 19));
+        }
+        let gray = draw_icon(&mut cache, &red, true, 12.);
+        assert_eq!((gray >> 16) & 255, gray & 255);
+        assert_eq!((gray >> 8) & 255, gray & 255);
+        assert_eq!(gray >> 24, 255);
+        assert_eq!(draw_icon(&mut cache, &blue, false, 12.), 0xff0000ff);
+        assert_eq!(
+            cache.resources.as_ref().unwrap().1.bitmaps.borrow().uploads,
+            3
+        );
+        assert_eq!(draw_icon(&mut cache, &blue, false, 18.), 0xff0000ff);
+        assert_eq!(
+            cache.resources.as_ref().unwrap().1.bitmaps.borrow().uploads,
+            1
+        );
+        cache.reset();
+        assert_eq!(draw_icon(&mut cache, &red, false, 12.), 0xffff0000);
+        assert_eq!(
+            cache.resources.as_ref().unwrap().1.bitmaps.borrow().uploads,
+            1
+        );
+    }
+    #[test]
+    fn bitmap_budget_evicts_lru_and_never_pins_oversized_sources() {
+        let surface = Surface::new(16, 16).unwrap();
+        let mut cache = CanvasCache::default();
+        let mut canvas = cache.begin(&surface, 12.).unwrap();
+        let mut textures = super::super::bitmaps::BitmapCache::new(64);
+        let images: Vec<_> = (0..3)
+            .map(|i| {
+                Rc::new(IconImage {
+                    size: 2,
+                    pixels: vec![0xff000000 | i; 4],
+                })
+            })
+            .collect();
+        for i in [0, 1, 0, 2] {
+            textures.get(&canvas.target, &images[i], false).unwrap();
+        }
+        assert_eq!(textures.usage(), (2, 64));
+        assert_eq!((textures.uploads, textures.hits), (3, 1));
+        textures.get(&canvas.target, &images[1], false).unwrap();
+        assert_eq!(textures.uploads, 4);
+        let huge = Rc::new(IconImage {
+            size: 4,
+            pixels: vec![0xffffffff; 16],
+        });
+        textures.get(&canvas.target, &huge, false).unwrap();
+        assert_eq!(textures.usage(), (2, 64));
+        assert_eq!(Rc::strong_count(&huge), 1);
+        drop(images);
+        textures.retire_unowned();
+        assert_eq!(textures.usage(), (0, 0));
+        canvas.finish().unwrap();
+    }
+    #[test]
+    fn paired_gray_cache_releases_retired_sources_and_prevents_in_place_pixel_edits() {
+        let mut source = Rc::new(IconImage {
+            size: 2,
+            pixels: vec![0x80400000; 4],
+        });
+        let mut cache = CanvasCache::default();
+        draw_icon(&mut cache, &source, false, 12.);
+        draw_icon(&mut cache, &source, true, 12.);
+        assert!(Rc::get_mut(&mut source).is_none());
+        drop(source);
+        let surface = Surface::new(16, 16).unwrap();
+        let mut canvas = cache.begin(&surface, 12.).unwrap();
+        assert_eq!(canvas.bitmaps.borrow().usage(), (0, 0));
+        canvas.finish().unwrap();
+    }
     #[test]
     fn cached_format_uses_the_system_font_and_can_be_invalidated() {
         let font = super::super::font::Font::default();

@@ -448,6 +448,7 @@ pub fn run(
     state.borrow_mut().weak = Rc::downgrade(&state);
     state.borrow_mut().region_input = region_input;
     state.borrow_mut().standalone = standalone;
+    let bitmap_metrics;
     // SAFETY: all HWNDs and state live on this thread. Windows are destroyed before
     // state is dropped. Callbacks use try_borrow_mut to avoid reentrant Rust aliases.
     unsafe {
@@ -642,6 +643,7 @@ pub fn run(
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        bitmap_metrics = state.borrow().renderer.bitmap_metrics();
         drop(events);
         let shell_target = state.borrow_mut().shell_target.take();
         drop(shell_target);
@@ -669,7 +671,7 @@ pub fn run(
         println!(
             "{}",
             serde_json::to_string_pretty(
-                &serde_json::json!({"synthetic": state.app.synthetic, "item_count": state.app.items.len(), "system_icons": state.app.icons.len(), "status": state.app.status, "desktop_grid_preview": state.app.desktop_preview, "desktop_positions": state.app.presentation.desktop.as_ref().map(|d| d.positions.len())})
+                &serde_json::json!({"synthetic": state.app.synthetic, "item_count": state.app.items.len(), "system_icons": state.app.icons.len(), "status": state.app.status, "desktop_grid_preview": state.app.desktop_preview, "desktop_positions": state.app.presentation.desktop.as_ref().map(|d| d.positions.len()), "d2d_bitmap_cache_before_teardown":bitmap_metrics})
             )?
         );
     }
