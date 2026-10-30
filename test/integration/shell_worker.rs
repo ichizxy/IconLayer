@@ -23,6 +23,47 @@ struct SlowShell {
 }
 
 #[test]
+fn opening_a_selection_admits_all_or_none_when_queue_is_full() {
+    struct Recorder(mpsc::Sender<ItemTarget>);
+    impl ShellAccess for Recorder {
+        fn icon(&mut self, _: &ItemTarget, _: u32) -> AppResult<IconImage> {
+            unreachable!()
+        }
+        fn open(&mut self, target: &ItemTarget) -> AppResult<()> {
+            self.0.send(target.clone())?;
+            Ok(())
+        }
+    }
+    let (release, wait) = mpsc::channel();
+    let (send, received) = mpsc::channel();
+    let worker = ShellWorker::start(
+        move || {
+            wait.recv()?;
+            Ok(Box::new(Recorder(send)))
+        },
+        || {},
+    )
+    .unwrap();
+    let targets: Vec<ItemTarget> = (0..16)
+        .map(|i| PathBuf::from(format!("item-{i}")).into())
+        .collect();
+    let first = worker.open_many(targets[..15].to_vec());
+    let rejected = worker.open_many(vec![
+        PathBuf::from("must-not-open").into(),
+        targets[15].clone(),
+    ]);
+    let last = worker.open_many(vec![targets[15].clone()]);
+    release.send(()).unwrap();
+    assert!(first.is_ok() && last.is_ok());
+    assert!(rejected.is_err());
+    let opened: Vec<_> = (0..16)
+        .map(|_| received.recv_timeout(Duration::from_secs(2)).unwrap())
+        .collect();
+    assert_eq!(opened, targets);
+    assert!(received.recv_timeout(Duration::from_millis(50)).is_err());
+}
+
+#[test]
 fn native_position_queue_is_bounded_nonblocking_and_shutdown_discards_pending_jobs() {
     struct Positioner {
         started: mpsc::Sender<()>,

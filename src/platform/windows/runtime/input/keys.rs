@@ -1,13 +1,20 @@
 use super::*;
 use crate::ui::navigation::Direction;
 
-pub(super) unsafe fn handle(window: HWND, key: usize, cell: &RefCell<State>) -> bool {
+pub(super) unsafe fn handle(
+    window: HWND,
+    key: usize,
+    flags: LPARAM,
+    cell: &RefCell<State>,
+) -> bool {
     unsafe {
         if GetFocus() != window || GetKeyState(VK_MENU as i32) < 0 {
             return false;
         }
         let control = GetKeyState(VK_CONTROL as i32) < 0;
         let shift = GetKeyState(VK_SHIFT as i32) < 0;
+        let open = key == VK_RETURN as usize && !control && !shift;
+        let menu = !control && (key == VK_APPS as usize || (key == VK_F10 as usize && shift));
         let direction = match key as u16 {
             VK_LEFT => Some(Direction::Left),
             VK_RIGHT => Some(Direction::Right),
@@ -19,7 +26,7 @@ pub(super) unsafe fn handle(window: HWND, key: usize, cell: &RefCell<State>) -> 
         };
         let all = control && key == b'A' as usize;
         let space = key == VK_SPACE as usize;
-        if direction.is_none() && !all && !space {
+        if direction.is_none() && !all && !space && !open && !menu {
             return false;
         }
         let (port, group) = {
@@ -29,15 +36,39 @@ pub(super) unsafe fn handle(window: HWND, key: usize, cell: &RefCell<State>) -> 
             if !state.shown
                 || (state.app.presentation.desktop.is_some() && !state.app.desktop_preview)
                 || state.app.layout.collapsed
-                || state.free_move.is_some()
-                || state.pending_item_drag.is_some()
-                || state.drag.is_some()
-                || state.marquee.is_some()
+                || state.has_gesture()
             {
                 return true;
             }
             (state.workspace.clone(), state.group_id)
         };
+        if open || menu {
+            // Activation is one command per press. Navigation still repeats.
+            if flags & (1 << 30) != 0 {
+                return true;
+            }
+            if menu {
+                super::super::context_menu::keyboard(window, cell);
+            } else if let Ok(mut state) = cell.try_borrow_mut() {
+                if !state.app.synthetic {
+                    let result = super::selection(&state).and_then(|selection| {
+                        if selection.targets.is_empty() {
+                            return Ok(());
+                        }
+                        state
+                            .shell
+                            .as_ref()
+                            .ok_or_else(|| "Shell 服务不可用".to_string())?
+                            .open_many(selection.targets)
+                    });
+                    if let Err(error) = result {
+                        state.app.status = error;
+                        state.redraw();
+                    }
+                }
+            }
+            return true;
+        }
         if let Some(port) = &port {
             port.begin_selection();
             if !port.claim_selection(group, control && !all) {

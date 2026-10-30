@@ -51,7 +51,9 @@ pub(super) unsafe fn handle(
                 return 0;
             }
         }
-        if message == WM_KEYDOWN && keys::handle(window, w, cell) {
+        if (message == WM_KEYDOWN || (message == WM_SYSKEYDOWN && w == VK_F10 as usize))
+            && keys::handle(window, w, l, cell)
+        {
             return 0;
         }
         let _gesture = workspace::history::SelectionGesture::new(cell, message, x, y);

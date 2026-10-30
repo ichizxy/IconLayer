@@ -191,11 +191,18 @@ impl ShellWorker {
         Ok(())
     }
     pub fn open(&self, target: ItemTarget) -> Result<(), String> {
+        self.open_many(vec![target])
+    }
+    pub fn open_many(&self, targets: Vec<ItemTarget>) -> Result<(), String> {
+        if targets.is_empty() {
+            return Ok(());
+        }
         let mut pending = self.shared.pending.lock().map_err(|_| "Shell 服务不可用")?;
-        if pending.stop || pending.opens.len() >= 16 {
+        if pending.stop || targets.len() > 16usize.saturating_sub(pending.opens.len()) {
             return Err("打开操作繁忙，请稍后重试".into());
         }
-        pending.opens.push_back(target);
+        // Admit the entire selection or none of it when the queue is full.
+        pending.opens.extend(targets);
         self.shared.wake.notify_one();
         Ok(())
     }

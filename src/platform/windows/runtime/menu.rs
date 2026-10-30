@@ -19,7 +19,12 @@ pub(super) struct Context {
 
 /// Menus own their submenus after insertion; the root is destroyed exactly once
 /// after the nested native message loop, with no application borrow held.
-pub(super) unsafe fn show(window: HWND, targets: &[(u64, String)], context: &Context) -> u32 {
+pub(super) unsafe fn show(
+    window: HWND,
+    targets: &[(u64, String)],
+    context: &Context,
+    anchor: Option<POINT>,
+) -> u32 {
     unsafe {
         let root = CreatePopupMenu();
         if root.is_null() {
@@ -216,8 +221,10 @@ pub(super) unsafe fn show(window: HWND, targets: &[(u64, String)], context: &Con
         }
         add(root, 6, "刷新", false);
         add(root, 5, "退出", false);
-        let mut point: POINT = zeroed();
-        GetCursorPos(&mut point);
+        let mut point = anchor.unwrap_or_default();
+        if anchor.is_none() {
+            GetCursorPos(&mut point);
+        }
         let result = TrackPopupMenu(
             root,
             TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,

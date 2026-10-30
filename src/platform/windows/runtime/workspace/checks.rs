@@ -1,4 +1,5 @@
 use super::*;
+mod activation_keys;
 mod appearance;
 mod backups;
 mod desktop_release;

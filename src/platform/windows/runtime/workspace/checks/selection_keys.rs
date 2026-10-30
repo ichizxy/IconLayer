@@ -74,6 +74,7 @@ pub(super) fn run(first: &RefCell<State>, second: &RefCell<State>) -> AppResult<
             return Err(std::io::Error::last_os_error().into());
         }
         super::gesture_cancel::run(first, second)?;
+        super::activation_keys::run(first, second)?;
     }
     println!(
         "{}",

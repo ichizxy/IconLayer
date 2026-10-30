@@ -1,9 +1,59 @@
 use super::*;
 
 pub(super) unsafe fn show(window: HWND, cell: &RefCell<State>, x: i32, y: i32) -> LRESULT {
+    unsafe { show_at(window, cell, x, y, None) }
+}
+
+pub(super) unsafe fn keyboard(window: HWND, cell: &RefCell<State>) -> LRESULT {
+    let point = {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return 0;
+        };
+        state.stop_scroll();
+        let index = state.app.focused.as_ref().and_then(|target| {
+            state
+                .app
+                .items
+                .iter()
+                .position(|item| &item.target == target)
+        });
+        let bounds = if let Some(index) = index {
+            let view = BoxView {
+                scale: state.view.scale,
+            };
+            view.reveal_item(&mut state.app, index);
+            state.redraw();
+            view.item_bounds(&state.app, index)
+                .intersection(view.viewport(&state.app))
+        } else {
+            state.view.viewport(&state.app)
+        };
+        POINT {
+            x: bounds.x,
+            y: bounds
+                .y
+                .saturating_add(bounds.height.min(state.view.px(30))),
+        }
+    };
+    let mut screen = point;
+    if unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(window, &mut screen) } == 0 {
+        return 0;
+    }
+    // A keyboard menu preserves selection, including selection in other boxes.
+    unsafe { show_at(window, cell, point.x, point.y, Some(screen)) }
+}
+
+unsafe fn show_at(
+    window: HWND,
+    cell: &RefCell<State>,
+    x: i32,
+    y: i32,
+    anchor: Option<POINT>,
+) -> LRESULT {
     let folder = cell
         .try_borrow()
         .ok()
+        .filter(|_| anchor.is_none())
         .and_then(|state| match state.view.hit(&state.app, x, y) {
             Hit::Folder(id) => Some(id),
             _ => None,
@@ -17,7 +67,7 @@ pub(super) unsafe fn show(window: HWND, cell: &RefCell<State>, x: i32, y: i32) -
         };
         state.stop_scroll();
         if let Hit::Item(index) = state.view.hit(&state.app, x, y) {
-            if !state.app.selected.contains(&index) {
+            if anchor.is_none() && !state.app.selected.contains(&index) {
                 state.app.select(index, false);
                 state.redraw();
             }
@@ -69,7 +119,7 @@ pub(super) unsafe fn show(window: HWND, cell: &RefCell<State>, x: i32, y: i32) -
             rate,
         };
         drop(state);
-        let choice = menu::show(window, &targets, &context);
+        let choice = menu::show(window, &targets, &context, anchor);
         if let Some(port) = &port {
             use crate::application::workspace::DisplayEdit;
             use crate::domain::presentation::{FilenameVisibility, SortKey, ViewMode};
