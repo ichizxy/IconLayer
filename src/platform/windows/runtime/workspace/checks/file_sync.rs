@@ -136,6 +136,7 @@ pub(super) fn run(cell: &RefCell<Manager>) -> AppResult<()> {
                 .ok_or("缺少原夹具")?;
             state.app.selected = vec![index];
             state.app.selection_anchor = Some(index);
+            state.app.focused = Some(old.clone().into());
         }
         {
             let mut manager = cell.borrow_mut();
@@ -158,6 +159,7 @@ pub(super) fn run(cell: &RefCell<Manager>) -> AppResult<()> {
         {
             let state = source.borrow();
             if state.front != front
+                || state.app.focused.as_ref().and_then(|t| t.file_path()) != Some(new.as_path())
                 || state.app.selected.len() != 1
                 || state.app.items[state.app.selected[0]].target.file_path() != Some(new.as_path())
                 || state
@@ -204,6 +206,7 @@ pub(super) fn run(cell: &RefCell<Manager>) -> AppResult<()> {
         pump(cell, |m| m.model.config().manual.get(&renamed) == Some(&id))?;
         let state = source.borrow();
         if new.exists()
+            || state.app.focused.as_ref().and_then(|t| t.file_path()) != Some(renamed.as_path())
             || fs::read(&renamed)? != b"window fixture bytes"
             || state.front != front
             || state.app.selected.len() != 1

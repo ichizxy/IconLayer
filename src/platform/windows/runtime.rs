@@ -104,6 +104,7 @@ struct State {
     free_move: Option<crate::ui::free_move::FreeMove>,
     free_source: Option<drag_drop::PendingDrag>,
     pending_folder: Option<folders::Press>,
+    pending_rename: Option<(ItemTarget, bool)>,
 }
 pub struct PreviewOptions {
     pub desktop_grid: bool,
@@ -163,6 +164,7 @@ impl State {
             free_move: None,
             free_source: None,
             pending_folder: None,
+            pending_rename: None,
         }
     }
     fn owns_surface(&self, window: HWND) -> bool {
@@ -513,11 +515,15 @@ pub fn run(
         state.borrow_mut().controller = controller;
         if let Some(preview) = preview {
             let destination = controller as usize;
-            match CatalogFeed::start(preview.roots, move || {
-                // Feed drop serializes callback invalidation before destruction;
-                // a slow scan may finish later but cannot post another message.
-                PostMessageW(destination as HWND, CATALOG_READY, 0, 0);
-            }) {
+            match CatalogFeed::start_with_catalog(
+                preview.roots,
+                super::catalog::WindowsCatalog,
+                move || {
+                    // Feed drop serializes callback invalidation before destruction;
+                    // a slow scan may finish later but cannot post another message.
+                    PostMessageW(destination as HWND, CATALOG_READY, 0, 0);
+                },
+            ) {
                 Ok(feed) => state.borrow_mut().feed = Some(feed),
                 Err(error) => {
                     DestroyWindow(controller);
@@ -770,7 +776,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                     return 0;
                 }
                 CATALOG_READY => {
-                    let update = state.feed.as_ref().and_then(|feed| feed.take_latest());
+                    let update = state.take_preview_update();
                     if let Some(update) = update {
                         let config = state.config.clone();
                         let classify = state.classify;

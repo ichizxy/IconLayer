@@ -21,6 +21,11 @@ impl Manager {
             for item in &mut state.app.items {
                 changes.item(item);
             }
+            state.app.focused = state
+                .app
+                .focused
+                .as_ref()
+                .map(|target| changes.target(target));
         }
     }
 }

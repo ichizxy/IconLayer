@@ -70,14 +70,7 @@ impl State {
     }
     pub(super) fn apply_shell_event(&mut self, event: ShellEvent) {
         match event {
-            ShellEvent::Renamed { result, .. } => match result {
-                Ok(_) => {
-                    if let Some(feed) = &self.feed {
-                        feed.refresh();
-                    }
-                }
-                Err(error) => self.app.status = format!("重命名失败：{error}"),
-            },
+            ShellEvent::Renamed { target, result } => self.finish_preview_rename(&target, result),
             ShellEvent::Icon { request, result } => {
                 self.pending_icons.remove(&request);
                 if request.generation != self.icon_generation || request.size != self.icon_size {
@@ -107,6 +100,10 @@ impl State {
             ShellEvent::DesktopItems(_) => {}
             ShellEvent::DesktopPositioned(_) => {}
             ShellEvent::Failed(error) => {
+                self.pending_rename = None;
+                if let Some(feed) = &self.feed {
+                    feed.refresh();
+                }
                 self.app.status = format!("Shell 服务不可用：{error}");
                 self.shell = None;
             }
