@@ -195,3 +195,33 @@ pub(super) fn appearance() -> AppResult<serde_json::Value> {
         "count": read(LVM_GETITEMCOUNT)?, "selected": read(LVM_GETSELECTEDCOUNT)?
     }))
 }
+
+/// Import only: unlike position(), this never changes the Explorer view.
+pub(super) fn screen_layout_snapshot()
+-> AppResult<Vec<crate::domain::desktop_surface::NativeDesktopPosition>> {
+    let host = super::desktop::find_host().ok_or("原生桌面暂不可用")?;
+    let positions = layout_snapshot()?;
+    let mut result = Vec::with_capacity(positions.len());
+    for (name, (x, y)) in positions {
+        let mut point = windows_sys::Win32::Foundation::POINT { x, y };
+        if unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(host.icons, &mut point) } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let path = std::path::PathBuf::from(&name);
+        let target = if path.is_absolute() {
+            ItemTarget::FileSystem(path)
+        } else {
+            ItemTarget::Shell(name)
+        };
+        result.push(crate::domain::desktop_surface::NativeDesktopPosition {
+            target,
+            x: point.x,
+            y: point.y,
+        });
+    }
+    if super::desktop::find_host().is_none_or(|current| current.icons != host.icons) {
+        return Err("读取桌面布局期间宿主已变化".into());
+    }
+    Ok(result)
+}

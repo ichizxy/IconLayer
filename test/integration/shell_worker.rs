@@ -369,3 +369,52 @@ fn cancelling_one_box_preserves_other_boxes_icon_requests() {
     drop(worker);
     destroyed.recv_timeout(Duration::from_secs(2)).unwrap();
 }
+
+#[test]
+fn desktop_layout_is_read_only_explicit_worker_request() {
+    struct LayoutShell(Arc<AtomicUsize>);
+    impl ShellAccess for LayoutShell {
+        fn icon(&mut self, _: &ItemTarget, _: u32) -> AppResult<IconImage> {
+            unreachable!()
+        }
+        fn open(&mut self, _: &ItemTarget) -> AppResult<()> {
+            unreachable!()
+        }
+        fn desktop_layout(
+            &mut self,
+        ) -> AppResult<Vec<desktop_organizer::domain::desktop_surface::NativeDesktopPosition>>
+        {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![
+                desktop_organizer::domain::desktop_surface::NativeDesktopPosition {
+                    target: ItemTarget::Shell("fixture".into()),
+                    x: -300,
+                    y: 120,
+                },
+            ])
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let backend_calls = calls.clone();
+    let (notify, receive) = mpsc::channel();
+    let worker = ShellWorker::start(
+        move || Ok(Box::new(LayoutShell(backend_calls))),
+        move || {
+            let _ = notify.send(());
+        },
+    )
+    .unwrap();
+    worker.request_desktop_layout();
+    receive.recv_timeout(Duration::from_secs(3)).unwrap();
+    let events = worker.drain();
+    assert!(
+        matches!(events.as_slice(), [ShellEvent::DesktopLayout(Ok(points))] if points.len() == 1 && points[0].x == -300)
+    );
+    worker.refresh_desktop();
+    receive.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(
+        worker.drain().as_slice(),
+        [ShellEvent::DesktopItems(Ok(_))]
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

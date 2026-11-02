@@ -80,3 +80,11 @@ impl DesktopSurface {
         Ok(())
     }
 }
+
+/// One read-only Explorer observation in physical screen coordinates.
+#[derive(Clone, Debug)]
+pub struct NativeDesktopPosition {
+    pub target: ItemTarget,
+    pub x: i32,
+    pub y: i32,
+}

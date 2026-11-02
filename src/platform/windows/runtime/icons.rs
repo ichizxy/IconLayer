@@ -97,7 +97,7 @@ impl State {
                 result: Err(error), ..
             } => self.app.status = format!("打开失败：{error}"),
             ShellEvent::Opened { .. } => {}
-            ShellEvent::DesktopItems(_) => {}
+            ShellEvent::DesktopItems(_) | ShellEvent::DesktopLayout(_) => {}
             ShellEvent::DesktopPositioned(_) => {}
             ShellEvent::Failed(error) => {
                 self.pending_rename = None;

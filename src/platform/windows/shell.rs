@@ -129,6 +129,11 @@ impl ShellAccess for WindowsShell {
             ItemTarget::Shell(id) => namespace::open(id),
         }
     }
+    fn desktop_layout(
+        &mut self,
+    ) -> AppResult<Vec<crate::domain::desktop_surface::NativeDesktopPosition>> {
+        super::native_desktop::screen_layout_snapshot()
+    }
     fn desktop_items(&mut self) -> AppResult<Vec<Item>> {
         namespace::desktop_items()
     }

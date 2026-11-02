@@ -73,6 +73,8 @@ pub(super) fn run(
         catalog_ready: false,
         include_shell: real_desktop,
         shell_ready: !real_desktop,
+        native_layout_ready: !real_desktop,
+        native_layout: None,
         shell_catalog_error: None,
         shell_changes: None,
         shell_refresh_pending: false,
@@ -189,6 +191,14 @@ pub(super) fn run(
             manager.borrow_mut().targets.push(target);
             manager.borrow_mut().shell = Some(Rc::new(shell));
             manager.borrow().refresh_shell();
+            if real_desktop {
+                manager
+                    .borrow()
+                    .shell
+                    .as_ref()
+                    .unwrap()
+                    .request_desktop_layout();
+            }
             manager.borrow_mut().sync_boxes(false)?;
             let roots = manager.borrow().model.scan_roots().into_iter().collect();
             let feed = CatalogFeed::start_with_catalog(

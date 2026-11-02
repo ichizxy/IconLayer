@@ -68,6 +68,11 @@ pub trait ShellAccess {
     fn desktop_items(&mut self) -> AppResult<Vec<Item>> {
         Ok(Vec::new())
     }
+    fn desktop_layout(
+        &mut self,
+    ) -> AppResult<Vec<crate::domain::desktop_surface::NativeDesktopPosition>> {
+        Err("此适配器不支持读取桌面布局".into())
+    }
     fn position_desktop(&mut self, _: &[ItemTarget], _: (i32, i32)) -> AppResult<()> {
         Err("此适配器不支持原生桌面定位".into())
     }

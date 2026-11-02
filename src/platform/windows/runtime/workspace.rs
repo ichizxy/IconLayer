@@ -113,6 +113,8 @@ struct Manager {
     catalog_ready: bool,
     include_shell: bool,
     shell_ready: bool,
+    native_layout_ready: bool,
+    native_layout: Option<Vec<crate::domain::desktop_surface::NativeDesktopPosition>>,
     shell_catalog_error: Option<String>,
     shell_changes: Option<crate::platform::windows::shell_changes::ShellChanges>,
     shell_refresh_pending: bool,
@@ -172,23 +174,24 @@ impl Manager {
             self.requested_shown = enabled;
         }
         self.requested_enabled = enabled;
-        let result = if enabled && self.catalog_ready && self.shell_ready {
-            if !self.desktop_session.enabled()
-                && !self
-                    .saver
-                    .as_ref()
-                    .is_some_and(|s| s.is_saved(self.model.config()))
-            {
-                self.save();
-                Ok(())
+        let result =
+            if enabled && self.catalog_ready && self.shell_ready && self.native_layout_ready {
+                if !self.desktop_session.enabled()
+                    && !self
+                        .saver
+                        .as_ref()
+                        .is_some_and(|s| s.is_saved(self.model.config()))
+                {
+                    self.save();
+                    Ok(())
+                } else {
+                    self.desktop_session.enable()
+                }
+            } else if !enabled {
+                self.desktop_session.disable()
             } else {
-                self.desktop_session.enable()
-            }
-        } else if !enabled {
-            self.desktop_session.disable()
-        } else {
-            Ok(())
-        };
+                Ok(())
+            };
         if result.is_err() && enabled {
             self.requested_enabled = false;
             self.requested_shown = false;
@@ -253,7 +256,15 @@ impl Manager {
         let monitors = desktop::monitors();
         let native_reference_changes = self.model.reconcile_native_references(&monitors)?;
         self.model.layout_docks(&monitors)?;
-        let desktop_layout_changed = self.model.layout_desktops(&monitors)?;
+        let mut desktop_layout_changed = false;
+        if self.native_layout_ready && self.shell_ready && self.model.desktop_sources_ready() {
+            if let Some(positions) = &self.native_layout {
+                desktop_layout_changed |=
+                    self.model.import_desktop_positions(positions, &monitors)?;
+            }
+            desktop_layout_changed |= self.model.layout_desktops(&monitors)?;
+            self.native_layout = None;
+        }
         // Preserve local keyboard access when undo/removal destroys the focused
         // box. Never acquire focus if it belonged to another application/window.
         let focus = unsafe { GetFocus() };
@@ -393,6 +404,22 @@ impl Manager {
                 },
                 ShellEvent::DesktopPositioned(Err(error)) => {
                     self.report(&format!("已解除盒内归属，Windows 桌面定位未完成：{error}"))
+                }
+                ShellEvent::DesktopLayout(result) => {
+                    self.native_layout_ready = true;
+                    match result {
+                        Ok(positions) => self.native_layout = Some(positions.clone()),
+                        Err(error) => self.report(&format!(
+                            "原生布局读取失败，使用已保存坐标或默认网格：{error}"
+                        )),
+                    }
+                    if let Err(error) = self.sync_boxes(false) {
+                        self.report(&error.to_string());
+                    } else if self.requested_enabled {
+                        if let Err(error) = self.set_enabled(true) {
+                            self.report(&error.to_string());
+                        }
+                    }
                 }
                 ShellEvent::DesktopItems(result) => match result {
                     Ok(items) => {

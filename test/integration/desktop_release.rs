@@ -377,3 +377,6 @@ mod layout_reconciliation;
 
 #[path = "desktop_release_checkpoint.rs"]
 mod migration_checkpoint;
+
+#[path = "desktop_release_import.rs"]
+mod native_layout_import;

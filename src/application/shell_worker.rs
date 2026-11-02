@@ -35,6 +35,7 @@ pub enum ShellEvent {
     Failed(String),
     DesktopItems(Result<Vec<Item>, String>),
     DesktopPositioned(Result<(), String>),
+    DesktopLayout(Result<Vec<crate::domain::desktop_surface::NativeDesktopPosition>, String>),
 }
 #[derive(Default)]
 struct Pending {
@@ -43,6 +44,7 @@ struct Pending {
     opens: VecDeque<ItemTarget>,
     stop: bool,
     desktop_refresh: bool,
+    layout_refresh: bool,
     positions: VecDeque<(Vec<ItemTarget>, (i32, i32))>,
 }
 struct Shared {
@@ -54,6 +56,7 @@ enum Job {
     Icon(IconRequest),
     Open(ItemTarget),
     DesktopItems,
+    DesktopLayout,
     Position(Vec<ItemTarget>, (i32, i32)),
 }
 
@@ -95,6 +98,7 @@ impl ShellWorker {
                             && pending.icons.is_empty()
                             && pending.opens.is_empty()
                             && pending.renames.is_empty()
+                            && !pending.layout_refresh
                             && !pending.desktop_refresh
                             && pending.positions.is_empty()
                         {
@@ -121,6 +125,10 @@ impl ShellWorker {
                                 std::mem::take(&mut pending.desktop_refresh)
                                     .then_some(Job::DesktopItems)
                             })
+                            .or_else(|| {
+                                std::mem::take(&mut pending.layout_refresh)
+                                    .then_some(Job::DesktopLayout)
+                            })
                             .or_else(|| pending.icons.pop_front().map(Job::Icon))
                     };
                     let Some(job) = job else {
@@ -135,6 +143,9 @@ impl ShellWorker {
                             backend
                                 .position_desktop(&targets, point)
                                 .map_err(|e| e.to_string()),
+                        ),
+                        Job::DesktopLayout => ShellEvent::DesktopLayout(
+                            backend.desktop_layout().map_err(|e| e.to_string()),
                         ),
                         Job::DesktopItems => ShellEvent::DesktopItems(
                             backend.desktop_items().map_err(|e| e.to_string()),
@@ -177,6 +188,14 @@ impl ShellWorker {
             return true;
         }
         false
+    }
+    pub fn request_desktop_layout(&self) {
+        if let Ok(mut pending) = self.shared.pending.lock() {
+            if !pending.stop {
+                pending.layout_refresh = true;
+                self.shared.wake.notify_one();
+            }
+        }
     }
     pub fn refresh_desktop(&self) {
         if let Ok(mut pending) = self.shared.pending.lock() {

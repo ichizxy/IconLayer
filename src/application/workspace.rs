@@ -9,6 +9,7 @@ use std::{
 };
 mod appearance;
 mod desktop;
+mod desktop_import;
 mod dock;
 mod file_sync;
 mod folders;
