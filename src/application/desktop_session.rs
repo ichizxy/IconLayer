@@ -25,13 +25,19 @@ impl DesktopSession {
     }
     pub fn enable(&mut self) -> AppResult<()> {
         if self.enabled {
-            return Ok(());
+            return if self.icons.as_ref().is_some_and(|icons| !icons.healthy()) {
+                self.fail_closed("图标恢复服务已失效，已停止桌面接管".into())
+            } else {
+                Ok(())
+            };
         }
         if let Some(icons) = &mut self.icons {
             if self.original.is_none() {
                 self.original = Some(icons.visible()?);
             }
-            icons.hide(self.original.expect("captured before hide"))?;
+        }
+        if let Err(error) = self.hide_checked() {
+            return self.fail_closed(error);
         }
         self.enabled = true;
         self.shown = true;
@@ -54,12 +60,34 @@ impl DesktopSession {
     /// original preference; preserve the value from the start of this interval.
     pub fn reconcile(&mut self) -> AppResult<()> {
         if self.enabled {
-            if let Some(icons) = &mut self.icons {
-                icons.hide(self.original.expect("enabled interval has original state"))?;
+            if let Err(error) = self.hide_checked() {
+                return self.fail_closed(error);
             }
             Ok(())
         } else {
             self.restore()
+        }
+    }
+    fn hide_checked(&mut self) -> AppResult<()> {
+        if let Some(icons) = &mut self.icons {
+            if !icons.healthy() {
+                return Err("图标恢复服务不可用，未提交桌面接管".into());
+            }
+            icons.hide(self.original.expect("captured before hide"))?;
+            if !icons.healthy() {
+                return Err("排除原生图标时恢复服务失效，未提交桌面接管".into());
+            }
+        }
+        Ok(())
+    }
+    fn fail_closed(&mut self, error: Box<dyn std::error::Error + Send + Sync>) -> AppResult<()> {
+        self.enabled = false;
+        self.shown = false;
+        // A native call can mutate visibility and still report failure. Restore
+        // immediately; retain the original obligation if restoration also fails.
+        match self.restore() {
+            Ok(()) => Err(error),
+            Err(restore) => Err(format!("{error}；原生桌面恢复待重试：{restore}").into()),
         }
     }
     fn restore(&mut self) -> AppResult<()> {
@@ -86,17 +114,35 @@ mod tests {
     struct Probe {
         visible: bool,
         fail: bool,
+        partial_hide_failure: bool,
+        fail_restore: bool,
+        unhealthy: bool,
+        fail_health_after_hide: bool,
         writes: Vec<bool>,
     }
     struct Icons(Rc<RefCell<Probe>>);
     impl DesktopIcons for Icons {
+        fn healthy(&self) -> bool {
+            !self.0.borrow().unhealthy
+        }
         fn visible(&self) -> AppResult<bool> {
             Ok(self.0.borrow().visible)
         }
         fn hide(&mut self, _: bool) -> AppResult<()> {
-            self.write(false)
+            self.write(false)?;
+            let mut probe = self.0.borrow_mut();
+            if probe.fail_health_after_hide {
+                probe.unhealthy = true;
+            }
+            if probe.partial_hide_failure {
+                return Err("hide failed after mutation".into());
+            }
+            Ok(())
         }
         fn restore(&mut self, original: bool) -> AppResult<()> {
+            if self.0.borrow().fail_restore {
+                return Err("restore unavailable".into());
+            }
             self.write(original)
         }
     }
@@ -155,5 +201,75 @@ mod tests {
         probe.borrow_mut().fail = false;
         session.reconcile().unwrap();
         assert!(probe.borrow().visible);
+    }
+    #[test]
+    fn partial_hide_failure_immediately_restores_without_committing_enable() {
+        for original in [false, true] {
+            let probe = Rc::new(RefCell::new(Probe {
+                visible: original,
+                partial_hide_failure: true,
+                ..Default::default()
+            }));
+            let mut session = DesktopSession::new(Some(Box::new(Icons(probe.clone()))));
+            assert!(session.enable().is_err());
+            assert!(!session.enabled());
+            assert!(!session.boxes_visible());
+            assert_eq!(probe.borrow().visible, original);
+            assert_eq!(probe.borrow().writes, vec![false, original]);
+            assert_eq!(session.original, None);
+            // Once disarmed, Drop must not overwrite a later user's choice.
+            probe.borrow_mut().visible = !original;
+            drop(session);
+            assert_eq!(probe.borrow().visible, !original);
+        }
+    }
+    #[test]
+    fn failed_recovery_disables_view_and_retains_original_until_restore_succeeds() {
+        for original in [false, true] {
+            let probe = Rc::new(RefCell::new(Probe {
+                visible: original,
+                ..Default::default()
+            }));
+            let mut session = DesktopSession::new(Some(Box::new(Icons(probe.clone()))));
+            session.enable().unwrap();
+            {
+                let mut p = probe.borrow_mut();
+                p.visible = true; // replacement host, never the saved preference
+                p.partial_hide_failure = true;
+                p.fail_restore = true;
+            }
+            let error = session.reconcile().unwrap_err().to_string();
+            assert!(error.contains("恢复待重试"));
+            assert!(!session.enabled());
+            assert!(!session.boxes_visible());
+            assert_eq!(session.original, Some(original));
+            probe.borrow_mut().fail_restore = false;
+            session.reconcile().unwrap();
+            assert_eq!(probe.borrow().visible, original);
+            assert_eq!(session.original, None);
+        }
+    }
+    #[test]
+    fn guard_health_loss_cannot_leave_a_committed_takeover() {
+        for phase in 0..3 {
+            let probe = Rc::new(RefCell::new(Probe {
+                visible: true,
+                unhealthy: phase == 0,
+                fail_health_after_hide: phase == 1,
+                ..Default::default()
+            }));
+            let mut session = DesktopSession::new(Some(Box::new(Icons(probe.clone()))));
+            if phase == 2 {
+                session.enable().unwrap();
+                probe.borrow_mut().unhealthy = true;
+            }
+            assert!(session.enable().is_err());
+            assert!(!session.enabled());
+            assert!(!session.boxes_visible());
+            assert!(probe.borrow().visible);
+            if phase == 0 {
+                assert!(!probe.borrow().writes.contains(&false));
+            }
+        }
     }
 }
