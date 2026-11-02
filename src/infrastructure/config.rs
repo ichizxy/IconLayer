@@ -10,11 +10,14 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+mod checkpoint;
+type Publish = fn(&Path, &Path) -> std::io::Result<()>;
 
 /// Single application writer enforced by the process-level instance lock.
 /// Save files belong exclusively to this repository; no source file paths are used.
 pub struct JsonConfig {
     path: PathBuf,
+    checkpoint_publish: Option<Publish>,
 }
 #[derive(Debug)]
 struct UnsupportedSchema(u64);
@@ -26,7 +29,15 @@ impl std::fmt::Display for UnsupportedSchema {
 impl std::error::Error for UnsupportedSchema {}
 impl JsonConfig {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            checkpoint_publish: None,
+        }
+    }
+    /// Workspace-only migration safeguard; injected publication never replaces.
+    pub fn with_desktop_checkpoint(mut self, publish: Publish) -> Self {
+        self.checkpoint_publish = Some(publish);
+        self
     }
     fn sibling(&self, suffix: &str) -> PathBuf {
         let mut name = self.path.as_os_str().to_os_string();
@@ -103,6 +114,15 @@ impl ConfigRepository for JsonConfig {
         if let Err(error) = &previous {
             if error.is::<UnsupportedSchema>() {
                 return Err(error.to_string().into());
+            }
+        }
+        if config
+            .presentation
+            .values()
+            .any(|display| display.desktop.is_some())
+        {
+            if let Some(publish) = self.checkpoint_publish {
+                self.ensure_desktop_checkpoint(config, previous.as_ref().ok(), publish)?;
             }
         }
         if let Ok(previous) = previous {

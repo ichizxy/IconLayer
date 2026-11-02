@@ -48,7 +48,8 @@ pub(super) fn run(
             crate::platform::windows::atomic_file::publish,
         ),
     );
-    let repository = JsonConfig::new(path);
+    let repository = JsonConfig::new(path)
+        .with_desktop_checkpoint(crate::platform::windows::atomic_file::publish);
     let loaded = repository.load()?;
     if loaded.as_ref().is_some_and(|v| v.recovered_backup) {
         eprintln!("主配置损坏，已使用有效备份");

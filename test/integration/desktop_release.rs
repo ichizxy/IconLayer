@@ -374,3 +374,6 @@ fn large_exclusively_locked_file_changes_owner_and_coordinates_without_content_t
 
 #[path = "desktop_release_layout.rs"]
 mod layout_reconciliation;
+
+#[path = "desktop_release_checkpoint.rs"]
+mod migration_checkpoint;
