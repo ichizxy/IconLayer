@@ -96,19 +96,7 @@ pub(super) fn show_at(
     }
 }
 pub(super) fn apply(manager: &mut Manager, draft: &SettingsDraft) -> AppResult<()> {
-    let order: Vec<_> = draft.layers.iter().rev().map(|item| item.id).collect();
-    let mut candidate = manager.model.config().clone();
-    candidate.layer_order = order.clone();
-    candidate.validate()?;
-    let mut staged = manager.model.clone();
-    appearance::apply(&mut staged, &draft.appearance)?;
-    let mut ids = BTreeSet::new();
-    for item in &draft.docks {
-        if !ids.insert(item.id) || !manager.model.config().box_stack().contains(&item.id) {
-            return Err("Dock 设置包含重复或已失效盒子".into());
-        }
-        dock::apply(&mut staged, item.id, &item.draft)?;
-    }
+    let staged = stage(&manager.model, draft)?;
     // Acquire a new hotkey first. Failure leaves the current setting unchanged.
     let staged_hotkey = Hotkey::prepare(
         manager.controller,
@@ -122,7 +110,11 @@ pub(super) fn apply(manager: &mut Manager, draft: &SettingsDraft) -> AppResult<(
     let selection = manager.selection_snapshot()?;
     let old_shown = manager.requested_shown;
     let result = (|| -> AppResult<()> {
-        manager.set_enabled(draft.enabled)?;
+        // Disabling may happen immediately; enabling must follow the new
+        // settings commit, window synchronization and save submission below.
+        if !draft.enabled {
+            manager.set_enabled(false)?;
+        }
         if let (Some(startup), Some(enabled)) = (&mut manager.startup, draft.startup) {
             // No write for an unchanged checkbox; recheck in the adapter on changes.
             if startup.enabled()? != enabled {
@@ -140,17 +132,7 @@ pub(super) fn apply(manager: &mut Manager, draft: &SettingsDraft) -> AppResult<(
         });
     }
     manager.hotkey = staged_hotkey.commit(manager.hotkey.take());
-    manager.model.set_hotkey_enabled(draft.hotkey);
-    manager
-        .model
-        .set_double_click_desktop(draft.double_click_desktop);
-    manager.model.set_shortcuts(draft.shortcuts.clone())?;
-    manager.model.set_animation_fps(draft.animation_fps);
-    manager.model.set_layer_order(order)?;
-    appearance::apply(&mut manager.model, &draft.appearance)?;
-    for item in &draft.docks {
-        dock::apply(&mut manager.model, item.id, &item.draft)?;
-    }
+    manager.model = staged;
     manager.record_organization(before, selection);
     manager.sync_boxes(false)?;
     for cell in manager.boxes.values() {
@@ -158,5 +140,31 @@ pub(super) fn apply(manager: &mut Manager, draft: &SettingsDraft) -> AppResult<(
     }
     manager.set_boxes_visible(draft.shown);
     manager.save();
+    manager.set_enabled(draft.enabled)?;
+    manager.set_boxes_visible(draft.shown);
     Ok(())
 }
+
+fn stage(model: &Workspace, draft: &SettingsDraft) -> AppResult<Workspace> {
+    let order: Vec<_> = draft.layers.iter().rev().map(|item| item.id).collect();
+    let mut staged = model.clone();
+    appearance::apply(&mut staged, &draft.appearance)?;
+    let mut ids = BTreeSet::new();
+    for item in &draft.docks {
+        if !ids.insert(item.id) || !model.config().box_stack().contains(&item.id) {
+            return Err("Dock 设置包含重复或已失效盒子".into());
+        }
+        dock::apply(&mut staged, item.id, &item.draft)?;
+    }
+    staged.set_hotkey_enabled(draft.hotkey);
+    staged.set_double_click_desktop(draft.double_click_desktop);
+    staged.set_shortcuts(draft.shortcuts.clone())?;
+    staged.set_animation_fps(draft.animation_fps);
+    staged.set_layer_order(order)?;
+    staged.config().validate()?;
+    Ok(staged)
+}
+
+#[cfg(test)]
+#[path = "settings_checks.rs"]
+mod checks;
