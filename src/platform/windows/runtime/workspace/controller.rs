@@ -201,8 +201,16 @@ pub(super) unsafe extern "system" fn controller_proc(
                 return 0;
             }
             SAVE_READY => {
-                if let Some(Err(error)) = manager.saver.as_ref().and_then(|s| s.take_outcome()) {
-                    manager.report(&format!("保存失败：{error}"));
+                match manager.saver.as_ref().and_then(|s| s.take_outcome()) {
+                    Some(Err(error)) => manager.report(&format!("保存失败：{error}")),
+                    Some(Ok(()))
+                        if manager.requested_enabled && !manager.desktop_session.enabled() =>
+                    {
+                        if let Err(error) = manager.set_enabled(true) {
+                            manager.report(&error.to_string());
+                        }
+                    }
+                    _ => {}
                 }
                 return 0;
             }

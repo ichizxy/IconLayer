@@ -64,9 +64,9 @@ pub(super) fn run(
         history: Default::default(),
         pending_selection: None,
         deferred_selection: Default::default(),
-        // Preserve the real Explorer desktop exactly, including a user's hidden
-        // preference. Do not replace its drawing or input with organizer windows.
-        // Legacy hide/recovery diagnostics remain explicit commands only.
+        // Transitional runtime until the M0 visual gate and complete self-drawn
+        // desktop surface are ready. Enable now waits for a persisted config;
+        // guarded whole-desktop exclusion must be connected with that surface.
         desktop_session: DesktopSession::new(None),
         requested_enabled: true,
         requested_shown: true,

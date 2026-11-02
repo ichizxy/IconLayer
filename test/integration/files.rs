@@ -451,3 +451,39 @@ fn workspace_reloads_names_manual_assignments_directory_mapping_and_layout() {
     );
     assert_eq!(fs::read(path).unwrap(), b"keep me");
 }
+
+#[test]
+fn background_saver_requires_current_success_before_enable() {
+    use desktop_organizer::infrastructure::save_worker::ConfigSaver;
+    let fixture = Fixture::new();
+    let path = fixture.0.join("enable-config.json");
+    let (notify, receive) = mpsc::channel();
+    let saver = ConfigSaver::start(JsonConfig::new(path.clone()), move || {
+        notify.send(()).unwrap();
+    })
+    .unwrap();
+    let original = Config::default();
+    assert!(!saver.is_saved(&original));
+    saver.submit(original.clone());
+    receive.recv_timeout(Duration::from_secs(6)).unwrap();
+    assert!(saver.take_outcome().unwrap().is_ok());
+    assert!(saver.is_saved(&original));
+    let mut changed = original.clone();
+    changed.groups[0].name = "尚未保存的新配置".into();
+    assert!(!saver.is_saved(&changed));
+    // A future-version primary makes the real repository reject this write.
+    fs::write(&path, br#"{"schema":999999}"#).unwrap();
+    saver.submit(changed.clone());
+    assert!(!saver.is_saved(&original));
+    receive.recv_timeout(Duration::from_secs(6)).unwrap();
+    assert!(saver.take_outcome().unwrap().is_err());
+    assert!(!saver.is_saved(&changed));
+    assert!(!saver.is_saved(&original));
+    fs::remove_file(&path).unwrap();
+    saver.submit(changed.clone());
+    receive.recv_timeout(Duration::from_secs(6)).unwrap();
+    assert!(saver.take_outcome().unwrap().is_ok());
+    assert!(saver.is_saved(&changed));
+    assert!(!saver.is_saved(&original));
+    saver.finish().unwrap();
+}

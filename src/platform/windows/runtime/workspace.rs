@@ -173,7 +173,17 @@ impl Manager {
         }
         self.requested_enabled = enabled;
         let result = if enabled && self.catalog_ready && self.shell_ready {
-            self.desktop_session.enable()
+            if !self.desktop_session.enabled()
+                && !self
+                    .saver
+                    .as_ref()
+                    .is_some_and(|s| s.is_saved(self.model.config()))
+            {
+                self.save();
+                Ok(())
+            } else {
+                self.desktop_session.enable()
+            }
         } else if !enabled {
             self.desktop_session.disable()
         } else {
