@@ -85,6 +85,18 @@ pub(super) fn start(window: HWND, cell: &RefCell<State>) {
 }
 
 impl State {
+    pub(super) fn apply_preview_snapshots(
+        &mut self,
+        snapshots: Vec<crate::domain::catalog::DirectorySnapshot>,
+    ) {
+        let changes = self.preview_identities.update(&snapshots);
+        let error = self.retarget_preview_changes(&changes).err();
+        self.app
+            .apply_snapshots(snapshots, &self.config, self.classify);
+        if let Some(error) = error {
+            self.app.status = format!("外部重命名布局更新失败：{error}");
+        }
+    }
     pub(super) fn take_preview_update(
         &self,
     ) -> Option<crate::infrastructure::watch::CatalogUpdate> {
@@ -139,6 +151,15 @@ impl State {
                 directory,
             },
         ]);
+        self.retarget_preview_changes(&changes)
+    }
+    fn retarget_preview_changes(
+        &mut self,
+        changes: &crate::domain::path_changes::PathChanges,
+    ) -> Result<(), String> {
+        if changes.is_empty() {
+            return Ok(());
+        }
         let mut config = self.config.clone();
         config
             .presentation
@@ -170,12 +191,12 @@ mod tests {
 
     #[test]
     fn real_preview_rename_keeps_grid_or_free_coordinates_focus_and_selection_after_rescan() {
-        for grid in [false, true] {
+        for (grid, external) in [(false, false), (true, false), (false, true), (true, true)] {
             let root = std::env::current_dir()
                 .unwrap()
                 .join("test/output/preview-rename")
                 .join(format!(
-                    "{}-{}-{grid}",
+                    "{}-{}-{grid}-{external}",
                     std::process::id(),
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -193,9 +214,7 @@ mod tests {
                 false,
             );
             let snapshot = super::super::super::catalog::WindowsCatalog.scan(&root);
-            state
-                .app
-                .apply_snapshots(vec![snapshot], &state.config, false);
+            state.apply_preview_snapshots(vec![snapshot]);
             state.app.select(0, false);
             let position = DesktopPosition {
                 target: old.clone().into(),
@@ -223,23 +242,34 @@ mod tests {
                 .unwrap(),
             );
             receive.recv_timeout(Duration::from_secs(5)).unwrap();
-            state.pending_rename = Some((old.clone().into(), false));
-            assert!(state.take_preview_update().is_none());
-            let mut backend = shell::WindowsShell::create().unwrap();
-            let destination = backend.rename(&old.clone().into(), "中文更新.txt").unwrap();
-            state.finish_preview_rename(&old.clone().into(), Ok(destination));
+            let _ = state.take_preview_update();
+            if external {
+                std::fs::rename(&old, &new).unwrap();
+                state.feed.as_ref().unwrap().refresh();
+            } else {
+                state.pending_rename = Some((old.clone().into(), false));
+                assert!(state.take_preview_update().is_none());
+                let mut backend = shell::WindowsShell::create().unwrap();
+                let destination = backend.rename(&old.clone().into(), "中文更新.txt").unwrap();
+                state.finish_preview_rename(&old.clone().into(), Ok(destination));
+            }
             assert!(state.pending_rename.is_none());
             let deadline = Instant::now() + Duration::from_secs(5);
-            let update = loop {
-                if let Some(update) = state.take_preview_update() {
-                    break update;
-                }
+            loop {
                 assert!(Instant::now() < deadline);
+                if let Some(update) = state.take_preview_update() {
+                    let renamed = update.snapshots.iter().any(|s| {
+                        s.items
+                            .iter()
+                            .any(|i| i.target.file_path() == Some(new.as_path()))
+                    });
+                    state.apply_preview_snapshots(update.snapshots);
+                    if renamed {
+                        break;
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(5));
-            };
-            state
-                .app
-                .apply_snapshots(update.snapshots, &state.config, false);
+            }
             assert_eq!(state.app.selected, vec![0]);
             assert_eq!(state.app.selection_anchor, Some(0));
             assert_eq!(state.app.focused, Some(new.clone().into()));

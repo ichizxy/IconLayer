@@ -105,6 +105,7 @@ struct State {
     free_source: Option<drag_drop::PendingDrag>,
     pending_folder: Option<folders::Press>,
     pending_rename: Option<(ItemTarget, bool)>,
+    preview_identities: crate::application::workspace::SnapshotIdentityTracker,
 }
 pub struct PreviewOptions {
     pub desktop_grid: bool,
@@ -165,6 +166,7 @@ impl State {
             free_source: None,
             pending_folder: None,
             pending_rename: None,
+            preview_identities: Default::default(),
         }
     }
     fn owns_surface(&self, window: HWND) -> bool {
@@ -778,8 +780,6 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 CATALOG_READY => {
                     let update = state.take_preview_update();
                     if let Some(update) = update {
-                        let config = state.config.clone();
-                        let classify = state.classify;
                         if state.marquee.take().is_some() {
                             state.app.selection_box = None;
                             ReleaseCapture();
@@ -788,9 +788,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                             tooltip.clear();
                         }
                         state.invalidate_icons();
-                        state
-                            .app
-                            .apply_snapshots(update.snapshots, &config, classify);
+                        state.apply_preview_snapshots(update.snapshots);
                         if !update.watch_errors.is_empty() {
                             state.app.status.push_str(" · 监听异常，请右键刷新");
                         }

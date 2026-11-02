@@ -12,7 +12,7 @@ mod desktop;
 mod dock;
 mod file_sync;
 mod folders;
-pub use file_sync::RefreshChanges;
+pub use file_sync::{RefreshChanges, SnapshotIdentityTracker};
 mod layers;
 mod maintenance;
 mod native_references;
