@@ -5,6 +5,74 @@ use crate::domain::{
 };
 
 impl Workspace {
+    /// Populate legacy ownership-only surfaces and reconcile complete snapshots.
+    /// Incomplete sources and disconnected monitors retain their saved layout.
+    pub fn layout_desktops(&mut self, monitors: &[Monitor]) -> Result<bool, String> {
+        if !self
+            .config
+            .presentation
+            .values()
+            .any(|p| p.desktop.is_some())
+        {
+            return Ok(false);
+        }
+        if self.desktop_roots.iter().any(|root| {
+            self.snapshots
+                .get(root)
+                .is_none_or(|s| !matches!(s.state, DirectoryState::Ready | DirectoryState::Missing))
+        }) || (!self.shell_snapshot_ready
+            && self
+                .config
+                .presentation
+                .values()
+                .filter_map(|p| p.desktop.as_ref())
+                .flat_map(|d| &d.positions)
+                .any(|p| matches!(p.target, ItemTarget::Shell(_))))
+        {
+            return Ok(false);
+        }
+        let mut members = self.classified_items();
+        let mut next = self.config.clone();
+        let mut changed = false;
+        for group in &mut next.groups {
+            let Some(display) = next
+                .presentation
+                .get_mut(&group.id)
+                .filter(|p| p.desktop.is_some())
+            else {
+                continue;
+            };
+            let Some(monitor) = monitors.iter().find(|m| m.name == group.layout.monitor) else {
+                continue;
+            };
+            if monitor.dpi == 0 || monitor.work.width <= 0 || monitor.work.height <= 0 {
+                return Err("散放显示器参数无效，未修改布局".into());
+            }
+            let targets: Vec<_> = members
+                .remove(&group.id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|i| i.target)
+                .collect();
+            let columns = ((i64::from(monitor.work.width) * 96 / i64::from(monitor.dpi))
+                / i64::from(display.view.icon_size() + 48))
+            .clamp(1, 32768) as i32;
+            let grid = display.desktop.as_mut().unwrap();
+            let before = grid.clone();
+            grid.reflow(
+                &targets,
+                columns,
+                (display.view.icon_size() + 48, display.view.icon_size() + 52),
+            )?;
+            changed |= *grid != before || group.layout.rect != monitor.work;
+            group.layout.rect = monitor.work;
+        }
+        if changed {
+            next.validate()?;
+            self.config = next;
+        }
+        Ok(changed)
+    }
     pub fn belongs_to_native_desktop(&self, target: &ItemTarget) -> bool {
         match target {
             ItemTarget::FileSystem(path) => path

@@ -371,3 +371,6 @@ fn large_exclusively_locked_file_changes_owner_and_coordinates_without_content_t
     drop(file);
     std::fs::remove_file(path).unwrap();
 }
+
+#[path = "desktop_release_layout.rs"]
+mod layout_reconciliation;

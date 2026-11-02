@@ -240,10 +240,10 @@ impl Manager {
             self.model.config().folder_parent(*id).is_some()
                 && self.model.config().folder_path_visible(*id)
         });
-        let native_reference_changes = self
-            .model
-            .reconcile_native_references(&desktop::monitors())?;
-        self.model.layout_docks(&desktop::monitors())?;
+        let monitors = desktop::monitors();
+        let native_reference_changes = self.model.reconcile_native_references(&monitors)?;
+        self.model.layout_docks(&monitors)?;
+        let desktop_layout_changed = self.model.layout_desktops(&monitors)?;
         // Preserve local keyboard access when undo/removal destroys the focused
         // box. Never acquire focus if it belonged to another application/window.
         let focus = unsafe { GetFocus() };
@@ -353,7 +353,7 @@ impl Manager {
         }
         self.sync_images()?;
         self.restore_deferred_selection();
-        if native_reference_changes.changed() {
+        if native_reference_changes.changed() || desktop_layout_changed {
             self.save();
         }
         self.restack()?;
