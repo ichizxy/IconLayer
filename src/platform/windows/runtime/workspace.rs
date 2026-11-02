@@ -170,7 +170,11 @@ impl Manager {
             } else {
                 shown
             };
-            state.set_shown(visible);
+            // Sync already paints visible state. Repeating ShowWindow/redraw on
+            // unchanged visibility needlessly composes full desktop frames.
+            if !visible || !state.shown {
+                state.set_shown(visible);
+            }
         }
         if let Err(error) = self.restack() {
             self.report(&error.to_string());
@@ -191,6 +195,8 @@ impl Manager {
                 {
                     self.save();
                     Ok(())
+                } else if self.desktop_session.enabled() {
+                    self.desktop_session.enable()
                 } else {
                     self.prepare_takeover()
                         .and_then(|()| self.desktop_session.enable())
