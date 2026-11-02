@@ -311,6 +311,7 @@ impl State {
         self.shown = shown;
         if !shown {
             self.cancel_gesture();
+            self.renderer.release_surfaces();
             self.app.folder_drop_marker = None;
             self.icon_demand.clear();
             self.stop_scroll();

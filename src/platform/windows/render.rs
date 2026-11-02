@@ -14,6 +14,8 @@ use canvas::{Canvas, CanvasCache};
 mod checks;
 mod folders;
 mod font;
+#[cfg(test)]
+mod frame_checks;
 mod items;
 mod recovery;
 mod surface;
@@ -25,6 +27,7 @@ fn color(r: u32, g: u32, b: u32, alpha: u32) -> u32 {
 #[derive(Default)]
 pub(super) struct Renderer {
     cache: CanvasCache,
+    surfaces: Option<(Surface, Surface)>,
 }
 #[derive(Default, serde::Serialize)]
 pub(super) struct BitmapMetrics {
@@ -34,6 +37,9 @@ pub(super) struct BitmapMetrics {
     pub charged_bytes: usize,
 }
 impl Renderer {
+    pub fn release_surfaces(&mut self) {
+        self.surfaces = None;
+    }
     pub fn bitmap_metrics(&self) -> BitmapMetrics {
         self.cache.bitmap_metrics()
     }
@@ -54,7 +60,7 @@ impl Renderer {
             return Ok(());
         }
         let (back, front) = recovery::compose(&mut self.cache, |cache| {
-            compose_cached(app, view, region_input, cache)
+            compose_reusing(app, view, region_input, cache, self.surfaces.take())
         })?;
         back.upload(background, app.layout.rect.x, app.layout.rect.y)?;
         if region_input {
@@ -62,6 +68,7 @@ impl Renderer {
         } else {
             front.upload(foreground, app.layout.rect.x, app.layout.rect.y)?;
         }
+        self.surfaces = Some((back, front));
         Ok(())
     }
 }
@@ -69,16 +76,35 @@ impl Renderer {
 fn compose(app: &BoxSession, view: &BoxView, region_input: bool) -> AppResult<(Surface, Surface)> {
     compose_cached(app, view, region_input, &mut CanvasCache::default())
 }
+#[cfg(test)]
 fn compose_cached(
     app: &BoxSession,
     view: &BoxView,
     region_input: bool,
     cache: &mut CanvasCache,
 ) -> AppResult<(Surface, Surface)> {
+    compose_reusing(app, view, region_input, cache, None)
+}
+fn compose_reusing(
+    app: &BoxSession,
+    view: &BoxView,
+    region_input: bool,
+    cache: &mut CanvasCache,
+    surfaces: Option<(Surface, Surface)>,
+) -> AppResult<(Surface, Surface)> {
     let w = app.layout.rect.width;
     let h = view.height(app);
-    let mut back = Surface::new(w, h)?;
-    let mut front = Surface::new(w, h)?;
+    // One pair per renderer, replaced on resize. Failed frames drop their pair;
+    // target recovery never uploads a partially drawn or stale buffer.
+    let (mut back, mut front) = match surfaces.filter(|(back, front)| {
+        back.width == w && back.height == h && front.width == w && front.height == h
+    }) {
+        Some(mut pair) => {
+            pair.0.pixels().fill(0);
+            pair
+        }
+        None => (Surface::new(w, h)?, Surface::new(w, h)?),
+    };
     for y in 0..h {
         if let Some((left, right)) = view.visible_span(app, y) {
             let fill = if view.has_title(app) && y < view.px(40) {
