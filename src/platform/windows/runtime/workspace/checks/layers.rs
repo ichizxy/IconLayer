@@ -7,7 +7,7 @@ use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 fn verify(manager: &Manager) -> AppResult<()> {
     let host = desktop::find_host().ok_or("没有桌面宿主")?.parent;
     let mut sibling = unsafe { GetWindow(host, GW_CHILD) };
-    for id in manager.model.config().box_stack().into_iter().rev() {
+    for id in manager.model.config().surface_stack().into_iter().rev() {
         let state = manager.boxes.get(&id).ok_or("层序缺少对应窗口")?.borrow();
         for window in [state.front, state.back] {
             if sibling != window

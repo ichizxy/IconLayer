@@ -4,7 +4,7 @@ impl Manager {
         let boxes = self
             .model
             .config()
-            .box_stack()
+            .surface_stack()
             .into_iter()
             .filter_map(|id| self.boxes.get(&id).cloned())
             .collect();

@@ -1,7 +1,7 @@
 use super::organizer::{Config, GroupId};
 use std::collections::BTreeSet;
 
-/// Ordinary box order is bottom to top; Explorer's native groups have no surface.
+/// User-adjustable container order is bottom to top; desktop surfaces stay below it.
 #[derive(Clone, Copy, Debug)]
 pub enum LayerChange {
     Forward,
@@ -10,6 +10,21 @@ pub enum LayerChange {
     Back,
 }
 impl Config {
+    /// Complete project surface order, bottom to top. Saved container ordering
+    /// never raises a desktop above a box or Dock, even for legacy metadata.
+    pub fn surface_stack(&self) -> Vec<GroupId> {
+        self.groups
+            .iter()
+            .filter(|group| {
+                self.presentation
+                    .get(&group.id)
+                    .is_some_and(|p| p.desktop.is_some())
+            })
+            .map(|group| group.id)
+            .chain(self.box_stack())
+            .collect()
+    }
+
     pub fn default_box_stack(&self) -> Vec<GroupId> {
         self.groups
             .iter()
