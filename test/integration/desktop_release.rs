@@ -380,3 +380,70 @@ mod migration_checkpoint;
 
 #[path = "desktop_release_import.rs"]
 mod native_layout_import;
+
+#[test]
+fn takeover_prepares_empty_monitors_without_changing_ownership_and_is_idempotent() {
+    let mut workspace = Workspace::new(Config::default(), vec![root()]).unwrap();
+    let before = workspace.config().clone();
+    let left = monitor();
+    let mut right = left.clone();
+    right.name = "second-monitor".into();
+    right.work.x += right.work.width;
+    right.bounds = right.work;
+    right.dpi = 144;
+    right.primary = false;
+    let monitors = [left, right];
+    assert!(workspace.prepare_desktop_surfaces(&monitors).unwrap());
+    assert!(!workspace.prepare_desktop_surfaces(&monitors).unwrap());
+    assert_eq!(workspace.config().fallback, before.fallback);
+    for old in &before.groups {
+        let current = workspace
+            .config()
+            .groups
+            .iter()
+            .find(|g| g.id == old.id)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(current).unwrap(),
+            serde_json::to_value(old).unwrap()
+        );
+    }
+    for monitor in monitors {
+        let group = workspace
+            .config()
+            .groups
+            .iter()
+            .find(|g| {
+                g.layout.monitor == monitor.name
+                    && workspace
+                        .config()
+                        .presentation
+                        .get(&g.id)
+                        .is_some_and(|p| p.desktop.is_some())
+            })
+            .unwrap();
+        assert_eq!(group.layout.rect, monitor.work);
+        assert!(!group.layout.collapsed);
+        assert!(!group.layout.pass_blank);
+    }
+}
+
+#[test]
+fn takeover_rejects_invalid_or_disconnected_monitor_without_partial_config_changes() {
+    let mut workspace = Workspace::new(Config::default(), vec![root()]).unwrap();
+    let original = serde_json::to_value(workspace.config()).unwrap();
+    let mut invalid = monitor();
+    invalid.dpi = 0;
+    assert!(
+        workspace
+            .prepare_desktop_surfaces(&[monitor(), invalid])
+            .is_err()
+    );
+    assert_eq!(serde_json::to_value(workspace.config()).unwrap(), original);
+    workspace.prepare_desktop_surfaces(&[monitor()]).unwrap();
+    let prepared = serde_json::to_value(workspace.config()).unwrap();
+    let mut replacement = monitor();
+    replacement.name = "unrelated-monitor".into();
+    assert!(workspace.prepare_desktop_surfaces(&[replacement]).is_err());
+    assert_eq!(serde_json::to_value(workspace.config()).unwrap(), prepared);
+}

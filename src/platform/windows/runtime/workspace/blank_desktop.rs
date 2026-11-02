@@ -1,7 +1,7 @@
 use super::*;
 use crate::platform::windows::blank_input as input;
 impl Manager {
-    fn blank_allowed(&self) -> bool {
+    pub(super) fn blank_allowed(&self) -> bool {
         self.include_shell
             && self.desktop_session.enabled()
             && self.requested_enabled

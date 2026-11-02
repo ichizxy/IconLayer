@@ -11,6 +11,12 @@ pub(super) unsafe fn handle(
     unsafe {
         match message {
             WM_LBUTTONDBLCLK if !state.app.synthetic => {
+                if state.app.desktop_surface && state.view.hit(&state.app, x, y) == Hit::Blank {
+                    if let Some(port) = &state.workspace {
+                        port.desktop_double_click();
+                    }
+                    return true;
+                }
                 if state.view.titleless(&state.app) && GetKeyState(VK_MENU as i32) < 0 {
                     return true;
                 }

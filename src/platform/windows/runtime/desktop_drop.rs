@@ -8,6 +8,11 @@ pub(super) struct DesktopTargets {
 }
 impl DesktopTargets {
     pub fn new(port: &workspace::Port) -> AppResult<Self> {
+        if port.has_desktop_surfaces() {
+            return Ok(Self {
+                windows: Vec::new(),
+            });
+        }
         let native = port.native_regions.read()?;
         let host = desktop::find_host().ok_or("桌面宿主不可用，已取消拖放")?;
         let mut targets = Self {

@@ -265,6 +265,10 @@ pub(super) unsafe extern "system" fn controller_proc(
                     1 => PostQuitMessage(0),
                     2 => manager.recover(),
                     3 => manager.save(),
+                    5 => {
+                        manager.check_guard();
+                        SetTimer(window, 5, 1000, None);
+                    }
                     4 => {
                         manager.shell_refresh_pending = false;
                         manager.refresh_shell();

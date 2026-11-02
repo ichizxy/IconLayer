@@ -92,13 +92,6 @@ impl Port {
         }
         manager.sync_boxes(false).map_err(|e| e.to_string())?;
         manager.save();
-        if manager.include_shell {
-            if let Some(shell) = &manager.shell {
-                if let Err(error) = shell.position_desktop(targets.to_vec(), point) {
-                    manager.report(&error);
-                }
-            }
-        }
         Ok(())
     }
 }

@@ -18,6 +18,45 @@ impl Workspace {
             })
         })
     }
+    /// Prepare every connected monitor transactionally, including empty drop areas.
+    /// Never discard ownership on a disconnected monitor during takeover.
+    pub fn prepare_desktop_surfaces(&mut self, monitors: &[Monitor]) -> Result<bool, String> {
+        if monitors.is_empty()
+            || monitors
+                .iter()
+                .any(|m| m.dpi == 0 || m.work.width <= 0 || m.work.height <= 0)
+        {
+            return Err("显示器参数无效，未准备桌面接管".into());
+        }
+        let mut next = self.clone();
+        for group in &next.config.groups {
+            if next
+                .config
+                .presentation
+                .get(&group.id)
+                .is_some_and(|p| p.desktop.is_some())
+                && !monitors.iter().any(|m| m.name == group.layout.monitor)
+            {
+                return Err("存在未连接显示器的散放归属，请连接显示器后重试".into());
+            }
+        }
+        let mut changed = false;
+        for monitor in monitors {
+            let count = next.config.groups.len();
+            let id = next.native_desktop_group(monitor)?;
+            changed |= next.config.groups.len() != count;
+            let group = next.config.groups.iter_mut().find(|g| g.id == id).unwrap();
+            changed |= group.layout.rect != monitor.work
+                || group.layout.collapsed
+                || group.layout.pass_blank;
+            group.layout.rect = monitor.work;
+            group.layout.collapsed = false;
+            group.layout.pass_blank = false;
+        }
+        next.config.validate()?;
+        self.config = next.config;
+        Ok(changed)
+    }
     /// Populate legacy ownership-only surfaces and reconcile complete snapshots.
     /// Incomplete sources and disconnected monitors retain their saved layout.
     pub fn layout_desktops(&mut self, monitors: &[Monitor]) -> Result<bool, String> {

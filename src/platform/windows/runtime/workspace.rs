@@ -22,6 +22,7 @@ mod drop_session;
 mod file_sync;
 mod folders;
 pub(super) mod history;
+mod takeover;
 use controller::controller_proc;
 mod images;
 mod layers;
@@ -163,7 +164,13 @@ impl Manager {
         }
         let shown = self.boxes_visible();
         for cell in self.boxes.values() {
-            cell.borrow_mut().set_shown(shown);
+            let mut state = cell.borrow_mut();
+            let visible = if state.app.desktop_surface {
+                self.desktop_session.enabled()
+            } else {
+                shown
+            };
+            state.set_shown(visible);
         }
         if let Err(error) = self.restack() {
             self.report(&error.to_string());
@@ -185,7 +192,8 @@ impl Manager {
                     self.save();
                     Ok(())
                 } else {
-                    self.desktop_session.enable()
+                    self.prepare_takeover()
+                        .and_then(|()| self.desktop_session.enable())
                 }
             } else if !enabled {
                 self.desktop_session.disable()
@@ -225,6 +233,9 @@ impl Manager {
     fn capture_layouts(&mut self) -> Result<(), String> {
         let monitors = desktop::monitors();
         for (id, cell) in &self.boxes {
+            if cell.borrow().app.desktop_surface {
+                continue;
+            }
             self.model
                 .update_layout(*id, cell.borrow().app.layout.clone(), &monitors)?;
         }
@@ -248,12 +259,25 @@ impl Manager {
         }
     }
     fn sync_boxes(&mut self, invalidate: bool) -> AppResult<()> {
+        let result = self.sync_boxes_inner(invalidate);
+        if result.is_err() && self.include_shell {
+            let _ = self.desktop_session.disable();
+            self.update_visibility();
+        }
+        result
+    }
+    fn sync_boxes_inner(&mut self, invalidate: bool) -> AppResult<()> {
         self.folder_tracker.observe(self.model.config())?;
         self.folder_open.retain(|id| {
             self.model.config().folder_parent(*id).is_some()
                 && self.model.config().folder_path_visible(*id)
         });
         let monitors = desktop::monitors();
+        let surfaces_changed = if self.include_shell {
+            self.model.prepare_desktop_surfaces(&monitors)?
+        } else {
+            false
+        };
         let native_reference_changes = self.model.reconcile_native_references(&monitors)?;
         self.model.layout_docks(&monitors)?;
         let mut desktop_layout_changed = false;
@@ -274,15 +298,7 @@ impl Manager {
             .config()
             .groups
             .iter()
-            .filter(|g| {
-                self.folder_window(g.id)
-                    && self
-                        .model
-                        .config()
-                        .presentation
-                        .get(&g.id)
-                        .is_none_or(|p| p.desktop.is_none())
-            })
+            .filter(|g| self.folder_window(g.id))
             .map(|g| g.id)
             .collect();
         let removed: Vec<_> = self
@@ -313,9 +329,7 @@ impl Manager {
             .collect();
         let host = desktop::find_host().ok_or("桌面宿主暂不可用")?;
         for projection in self.model.project() {
-            // Loose items belong to Explorer's actual desktop. This model-only
-            // group never owns a visual/input window, icon cache or native menu.
-            if projection.presentation.desktop.is_some() || !ids.contains(&projection.group.id) {
+            if !ids.contains(&projection.group.id) {
                 continue;
             }
             let id = projection.group.id;
@@ -323,11 +337,16 @@ impl Manager {
                 let mut app = BoxSession::preview(projection.group.name.clone());
                 app.icons = self.icon_cache.session();
                 app.layout = projection.group.layout.clone();
+                app.apply_projection(projection.clone());
                 let mut state = State::new(app, host.parent, Config::default(), false);
                 // Share M0's alpha-composited input surface. An unredirected
                 // child can exclude Explorer sibling painting in its region.
                 state.region_input = false;
-                state.shown = self.boxes_visible();
+                state.shown = if state.app.desktop_surface {
+                    self.desktop_session.enabled()
+                } else {
+                    self.boxes_visible()
+                };
                 state.controller = self.controller;
                 state.workspace = Some(self.port.clone());
                 state.owner = self.next_owner;
@@ -362,7 +381,9 @@ impl Manager {
                     ReleaseCapture();
                 }
             }
-            if (state.app.presentation.dock.is_some() || projection.presentation.dock.is_some())
+            if (state.app.desktop_surface
+                || state.app.presentation.dock.is_some()
+                || projection.presentation.dock.is_some())
                 && state.drag.is_none()
             {
                 state.app.layout = projection.group.layout.clone();
@@ -377,7 +398,7 @@ impl Manager {
         }
         self.sync_images()?;
         self.restore_deferred_selection();
-        if native_reference_changes.changed() || desktop_layout_changed {
+        if surfaces_changed || native_reference_changes.changed() || desktop_layout_changed {
             self.save();
         }
         self.restack()?;
@@ -515,8 +536,14 @@ impl Manager {
         for cell in self.boxes.values() {
             host::recover(cell);
         }
-        if let Err(error) = self.sync_boxes(false) {
+        if let Err(error) = self
+            .sync_boxes(false)
+            .and_then(|()| self.prepare_takeover())
+        {
+            let _ = self.desktop_session.disable();
+            self.update_visibility();
             self.report(&error.to_string());
+            return;
         }
         self.save();
         if let Err(error) = self.desktop_session.reconcile() {

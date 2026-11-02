@@ -60,14 +60,17 @@ pub(super) fn run(
         diagnostic_fixture,
         folder_tracker: Default::default(),
         folder_open: BTreeSet::new(),
-        blank: real_desktop.then(Default::default),
+        blank: None,
         history: Default::default(),
         pending_selection: None,
         deferred_selection: Default::default(),
-        // Transitional runtime until the M0 visual gate and complete self-drawn
-        // desktop surface are ready. Enable now waits for a persisted config;
-        // guarded whole-desktop exclusion must be connected with that surface.
-        desktop_session: DesktopSession::new(None),
+        desktop_session: DesktopSession::new(if real_desktop {
+            Some(Box::new(
+                crate::platform::windows::icon_guard::GuardedIcons::start()?,
+            ))
+        } else {
+            None
+        }),
         requested_enabled: true,
         requested_shown: true,
         catalog_ready: false,
@@ -228,6 +231,9 @@ pub(super) fn run(
                     Err(error) => manager.borrow().report(&error.to_string()),
                 }
             }
+            if real_desktop {
+                SetTimer(controller, 5, 1000, None);
+            }
             if smoke {
                 SetTimer(controller, 1, 3000, None);
             }
@@ -270,7 +276,7 @@ pub(super) fn run(
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
-                        &serde_json::json!({"mode":"workspace", "boxes":boxes,"icon_cache_bytes":manager.icon_cache.allocated_bytes(),"icon_cache_budget":crate::application::icon_cache::PIXEL_BUDGET,"namespace_ready":manager.shell_ready,"shell_notifications_registered":manager.shell_changes.is_some(),"manages_system_icons":false,"native_desktop_preserved":real_desktop,"organizer_enabled":manager.desktop_session.enabled(),"boxes_visible":manager.desktop_session.boxes_visible(),"tray_registered":manager.tray.is_some(),"hotkey_registered":manager.hotkey.as_ref().is_some_and(|set|set.count()>0),"hotkey_count":manager.hotkey.as_ref().map_or(0,|set|set.count())})
+                        &serde_json::json!({"mode":"workspace", "boxes":boxes,"icon_cache_bytes":manager.icon_cache.allocated_bytes(),"icon_cache_budget":crate::application::icon_cache::PIXEL_BUDGET,"namespace_ready":manager.shell_ready,"shell_notifications_registered":manager.shell_changes.is_some(),"manages_system_icons":real_desktop,"native_desktop_preserved":!manager.desktop_session.enabled(),"organizer_enabled":manager.desktop_session.enabled(),"boxes_visible":manager.desktop_session.boxes_visible(),"tray_registered":manager.tray.is_some(),"hotkey_registered":manager.hotkey.as_ref().is_some_and(|set|set.count()>0),"hotkey_count":manager.hotkey.as_ref().map_or(0,|set|set.count())})
                     )?
                 );
             }
