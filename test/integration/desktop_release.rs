@@ -154,22 +154,20 @@ fn drag_to_desktop_is_only_membership_and_can_return_to_a_box_or_undo() {
 }
 
 #[test]
-fn native_desktop_membership_does_not_generate_custom_grid_positions() {
+fn desktop_membership_persists_monitor_local_logical_grid_positions() {
     let mut model = model();
     let monitor = monitor();
     let id = model
         .release_to_desktop(&[item().target], &monitor, (-8, 1380))
         .unwrap();
-    // Explorer owns coordinates. Persistence contains an ownership marker and
-    // no newly generated bitmap/grid positions for a replacement desktop.
-    assert!(
-        model.config().presentation[&id]
-            .desktop
-            .as_ref()
-            .unwrap()
-            .positions
-            .is_empty()
-    );
+    let positions = &model.config().presentation[&id]
+        .desktop
+        .as_ref()
+        .unwrap()
+        .positions;
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].target, item().target);
+    assert_eq!((positions[0].x, positions[0].y), (1536, 900));
     assert_eq!(model.config().classify(&item()), id);
     let reloaded: Config =
         serde_json::from_value(serde_json::to_value(model.config()).unwrap()).unwrap();
@@ -216,4 +214,160 @@ fn invalid_native_desktop_batch_does_not_partially_change_the_workspace() {
     );
     assert_eq!(serde_json::to_value(model.config()).unwrap(), before);
     assert!(model.release_to_desktop(&[], &monitor, (0, 0)).is_err());
+}
+
+#[test]
+fn desktop_drop_preserves_stationary_cells_and_box_local_positions_at_mixed_dpi() {
+    use desktop_organizer::domain::{desktop_surface::DesktopPosition, free_layout::FreeLayout};
+    for dpi in [96, 120, 144, 192] {
+        let mut config = Config::default();
+        config.presentation.entry(2).or_default().free = FreeLayout {
+            enabled: true,
+            positions: vec![DesktopPosition {
+                target: item().target,
+                x: 123,
+                y: 77,
+            }],
+        };
+        let original_free = config.presentation[&2].free.clone();
+        let mut model = Workspace::new(config, vec![root()]).unwrap();
+        let mut second = item();
+        second.target = root().join("another.txt").into();
+        second.name = "another.txt".into();
+        model.refresh(vec![DirectorySnapshot {
+            root: root(),
+            state: DirectoryState::Ready,
+            items: vec![item(), second.clone()],
+        }]);
+        let mut monitor = monitor();
+        monitor.dpi = dpi;
+        let point = (
+            monitor.work.x + (192 * dpi / 96) as i32,
+            (200 * dpi / 96) as i32,
+        );
+        let id = model
+            .release_to_desktop(&[item().target], &monitor, point)
+            .unwrap();
+        let first = model.config().presentation[&id]
+            .desktop
+            .as_ref()
+            .unwrap()
+            .positions[0]
+            .clone();
+        assert_eq!((first.x, first.y), (192, 200));
+        model
+            .release_to_desktop(&[second.target.clone()], &monitor, point)
+            .unwrap();
+        let positions = &model.config().presentation[&id]
+            .desktop
+            .as_ref()
+            .unwrap()
+            .positions;
+        assert_eq!(
+            positions.iter().find(|p| p.target == first.target),
+            Some(&first)
+        );
+        let other = positions
+            .iter()
+            .find(|p| p.target == second.target)
+            .unwrap();
+        assert_ne!((other.x, other.y), (first.x, first.y));
+        assert_eq!(model.config().presentation[&2].free, original_free);
+        let before = serde_json::to_value(model.config()).unwrap();
+        assert!(
+            model
+                .release_to_desktop(&[second.target.clone(), second.target], &monitor, point)
+                .is_err()
+        );
+        assert_eq!(serde_json::to_value(model.config()).unwrap(), before);
+        let primary_count = model
+            .project()
+            .iter()
+            .filter(|p| matches!(p.group.kind, GroupKind::Classification))
+            .flat_map(|p| &p.items)
+            .filter(|i| i.target == first.target)
+            .count();
+        assert_eq!(primary_count, 1);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn large_exclusively_locked_file_changes_owner_and_coordinates_without_content_transfer() {
+    use std::{
+        io::{Read, Seek, SeekFrom, Write},
+        os::windows::fs::OpenOptionsExt,
+    };
+    let dir = std::env::current_dir()
+        .unwrap()
+        .join("test/output/desktop-metadata")
+        .join(format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("内部换组大文件.bin");
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let length = 512 * 1024 * 1024;
+    file.set_len(length).unwrap();
+    file.write_all(b"HEAD").unwrap();
+    file.seek(SeekFrom::End(-4)).unwrap();
+    file.write_all(b"TAIL").unwrap();
+    file.sync_all().unwrap();
+    let before = file.metadata().unwrap();
+    let mut entry = item();
+    entry.target = path.clone().into();
+    entry.name = "内部换组大文件.bin".into();
+    entry.metadata.size_bytes = Some(length);
+    let mut model = Workspace::new(Config::default(), vec![dir.clone()]).unwrap();
+    model.refresh(vec![DirectorySnapshot {
+        root: dir,
+        state: DirectoryState::Ready,
+        items: vec![entry.clone()],
+    }]);
+    for _ in 0..20 {
+        let id = model
+            .release_to_desktop(
+                std::slice::from_ref(&entry.target),
+                &monitor(),
+                (-1300, 600),
+            )
+            .unwrap();
+        assert_eq!(model.config().classify(&entry), id);
+        assert_eq!(
+            model.config().presentation[&id]
+                .desktop
+                .as_ref()
+                .unwrap()
+                .positions
+                .len(),
+            1
+        );
+        model
+            .map_drop(std::slice::from_ref(&entry.target), 2)
+            .unwrap();
+        assert_eq!(model.config().classify(&entry), 2);
+    }
+    let after = file.metadata().unwrap();
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    let mut sentinel = [0; 4];
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.read_exact(&mut sentinel).unwrap();
+    assert_eq!(&sentinel, b"HEAD");
+    file.seek(SeekFrom::End(-4)).unwrap();
+    file.read_exact(&mut sentinel).unwrap();
+    assert_eq!(&sentinel, b"TAIL");
+    drop(file);
+    std::fs::remove_file(path).unwrap();
 }

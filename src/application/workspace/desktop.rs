@@ -1,7 +1,7 @@
 use super::*;
 use crate::domain::{
-    desktop_surface::DesktopSurface,
-    presentation::{BoxPresentation, SortKey},
+    desktop_surface::{DesktopPosition, DesktopSurface},
+    presentation::{BoxPresentation, SortKey, ViewMode},
 };
 
 impl Workspace {
@@ -47,7 +47,7 @@ impl Workspace {
                     .ok_or("显示器暂不可用，未解散盒子")?;
                 let desktop = next.native_desktop_group(monitor)?;
                 if !targets.is_empty() {
-                    next.map_drop(&targets, desktop)?;
+                    next.release_to_desktop(&targets, monitor, (monitor.work.x, monitor.work.y))?;
                 }
                 // The fallback remains visible on the native desktop; do not
                 // silently recreate the just-dissolved box under the same ID.
@@ -60,26 +60,49 @@ impl Workspace {
         self.config = next.config;
         Ok(())
     }
-    /// Existing desktop members only change organizer membership. Explorer owns
-    /// the actual grid/positions; no synthetic capacity or duplicate file move.
+    /// Commit membership and logical grid coordinates together, without file IO.
+    /// The runtime's native presentation remains until desktop takeover is ready.
     pub fn release_to_desktop(
         &mut self,
         targets: &[ItemTarget],
         monitor: &Monitor,
-        _: (i32, i32),
+        point: (i32, i32),
     ) -> Result<GroupId, String> {
         if targets.is_empty() {
             return Err("拖放项目为空".into());
         }
+        let moving: BTreeSet<_> = targets.iter().collect();
+        if moving.len() != targets.len()
+            || monitor.dpi == 0
+            || !monitor.work.contains(point.0, point.1)
+        {
+            return Err("散放位置、显示器或项目批次无效".into());
+        }
+        let available: BTreeSet<_> = self
+            .classified_items()
+            .into_values()
+            .flatten()
+            .filter(|item| item.availability == Availability::Available)
+            .map(|item| item.target)
+            .collect();
         if targets
             .iter()
-            .any(|target| !self.belongs_to_native_desktop(target))
+            .any(|target| !self.belongs_to_native_desktop(target) || !available.contains(target))
         {
             return Err("外部引用需要由 Windows 执行真实移动，不能伪装为原生桌面内容".into());
         }
         let mut next = self.clone();
         let id = next.native_desktop_group(monitor)?;
         next.map_drop(targets, id)?;
+        let mut members: Vec<_> = next
+            .classified_items()
+            .remove(&id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| item.target)
+            .filter(|target| !moving.contains(target))
+            .collect();
+        members.extend_from_slice(targets);
         let display = next
             .config
             .presentation
@@ -88,6 +111,20 @@ impl Workspace {
         for target in targets {
             display.hidden.remove(target);
         }
+        let logical = |value: i64| (value * 96 / i64::from(monitor.dpi)).clamp(0, 65536) as i32;
+        let columns =
+            (logical(i64::from(monitor.work.width)) / (display.view.icon_size() + 48)).max(1);
+        let cell = (display.view.icon_size() + 48, display.view.icon_size() + 52);
+        let grid = display.desktop.as_mut().ok_or("散放坐标不存在")?;
+        grid.positions.retain(|p| !moving.contains(&p.target));
+        for target in targets {
+            grid.positions.push(DesktopPosition {
+                target: target.clone(),
+                x: logical(i64::from(point.0) - i64::from(monitor.work.x)),
+                y: logical(i64::from(point.1) - i64::from(monitor.work.y)),
+            });
+        }
+        grid.reflow(&members, columns, cell)?;
         next.config.validate()?;
         self.config = next.config;
         Ok(id)
@@ -120,6 +157,7 @@ impl Workspace {
                 desktop: Some(DesktopSurface::default()),
                 locked: true,
                 sort: SortKey::Manual,
+                view: ViewMode::MediumIcons,
                 ..Default::default()
             },
         );
