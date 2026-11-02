@@ -519,6 +519,12 @@ impl Manager {
         }
     }
     fn recover(&mut self) {
+        // Rebuild hidden surfaces and pass the same saved-config gate as startup.
+        // Never keep takeover committed while the host is absent or changing.
+        if let Err(error) = self.desktop_session.suspend() {
+            self.report(&error.to_string());
+        }
+        self.update_visibility();
         if let Some(blank) = &mut self.blank {
             if let Err(error) = blank.host_changed() {
                 eprintln!("{error}");
@@ -546,8 +552,10 @@ impl Manager {
             return;
         }
         self.save();
-        if let Err(error) = self.desktop_session.reconcile() {
-            self.report(&error.to_string());
+        if self.requested_enabled {
+            if let Err(error) = self.set_enabled(true) {
+                self.report(&error.to_string());
+            }
         }
         self.update_visibility();
         self.refresh_shell();

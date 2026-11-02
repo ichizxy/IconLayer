@@ -174,6 +174,19 @@ impl BoxView {
     }
     /// Hit state only changes at an edge or item-column boundary on this row.
     pub fn interactive_spans(&self, app: &BoxSession, y: i32) -> Vec<(i32, i32)> {
+        // A complete desktop input rectangle does not depend on item positions.
+        // Avoid repeated hit testing (including target-position searches) per row.
+        if app.desktop_surface
+            && app.presentation.desktop.is_some()
+            && app.presentation.dock.is_none()
+            && !app.capture_desktop_drop
+            && !app.layout.pass_blank
+        {
+            return self.visible_span(app, y).into_iter().collect();
+        }
+        self.fragmented_interactive_spans(app, y)
+    }
+    fn fragmented_interactive_spans(&self, app: &BoxSession, y: i32) -> Vec<(i32, i32)> {
         if app.presentation.dock.is_some() {
             return self.dock_spans(app, y, &self.dock_interactive_rects(app));
         }
@@ -343,5 +356,87 @@ impl BoxView {
             }
             _ => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod desktop_input_checks {
+    use super::*;
+    use crate::domain::{
+        catalog::{Availability, Item, ItemKind, ItemTarget},
+        desktop_surface::{DesktopPosition, DesktopSurface},
+    };
+    fn desktop() -> BoxSession {
+        let mut app = BoxSession::preview(String::new());
+        app.desktop_surface = true;
+        app.layout.rect.width = 1920;
+        app.layout.rect.height = 1080;
+        app.layout.pass_blank = false;
+        app.items = (0..120)
+            .map(|i| Item {
+                target: ItemTarget::Shell(format!("item-{i}")),
+                name: format!("项目 {i}"),
+                kind: ItemKind::Shell,
+                availability: Availability::Available,
+                metadata: Default::default(),
+            })
+            .collect();
+        app.presentation.desktop = Some(DesktopSurface {
+            positions: app
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| DesktopPosition {
+                    target: item.target.clone(),
+                    x: (i as i32 % 16) * 100,
+                    y: (i as i32 / 16) * 110,
+                })
+                .collect(),
+        });
+        app
+    }
+    #[test]
+    fn complete_desktop_rectangle_matches_fragmented_hit_geometry() {
+        let mut app = desktop();
+        for scale in [1., 1.25, 1.5, 2.] {
+            let view = BoxView { scale };
+            for y in [-1, 0, 17, 108, 251, 1079, 1080] {
+                assert_eq!(
+                    view.interactive_spans(&app, y),
+                    view.fragmented_interactive_spans(&app, y)
+                );
+            }
+        }
+        // Passthrough retains holes and preview retains its distinct policy.
+        let view = BoxView { scale: 1. };
+        app.layout.pass_blank = true;
+        assert_eq!(view.interactive_spans(&app, 1000), Vec::<(i32, i32)>::new());
+        app.desktop_surface = false;
+        app.desktop_preview = true;
+        app.layout.pass_blank = false;
+        assert_eq!(
+            view.interactive_spans(&app, 1000),
+            view.fragmented_interactive_spans(&app, 1000)
+        );
+    }
+    #[test]
+    #[ignore = "manual release timing, pure geometry only"]
+    fn measure_desktop_input_rows() {
+        let app = desktop();
+        let view = BoxView { scale: 1. };
+        let rows = [0, 17, 108, 251, 700, 900, 1079];
+        let start = std::time::Instant::now();
+        for y in rows {
+            std::hint::black_box(view.fragmented_interactive_spans(&app, y));
+        }
+        let old_ms = start.elapsed().as_secs_f64() * 1000.;
+        let start = std::time::Instant::now();
+        for y in rows {
+            std::hint::black_box(view.interactive_spans(&app, y));
+        }
+        let new_ms = start.elapsed().as_secs_f64() * 1000.;
+        println!(
+            "desktop_input_rows items=120 sampled_rows=7 old_ms={old_ms:.6} new_ms={new_ms:.6}; geometry only, not desktop latency"
+        );
     }
 }

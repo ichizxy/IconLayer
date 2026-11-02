@@ -51,6 +51,17 @@ impl DesktopSession {
     pub fn set_boxes_visible(&mut self, shown: bool) {
         self.shown = self.enabled && shown;
     }
+    /// Stop displaying our surfaces during host reconstruction, but keep the
+    /// original preference until this enable interval explicitly ends. A new
+    /// Explorer host may start visible even when the original was hidden.
+    pub fn suspend(&mut self) -> AppResult<()> {
+        self.enabled = false;
+        self.shown = false;
+        if let (Some(original), Some(icons)) = (self.original, &mut self.icons) {
+            icons.restore(original)?;
+        }
+        Ok(())
+    }
     pub fn disable(&mut self) -> AppResult<()> {
         self.enabled = false;
         self.shown = false;
@@ -248,6 +259,46 @@ mod tests {
             assert_eq!(probe.borrow().visible, original);
             assert_eq!(session.original, None);
         }
+    }
+    #[test]
+    fn suspended_host_recovery_keeps_original_preference_across_replacement_and_retry() {
+        for original in [false, true] {
+            let probe = Rc::new(RefCell::new(Probe {
+                visible: original,
+                ..Default::default()
+            }));
+            let mut session = DesktopSession::new(Some(Box::new(Icons(probe.clone()))));
+            session.enable().unwrap();
+            probe.borrow_mut().fail_restore = true;
+            assert!(session.suspend().is_err());
+            assert!(!session.enabled());
+            assert!(!session.boxes_visible());
+            assert_eq!(session.original, Some(original));
+            probe.borrow_mut().fail_restore = false;
+            session.suspend().unwrap();
+            assert_eq!(probe.borrow().visible, original);
+            // Explorer restarts with its default; this is not a new user choice.
+            probe.borrow_mut().visible = true;
+            session.enable().unwrap();
+            assert!(!probe.borrow().visible);
+            session.disable().unwrap();
+            assert_eq!(probe.borrow().visible, original);
+            assert_eq!(session.original, None);
+        }
+    }
+    #[test]
+    fn disabling_while_suspended_ends_obligation_without_overwriting_later_changes() {
+        let probe = Rc::new(RefCell::new(Probe {
+            visible: true,
+            ..Default::default()
+        }));
+        let mut session = DesktopSession::new(Some(Box::new(Icons(probe.clone()))));
+        session.enable().unwrap();
+        session.suspend().unwrap();
+        session.disable().unwrap();
+        probe.borrow_mut().visible = false;
+        drop(session);
+        assert!(!probe.borrow().visible);
     }
     #[test]
     fn guard_health_loss_cannot_leave_a_committed_takeover() {
