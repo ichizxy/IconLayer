@@ -2,6 +2,23 @@ use super::*;
 use crate::domain::desktop_surface::{DesktopPosition, NativeDesktopPosition};
 
 impl Workspace {
+    /// Import and resolve the complete grid as one configuration transaction.
+    /// A later reflow failure must not consume the legacy empty-layout state.
+    pub fn migrate_desktop_layout(
+        &mut self,
+        positions: &[NativeDesktopPosition],
+        monitors: &[Monitor],
+    ) -> Result<bool, String> {
+        let mut staged = self.clone();
+        let imported = staged.import_desktop_positions(positions, monitors)?;
+        let reflowed = staged.layout_desktops(monitors)?;
+        if imported || reflowed {
+            staged.config.validate()?;
+            self.config = staged.config;
+        }
+        Ok(imported || reflowed)
+    }
+
     /// Seed only legacy empty grids. Existing user coordinates always win.
     /// Ownership is unchanged; unknown/ambiguous/out-of-monitor entries are ignored.
     pub fn import_desktop_positions(

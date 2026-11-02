@@ -118,3 +118,51 @@ fn incomplete_snapshot_does_not_consume_legacy_position_import() {
             .unwrap()
     );
 }
+
+#[test]
+fn later_reflow_failure_does_not_commit_import_and_retry_remains_possible() {
+    let (mut model, left_id) = legacy();
+    let mut second = item();
+    second.target = root().join("second.txt").into();
+    model.refresh(vec![DirectorySnapshot {
+        root: root(),
+        state: DirectoryState::Ready,
+        items: vec![item(), second.clone()],
+    }]);
+    let mut right = monitor();
+    right.name = "right".into();
+    right.work.x = 0;
+    model
+        .release_to_desktop(&[second.target], &right, (500, 500))
+        .unwrap();
+    let before = serde_json::to_value(model.config()).unwrap();
+    let mut invalid_right = right.clone();
+    invalid_right.dpi = 0;
+    // Existing right coordinates skip import, then fail in the subsequent reflow.
+    assert!(
+        model
+            .migrate_desktop_layout(&[point(&monitor())], &[monitor(), invalid_right])
+            .is_err()
+    );
+    assert_eq!(serde_json::to_value(model.config()).unwrap(), before);
+    assert!(
+        model.config().presentation[&left_id]
+            .desktop
+            .as_ref()
+            .unwrap()
+            .positions
+            .is_empty()
+    );
+    assert!(
+        model
+            .migrate_desktop_layout(&[point(&monitor())], &[monitor(), right.clone()])
+            .unwrap()
+    );
+    let after = serde_json::to_value(model.config()).unwrap();
+    assert!(
+        !model
+            .migrate_desktop_layout(&[point(&monitor())], &[monitor(), right])
+            .unwrap()
+    );
+    assert_eq!(serde_json::to_value(model.config()).unwrap(), after);
+}

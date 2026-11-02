@@ -258,11 +258,11 @@ impl Manager {
         self.model.layout_docks(&monitors)?;
         let mut desktop_layout_changed = false;
         if self.native_layout_ready && self.shell_ready && self.model.desktop_sources_ready() {
-            if let Some(positions) = &self.native_layout {
-                desktop_layout_changed |=
-                    self.model.import_desktop_positions(positions, &monitors)?;
-            }
-            desktop_layout_changed |= self.model.layout_desktops(&monitors)?;
+            desktop_layout_changed = if let Some(positions) = &self.native_layout {
+                self.model.migrate_desktop_layout(positions, &monitors)?
+            } else {
+                self.model.layout_desktops(&monitors)?
+            };
             self.native_layout = None;
         }
         // Preserve local keyboard access when undo/removal destroys the focused
