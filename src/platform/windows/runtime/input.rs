@@ -163,7 +163,7 @@ pub(super) unsafe fn handle(
                 }
                 return 0;
             }
-            WM_CHAR if matches!(w, 1 | 25 | 26 | 32) => return 0,
+            WM_CHAR if matches!(w, 1 | 3 | 25 | 26 | 32) => return 0,
             WM_MOUSEMOVE if state.pending_folder.is_some() => {
                 let press = state.pending_folder.as_mut().unwrap();
                 press.dragged |= (i64::from(x) - i64::from(press.start.0)).abs()

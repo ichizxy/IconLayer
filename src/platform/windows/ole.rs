@@ -1,4 +1,5 @@
 //! OLE resources are confined to the message thread; no raw interface crosses threads.
+pub(super) mod clipboard;
 mod data;
 pub(super) mod folders;
 mod items;

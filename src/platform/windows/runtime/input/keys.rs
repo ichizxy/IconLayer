@@ -14,6 +14,7 @@ pub(super) unsafe fn handle(
         let control = GetKeyState(VK_CONTROL as i32) < 0;
         let shift = GetKeyState(VK_SHIFT as i32) < 0;
         let open = key == VK_RETURN as usize && !control && !shift;
+        let copy = control && !shift && key == b'C' as usize;
         let rename = key == VK_F2 as usize && !control && !shift;
         let menu = !control && (key == VK_APPS as usize || (key == VK_F10 as usize && shift));
         let direction = match key as u16 {
@@ -29,7 +30,7 @@ pub(super) unsafe fn handle(
         };
         let all = control && key == b'A' as usize;
         let space = key == VK_SPACE as usize;
-        if direction.is_none() && !all && !space && !open && !menu && !rename {
+        if direction.is_none() && !all && !space && !open && !menu && !rename && !copy {
             return false;
         }
         let (port, group) = {
@@ -45,12 +46,39 @@ pub(super) unsafe fn handle(
             }
             (state.workspace.clone(), state.group_id)
         };
-        if open || menu || rename {
+        if open || menu || rename || copy {
             // Activation is one command per press. Navigation still repeats.
             if flags & (1 << 30) != 0 {
                 return true;
             }
-            if rename {
+            if copy {
+                let selection = cell.try_borrow().ok().and_then(|state| {
+                    (!state.app.synthetic && state.pending_rename.is_none())
+                        .then(|| super::selection(&state))
+                });
+                if let Some(selection) = selection {
+                    // OLE may dispatch messages; no State borrow crosses it.
+                    let result = selection.and_then(|selection| {
+                        if selection.targets.is_empty() {
+                            return Ok(false);
+                        }
+                        ole::clipboard::copy_files(&selection.targets).map(|()| true)
+                    });
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        match result {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                state.app.status = "文件路径已复制，可在资源管理器粘贴".into();
+                                state.redraw();
+                            }
+                            Err(error) => {
+                                state.app.status = error;
+                                state.redraw();
+                            }
+                        }
+                    }
+                }
+            } else if rename {
                 super::super::rename::start(window, cell);
             } else if menu {
                 super::super::context_menu::keyboard(window, cell);
