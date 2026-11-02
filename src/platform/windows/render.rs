@@ -63,11 +63,11 @@ impl Renderer {
             compose_reusing(app, view, region_input, cache, self.surfaces.take())
         })?;
         back.upload(background, app.layout.rect.x, app.layout.rect.y)?;
-        if region_input {
-            super::input_region::update(foreground, app, view)?;
-        } else {
+        if !region_input {
             front.upload(foreground, app.layout.rect.x, app.layout.rect.y)?;
         }
+        // Explicit hit geometry is retained for both input surface backends.
+        super::input_region::update(foreground, app, view)?;
         self.surfaces = Some((back, front));
         Ok(())
     }

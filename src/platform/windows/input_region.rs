@@ -5,10 +5,10 @@ use crate::{
 use std::{mem::size_of, ptr::null};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
-/// Explicit input geometry for a window without a redirection bitmap. The visual
-/// sibling remains fully click-through; regions therefore affect input only.
+/// Explicit input geometry shared by layered and unredirected input surfaces.
+/// The separate visual sibling remains fully click-through.
 pub(super) fn update(window: HWND, app: &BoxSession, view: &BoxView) -> AppResult<()> {
-    if app.presentation.desktop.is_some() {
+    if app.presentation.desktop.is_some() && !app.desktop_preview {
         unsafe {
             let region = CreateRectRgn(
                 0,

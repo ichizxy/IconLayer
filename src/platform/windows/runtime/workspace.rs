@@ -324,6 +324,9 @@ impl Manager {
                 app.icons = self.icon_cache.session();
                 app.layout = projection.group.layout.clone();
                 let mut state = State::new(app, host.parent, Config::default(), false);
+                // Share M0's alpha-composited input surface. An unredirected
+                // child can exclude Explorer sibling painting in its region.
+                state.region_input = false;
                 state.shown = self.boxes_visible();
                 state.controller = self.controller;
                 state.workspace = Some(self.port.clone());
