@@ -210,26 +210,8 @@ pub(super) unsafe fn handle(
                         if let Some(port) = &state.workspace {
                             port.send(workspace::Action::Display(state.group_id, edit));
                         } else {
-                            match edit {
-                                crate::application::workspace::DisplayEdit::Place {
-                                    positions,
-                                    ..
-                                } => {
-                                    if let Err(error) = state.app.presentation.free.place(positions)
-                                    {
-                                        state.app.status = error;
-                                    }
-                                }
-                                crate::application::workspace::DisplayEdit::DesktopPositions {
-                                    positions,
-                                    ..
-                                } => {
-                                    state.app.presentation.desktop =
-                                        Some(crate::domain::desktop_surface::DesktopSurface {
-                                            positions,
-                                        });
-                                }
-                                _ => {}
+                            if let Err(error) = state.commit_preview_positions(edit) {
+                                state.app.status = error;
                             }
                         }
                     }

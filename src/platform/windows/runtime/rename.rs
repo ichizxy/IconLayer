@@ -165,6 +165,12 @@ impl State {
             .presentation
             .insert(config.fallback, self.app.presentation.clone());
         changes.config(&mut config)?;
+        if self.preview_undo.retarget_files(changes).is_err()
+            || self.preview_redo.retarget_files(changes).is_err()
+        {
+            self.preview_undo.clear();
+            self.preview_redo.clear();
+        }
         self.cancel_gesture();
         for item in &mut self.app.items {
             changes.item(item);
@@ -216,6 +222,7 @@ mod tests {
             let snapshot = super::super::super::catalog::WindowsCatalog.scan(&root);
             state.apply_preview_snapshots(vec![snapshot]);
             state.app.select(0, false);
+            state.app.presentation.view = crate::domain::presentation::ViewMode::MediumIcons;
             let position = DesktopPosition {
                 target: old.clone().into(),
                 x: 160,
@@ -230,6 +237,23 @@ mod tests {
                 state.app.presentation.free.enabled = true;
                 state.app.presentation.free.positions = vec![position];
             }
+            let moved = vec![DesktopPosition {
+                target: old.clone().into(),
+                x: 320,
+                y: 84,
+            }];
+            let edit = if grid {
+                crate::application::workspace::DisplayEdit::DesktopPositions {
+                    expected: state.app.presentation.desktop.clone().unwrap(),
+                    positions: moved,
+                }
+            } else {
+                crate::application::workspace::DisplayEdit::Place {
+                    expected: state.app.presentation.free.clone(),
+                    positions: moved,
+                }
+            };
+            state.commit_preview_positions(edit).unwrap();
             let (send, receive) = std::sync::mpsc::channel();
             state.feed = Some(
                 CatalogFeed::start_with_catalog(
@@ -279,12 +303,22 @@ mod tests {
                 &state.app.presentation.free.positions
             };
             assert_eq!(positions.len(), 1);
-            assert_eq!((positions[0].x, positions[0].y), (160, 84));
+            assert_eq!((positions[0].x, positions[0].y), (320, 84));
             assert_eq!(positions[0].target.file_path(), Some(new.as_path()));
             assert_eq!(
                 state.config.presentation[&state.config.fallback],
                 state.app.presentation
             );
+            assert_eq!(std::fs::read(&new).unwrap(), b"preview bytes");
+            state.restore_preview_positions(false).unwrap();
+            let restored = if grid {
+                &state.app.presentation.desktop.as_ref().unwrap().positions
+            } else {
+                &state.app.presentation.free.positions
+            };
+            assert_eq!((restored[0].x, restored[0].y), (160, 84));
+            assert_eq!(restored[0].target.file_path(), Some(new.as_path()));
+            state.restore_preview_positions(true).unwrap();
             assert_eq!(std::fs::read(&new).unwrap(), b"preview bytes");
             assert!(!old.exists());
         }

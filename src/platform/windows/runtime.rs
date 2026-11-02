@@ -20,6 +20,7 @@ mod input;
 mod layering;
 mod layout_drag;
 mod menu;
+mod preview_layout;
 mod rename;
 mod scroll_check;
 mod scrolling;
@@ -106,6 +107,8 @@ struct State {
     pending_folder: Option<folders::Press>,
     pending_rename: Option<(ItemTarget, bool)>,
     preview_identities: crate::application::workspace::SnapshotIdentityTracker,
+    preview_undo: crate::application::history::UndoHistory,
+    preview_redo: crate::application::history::UndoHistory,
 }
 pub struct PreviewOptions {
     pub desktop_grid: bool,
@@ -167,6 +170,8 @@ impl State {
             pending_folder: None,
             pending_rename: None,
             preview_identities: Default::default(),
+            preview_undo: Default::default(),
+            preview_redo: Default::default(),
         }
     }
     fn owns_surface(&self, window: HWND) -> bool {
