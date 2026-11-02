@@ -10,6 +10,8 @@ pub enum Direction {
     Down,
     Home,
     End,
+    PageUp,
+    PageDown,
 }
 impl BoxView {
     pub fn navigate(&self, app: &BoxSession, direction: Direction) -> Option<usize> {
@@ -37,13 +39,28 @@ impl BoxView {
             return (0..app.items.len()).find(|i| eligible(*i));
         }
         let current = current.unwrap();
+        let viewport = self.viewport(app);
+        let extent = if app
+            .presentation
+            .dock
+            .as_ref()
+            .is_some_and(|d| !d.options.vertical())
+        {
+            viewport.width
+        } else {
+            viewport.height
+        }
+        .max(1);
         if !app.presentation.free_active() && !app.desktop_preview {
             let columns = self.columns(app);
+            let page = (extent / self.stride(app)).max(1) as usize * columns;
             let step = match direction {
                 Direction::Left => -1,
                 Direction::Right => 1,
                 Direction::Up => -(columns as isize),
                 Direction::Down => columns as isize,
+                Direction::PageUp => -(page as isize),
+                Direction::PageDown => page as isize,
                 _ => 0,
             };
             return Some(current.saturating_add_signed(step).min(app.items.len() - 1));
@@ -72,20 +89,27 @@ impl BoxView {
                         (ny - y).abs(),
                         i64::from(origin.height + bounds.height),
                     ),
-                    Direction::Up => (
+                    Direction::Up | Direction::PageUp => (
                         y - ny,
                         (nx - x).abs(),
                         i64::from(origin.width + bounds.width),
                     ),
-                    Direction::Down => (
+                    Direction::Down | Direction::PageDown => (
                         ny - y,
                         (nx - x).abs(),
                         i64::from(origin.width + bounds.width),
                     ),
                     _ => return None,
                 };
-                (forward > 0)
-                    .then_some(((side >= lane, forward * forward + side * side, side, i), i))
+                let distance = if matches!(direction, Direction::PageUp | Direction::PageDown) {
+                    forward - i64::from(extent) * 2
+                } else {
+                    forward
+                };
+                (forward > 0).then_some((
+                    (side >= lane, distance * distance + side * side, side, i),
+                    i,
+                ))
             })
             .min_by_key(|(rank, _)| *rank)
             .map(|(_, i)| i)

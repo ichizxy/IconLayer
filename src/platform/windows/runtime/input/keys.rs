@@ -23,6 +23,8 @@ pub(super) unsafe fn handle(
             VK_DOWN => Some(Direction::Down),
             VK_HOME => Some(Direction::Home),
             VK_END => Some(Direction::End),
+            VK_PRIOR => Some(Direction::PageUp),
+            VK_NEXT => Some(Direction::PageDown),
             _ => None,
         };
         let all = control && key == b'A' as usize;

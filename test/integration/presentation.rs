@@ -806,3 +806,112 @@ fn self_draw_grid_preview_shares_drag_hit_scroll_and_preserves_box_free_coordina
         );
     }
 }
+
+#[test]
+fn page_navigation_uses_viewport_and_reveals_focus_at_each_dpi() {
+    use desktop_organizer::{
+        domain::dock::{DockAnchor, DockOptions, DockPresentation},
+        ui::navigation::Direction,
+    };
+    for scale in [1., 1.25, 1.5, 2.] {
+        for mode in 0..4 {
+            let mut app = BoxSession {
+                items: (0..100)
+                    .map(|i| item(&format!("page-{i}.txt"), None, None))
+                    .collect(),
+                ..Default::default()
+            };
+            app.layout.rect.width = (600. * scale) as i32;
+            app.layout.rect.height = (300. * scale) as i32;
+            app.presentation.view = if mode == 0 {
+                ViewMode::List
+            } else {
+                ViewMode::MediumIcons
+            };
+            if mode >= 2 {
+                app.presentation.dock = Some(DockPresentation {
+                    options: DockOptions {
+                        anchor: if mode == 2 {
+                            DockAnchor::Bottom
+                        } else {
+                            DockAnchor::Left
+                        },
+                        ..Default::default()
+                    },
+                    box_layout: app.layout.clone(),
+                });
+            }
+            let view = BoxView { scale };
+            let viewport = view.viewport(&app);
+            let extent = if mode == 2 {
+                viewport.width
+            } else {
+                viewport.height
+            };
+            let step = (extent / view.stride(&app)).max(1) as usize * view.columns(&app);
+            app.select(1, false);
+            let original = app.presentation.clone();
+            assert_eq!(view.navigate(&app, Direction::PageDown), Some(1 + step));
+            app.navigate_selection(1 + step, true, false, false);
+            assert_eq!(app.selected, vec![1]);
+            view.reveal_item(&mut app, 1 + step);
+            let rect = view.item_rect(&app, 1 + step - view.first_index(&app));
+            assert!(
+                rect.width > 0 && rect.height > 0,
+                "mode={mode} scale={scale} rect={rect:?} viewport={viewport:?} scroll={}",
+                app.scroll_position()
+            );
+            assert_eq!(view.navigate(&app, Direction::PageUp), Some(1));
+            app.select(99, false);
+            assert_eq!(view.navigate(&app, Direction::PageDown), Some(99));
+            app.select(0, false);
+            assert_eq!(view.navigate(&app, Direction::PageUp), Some(0));
+            assert_eq!(app.presentation, original);
+        }
+    }
+}
+
+#[test]
+fn spatial_page_navigation_skips_occluded_items_and_uses_page_distance() {
+    use desktop_organizer::{
+        domain::desktop_surface::{DesktopPosition, DesktopSurface},
+        ui::navigation::Direction,
+    };
+    for scale in [1., 1.25, 1.5, 2.] {
+        for desktop in [false, true] {
+            let mut app = BoxSession {
+                desktop_preview: desktop,
+                items: (0..6)
+                    .map(|i| item(&format!("spatial-{i}.txt"), None, None))
+                    .collect(),
+                ..Default::default()
+            };
+            app.layout.rect.width = (600. * scale) as i32;
+            app.layout.rect.height = (300. * scale) as i32;
+            app.presentation.view = ViewMode::MediumIcons;
+            let positions = [(0, 0), (0, 84), (0, 252), (0, 252), (0, 504), (200, 252)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (x, y))| DesktopPosition {
+                    target: app.items[i].target.clone(),
+                    x,
+                    y,
+                })
+                .collect();
+            if desktop {
+                app.presentation.desktop = Some(DesktopSurface { positions });
+            } else {
+                app.presentation.free.enabled = true;
+                app.presentation.free.positions = positions;
+            }
+            let view = BoxView { scale };
+            app.select(0, false);
+            assert_eq!(view.navigate(&app, Direction::Down), Some(1));
+            assert_eq!(view.navigate(&app, Direction::PageDown), Some(3));
+            app.select(3, false);
+            view.reveal_item(&mut app, 3);
+            assert_eq!(view.navigate(&app, Direction::PageDown), Some(4));
+            assert_eq!(view.navigate(&app, Direction::PageUp), Some(0));
+        }
+    }
+}

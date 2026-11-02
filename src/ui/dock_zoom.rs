@@ -55,6 +55,12 @@ impl BoxView {
             .sum()
     }
     pub(super) fn dock_shift(&self, app: &BoxSession, index: usize) -> i32 {
+        if !app.presentation.dock.as_ref().unwrap().options.zoom
+            || !app.dock_hover.strength.is_finite()
+            || app.dock_hover.strength <= 0.0
+        {
+            return 0;
+        }
         let focus = app
             .dock_hover
             .focus
