@@ -21,7 +21,7 @@ impl FreeMove {
         targets: &[ItemTarget],
         start: (i32, i32),
     ) -> Option<Self> {
-        if (!app.presentation.free_active() && !app.desktop_preview)
+        if (!app.presentation.free_active() && !app.desktop_grid_active())
             || app.presentation.locked
             || targets.is_empty()
             || !view.scale.is_finite()
@@ -33,7 +33,7 @@ impl FreeMove {
             .iter()
             .map(|target| {
                 let slot = app.items.iter().position(|i| &i.target == target)?;
-                let (x, y) = if app.desktop_preview {
+                let (x, y) = if app.desktop_grid_active() {
                     let r = view.item_bounds(app, slot);
                     let v = view.viewport(app);
                     (
@@ -55,7 +55,7 @@ impl FreeMove {
         app.free_preview = Some(initial.clone());
         Some(Self {
             mode: app.presentation.view,
-            desktop: if app.desktop_preview {
+            desktop: if app.desktop_grid_active() {
                 app.presentation.desktop.clone()
             } else {
                 None
@@ -70,8 +70,8 @@ impl FreeMove {
     fn valid(&self, app: &BoxSession, view: &BoxView) -> bool {
         app.free_preview.is_some()
             && self.mode == app.presentation.view
-            && self.desktop.is_some() == app.desktop_preview
-            && (app.presentation.free_active() || app.desktop_preview)
+            && self.desktop.is_some() == app.desktop_grid_active()
+            && (app.presentation.free_active() || app.desktop_grid_active())
             && !app.presentation.locked
             && app.presentation.free == self.expected
             && self

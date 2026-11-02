@@ -15,6 +15,8 @@ pub use dock_hover::DockHover;
 pub struct BoxSession {
     /// M0 desktop grid uses this same session in a standalone window.
     pub desktop_preview: bool,
+    /// Active titleless desktop surface, distinct from the M0 preview chrome.
+    pub desktop_surface: bool,
     pub focused: Option<ItemTarget>,
     pub keyboard_active: bool,
     pub free_preview: Option<Vec<crate::domain::desktop_surface::DesktopPosition>>,
@@ -44,10 +46,17 @@ pub struct BoxSession {
     pub filenames: crate::domain::presentation::FilenameVisibility,
 }
 
+impl BoxSession {
+    pub fn desktop_grid_active(&self) -> bool {
+        self.presentation.desktop.is_some() && (self.desktop_preview || self.desktop_surface)
+    }
+}
+
 impl Default for BoxSession {
     fn default() -> Self {
         Self {
             desktop_preview: false,
+            desktop_surface: false,
             focused: None,
             keyboard_active: false,
             free_preview: None,
@@ -98,6 +107,9 @@ impl BoxSession {
         self.scroll_fraction = position.fract();
     }
     pub fn apply_projection(&mut self, projection: super::workspace::GroupProjection) {
+        self.desktop_surface = projection.presentation.desktop.is_some()
+            && !self.desktop_preview
+            && !self.capture_desktop_drop;
         self.free_preview = None;
         self.folder_drop_marker = None;
         self.folders = projection.folders;

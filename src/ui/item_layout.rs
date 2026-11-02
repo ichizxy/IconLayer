@@ -84,7 +84,7 @@ impl BoxView {
             return (app.entry_count() as f64 - length as f64 / self.stride(app) as f64).max(0.0);
         }
         if let Some(desktop) = &app.presentation.desktop {
-            if app.desktop_preview {
+            if app.desktop_grid_active() {
                 let bottom = desktop
                     .positions
                     .iter()
@@ -137,7 +137,7 @@ impl BoxView {
             let y = position.map_or(slot as i32 / columns * height, |p| self.px(p.y));
             return Rect {
                 x: viewport.x + x.clamp(0, (viewport.width - width).max(0)),
-                y: if app.desktop_preview {
+                y: if app.desktop_grid_active() {
                     viewport.y + y - (app.scroll_position() * f64::from(height)).round() as i32
                 } else {
                     y.clamp(0, (app.layout.rect.height - height).max(0))

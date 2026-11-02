@@ -38,7 +38,7 @@ pub(super) unsafe fn handle(
                 return true;
             };
             if !state.shown
-                || (state.app.presentation.desktop.is_some() && !state.app.desktop_preview)
+                || (state.app.presentation.desktop.is_some() && !state.app.desktop_grid_active())
                 || state.app.layout.collapsed
                 || state.has_gesture()
             {

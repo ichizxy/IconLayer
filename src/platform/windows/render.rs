@@ -12,6 +12,8 @@ mod canvas;
 use canvas::{Canvas, CanvasCache};
 #[cfg(test)]
 mod checks;
+#[cfg(test)]
+mod desktop_checks;
 mod folders;
 mod font;
 #[cfg(test)]
@@ -54,7 +56,7 @@ impl Renderer {
         view: &BoxView,
         region_input: bool,
     ) -> AppResult<()> {
-        if app.presentation.desktop.is_some() && !app.desktop_preview {
+        if app.presentation.desktop.is_some() && !app.desktop_grid_active() {
             // M0 keeps native ownership until the M1 takeover transaction is
             // validated. Temporary drop receivers still have no visible content.
             return Ok(());
@@ -105,22 +107,26 @@ fn compose_reusing(
         }
         None => (Surface::new(w, h)?, Surface::new(w, h)?),
     };
-    for y in 0..h {
-        if let Some((left, right)) = view.visible_span(app, y) {
-            let fill = if view.has_title(app) && y < view.px(40) {
-                &app.appearance.title
-            } else {
-                &app.appearance.body
-            };
-            back.pixels()[(y * w + left) as usize..(y * w + right) as usize].fill(color(
-                u32::from(fill.color.r),
-                u32::from(fill.color.g),
-                u32::from(fill.color.b),
-                u32::from(fill.alpha(app.layout.opacity)),
-            ));
+    if !app.desktop_surface {
+        for y in 0..h {
+            if let Some((left, right)) = view.visible_span(app, y) {
+                let fill = if view.has_title(app) && y < view.px(40) {
+                    &app.appearance.title
+                } else {
+                    &app.appearance.body
+                };
+                back.pixels()[(y * w + left) as usize..(y * w + right) as usize].fill(color(
+                    u32::from(fill.color.r),
+                    u32::from(fill.color.g),
+                    u32::from(fill.color.b),
+                    u32::from(fill.alpha(app.layout.opacity)),
+                ));
+            }
         }
     }
-    background::draw(&mut back, app, view);
+    if !app.desktop_surface {
+        background::draw(&mut back, app, view);
+    }
     let font_size = app.presentation.dock.as_ref().map_or_else(
         || cache.font_size() * view.scale,
         |d| view.px(i32::from(d.options.name_size)) as f32,

@@ -8,7 +8,7 @@ use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessagin
 /// Explicit input geometry shared by layered and unredirected input surfaces.
 /// The separate visual sibling remains fully click-through.
 pub(super) fn update(window: HWND, app: &BoxSession, view: &BoxView) -> AppResult<()> {
-    if app.presentation.desktop.is_some() && !app.desktop_preview {
+    if app.presentation.desktop.is_some() && !app.desktop_grid_active() {
         unsafe {
             let region = CreateRectRgn(
                 0,

@@ -29,7 +29,7 @@ impl BoxView {
                     .filter(|i| *i < app.items.len())
             });
         let eligible = |i: usize| {
-            (!app.presentation.free_active() && !app.desktop_preview)
+            (!app.presentation.free_active() && !app.desktop_grid_active())
                 || self.uncovered(app, i, self.item_bounds(app, i))
         };
         if matches!(direction, Direction::End) {
@@ -51,7 +51,7 @@ impl BoxView {
             viewport.height
         }
         .max(1);
-        if !app.presentation.free_active() && !app.desktop_preview {
+        if !app.presentation.free_active() && !app.desktop_grid_active() {
             let columns = self.columns(app);
             let page = (extent / self.stride(app)).max(1) as usize * columns;
             let step = match direction {
@@ -121,7 +121,7 @@ impl BoxView {
         }
         let viewport = self.viewport(app);
         let stride = f64::from(self.stride(app));
-        let (start, end, extent) = if app.desktop_preview {
+        let (start, end, extent) = if app.desktop_grid_active() {
             let y = app
                 .presentation
                 .desktop

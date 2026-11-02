@@ -338,7 +338,8 @@ impl BoxView {
             Hit::Outside => false,
             Hit::Blank => {
                 app.capture_desktop_drop
-                    || (app.presentation.desktop.is_none() && !app.layout.pass_blank)
+                    || ((app.presentation.desktop.is_none() || app.desktop_surface)
+                        && !app.layout.pass_blank)
             }
             _ => true,
         }
