@@ -5,6 +5,19 @@ use crate::domain::{
 };
 
 impl Workspace {
+    /// Every configured desktop root must have a complete observation before
+    /// replacing Explorer's presentation. Missing roots are complete absence;
+    /// partial/inaccessible or not-yet-scanned roots are not an empty desktop.
+    pub fn desktop_sources_ready(&self) -> bool {
+        self.desktop_roots.iter().all(|root| {
+            self.snapshots.get(root).is_some_and(|snapshot| {
+                matches!(
+                    snapshot.state,
+                    DirectoryState::Ready | DirectoryState::Missing
+                )
+            })
+        })
+    }
     /// Populate legacy ownership-only surfaces and reconcile complete snapshots.
     /// Incomplete sources and disconnected monitors retain their saved layout.
     pub fn layout_desktops(&mut self, monitors: &[Monitor]) -> Result<bool, String> {
@@ -16,18 +29,15 @@ impl Workspace {
         {
             return Ok(false);
         }
-        if self.desktop_roots.iter().any(|root| {
-            self.snapshots
-                .get(root)
-                .is_none_or(|s| !matches!(s.state, DirectoryState::Ready | DirectoryState::Missing))
-        }) || (!self.shell_snapshot_ready
-            && self
-                .config
-                .presentation
-                .values()
-                .filter_map(|p| p.desktop.as_ref())
-                .flat_map(|d| &d.positions)
-                .any(|p| matches!(p.target, ItemTarget::Shell(_))))
+        if !self.desktop_sources_ready()
+            || (!self.shell_snapshot_ready
+                && self
+                    .config
+                    .presentation
+                    .values()
+                    .filter_map(|p| p.desktop.as_ref())
+                    .flat_map(|d| &d.positions)
+                    .any(|p| matches!(p.target, ItemTarget::Shell(_))))
         {
             return Ok(false);
         }

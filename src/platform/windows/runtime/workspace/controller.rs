@@ -171,7 +171,16 @@ pub(super) unsafe extern "system" fn controller_proc(
                     }
                     let changes = manager.model.refresh(update.snapshots);
                     manager.retarget_files(&changes.paths);
-                    manager.catalog_ready = true;
+                    manager.catalog_ready = manager.model.desktop_sources_ready();
+                    if !manager.catalog_ready {
+                        // Preserve requested_enabled for retry after a complete
+                        // scan, but never keep takeover active on partial data.
+                        if let Err(error) = manager.desktop_session.disable() {
+                            manager.report(&error.to_string());
+                        }
+                        manager.update_visibility();
+                        manager.report("桌面目录尚未完整读取，整理暂未启用；已保留原生恢复路径");
+                    }
                     if let Err(error) = manager.sync_boxes(true) {
                         manager.report(&error.to_string());
                         return 0;

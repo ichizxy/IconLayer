@@ -209,3 +209,44 @@ fn migrated_grid_save_keeps_the_valid_legacy_config_in_backup() {
         serde_json::to_value(legacy).unwrap()
     );
 }
+
+#[test]
+fn desktop_readiness_requires_complete_observation_of_every_root() {
+    let first = root();
+    let second = first.join("public-desktop");
+    let mut workspace =
+        Workspace::new(Config::default(), vec![first.clone(), second.clone()]).unwrap();
+    assert!(!workspace.desktop_sources_ready());
+    let snapshot = |root: PathBuf, state| DirectorySnapshot {
+        root,
+        state,
+        items: vec![],
+    };
+    workspace.refresh(vec![snapshot(first.clone(), DirectoryState::Ready)]);
+    assert!(!workspace.desktop_sources_ready());
+    for state in [
+        DirectoryState::Partial("entry denied".into()),
+        DirectoryState::Inaccessible("root denied".into()),
+    ] {
+        workspace.refresh(vec![
+            snapshot(first.clone(), DirectoryState::Ready),
+            snapshot(second.clone(), state),
+        ]);
+        assert!(!workspace.desktop_sources_ready());
+    }
+    workspace.refresh(vec![
+        snapshot(first.clone(), DirectoryState::Ready),
+        snapshot(second.clone(), DirectoryState::Missing),
+    ]);
+    assert!(workspace.desktop_sources_ready());
+    workspace.refresh(vec![
+        snapshot(first.clone(), DirectoryState::Partial("new failure".into())),
+        snapshot(second.clone(), DirectoryState::Ready),
+    ]);
+    assert!(!workspace.desktop_sources_ready());
+    workspace.refresh(vec![
+        snapshot(first, DirectoryState::Ready),
+        snapshot(second, DirectoryState::Ready),
+    ]);
+    assert!(workspace.desktop_sources_ready());
+}
