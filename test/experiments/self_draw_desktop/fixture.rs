@@ -2,20 +2,29 @@
 use crate::{
     Result,
     desktop::{Area, Background, NativeView, Profile, Raster},
-    shell::{self, FolderDrag},
+    shell::{self, FolderDrag, MenuAccess, PropertiesCommand},
 };
 use std::{
     collections::BTreeMap,
     fs,
-    os::windows::{ffi::OsStringExt, fs::MetadataExt, process::CommandExt},
+    os::windows::{
+        ffi::OsStringExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+        process::CommandExt,
+    },
     path::{Component, Path, PathBuf},
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HANDLE, HWND, POINT},
         Graphics::Imaging::*,
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetFileInformationByHandle,
+        },
         System::Com::*,
         UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
     },
@@ -194,6 +203,35 @@ impl Fixture {
         }
         Err("该样例不能打开：仅允许夹具内的目录、文本文档及指向二者的快捷方式".into())
     }
+
+    fn property_file(&self, paths: &[PathBuf]) -> Result<fs::File> {
+        let [path] = paths else {
+            return Err("只可查看单个夹具文本文档的属性".into());
+        };
+        if path.parent() != Some(self.root.as_path())
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+            || !self.validate(path)?.is_file()
+        {
+            return Err("只可查看单个夹具文本文档的属性".into());
+        }
+        // The system sheet has write-capable tabs. Give it only an ordinary
+        // fixture file and exclude aliases to files outside the fixture.
+        // Do not allow the selected file to be replaced during invocation.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe {
+            GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
+        }
+        if info.nNumberOfLinks != 1 || info.dwFileAttributes & (REPARSE_POINT | OFFLINE) != 0 {
+            return Err("样例属性不支持硬链接或重解析点".into());
+        }
+        Ok(file)
+    }
 }
 
 pub(crate) struct Entry {
@@ -212,6 +250,15 @@ pub(crate) trait Host {
     fn item_paths(&self) -> Result<Vec<PathBuf>>;
     fn entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>>;
     fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu>;
+    fn menu_access(&self, paths: Option<&[PathBuf]>) -> MenuAccess;
+    fn properties(
+        &self,
+        window: HWND,
+        paths: &[PathBuf],
+        menu: &IContextMenu,
+        command: PropertiesCommand,
+        point: POINT,
+    ) -> Result<()>;
     fn open(&self, window: HWND, paths: &[PathBuf]) -> Result<()>;
     fn drag(&self, window: HWND, paths: &[PathBuf], folder: &Path) -> Result<FolderDrag>;
 }
@@ -294,6 +341,26 @@ impl Host for PreviewHost {
             shell::background_menu(window)
         }
     }
+    fn menu_access(&self, paths: Option<&[PathBuf]>) -> MenuAccess {
+        paths.map_or_else(MenuAccess::default, |paths| MenuAccess {
+            open: !paths.is_empty()
+                && paths
+                    .iter()
+                    .all(|path| self.fixture.open_target(path).is_ok()),
+            properties: self.fixture.property_file(paths).is_ok(),
+        })
+    }
+    fn properties(
+        &self,
+        window: HWND,
+        paths: &[PathBuf],
+        menu: &IContextMenu,
+        command: PropertiesCommand,
+        point: POINT,
+    ) -> Result<()> {
+        let _only_fixture_file = self.fixture.property_file(paths)?;
+        command.invoke(window, menu, point)
+    }
     fn open(&self, window: HWND, paths: &[PathBuf]) -> Result<()> {
         let targets = paths
             .iter()
@@ -328,5 +395,52 @@ impl Host for PreviewHost {
             return Err("夹具拖放目标不是独立的真实目录".into());
         }
         FolderDrag::new(window, paths, folder)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn properties_only_accepts_one_unaliased_fixture_document() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = output_ready()
+            .unwrap()
+            .join(format!("property-check-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let fixture = Fixture { root };
+        let document = fixture.root.join("only-fixture.txt");
+        let alias = fixture.root.join("alias.txt");
+        fs::write(&document, "disposable sample").unwrap();
+        assert!(
+            fixture
+                .property_file(std::slice::from_ref(&document))
+                .is_ok()
+        );
+        assert!(fixture.property_file(&[]).is_err());
+        assert!(
+            fixture
+                .property_file(&[document.clone(), document.clone()])
+                .is_err()
+        );
+        assert!(
+            fixture
+                .property_file(std::slice::from_ref(&fixture.root))
+                .is_err()
+        );
+        fs::hard_link(&document, &alias).unwrap();
+        assert!(
+            fixture
+                .property_file(std::slice::from_ref(&document))
+                .is_err()
+        );
+        assert!(fixture.property_file(std::slice::from_ref(&alias)).is_err());
+        fs::remove_file(alias).unwrap();
+        fs::remove_file(document).unwrap();
+        fs::remove_dir(fixture.root).unwrap();
     }
 }

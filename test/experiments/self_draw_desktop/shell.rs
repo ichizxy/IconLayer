@@ -28,7 +28,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{Interface, PCWSTR, PSTR},
+    core::{Interface, PCSTR, PCWSTR, PSTR},
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 
@@ -347,11 +347,164 @@ impl Drop for Menu {
         }
     }
 }
-struct Forwarder(Option<IContextMenu3>, Option<IContextMenu2>);
+const FIRST_COMMAND: u32 = 1;
+const LAST_COMMAND: u32 = 0x6fff;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MenuAccess {
+    pub open: bool,
+    pub properties: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MenuChoice {
+    Dismissed,
+    Blocked,
+    Open,
+    Properties(PropertiesCommand),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PropertiesCommand(usize);
+
+fn classify(context: &IContextMenu, id: u32, access: MenuAccess) -> MenuChoice {
+    if !(FIRST_COMMAND..=LAST_COMMAND).contains(&id) || (!access.open && !access.properties) {
+        return MenuChoice::Blocked;
+    }
+    let offset = (id - FIRST_COMMAND) as usize;
+    let verb = |value: &str| {
+        if access.open && value.eq_ignore_ascii_case("open") {
+            MenuChoice::Open
+        } else if access.properties && value.eq_ignore_ascii_case("properties") {
+            MenuChoice::Properties(PropertiesCommand(offset))
+        } else {
+            MenuChoice::Blocked
+        }
+    };
+    unsafe {
+        let mut wide = [0u16; 128];
+        if context
+            .GetCommandString(
+                offset,
+                GCS_VERBW,
+                None,
+                PSTR(wide.as_mut_ptr().cast()),
+                wide.len() as u32,
+            )
+            .is_ok()
+        {
+            let text = String::from_utf16_lossy(
+                &wide[..wide.iter().position(|v| *v == 0).unwrap_or(wide.len())],
+            );
+            if !text.is_empty() {
+                return verb(&text);
+            }
+        }
+        // Some installed handlers only advertise an ANSI canonical verb.
+        // The supported verbs are ASCII; visible menu labels are never used
+        // to decide what may execute.
+        let mut ansi = [0u8; 128];
+        if context
+            .GetCommandString(
+                offset,
+                GCS_VERBA,
+                None,
+                PSTR(ansi.as_mut_ptr()),
+                ansi.len() as u32,
+            )
+            .is_ok()
+        {
+            if let Ok(text) = std::str::from_utf8(
+                &ansi[..ansi.iter().position(|v| *v == 0).unwrap_or(ansi.len())],
+            ) {
+                return verb(text);
+            }
+        }
+    }
+    MenuChoice::Blocked
+}
+
+fn restrict(menu: HMENU, describe: &impl Fn(u32) -> MenuChoice, depth: u8) {
+    if depth == 32 {
+        return;
+    }
+    unsafe {
+        for pos in 0..GetMenuItemCount(Some(menu)).max(0) as u32 {
+            let mut item = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE | MIIM_ID | MIIM_SUBMENU,
+                ..Default::default()
+            };
+            if GetMenuItemInfoW(menu, pos, true, &mut item).is_err()
+                || item.fType.contains(MFT_SEPARATOR)
+            {
+                continue;
+            }
+            if !item.hSubMenu.is_invalid() {
+                restrict(item.hSubMenu, describe, depth + 1);
+            } else if matches!(describe(item.wID), MenuChoice::Blocked) {
+                // Preserve the provider's label, icons, and owner-drawn
+                // payload. Windows passes the disabled state to its draw code.
+                let _ = EnableMenuItem(menu, pos, MF_BYPOSITION | MF_GRAYED);
+            }
+        }
+    }
+}
+
+fn contains_popup(menu: HMENU, wanted: HMENU, depth: u8) -> bool {
+    if menu == wanted {
+        return true;
+    }
+    if depth == 32 {
+        return false;
+    }
+    unsafe {
+        (0..GetMenuItemCount(Some(menu))).any(|pos| {
+            let child = GetSubMenu(menu, pos);
+            !child.is_invalid() && contains_popup(child, wanted, depth + 1)
+        })
+    }
+}
+
+fn enabled_leaf(menu: HMENU, wanted: u32, depth: u8) -> bool {
+    if depth == 32 {
+        return false;
+    }
+    unsafe {
+        (0..GetMenuItemCount(Some(menu)).max(0) as u32).any(|pos| {
+            let mut item = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID | MIIM_STATE | MIIM_SUBMENU,
+                ..Default::default()
+            };
+            GetMenuItemInfoW(menu, pos, true, &mut item).is_ok()
+                && item.fState.0 & MFS_DISABLED.0 == 0
+                && if item.hSubMenu.is_invalid() {
+                    item.wID == wanted
+                } else {
+                    enabled_leaf(item.hSubMenu, wanted, depth + 1)
+                }
+        })
+    }
+}
+
+struct Forwarder {
+    context: IContextMenu,
+    menu3: Option<IContextMenu3>,
+    menu2: Option<IContextMenu2>,
+    root: HMENU,
+    access: MenuAccess,
+}
 struct Subclass(HWND, Box<Forwarder>);
 impl Subclass {
-    fn new(window: HWND, context: &IContextMenu) -> Result<Self> {
-        let forward = Box::new(Forwarder(context.cast().ok(), context.cast().ok()));
+    fn new(window: HWND, context: &IContextMenu, root: HMENU, access: MenuAccess) -> Result<Self> {
+        let forward = Box::new(Forwarder {
+            context: context.clone(),
+            menu3: context.cast().ok(),
+            menu2: context.cast().ok(),
+            root,
+            access,
+        });
         let cookie = &*forward as *const Forwarder as usize;
         if unsafe { SetWindowSubclass(window.0, Some(on_menu), cookie, cookie) } == 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -386,20 +539,17 @@ unsafe extern "system" fn on_menu(
             WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
         ) {
             let forward = &*(data as *const Forwarder);
-            if let Some(menu) = &forward.0 {
+            let handled = if let Some(menu) = &forward.menu3 {
                 let mut result = Default::default();
-                if menu
-                    .HandleMenuMsg2(
-                        message,
-                        windows::Win32::Foundation::WPARAM(word),
-                        windows::Win32::Foundation::LPARAM(long),
-                        Some(&mut result),
-                    )
-                    .is_ok()
-                {
-                    return result.0;
-                }
-            } else if let Some(menu) = &forward.1 {
+                menu.HandleMenuMsg2(
+                    message,
+                    windows::Win32::Foundation::WPARAM(word),
+                    windows::Win32::Foundation::LPARAM(long),
+                    Some(&mut result),
+                )
+                .ok()
+                .map(|_| result.0)
+            } else if let Some(menu) = &forward.menu2 {
                 if message != WM_MENUCHAR
                     && menu
                         .HandleMenuMsg(
@@ -409,8 +559,27 @@ unsafe extern "system" fn on_menu(
                         )
                         .is_ok()
                 {
-                    return isize::from(matches!(message, WM_DRAWITEM | WM_MEASUREITEM));
+                    Some(isize::from(matches!(message, WM_DRAWITEM | WM_MEASUREITEM)))
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if message == WM_INITMENUPOPUP {
+                let popup = HMENU(word as _);
+                if contains_popup(forward.root, popup, 0) {
+                    // Dynamic submenu entries exist only after the Shell
+                    // provider handles WM_INITMENUPOPUP.
+                    restrict(
+                        popup,
+                        &|id| classify(&forward.context, id, forward.access),
+                        0,
+                    );
+                }
+            }
+            if let Some(result) = handled {
+                return result;
             }
         }
         DefSubclassProc(window, message, word, long)
@@ -419,21 +588,19 @@ unsafe extern "system" fn on_menu(
 
 pub(crate) fn show_menu(
     window: HWND,
-    context: IContextMenu,
+    context: &IContextMenu,
     point: POINT,
     extended: bool,
-) -> Result<Option<String>> {
-    const FIRST: u32 = 1;
-    const LAST: u32 = 0x6fff;
+    access: MenuAccess,
+) -> Result<MenuChoice> {
     unsafe {
         let menu = Menu(CreatePopupMenu()?);
-        let _subclass = Subclass::new(window, &context)?;
         context
             .QueryContextMenu(
                 menu.0,
                 0,
-                FIRST,
-                LAST,
+                FIRST_COMMAND,
+                LAST_COMMAND,
                 if extended {
                     CMF_EXTENDEDVERBS
                 } else {
@@ -441,6 +608,8 @@ pub(crate) fn show_menu(
                 },
             )
             .ok()?;
+        restrict(menu.0, &|id| classify(context, id, access), 0);
+        let _subclass = Subclass::new(window, context, menu.0, access)?;
         let _ = SetForegroundWindow(window);
         let choice = TrackPopupMenu(
             menu.0,
@@ -452,25 +621,35 @@ pub(crate) fn show_menu(
             None,
         )
         .0 as u32;
-        if !(FIRST..=LAST).contains(&choice) {
-            return Ok(None);
+        // Recheck even for a command returned by owner-drawn WM_MENUCHAR.
+        Ok(if choice == 0 {
+            MenuChoice::Dismissed
+        } else if enabled_leaf(menu.0, choice, 0) {
+            classify(context, choice, access)
+        } else {
+            MenuChoice::Blocked
+        })
+    }
+}
+
+impl PropertiesCommand {
+    pub fn invoke(self, window: HWND, context: &IContextMenu, point: POINT) -> Result<()> {
+        let command = CMINVOKECOMMANDINFOEX {
+            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            // The canonical "properties" was verified in this menu. Invoke
+            // that exact offset on the same context, not a guessed menu label.
+            fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+            hwnd: window,
+            lpVerb: PCSTR(self.0 as *const u8),
+            lpVerbW: PCWSTR(self.0 as *const u16),
+            nShow: SW_SHOWNORMAL.0,
+            ptInvoke: point,
+            ..Default::default()
+        };
+        unsafe {
+            context.InvokeCommand((&command as *const CMINVOKECOMMANDINFOEX).cast())?;
         }
-        // The preview leaves Shell labels/structure intact, but never invokes
-        // unbounded desktop/extension verbs. The host gates the returned verb.
-        let mut name = [0u16; 256];
-        let verb = context.GetCommandString(
-            (choice - FIRST) as usize,
-            GCS_VERBW,
-            None,
-            PSTR(name.as_mut_ptr().cast()),
-            name.len() as u32,
-        );
-        if verb.is_err() {
-            return Ok(Some(String::new()));
-        }
-        Ok(Some(String::from_utf16_lossy(
-            &name[..name.iter().position(|v| *v == 0).unwrap_or(name.len())],
-        )))
+        Ok(())
     }
 }
 
@@ -620,6 +799,52 @@ mod tests {
                 }
             }
             OleUninitialize();
+        }
+    }
+
+    #[test]
+    fn menu_gates_leaves_without_replacing_labels_or_submenus() {
+        use windows::core::w;
+        unsafe {
+            let root = Menu(CreatePopupMenu().unwrap());
+            let submenu = CreatePopupMenu().unwrap();
+            AppendMenuW(root.0, MF_STRING, 1, w!("Open")).unwrap();
+            AppendMenuW(root.0, MF_OWNERDRAW, 2, PCWSTR::null()).unwrap();
+            AppendMenuW(root.0, MF_POPUP, submenu.0 as usize, w!("More")).unwrap();
+            let command = |id| {
+                if id == 1 {
+                    MenuChoice::Open
+                } else {
+                    MenuChoice::Blocked
+                }
+            };
+            restrict(root.0, &command, 0);
+            assert!(contains_popup(root.0, submenu, 0));
+
+            // The provider can add the leaf only on submenu entry. The same
+            // pass runs after WM_INITMENUPOPUP forwarding.
+            AppendMenuW(submenu, MF_STRING, 3, w!("New")).unwrap();
+            restrict(submenu, &command, 0);
+            let state = |menu, position| {
+                let mut info = MENUITEMINFOW {
+                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_FTYPE | MIIM_STATE,
+                    ..Default::default()
+                };
+                GetMenuItemInfoW(menu, position, true, &mut info).unwrap();
+                (info.fType, info.fState.0 & MFS_GRAYED.0 != 0)
+            };
+            assert!(!state(root.0, 0).1);
+            assert!(state(root.0, 1).0.contains(MFT_OWNERDRAW));
+            assert!(state(root.0, 1).1);
+            assert!(!state(root.0, 2).1);
+            assert!(state(submenu, 0).1);
+            assert!(enabled_leaf(root.0, 1, 0));
+            assert!(!enabled_leaf(root.0, 2, 0));
+            assert!(!enabled_leaf(root.0, 3, 0));
+            let mut name = [0u16; 12];
+            let len = GetMenuStringW(submenu, 0, Some(&mut name), MF_BYPOSITION) as usize;
+            assert_eq!(String::from_utf16_lossy(&name[..len]), "New");
         }
     }
 }

@@ -428,29 +428,35 @@ impl Window {
                     "desktop-background-menu"
                 };
                 let context = self.host.menu(window, paths.as_deref())?;
+                let access = self.host.menu_access(paths.as_deref());
                 self.model.borrow_mut().last = json!({"kind":kind,"items":ids,"state":"shown"});
                 self.report();
                 unsafe {
                     let _ = UpdateWindow(window);
                 }
-                let verb =
-                    shell::show_menu(window, context, screen(window, point), modifiers().shift)?;
-                let invoked = if verb
-                    .as_ref()
-                    .is_some_and(|v| v.eq_ignore_ascii_case("open"))
-                {
-                    if let Some(paths) = paths {
-                        self.host.open(window, &paths)?;
-                        true
-                    } else {
-                        false
+                let anchor = screen(window, point);
+                let choice = shell::show_menu(window, &context, anchor, modifiers().shift, access)?;
+                let (state, verb) = match choice {
+                    shell::MenuChoice::Dismissed => ("dismissed", None),
+                    shell::MenuChoice::Blocked => ("blocked", None),
+                    shell::MenuChoice::Open => {
+                        self.host
+                            .open(window, paths.as_deref().ok_or("背景菜单没有项目")?)?;
+                        ("invoked", Some("open"))
                     }
-                } else {
-                    false
+                    shell::MenuChoice::Properties(command) => {
+                        self.host.properties(
+                            window,
+                            paths.as_deref().ok_or("背景菜单没有项目")?,
+                            &context,
+                            command,
+                            anchor,
+                        )?;
+                        ("invoked", Some("properties"))
+                    }
                 };
                 self.model.borrow_mut().last = json!({"kind":kind,"items":ids,
-                    "state":if verb.is_none() {"dismissed"} else if invoked {"invoked"} else {"blocked"},
-                    "verb":verb});
+                    "state":state,"verb":verb});
             }
             Action::Reorder(placements) => {
                 let mut model = self.model.borrow_mut();
