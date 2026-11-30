@@ -1,0 +1,805 @@
+//! Desktop selection and pointer gestures in the host's physical coordinates.
+//! The host owns input capture and commits actions. Previews never edit layout.
+use desktop_organizer::domain::{
+    catalog::ItemTarget,
+    desktop_surface::{DesktopPosition, DesktopSurface},
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(test)]
+#[path = "input/tests.rs"]
+mod tests;
+
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn contains(self, p: Point) -> bool {
+        (self.left..self.right).contains(&p.x) && (self.top..self.bottom).contains(&p.y)
+    }
+
+    fn intersection(self, other: Self) -> Option<Self> {
+        let result = Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        };
+        (result.left < result.right && result.top < result.bottom).then_some(result)
+    }
+
+    fn covering(a: Point, b: Point) -> Self {
+        Self {
+            left: a.x.min(b.x),
+            top: a.y.min(b.y),
+            right: a.x.max(b.x).saturating_add(1),
+            bottom: a.y.max(b.y).saturating_add(1),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Item {
+    pub id: usize,
+    pub icon: Rect,
+    pub label: Rect,
+    pub cell: Point,
+    pub folder: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Grid {
+    /// Entire interactive surface, including margins and incomplete cells.
+    pub bounds: Rect,
+    /// Top-left of the first complete slot, in the same coordinates as bounds.
+    pub origin: Point,
+    pub step: Point,
+}
+
+pub struct Layout<'a> {
+    /// Stable IDs in paint order. Shift ranges follow the visible rows.
+    pub items: &'a [Item],
+    pub grid: Grid,
+}
+
+impl Layout<'_> {
+    fn hit(&self, p: Point, raised: Option<usize>) -> Option<&Item> {
+        if !self.grid.bounds.contains(p) {
+            return None;
+        }
+        let covers = |i: &&Item| i.icon.contains(p) || i.label.contains(p);
+        let top = raised.and_then(|id| self.item(id)).filter(covers);
+        top.or_else(|| self.items.iter().rev().find(covers))
+    }
+
+    fn item(&self, id: usize) -> Option<&Item> {
+        self.items.iter().find(|item| item.id == id)
+    }
+
+    fn ids(&self, selected: &BTreeSet<usize>) -> Vec<usize> {
+        self.items
+            .iter()
+            .filter(|item| selected.contains(&item.id))
+            .map(|item| item.id)
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub double_ms: u32,
+    /// Width and height of the system double-click rectangle.
+    pub double_width: i32,
+    pub double_height: i32,
+    /// System drag tolerances on each side of the press point.
+    pub drag_width: i32,
+    pub drag_height: i32,
+    pub single_click: bool,
+}
+
+impl Limits {
+    fn dragged(self, a: Point, b: Point) -> bool {
+        axis_distance(a.x, b.x) >= i64::from(self.drag_width.max(1))
+            || axis_distance(a.y, b.y) >= i64::from(self.drag_height.max(1))
+    }
+
+    fn paired(self, a: Click, b: Click) -> bool {
+        a.id == b.id
+            && b.time.wrapping_sub(a.time) <= self.double_ms
+            && axis_distance(a.origin.x, b.origin.x) <= i64::from(self.double_width.max(0)) / 2
+            && axis_distance(a.origin.y, b.origin.y) <= i64::from(self.double_height.max(0)) / 2
+    }
+}
+
+fn axis_distance(a: i32, b: i32) -> i64 {
+    (i64::from(a) - i64::from(b)).abs()
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl Modifiers {
+    fn plain(self) -> bool {
+        !self.ctrl && !self.shift && !self.alt
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Key {
+    Left,
+    Right,
+    Up,
+    Down,
+    A,
+    Enter,
+    Escape,
+    Menu,
+    F10,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Event {
+    LeftDown(Point, Modifiers, u32),
+    LeftUp(Point, Modifiers, u32),
+    RightDown(Point),
+    RightUp(Point),
+    Move(Point, Modifiers),
+    Key(Key, Modifiers),
+    Modifiers(Modifiers),
+    Focus(bool),
+    Cancel,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Action {
+    Open(Vec<usize>),
+    Context { target: ContextTarget, point: Point },
+    Reorder(Vec<Placement>),
+    Drop { items: Vec<usize>, target: usize },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ContextTarget {
+    Items(Vec<usize>),
+    Background,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Placement {
+    pub id: usize,
+    pub cell: Point,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DragPreview {
+    /// Continuous pointer offset (not the snapped placement).
+    pub delta: Point,
+    pub target: Option<usize>,
+    /// Changed cells only, including any displaced occupant.
+    pub placements: Vec<Placement>,
+}
+
+#[derive(Clone, Default)]
+struct Selection {
+    ids: BTreeSet<usize>,
+    anchor: Option<usize>,
+    focus: Option<usize>,
+}
+
+impl Selection {
+    fn single(&mut self, id: usize) {
+        self.ids = BTreeSet::from([id]);
+        self.anchor = Some(id);
+        self.focus = Some(id);
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Click {
+    id: usize,
+    origin: Point,
+    time: u32,
+}
+
+struct ItemPress {
+    click: Click,
+    plain: bool,
+    drag: Option<DragPreview>,
+}
+
+struct Marquee {
+    origin: Point,
+    baseline: Selection,
+    // Selecting an item may grow its label. Do not let the resulting paint
+    // change the selection footprint midway through this rubber band.
+    footprints: Vec<Item>,
+    rect: Option<Rect>,
+}
+
+struct RightPress {
+    origin: Point,
+    item: Option<usize>,
+    dragged: bool,
+}
+
+enum Gesture {
+    Item(ItemPress),
+    Marquee(Marquee),
+    Right(RightPress),
+}
+
+#[derive(Default)]
+pub struct Input {
+    selection: Selection,
+    range_base: Option<BTreeSet<usize>>,
+    active: bool,
+    gesture: Option<Gesture>,
+    last_click: Option<Click>,
+}
+
+impl Input {
+    pub fn selected(&self) -> &BTreeSet<usize> {
+        &self.selection.ids
+    }
+
+    pub fn focus(&self) -> Option<usize> {
+        self.active.then_some(self.selection.focus).flatten()
+    }
+
+    pub fn anchor(&self) -> Option<usize> {
+        self.selection.anchor
+    }
+
+    pub fn hit(&self, layout: &Layout<'_>, p: Point) -> Option<usize> {
+        layout.hit(p, self.raised()).map(|i| i.id)
+    }
+
+    fn raised(&self) -> Option<usize> {
+        self.focus().filter(|id| self.selection.ids.contains(id))
+    }
+
+    pub fn marquee(&self) -> Option<Rect> {
+        match self.gesture.as_ref() {
+            Some(Gesture::Marquee(m)) => m.rect,
+            _ => None,
+        }
+    }
+
+    pub fn drag(&self) -> Option<&DragPreview> {
+        match self.gesture.as_ref() {
+            Some(Gesture::Item(press)) => press.drag.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn tracking(&self) -> bool {
+        self.gesture.is_some()
+    }
+
+    pub fn handle(&mut self, layout: &Layout<'_>, limits: Limits, event: Event) -> Option<Action> {
+        match event {
+            Event::LeftDown(p, mods, time) => self.left_down(layout, p, mods, time),
+            Event::LeftUp(p, mods, _time) => return self.left_up(layout, limits, p, mods),
+            Event::RightDown(p) => self.right_down(layout, p),
+            Event::RightUp(p) => return self.right_up(layout, limits, p),
+            Event::Move(p, mods) => self.motion(layout, limits, p, mods),
+            Event::Key(key, mods) => return self.key(layout, key, mods),
+            Event::Modifiers(mods) => {
+                if !mods.shift {
+                    self.range_base = None;
+                }
+                if let Some(Gesture::Marquee(m)) = self.gesture.as_mut() {
+                    update_marquee(m, &mut self.selection, mods);
+                }
+            }
+            Event::Focus(active) => {
+                self.active = active;
+                if !active {
+                    self.cancel();
+                }
+            }
+            // Releasing capture after a successful up may notify synchronously.
+            // An idle notification must not break the pending double-click pair.
+            Event::Cancel if self.tracking() => self.cancel(),
+            Event::Cancel => {}
+        }
+        None
+    }
+
+    fn left_down(&mut self, layout: &Layout<'_>, p: Point, mods: Modifiers, time: u32) {
+        if self.tracking() || !layout.grid.bounds.contains(p) {
+            return;
+        }
+        if !mods.ctrl || !mods.shift {
+            self.range_base = None;
+        }
+        if let Some(id) = self.hit(layout, p) {
+            if mods.shift {
+                self.select_range(layout, id, mods.ctrl);
+            } else if mods.ctrl {
+                self.selection.anchor = Some(id);
+                self.selection.focus = Some(id);
+                if !self.selection.ids.remove(&id) {
+                    self.selection.ids.insert(id);
+                }
+            } else if !self.selection.ids.contains(&id) {
+                self.selection.single(id);
+            } else {
+                self.selection.focus = Some(id);
+                self.selection.anchor = Some(id);
+            }
+            if !mods.plain() {
+                self.last_click = None;
+            }
+            self.gesture = Some(Gesture::Item(ItemPress {
+                click: Click {
+                    id,
+                    origin: p,
+                    time,
+                },
+                plain: mods.plain(),
+                drag: None,
+            }));
+        } else {
+            self.range_base = None;
+            self.last_click = None;
+            let baseline = self.selection.clone();
+            if !mods.ctrl && !mods.shift {
+                self.selection.clear();
+            }
+            self.gesture = Some(Gesture::Marquee(Marquee {
+                origin: p,
+                baseline,
+                footprints: layout.items.to_vec(),
+                rect: None,
+            }));
+        }
+    }
+
+    fn left_up(
+        &mut self,
+        layout: &Layout<'_>,
+        limits: Limits,
+        p: Point,
+        mods: Modifiers,
+    ) -> Option<Action> {
+        if matches!(self.gesture, Some(Gesture::Right(_))) {
+            return None;
+        }
+        // Capture may deliver the release before the last move.
+        self.motion(layout, limits, p, mods);
+        let Gesture::Item(press) = self.gesture.take()? else {
+            return None;
+        };
+        if let Some(drag) = press.drag {
+            if let Some(target) = drag.target {
+                return Some(Action::Drop {
+                    items: layout.ids(self.selected()),
+                    target,
+                });
+            }
+            return (!drag.placements.is_empty()).then_some(Action::Reorder(drag.placements));
+        }
+        let click = press.click;
+        if !press.plain
+            || !mods.plain()
+            || limits.dragged(click.origin, p)
+            || self.hit(layout, p) != Some(click.id)
+        {
+            self.last_click = None;
+            return None;
+        }
+        self.selection.single(click.id);
+        let paired = self
+            .last_click
+            .take()
+            .is_some_and(|a| limits.paired(a, click));
+        if limits.single_click {
+            self.last_click = Some(click);
+            (!paired).then(|| Action::Open(vec![click.id]))
+        } else if paired {
+            Some(Action::Open(vec![click.id]))
+        } else {
+            self.last_click = Some(click);
+            None
+        }
+    }
+
+    fn right_down(&mut self, layout: &Layout<'_>, p: Point) {
+        if self.tracking() || !layout.grid.bounds.contains(p) {
+            return;
+        }
+        self.last_click = None;
+        self.range_base = None;
+        let item = self.hit(layout, p);
+        if let Some(id) = item {
+            if self.selection.ids.contains(&id) {
+                self.selection.focus = Some(id);
+            } else {
+                self.selection.single(id);
+            }
+        } else {
+            self.selection.clear();
+        }
+        self.gesture = Some(Gesture::Right(RightPress {
+            origin: p,
+            item,
+            dragged: false,
+        }));
+    }
+
+    fn right_up(&mut self, layout: &Layout<'_>, limits: Limits, p: Point) -> Option<Action> {
+        if !matches!(self.gesture, Some(Gesture::Right(_))) {
+            return None;
+        }
+        let Some(Gesture::Right(press)) = self.gesture.take() else {
+            unreachable!();
+        };
+        if press.dragged
+            || limits.dragged(press.origin, p)
+            || !layout.grid.bounds.contains(p)
+            || self.hit(layout, p) != press.item
+        {
+            return None;
+        }
+        let target = press.item.map_or(ContextTarget::Background, |_| {
+            ContextTarget::Items(layout.ids(self.selected()))
+        });
+        Some(Action::Context { target, point: p })
+    }
+
+    fn motion(&mut self, layout: &Layout<'_>, limits: Limits, p: Point, mods: Modifiers) {
+        let raised = self.raised();
+        match self.gesture.as_mut() {
+            Some(Gesture::Item(press)) => {
+                if press.drag.is_some() || limits.dragged(press.click.origin, p) {
+                    self.last_click = None;
+                    if self.selection.ids.contains(&press.click.id) {
+                        press.drag = Some(drag_preview(
+                            layout,
+                            &self.selection.ids,
+                            press.click.origin,
+                            p,
+                            raised,
+                        ));
+                    }
+                }
+            }
+            Some(Gesture::Marquee(m)) => {
+                if m.rect.is_some() || limits.dragged(m.origin, p) {
+                    m.rect = Rect::covering(m.origin, p).intersection(layout.grid.bounds);
+                }
+                update_marquee(m, &mut self.selection, mods);
+            }
+            Some(Gesture::Right(press)) => {
+                press.dragged |= limits.dragged(press.origin, p);
+            }
+            None => {}
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(Gesture::Marquee(m)) = self.gesture.take() {
+            self.selection = m.baseline;
+        }
+        self.range_base = None;
+        self.last_click = None;
+    }
+
+    fn select_range(&mut self, layout: &Layout<'_>, to: usize, add: bool) {
+        let anchor = self
+            .selection
+            .anchor
+            .filter(|id| layout.item(*id).is_some())
+            .or_else(|| self.selection.focus.filter(|id| layout.item(*id).is_some()))
+            .unwrap_or(to);
+        let rank = |item: &Item| (item.cell.y, item.cell.x, item.id);
+        let (Some(a), Some(b)) = (layout.item(anchor).map(rank), layout.item(to).map(rank)) else {
+            return;
+        };
+        let bounds = a.min(b)..=a.max(b);
+        let range = layout
+            .items
+            .iter()
+            .filter_map(|item| bounds.contains(&rank(item)).then_some(item.id));
+        self.selection.ids = if add {
+            let base = self
+                .range_base
+                .get_or_insert_with(|| self.selection.ids.clone());
+            base.iter().copied().chain(range).collect()
+        } else {
+            self.range_base = None;
+            range.collect()
+        };
+        self.selection.anchor = Some(anchor);
+        self.selection.focus = Some(to);
+    }
+
+    fn key(&mut self, layout: &Layout<'_>, key: Key, mods: Modifiers) -> Option<Action> {
+        if key == Key::Escape {
+            if self.tracking() {
+                self.cancel();
+            } else if self.active {
+                self.cancel();
+                self.selection.clear();
+            }
+            return None;
+        }
+        if !self.active || self.tracking() || mods.alt {
+            return None;
+        }
+        self.last_click = None;
+        if !mods.ctrl || !mods.shift {
+            self.range_base = None;
+        }
+        match key {
+            Key::Left | Key::Right | Key::Up | Key::Down => {
+                if let Some(id) = next_focus(layout, self.selection.focus, key) {
+                    if mods.shift {
+                        self.select_range(layout, id, mods.ctrl);
+                    } else if mods.ctrl {
+                        self.selection.focus = Some(id);
+                    } else {
+                        self.selection.single(id);
+                    }
+                }
+            }
+            Key::A if mods.ctrl => {
+                self.selection.ids = layout.items.iter().map(|item| item.id).collect();
+                if self.selection.focus.is_none() {
+                    self.selection.focus = layout.items.first().map(|item| item.id);
+                }
+                if self.selection.anchor.is_none() {
+                    self.selection.anchor = self.selection.focus;
+                }
+            }
+            Key::Enter if mods.plain() => {
+                let selection = layout.ids(self.selected());
+                return (!selection.is_empty()).then_some(Action::Open(selection));
+            }
+            Key::Menu | Key::F10 if !mods.ctrl && (key == Key::Menu || mods.shift) => {
+                return Some(self.keyboard_context(layout));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn keyboard_context(&mut self, layout: &Layout<'_>) -> Action {
+        let point = if let Some(item) = self.selection.focus.and_then(|id| layout.item(id)) {
+            if !self.selection.ids.contains(&item.id) {
+                self.selection.single(item.id);
+            }
+            Point {
+                x: item.label.left,
+                y: item.label.bottom,
+            }
+        } else {
+            Point {
+                x: layout.grid.bounds.left,
+                y: layout.grid.bounds.top,
+            }
+        };
+        let ids = layout.ids(self.selected());
+        Action::Context {
+            target: if ids.is_empty() {
+                ContextTarget::Background
+            } else {
+                ContextTarget::Items(ids)
+            },
+            point,
+        }
+    }
+}
+
+fn update_marquee(marquee: &Marquee, selected: &mut Selection, mods: Modifiers) {
+    let baseline = &marquee.baseline;
+    let Some(rect) = marquee.rect else {
+        if mods.ctrl || mods.shift {
+            *selected = baseline.clone();
+        } else {
+            selected.clear();
+        }
+        return;
+    };
+    let inside = marquee.footprints.iter().filter(|item| {
+        rect.intersection(item.icon).is_some() || rect.intersection(item.label).is_some()
+    });
+    selected.ids = if mods.ctrl || mods.shift {
+        baseline.ids.clone()
+    } else {
+        BTreeSet::new()
+    };
+    for id in inside.map(|item| item.id) {
+        if !mods.ctrl || mods.shift || !selected.ids.remove(&id) {
+            selected.ids.insert(id);
+        }
+    }
+    let focus = baseline
+        .focus
+        .filter(|id| selected.ids.contains(id))
+        .or_else(|| {
+            marquee
+                .footprints
+                .iter()
+                .find(|item| selected.ids.contains(&item.id))
+                .map(|item| item.id)
+        });
+    selected.focus = focus;
+    selected.anchor = baseline
+        .anchor
+        .filter(|id| selected.ids.contains(id))
+        .or(focus);
+}
+
+fn next_focus(layout: &Layout<'_>, current: Option<usize>, key: Key) -> Option<usize> {
+    let Some(item) = current.and_then(|id| layout.item(id)) else {
+        return layout.items.first().map(|item| item.id);
+    };
+    let horizontal = matches!(key, Key::Left | Key::Right);
+    let direction = if matches!(key, Key::Left | Key::Up) {
+        -1
+    } else {
+        1
+    };
+    layout
+        .items
+        .iter()
+        .filter_map(|other| {
+            let x = i64::from(other.cell.x) - i64::from(item.cell.x);
+            let y = i64::from(other.cell.y) - i64::from(item.cell.y);
+            let (forward, side) = if horizontal { (x, y) } else { (y, x) };
+            let forward = forward * direction;
+            let distance = i128::from(forward).pow(2) + i128::from(side).pow(2);
+            (forward > 0).then_some(((side != 0, distance, side.abs()), other.id))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, id)| id)
+}
+
+fn drag_preview(
+    layout: &Layout<'_>,
+    selected: &BTreeSet<usize>,
+    origin: Point,
+    p: Point,
+    raised: Option<usize>,
+) -> DragPreview {
+    let mut preview = DragPreview {
+        delta: Point {
+            x: p.x.saturating_sub(origin.x),
+            y: p.y.saturating_sub(origin.y),
+        },
+        target: None,
+        placements: Vec::new(),
+    };
+    if !layout.grid.bounds.contains(p) {
+        return preview;
+    }
+    if let Some(item) = layout.hit(p, raised) {
+        // A Shell target and a local grid edit are mutually exclusive.
+        if item.folder && !selected.contains(&item.id) {
+            preview.target = Some(item.id);
+        }
+    } else {
+        preview.placements = placement(layout, selected, preview.delta).unwrap_or_default();
+    }
+    preview
+}
+
+fn placement(
+    layout: &Layout<'_>,
+    selected: &BTreeSet<usize>,
+    delta: Point,
+) -> Option<Vec<Placement>> {
+    let Grid {
+        bounds,
+        origin,
+        step,
+    } = layout.grid;
+    if step.x <= 0 || step.y <= 0 || !bounds.contains(origin) {
+        return None;
+    }
+    let width = bounds.right.checked_sub(origin.x)?;
+    let height = bounds.bottom.checked_sub(origin.y)?;
+    let columns = width / step.x;
+    let rows = height / step.y;
+    if columns < 1 || rows < 1 {
+        return None;
+    }
+    let mut occupied = BTreeSet::new();
+    let offsets: Option<Vec<_>> = layout
+        .items
+        .iter()
+        .map(|i| {
+            let x = i.cell.x.checked_sub(origin.x)?;
+            let y = i.cell.y.checked_sub(origin.y)?;
+            (x >= 0
+                && x < columns * step.x
+                && x % step.x == 0
+                && y >= 0
+                && y < rows * step.y
+                && y % step.y == 0
+                && occupied.insert((x, y)))
+            .then_some((i.id, x, y))
+        })
+        .collect();
+    let offsets = offsets?;
+    let mut moving = offsets.iter().filter(|(id, _, _)| selected.contains(id));
+    let &(_, x, y) = moving.next()?;
+    let (left, right, top, bottom) = moving.fold((x, x, y, y), |(l, r, t, b), &(_, x, y)| {
+        (l.min(x), r.max(x), t.min(y), b.max(y))
+    });
+    let snap = |value: i32, step: i32, min: i32, max: i32| {
+        let step = i64::from(step);
+        ((i64::from(value) + step / 2).div_euclid(step) * step)
+            .clamp(i64::from(min), i64::from(max)) as i32
+    };
+    let dx = snap(delta.x, step.x, -left, (columns - 1) * step.x - right);
+    let dy = snap(delta.y, step.y, -top, (rows - 1) * step.y - bottom);
+    if dx == 0 && dy == 0 {
+        return Some(Vec::new());
+    }
+    // Reuse production's grid reservation and vacated-cell collision resolver.
+    // Only the adapter sees fixture IDs; nothing reaches the actual Shell here.
+    let by_target: BTreeMap<_, _> = offsets
+        .iter()
+        .map(|&(id, x, y)| (ItemTarget::Shell(id.to_string()), (id, x, y)))
+        .collect();
+    let initial: Vec<_> = offsets
+        .iter()
+        .map(|&(id, x, y)| DesktopPosition {
+            target: ItemTarget::Shell(id.to_string()),
+            x,
+            y,
+        })
+        .collect();
+    let targets: Vec<_> = initial.iter().map(|p| p.target.clone()).collect();
+    let moved = initial
+        .iter()
+        .filter(|p| selected.contains(&by_target[&p.target].0))
+        .map(|p| DesktopPosition {
+            target: p.target.clone(),
+            x: p.x + dx,
+            y: p.y + dy,
+        })
+        .collect();
+    let mut desktop = DesktopSurface { positions: initial };
+    desktop
+        .relocate(&targets, moved, columns, (step.x, step.y))
+        .ok()?;
+    Some(
+        desktop
+            .positions
+            .into_iter()
+            .filter_map(|p| {
+                let &(id, x, y) = by_target.get(&p.target)?;
+                (x != p.x || y != p.y).then_some(Placement {
+                    id,
+                    cell: Point {
+                        x: origin.x + p.x,
+                        y: origin.y + p.y,
+                    },
+                })
+            })
+            .collect(),
+    )
+}

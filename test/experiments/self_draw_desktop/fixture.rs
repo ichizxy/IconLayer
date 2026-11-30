@@ -1,0 +1,255 @@
+//! Preview-only data and actions. The Window/Surface know no fixture paths.
+use crate::{
+    Result,
+    desktop::{Area, Background, NativeView, Profile, Raster},
+    shell::{self, FolderDrag},
+};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::windows::{ffi::OsStringExt, fs::MetadataExt, process::CommandExt},
+    path::{Component, Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use windows::{
+    Win32::{
+        Foundation::HWND,
+        Graphics::Imaging::*,
+        System::Com::*,
+        UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
+    },
+    core::{Interface, PCWSTR, w},
+};
+
+const MARKER: &str = ".self-draw-desktop-fixture";
+const REPARSE_POINT: u32 = 0x400;
+const OFFLINE: u32 = 0x1000;
+
+fn output() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("test/output/self-draw-desktop")
+}
+
+fn reject_reparse(path: &Path) -> Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_attributes() & (REPARSE_POINT | OFFLINE) != 0 {
+        return Err(format!("夹具不允许重解析点或脱机路径：{}", path.display()).into());
+    }
+    Ok(metadata)
+}
+
+fn output_ready() -> Result<PathBuf> {
+    let base = output();
+    for path in base.ancestors() {
+        if path.exists() { reject_reparse(path)?; }
+    }
+    fs::create_dir_all(&base)?;
+    Ok(base)
+}
+
+fn absolute(path: &Path) -> Result<PathBuf> {
+    if path.components().any(|p| p == Component::ParentDir) {
+        return Err("夹具路径不能使用 ..".into());
+    }
+    Ok(std::path::absolute(path)?)
+}
+
+pub(crate) fn report_path(path: &Path) -> Result<PathBuf> {
+    let path = absolute(path)?;
+    let base = output_ready()?;
+    let parent = path.parent().ok_or("检查报告缺少文件名")?;
+    if !(parent == base || parent.parent() == Some(base.as_path())) || !path.starts_with(&base)
+        || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return Err("检查报告只可写入 test/output/self-draw-desktop 下的 JSON".into());
+    }
+    reject_reparse(parent)?;
+    if path.exists() { reject_reparse(&path)?; }
+    Ok(path)
+}
+
+pub(crate) struct Fixture {
+    pub root: PathBuf,
+}
+impl Fixture {
+    pub fn prepare(path: Option<PathBuf>) -> Result<Self> {
+        let base = output_ready()?;
+        let root = if let Some(path) = path {
+            absolute(&path)?
+        } else {
+            let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+            let name = format!("run-{}-{nonce}", std::process::id());
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("test/fixtures/self-draw-desktop/New-Fixture.ps1");
+            // Use inbox Windows PowerShell, not PATH-resolved pwsh. The
+            // helper runs only on startup; it never grabs foreground input.
+            let mut system = [0u16; 512];
+            let count = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
+            if count == 0 || count >= system.len() {
+                return Err("找不到 Windows 系统目录".into());
+            }
+            let powershell = PathBuf::from(std::ffi::OsString::from_wide(&system[..count]))
+                .join("WindowsPowerShell/v1.0/powershell.exe");
+            let script = Command::new(powershell)
+                .args(["-NoProfile", "-NonInteractive", "-File"])
+                .arg(source)
+                .args(["-RunName", &name])
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .output()?;
+            if !script.status.success() {
+                return Err(format!("不能生成预览夹具：{}", String::from_utf8_lossy(&script.stderr).trim()).into());
+            }
+            base.join(name)
+        };
+        if root.parent() != Some(base.as_path()) || !reject_reparse(&root)?.is_dir() {
+            return Err("预览只接受专用测试输出目录中的生成夹具".into());
+        }
+        let marker = root.join(MARKER);
+        if !reject_reparse(&marker)?.is_file() || fs::read(&marker)? != b"self-draw-desktop-fixture-v1" {
+            return Err("夹具标记无效；请使用 New-Fixture.ps1 创建新夹具".into());
+        }
+        Ok(Self { root })
+    }
+    fn validate(&self, path: &Path) -> Result<fs::Metadata> {
+        reject_reparse(&self.root)?;
+        let tail = path.strip_prefix(&self.root)?;
+        let mut part = self.root.clone();
+        for component in tail.components() {
+            let Component::Normal(name) = component else { return Err("夹具路径越界".into()) };
+            part.push(name);
+            reject_reparse(&part)?;
+        }
+        reject_reparse(&part)
+    }
+    fn validate_tree(&self, path: &Path) -> Result<()> {
+        let mut pending = vec![path.to_owned()];
+        for _ in 0..4096 {
+            let Some(path) = pending.pop() else { return Ok(()) };
+            if self.validate(&path)?.is_dir() {
+                for entry in fs::read_dir(path)? { pending.push(entry?.path()); }
+            }
+        }
+        Err("夹具操作超过目录大小限制".into())
+    }
+    fn open_target(&self, path: &Path) -> Result<PathBuf> {
+        if self.validate(path)?.is_dir() || path.extension().is_some_and(|v| v.eq_ignore_ascii_case("txt")) {
+            return Ok(path.to_owned());
+        }
+        if path.extension().is_some_and(|v| v.eq_ignore_ascii_case("lnk")) {
+            unsafe {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                let persist: IPersistFile = link.cast()?;
+                let name = shell::wide(path);
+                persist.Load(PCWSTR(name.as_ptr()), STGM_READ)?;
+                let mut target = [0u16; 260];
+                link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
+                let length = target.iter().position(|v| *v == 0).unwrap_or(target.len());
+                if (1..259).contains(&length) {
+                    let target = PathBuf::from(std::ffi::OsString::from_wide(&target[..length]));
+                    // Never ask Shell to execute the LNK itself, its arbitrary
+                    // arguments, or an executable target.
+                    if self.validate(&target)?.is_dir() || target.extension().is_some_and(|v| v.eq_ignore_ascii_case("txt")) {
+                        return Ok(target);
+                    }
+                }
+            }
+        }
+        Err("该样例不能打开：仅允许夹具内的目录、文本文档及指向二者的快捷方式".into())
+    }
+}
+
+pub(crate) struct Entry {
+    pub id: usize,
+    pub path: PathBuf,
+    pub name: String,
+    pub folder: bool,
+    pub icon: Raster,
+}
+
+/// The preview implements the same boundary a desktop-layer host would:
+/// client/screen work area and DPI, assets and labels, and Shell identities.
+pub(crate) trait Host {
+    fn profile(&self, area: Area, dpi: u32) -> Result<Profile>;
+    fn background(&self, area: Area) -> Result<Background>;
+    fn entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>>;
+    fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu>;
+    fn open(&self, window: HWND, paths: &[PathBuf]) -> Result<()>;
+    fn drag(&self, window: HWND, paths: &[PathBuf], folder: &Path) -> Result<FolderDrag>;
+}
+
+#[derive(Default)]
+pub(crate) struct Ids {
+    seen: BTreeMap<PathBuf, usize>,
+    next: usize,
+}
+impl Ids {
+    fn id(&mut self, path: &Path) -> usize {
+        *self.seen.entry(path.to_owned()).or_insert_with(|| {
+            let id = self.next;
+            self.next += 1;
+            id
+        })
+    }
+}
+
+pub(crate) struct PreviewHost {
+    fixture: Fixture,
+    native: NativeView,
+    wic: IWICImagingFactory,
+}
+impl PreviewHost {
+    pub fn new(fixture: Fixture) -> Result<Self> {
+        Ok(Self {
+            fixture,
+            native: NativeView::connect()?,
+            wic: unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? },
+        })
+    }
+}
+impl Host for PreviewHost {
+    fn profile(&self, area: Area, dpi: u32) -> Result<Profile> { self.native.profile(area, dpi) }
+    fn background(&self, area: Area) -> Result<Background> { Background::read(area, &self.wic) }
+    fn entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>> {
+        let mut paths = fs::read_dir(&self.fixture.root)?
+            .map(|entry| entry.map(|p| p.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        paths.sort();
+        paths.into_iter()
+            .filter(|path| !path.file_name().is_some_and(|v| v == MARKER || v.eq_ignore_ascii_case("desktop.ini")))
+            .map(|path| Ok(Entry {
+                id: ids.id(&path),
+                folder: self.fixture.validate(&path)?.is_dir(),
+                name: shell::display_name(&path)?,
+                icon: shell::icon(&path, icons, &self.wic)?,
+                path,
+            }))
+            .collect()
+    }
+    fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu> {
+        if let Some(paths) = paths {
+            for path in paths { self.fixture.validate(path)?; }
+            shell::item_menu(window, paths)
+        } else {
+            shell::background_menu(&self.native.view)
+        }
+    }
+    fn open(&self, window: HWND, paths: &[PathBuf]) -> Result<()> {
+        let targets = paths.iter().map(|path| self.fixture.open_target(path)).collect::<Result<Vec<_>>>()?;
+        for target in targets {
+            let target = shell::wide(&target);
+            let status = unsafe { ShellExecuteW(Some(window), w!("open"), PCWSTR(target.as_ptr()), None, None, SW_SHOWNORMAL) };
+            if status.0 as isize <= 32 {
+                return Err(format!("Shell 打开失败（{}）", status.0 as isize).into());
+            }
+        }
+        Ok(())
+    }
+    fn drag(&self, window: HWND, paths: &[PathBuf], folder: &Path) -> Result<FolderDrag> {
+        for path in paths { self.fixture.validate_tree(path)?; }
+        self.fixture.validate_tree(folder)?;
+        if !self.fixture.validate(folder)?.is_dir() || paths.iter().any(|path| folder.starts_with(path)) {
+            return Err("夹具拖放目标不是独立的真实目录".into());
+        }
+        FolderDrag::new(window, paths, folder)
+    }
+}

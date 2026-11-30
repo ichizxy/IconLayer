@@ -1,0 +1,527 @@
+use super::*;
+
+const PLAIN: Modifiers = Modifiers {
+    ctrl: false,
+    shift: false,
+    alt: false,
+};
+const CTRL: Modifiers = Modifiers {
+    ctrl: true,
+    ..PLAIN
+};
+const SHIFT: Modifiers = Modifiers {
+    shift: true,
+    ..PLAIN
+};
+const BOTH: Modifiers = Modifiers {
+    ctrl: true,
+    shift: true,
+    ..PLAIN
+};
+
+const fn pt(x: i32, y: i32) -> Point {
+    Point { x, y }
+}
+
+const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+const A: Point = pt(40, 40);
+const B: Point = pt(140, 40);
+const C: Point = pt(40, 140);
+const FOLDER: Point = pt(140, 140);
+const FILE: Point = pt(240, 240);
+const MARGIN: Point = pt(-12, -2);
+
+struct Driver {
+    state: Input,
+    limits: Limits,
+    items: [Item; 5],
+}
+
+impl Driver {
+    fn new() -> Self {
+        let make = |id, col, row, folder| {
+            let (x, y) = (10 + col * 100, 20 + row * 100);
+            Item {
+                id,
+                icon: rect(x + 25, y + 5, x + 65, y + 45),
+                label: rect(x + 12, y + 55, x + 80, y + 73),
+                cell: pt(x, y),
+                folder,
+            }
+        };
+        let mut d = Self {
+            state: Input::default(),
+            limits: Limits {
+                double_ms: 500,
+                double_width: 6,
+                double_height: 8,
+                drag_width: 4,
+                drag_height: 4,
+                single_click: false,
+            },
+            items: [
+                make(10, 0, 0, false),
+                make(30, 0, 1, false),
+                make(20, 1, 0, false),
+                make(40, 1, 1, true),
+                make(50, 2, 2, false),
+            ],
+        };
+        d.quiet(Event::Focus(true));
+        d
+    }
+
+    fn fire(&mut self, event: Event) -> Option<Action> {
+        self.state.handle(
+            &Layout {
+                items: &self.items,
+                grid: Grid {
+                    bounds: rect(-20, -10, 345, 340),
+                    origin: pt(10, 20),
+                    step: pt(100, 100),
+                },
+            },
+            self.limits,
+            event,
+        )
+    }
+
+    fn quiet(&mut self, event: Event) {
+        assert_eq!(self.fire(event), None, "{event:?}");
+    }
+
+    fn click(&mut self, p: Point, modifiers: Modifiers, t: u32) -> Option<Action> {
+        self.quiet(Event::LeftDown(p, modifiers, t));
+        self.fire(Event::LeftUp(p, modifiers, t.wrapping_add(20)))
+    }
+
+    fn selection(&self, expected: &[usize]) {
+        assert_eq!(
+            self.state.selected().iter().copied().collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    fn group(&mut self) {
+        assert_eq!(self.click(A, PLAIN, 10), None);
+        assert_eq!(self.click(C, CTRL, 50), None);
+        self.selection(&[10, 30]);
+    }
+
+    fn idle(&self) {
+        assert!(!self.state.tracking());
+        assert_eq!(self.state.marquee(), None);
+        assert_eq!(self.state.drag(), None);
+    }
+
+    fn original_cells(&self) {
+        assert_eq!(
+            self.items.each_ref().map(|i| i.cell),
+            [
+                pt(10, 20),
+                pt(10, 120),
+                pt(110, 20),
+                pt(110, 120),
+                pt(210, 220),
+            ]
+        );
+    }
+}
+
+#[test]
+fn icon_and_text_hit_but_their_gap_and_cell_edges_are_blank() {
+    let mut d = Driver::new();
+    for p in [A, pt(40, 80)] {
+        assert_eq!(d.click(p, PLAIN, 1_000), None);
+        d.selection(&[10]);
+        d.quiet(Event::Key(Key::Escape, PLAIN));
+    }
+    for blank in [pt(40, 70), pt(80, 40), pt(90, 80), MARGIN] {
+        assert_eq!(d.click(A, PLAIN, 2_000), None);
+        d.quiet(Event::LeftDown(blank, PLAIN, 3_000));
+        d.selection(&[]);
+        assert_eq!(d.state.focus(), None);
+        assert!(d.state.tracking());
+        d.quiet(Event::LeftUp(blank, PLAIN, 3_020));
+        d.idle();
+    }
+}
+
+#[test]
+fn frontmost_expanded_label_wins_an_overlap_with_a_neighboring_icon() {
+    let mut d = Driver::new();
+    assert_eq!(d.click(A, PLAIN, 100), None);
+    d.items[0].label = rect(35, 75, 60, 165);
+    d.quiet(Event::RightDown(C));
+    assert_eq!(
+        d.fire(Event::RightUp(C)),
+        Some(Action::Context {
+            target: ContextTarget::Items(vec![10]),
+            point: C
+        })
+    );
+    d.quiet(Event::RightDown(pt(60, 140)));
+    assert_eq!(
+        d.fire(Event::RightUp(pt(60, 140))),
+        Some(Action::Context {
+            target: ContextTarget::Items(vec![30]),
+            point: pt(60, 140)
+        })
+    );
+}
+
+#[test]
+fn clicking_selected_member_waits_for_release_but_drag_keeps_the_group() {
+    let mut d = Driver::new();
+    d.group();
+    d.quiet(Event::LeftDown(A, PLAIN, 500));
+    d.selection(&[10, 30]);
+    d.quiet(Event::Move(pt(A.x + 3, A.y), PLAIN));
+    d.selection(&[10, 30]);
+    assert_eq!(d.state.drag(), None);
+    d.quiet(Event::LeftUp(pt(A.x + 3, A.y), PLAIN, 520));
+    d.selection(&[10]);
+    assert_eq!(d.state.anchor(), Some(10));
+    assert_eq!(d.state.focus(), Some(10));
+
+    assert_eq!(d.click(C, CTRL, 600), None);
+    d.quiet(Event::LeftDown(A, PLAIN, 700));
+    d.quiet(Event::Move(pt(A.x + 4, A.y), PLAIN));
+    assert!(d.state.drag().is_some());
+    d.quiet(Event::Move(A, PLAIN));
+    assert!(d.state.drag().is_some());
+    d.quiet(Event::LeftUp(A, PLAIN, 750));
+    d.selection(&[10, 30]);
+    d.idle();
+    d.original_cells();
+}
+
+#[test]
+fn double_click_emits_one_open_and_uses_down_times_and_both_axis_tolerances() {
+    let mut d = Driver::new();
+    assert_eq!(d.click(A, PLAIN, u32::MAX - 200), None);
+    d.quiet(Event::Cancel); // normal ReleaseCapture notification
+    d.quiet(Event::LeftDown(pt(A.x + 3, A.y + 4), PLAIN, 250));
+    assert_eq!(
+        d.fire(Event::LeftUp(pt(A.x + 3, A.y + 4), PLAIN, 900)),
+        Some(Action::Open(vec![10]))
+    );
+    d.quiet(Event::LeftUp(A, PLAIN, 901));
+    assert_eq!(d.click(A, PLAIN, 920), None);
+
+    for (second, delay) in [
+        (pt(A.x + 4, A.y), 100),
+        (pt(A.x, A.y + 5), 100),
+        (A, 501),
+        (B, 100),
+    ] {
+        let mut d = Driver::new();
+        assert_eq!(d.click(A, PLAIN, 1_000), None);
+        assert_eq!(d.click(second, PLAIN, 1_000 + delay), None);
+    }
+
+    let mut d = Driver::new();
+    assert_eq!(d.click(A, PLAIN, 100), None);
+    d.quiet(Event::LeftDown(A, PLAIN, 150));
+    d.quiet(Event::Move(pt(A.x + 4, A.y), PLAIN));
+    d.quiet(Event::LeftUp(A, PLAIN, 160));
+    assert_eq!(d.click(A, PLAIN, 200), None);
+    d.idle();
+}
+
+#[test]
+fn single_click_activates_on_release_not_drag_or_repeated_clicks() {
+    let mut d = Driver::new();
+    d.limits.single_click = true;
+    assert_eq!(d.click(A, PLAIN, 100), Some(Action::Open(vec![10])));
+    assert_eq!(d.click(A, PLAIN, 200), None);
+    assert_eq!(d.click(A, PLAIN, 300), None);
+    assert_eq!(d.click(A, PLAIN, 900), Some(Action::Open(vec![10])));
+    assert_eq!(d.click(C, CTRL, 1_000), None);
+    d.quiet(Event::LeftDown(A, PLAIN, 1_100));
+    d.quiet(Event::Move(pt(A.x + 4, A.y), PLAIN));
+    d.quiet(Event::LeftUp(A, PLAIN, 1_130));
+    d.selection(&[10, 30]);
+    d.idle();
+}
+
+#[test]
+fn marquee_is_bidirectional_on_both_axes_and_shrinks_from_the_original_selection() {
+    let corners = [pt(15, 23), pt(205, 23), pt(15, 105), pt(205, 105)];
+    for (a, b) in [(0, 3), (1, 2), (2, 1), (3, 0)] {
+        let mut d = Driver::new();
+        d.quiet(Event::LeftDown(corners[a], PLAIN, 1_000));
+        assert_eq!(d.state.marquee(), None);
+        d.quiet(Event::Move(corners[b], PLAIN));
+        assert_eq!(d.state.marquee(), Some(rect(15, 23, 206, 106)));
+        d.selection(&[10, 20]);
+        d.quiet(Event::LeftUp(corners[b], PLAIN, 1_050));
+        d.idle();
+    }
+    let mut d = Driver::new();
+    d.quiet(Event::LeftDown(corners[0], PLAIN, 1_000));
+    d.quiet(Event::Move(pt(204, 205), PLAIN));
+    d.selection(&[10, 20, 30, 40]);
+    d.quiet(Event::Move(pt(95, 108), PLAIN));
+    d.selection(&[10]);
+    d.quiet(Event::Move(corners[0], PLAIN));
+    d.selection(&[]);
+    d.quiet(Event::LeftUp(corners[3], PLAIN, 1_050));
+    d.selection(&[10, 20]);
+    d.idle();
+}
+
+#[test]
+fn expanded_labels_do_not_make_a_shrinking_marquee_stick() {
+    let mut d = Driver::new();
+    d.quiet(Event::LeftDown(pt(15, 115), PLAIN, 1_000));
+    d.quiet(Event::Move(pt(70, 20), PLAIN));
+    d.selection(&[10]);
+    d.items[0].label.bottom = 119; // the renderer unfolds the selected label
+    d.quiet(Event::Move(pt(70, 108), PLAIN));
+    d.selection(&[]);
+    d.quiet(Event::LeftUp(pt(70, 108), PLAIN, 1_020));
+    d.selection(&[]);
+    d.idle();
+}
+
+#[test]
+fn marquee_modifiers_are_live_and_cancel_restores_selection_focus_and_anchor() {
+    let mut d = Driver::new();
+    assert_eq!(d.click(FILE, PLAIN, 100), None);
+    assert_eq!(d.click(A, CTRL, 200), None);
+    d.quiet(Event::LeftDown(pt(15, 23), CTRL, 300));
+    d.selection(&[10, 50]);
+    d.quiet(Event::Move(pt(205, 105), CTRL));
+    d.selection(&[20, 50]);
+    d.quiet(Event::Modifiers(SHIFT));
+    d.selection(&[10, 20, 50]);
+    d.quiet(Event::Modifiers(PLAIN));
+    d.selection(&[10, 20]);
+    d.quiet(Event::Key(Key::Escape, PLAIN));
+    d.selection(&[10, 50]);
+    assert_eq!(d.state.focus(), Some(10));
+    assert_eq!(d.state.anchor(), Some(10));
+    d.quiet(Event::LeftUp(pt(205, 105), PLAIN, 380));
+    d.idle();
+}
+
+#[test]
+fn group_reorder_uses_release_position_keeps_offsets_and_reuses_vacated_cells() {
+    let mut d = Driver::new();
+    d.group();
+    d.quiet(Event::LeftDown(A, PLAIN, 100));
+    d.quiet(Event::Move(pt(49, 40), PLAIN));
+    assert_eq!(d.state.drag().unwrap().placements, vec![]);
+    let gap = pt(140, 70);
+    // The visible preview is exactly the result of the same release.
+    d.quiet(Event::Move(gap, PLAIN));
+    let preview = d.state.drag().unwrap().clone();
+    assert_eq!(preview.delta, pt(100, 30));
+    assert_eq!(preview.target, None);
+    assert_eq!(
+        preview.placements,
+        vec![
+            Placement {
+                id: 10,
+                cell: pt(110, 20)
+            },
+            Placement {
+                id: 30,
+                cell: pt(110, 120)
+            },
+            Placement {
+                id: 20,
+                cell: pt(10, 20)
+            },
+            Placement {
+                id: 40,
+                cell: pt(10, 120)
+            },
+        ]
+    );
+    d.quiet(Event::Move(pt(49, 40), PLAIN));
+    assert_eq!(
+        d.fire(Event::LeftUp(gap, PLAIN, 160)),
+        Some(Action::Reorder(preview.placements))
+    );
+    d.selection(&[10, 30]);
+    d.idle();
+    d.original_cells(); // only the host can commit this action
+}
+
+#[test]
+fn group_edge_clamps_once_and_cancel_or_lost_capture_leaves_no_preview() {
+    let edge = pt(340, 337);
+    for cancel in [
+        Event::Cancel,
+        Event::Key(Key::Escape, PLAIN),
+        Event::Focus(false),
+    ] {
+        let mut d = Driver::new();
+        d.group();
+        d.quiet(Event::LeftDown(A, PLAIN, 100));
+        d.quiet(Event::Move(edge, PLAIN));
+        assert_eq!(
+            d.state.drag().unwrap().placements,
+            vec![
+                Placement {
+                    id: 10,
+                    cell: pt(210, 120)
+                },
+                Placement {
+                    id: 30,
+                    cell: pt(210, 220)
+                },
+                Placement {
+                    id: 50,
+                    cell: pt(10, 120)
+                },
+            ]
+        );
+        d.quiet(cancel);
+        d.quiet(Event::LeftUp(edge, PLAIN, 150));
+        d.selection(&[10, 30]);
+        d.idle();
+        d.original_cells();
+    }
+}
+
+#[test]
+fn shell_target_drop_never_reorders_and_invalid_destinations_cancel() {
+    let mut d = Driver::new();
+    d.group();
+    for invalid in [FILE, A, pt(350, 345)] {
+        d.quiet(Event::LeftDown(A, PLAIN, 100));
+        d.quiet(Event::Move(FOLDER, PLAIN));
+        assert_eq!(d.state.drag().unwrap().target, Some(40));
+        d.quiet(Event::Move(invalid, PLAIN));
+        assert_eq!(d.state.drag().unwrap().target, None);
+        assert!(d.state.drag().unwrap().placements.is_empty());
+        d.quiet(Event::LeftUp(invalid, PLAIN, 160));
+        d.idle();
+    }
+    d.quiet(Event::LeftDown(A, PLAIN, 200));
+    d.quiet(Event::Move(FOLDER, PLAIN));
+    assert_eq!(d.state.drag().unwrap().target, Some(40));
+    assert!(d.state.drag().unwrap().placements.is_empty());
+    assert_eq!(
+        d.fire(Event::LeftUp(FOLDER, PLAIN, 240)),
+        Some(Action::Drop {
+            items: vec![10, 30],
+            target: 40
+        })
+    );
+    d.quiet(Event::LeftUp(FOLDER, PLAIN, 250));
+    d.selection(&[10, 30]);
+    d.original_cells();
+    d.idle();
+}
+
+#[test]
+fn right_click_preserves_the_group_and_separates_item_from_background_commands() {
+    let mut d = Driver::new();
+    d.group();
+    for (p, ids) in [(A, vec![10, 30]), (B, vec![20]), (B, vec![20])] {
+        d.quiet(Event::RightDown(p));
+        d.selection(&ids);
+        assert_eq!(
+            d.fire(Event::RightUp(p)),
+            Some(Action::Context {
+                target: ContextTarget::Items(ids),
+                point: p
+            })
+        );
+        d.idle();
+    }
+    d.quiet(Event::RightDown(MARGIN));
+    d.selection(&[]);
+    assert_eq!(
+        d.fire(Event::RightUp(MARGIN)),
+        Some(Action::Context {
+            target: ContextTarget::Background,
+            point: MARGIN
+        })
+    );
+    assert_eq!(d.state.focus(), None);
+    d.quiet(Event::RightDown(B));
+    d.quiet(Event::Move(pt(B.x + 4, B.y), PLAIN));
+    d.quiet(Event::RightUp(B));
+    d.idle();
+}
+
+#[test]
+fn keyboard_actions_share_focus_and_focus_loss_only_hides_the_focus_marker() {
+    let mut d = Driver::new();
+    d.quiet(Event::Key(Key::Left, PLAIN));
+    d.selection(&[10]);
+    d.quiet(Event::Key(Key::Right, CTRL));
+    d.selection(&[10]);
+    assert_eq!(d.state.focus(), Some(20));
+    assert_eq!(d.state.anchor(), Some(10));
+    d.quiet(Event::Key(Key::Down, SHIFT));
+    d.selection(&[10, 20, 30, 40]);
+    assert_eq!(d.state.focus(), Some(40));
+    d.quiet(Event::Key(Key::Up, SHIFT));
+    d.selection(&[10, 20]);
+    assert_eq!(d.state.anchor(), Some(10));
+    d.quiet(Event::Focus(false));
+    d.selection(&[10, 20]);
+    assert_eq!(d.state.focus(), None);
+    d.quiet(Event::Key(Key::Enter, PLAIN));
+    d.quiet(Event::Focus(true));
+    assert_eq!(d.state.focus(), Some(20));
+    d.quiet(Event::Key(Key::A, CTRL));
+    d.selection(&[10, 20, 30, 40, 50]);
+    assert_eq!(d.state.focus(), Some(20));
+    assert_eq!(
+        d.fire(Event::Key(Key::Enter, PLAIN)),
+        Some(Action::Open(vec![10, 30, 20, 40, 50]))
+    );
+    let menu = Some(Action::Context {
+        target: ContextTarget::Items(vec![10, 30, 20, 40, 50]),
+        point: pt(122, 93),
+    });
+    assert_eq!(d.fire(Event::Key(Key::Menu, PLAIN)), menu);
+    d.quiet(Event::Key(Key::F10, PLAIN));
+    assert_eq!(d.fire(Event::Key(Key::F10, SHIFT)), menu);
+    d.quiet(Event::Key(Key::Escape, PLAIN));
+    d.selection(&[]);
+    assert_eq!(d.state.focus(), None);
+    assert_eq!(
+        d.fire(Event::Key(Key::Menu, PLAIN)),
+        Some(Action::Context {
+            target: ContextTarget::Background,
+            point: pt(-20, -10)
+        })
+    );
+}
+
+#[test]
+fn ctrl_toggle_and_shift_ranges_reuse_anchor_without_leaving_expanded_items_selected() {
+    let mut d = Driver::new();
+    assert_eq!(d.click(FILE, PLAIN, 100), None);
+    assert_eq!(d.click(A, CTRL, 200), None);
+    d.selection(&[10, 50]);
+    assert_eq!(d.click(FOLDER, BOTH, 300), None);
+    d.selection(&[10, 20, 30, 40, 50]);
+    assert_eq!(d.click(B, BOTH, 400), None);
+    d.selection(&[10, 20, 50]);
+    assert_eq!(d.state.anchor(), Some(10));
+    assert_eq!(d.state.focus(), Some(20));
+    assert_eq!(d.click(B, CTRL, 500), None);
+    d.selection(&[10, 50]);
+    assert_eq!(d.state.focus(), Some(20));
+    assert_eq!(d.state.anchor(), Some(20));
+    assert_eq!(d.click(FOLDER, SHIFT, 600), None);
+    d.selection(&[20, 30, 40]);
+    assert_eq!(d.state.anchor(), Some(20));
+}

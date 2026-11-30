@@ -85,6 +85,10 @@ strip = "debuginfo"
 name = "desktop_exclusion_probe"
 path = "test/experiments/desktop_exclusion/main.rs"
 
+[[example]]
+name = "self_draw_desktop"
+path = "test/experiments/self_draw_desktop/main.rs"
+
 [[test]]
 name = "native_references"
 path = "test/integration/native_references.rs"
