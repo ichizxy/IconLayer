@@ -38,6 +38,11 @@ const C: Point = pt(40, 140);
 const FOLDER: Point = pt(140, 140);
 const FILE: Point = pt(240, 240);
 const MARGIN: Point = pt(-12, -2);
+const GRID: Grid = Grid {
+    bounds: rect(-20, -10, 345, 340),
+    origin: pt(10, 20),
+    step: pt(100, 100),
+};
 
 struct Driver {
     state: Input,
@@ -83,11 +88,7 @@ impl Driver {
         self.state.handle(
             &Layout {
                 items: &self.items,
-                grid: Grid {
-                    bounds: rect(-20, -10, 345, 340),
-                    origin: pt(10, 20),
-                    step: pt(100, 100),
-                },
+                grid: GRID,
             },
             self.limits,
             event,
@@ -393,6 +394,34 @@ fn group_edge_clamps_once_and_cancel_or_lost_capture_leaves_no_preview() {
         d.idle();
         d.original_cells();
     }
+}
+
+#[test]
+fn new_projection_prunes_disappeared_items_and_resets_pending_gestures() {
+    let mut d = Driver::new();
+    d.group();
+    d.quiet(Event::LeftDown(C, PLAIN, 100));
+    d.quiet(Event::Move(FOLDER, PLAIN));
+    let without_c = [d.items[0], d.items[2], d.items[3], d.items[4]];
+    assert_eq!(
+        d.state.handle(
+            &Layout {
+                items: &without_c,
+                grid: GRID
+            },
+            d.limits,
+            Event::LayoutChanged
+        ),
+        None
+    );
+    d.selection(&[10]);
+    assert_eq!(d.state.focus(), Some(10));
+    assert_eq!(d.state.anchor(), Some(10));
+    d.quiet(Event::LeftUp(FOLDER, PLAIN, 120));
+    d.idle();
+    assert_eq!(d.click(A, PLAIN, 200), None);
+    d.quiet(Event::LayoutChanged);
+    assert_eq!(d.click(A, PLAIN, 300), None);
 }
 
 #[test]

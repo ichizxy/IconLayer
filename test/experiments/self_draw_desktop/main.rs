@@ -29,7 +29,7 @@ fn run() -> Result<()> {
     use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 
     let mut args = std::env::args_os().skip(1);
-    let (mut fixture_path, mut inspect) = (None, None);
+    let (mut fixture_path, mut inspect, mut matte) = (None, None, false);
     while let Some(arg) = args.next() {
         let path = |value: Option<OsString>| -> Result<PathBuf> {
             Ok(PathBuf::from(value.ok_or("选项缺少路径")?))
@@ -37,8 +37,11 @@ fn run() -> Result<()> {
         match arg.to_str() {
             Some("--fixture") if fixture_path.is_none() => fixture_path = Some(path(args.next())?),
             Some("--inspect") if inspect.is_none() => inspect = Some(path(args.next())?),
+            Some("--matte") if !matte => matte = true,
             Some("--help" | "-h") => {
-                println!("cargo run --example self_draw_desktop -- [--fixture 路径] [--inspect 路径]");
+                println!(
+                    "cargo run --example self_draw_desktop -- [--fixture 路径] [--inspect 路径] [--matte]"
+                );
                 return Ok(());
             }
             _ => return Err(format!("未知或重复的选项：{}", arg.to_string_lossy()).into()),
@@ -58,8 +61,10 @@ fn run() -> Result<()> {
     }
     let _ole = Ole;
     let fixture = fixture::Fixture::prepare(fixture_path)?;
-    let inspect = inspect.map(|path| fixture::report_path(&path)).transpose()?;
-    let host = fixture::PreviewHost::new(fixture)?;
+    let inspect = inspect
+        .map(|path| fixture::report_path(&path))
+        .transpose()?;
+    let host = fixture::PreviewHost::new(fixture, matte)?;
     window::run(host, inspect)
 }
 

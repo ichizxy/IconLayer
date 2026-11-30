@@ -162,6 +162,8 @@ pub enum Event {
     Key(Key, Modifiers),
     Modifiers(Modifiers),
     Focus(bool),
+    /// The host replaced the item roster or physical projection.
+    LayoutChanged,
     Cancel,
 }
 
@@ -317,6 +319,27 @@ impl Input {
                     self.cancel();
                 }
             }
+            Event::LayoutChanged => {
+                self.cancel();
+                let visible: BTreeSet<_> = layout.items.iter().map(|item| item.id).collect();
+                self.selection.ids.retain(|id| visible.contains(id));
+                self.selection.focus = self
+                    .selection
+                    .focus
+                    .filter(|id| visible.contains(id))
+                    .or_else(|| {
+                        layout
+                            .items
+                            .iter()
+                            .find(|i| self.selection.ids.contains(&i.id))
+                            .map(|i| i.id)
+                    });
+                self.selection.anchor = self
+                    .selection
+                    .anchor
+                    .filter(|id| visible.contains(id))
+                    .or(self.selection.focus);
+            }
             // Releasing capture after a successful up may notify synchronously.
             // An idle notification must not break the pending double-click pair.
             Event::Cancel if self.tracking() => self.cancel(),
@@ -470,18 +493,18 @@ impl Input {
     fn motion(&mut self, layout: &Layout<'_>, limits: Limits, p: Point, mods: Modifiers) {
         let raised = self.raised();
         match self.gesture.as_mut() {
-            Some(Gesture::Item(press)) => {
-                if press.drag.is_some() || limits.dragged(press.click.origin, p) {
-                    self.last_click = None;
-                    if self.selection.ids.contains(&press.click.id) {
-                        press.drag = Some(drag_preview(
-                            layout,
-                            &self.selection.ids,
-                            press.click.origin,
-                            p,
-                            raised,
-                        ));
-                    }
+            Some(Gesture::Item(press))
+                if press.drag.is_some() || limits.dragged(press.click.origin, p) =>
+            {
+                self.last_click = None;
+                if self.selection.ids.contains(&press.click.id) {
+                    press.drag = Some(drag_preview(
+                        layout,
+                        &self.selection.ids,
+                        press.click.origin,
+                        p,
+                        raised,
+                    ));
                 }
             }
             Some(Gesture::Marquee(m)) => {
@@ -493,7 +516,7 @@ impl Input {
             Some(Gesture::Right(press)) => {
                 press.dragged |= limits.dragged(press.origin, p);
             }
-            None => {}
+            Some(Gesture::Item(_)) | None => {}
         }
     }
 

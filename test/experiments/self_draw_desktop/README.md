@@ -1,0 +1,23 @@
+# 自绘桌面预览
+
+在 Windows 上，从仓库根目录运行：
+
+```powershell
+cargo run --example self_draw_desktop
+```
+
+窗口直接显示在主屏工作区。用鼠标或方向键选中图标；按系统设置单击或双击打开。空白处拖动框选，拖动选区到空白处只改变排布，放到目标文件夹才执行 Shell 文件操作。按住 Ctrl 复制，Shift 移动，Ctrl+Shift 或 Alt 创建快捷方式。右键、菜单键和 Shift+F10 显示 Shell 菜单。Esc 取消当前手势，Alt+F4 关闭预览。
+
+每次默认启动都会在 `test/output/self-draw-desktop/` 生成新的可丢弃夹具。预览不嵌入 Explorer、不替换桌面，不保存项目位置；只读取实际桌面的工作区、外观和壁纸设置。背景菜单由 Windows 桌面命名空间生成；其中的命令不执行。项目菜单只放行夹具内的安全打开，其余命令不执行。
+
+## 对照和测试
+
+```powershell
+& test/fixtures/self-draw-desktop/New-Fixture.ps1 -RunName reproduce
+cargo run --example self_draw_desktop -- --fixture test/output/self-draw-desktop/reproduce --matte --inspect test/output/self-draw-desktop/reproduce.json
+cargo test --example self_draw_desktop
+```
+
+`--matte` 使用固定的 RGB(32,48,64)，供原生对照；不改变系统壁纸。`--inspect` 记录物理像素坐标、选择、捕获和拖放结果。检查输出只写入该实验的输出目录。已有夹具不会被重建或覆盖。
+
+`fixture::Host` 提供工作区配置、数据、背景、打开入口、菜单和拖放目标。绘制器与输入状态机使用同一个物理像素布局；将来接入另一个桌面宿主时，替换 Host 和窗口接线即可保留这部分逻辑。

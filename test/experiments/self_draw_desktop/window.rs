@@ -1,25 +1,32 @@
 //! Win32 message/capture adapter; gesture semantics stay in input.rs.
 use crate::{
     Result,
-    desktop::{Area, Background, Profile, Raster},
+    desktop::{Area, Background, Profile},
     fixture::{Entry, Host, Ids, report_path},
     input::{Action, ContextTarget, Event, Input, Key, Layout, Modifiers, Placement, Point, Rect},
     render::{Render, Scene, Text, Visual},
     shell::{self, FolderDrag},
 };
 use serde_json::{Value, json};
-use std::{cell::{Cell, RefCell}, collections::BTreeMap, fs, path::{Path, PathBuf}, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
         Graphics::Gdi::*,
         System::Ole::*,
         UI::WindowsAndMessaging::*,
-    }, core::w,
+    },
+    core::w,
 };
-use windows_sys::Win32::UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse as keys};
-
-const WM_MOUSELEAVE_LOCAL: u32 = 0x02a3;
+use windows_sys::Win32::UI::{
+    Controls::WM_MOUSELEAVE, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse as keys,
+};
 
 struct Window {
     host: Rc<dyn Host>,
@@ -40,6 +47,7 @@ struct Model {
     input: Input,
     active: bool,
     pointer: Option<Point>,
+    modifiers: Modifiers,
     drag: Option<(usize, FolderDrag)>,
     effect: DROPEFFECT,
     last: Value,
@@ -47,16 +55,34 @@ struct Model {
 
 impl Model {
     fn new(host: &dyn Host, area: Area, dpi: u32) -> Result<Self> {
-        let profile = host.profile(area, dpi)?;
+        let profile = host
+            .profile(area, dpi)
+            .map_err(|error| format!("读取桌面几何：{error}"))?;
         let mut ids = Ids::default();
-        let entries = host.entries(profile.icon, &mut ids)?;
-        let background = host.background(area)?;
-        let text = Text::new(&profile)?;
+        let entries = host
+            .entries(profile.icon, &mut ids)
+            .map_err(|error| format!("读取夹具项目：{error}"))?;
+        let background = host
+            .background(area)
+            .map_err(|error| format!("读取桌面背景：{error}"))?;
+        let text = Text::new(&profile).map_err(|error| format!("读取图标字体：{error}"))?;
         let mut state = Self {
-            area, profile, background, entries, visuals: Vec::new(), ids,
-            positions: BTreeMap::new(), text, render: Render::new()?,
-            input: Input::default(), active: false, pointer: None,
-            drag: None, effect: DROPEFFECT_NONE, last: json!({"kind":"ready"}),
+            area,
+            profile,
+            background,
+            entries,
+            visuals: Vec::new(),
+            ids,
+            positions: BTreeMap::new(),
+            text,
+            render: Render::new()?,
+            input: Input::default(),
+            active: false,
+            pointer: None,
+            modifiers: Modifiers::default(),
+            drag: None,
+            effect: DROPEFFECT_NONE,
+            last: json!({"kind":"ready"}),
         };
         state.layout()?;
         Ok(state)
@@ -64,29 +90,50 @@ impl Model {
     fn layout(&mut self) -> Result<()> {
         let grid = self.profile.grid;
         let slots: Vec<_> = (0..((grid.bounds.right - grid.origin.x) / grid.step.x).max(0))
-            .flat_map(|x| (0..((grid.bounds.bottom - grid.origin.y) / grid.step.y).max(0))
-                .map(move |y| Point { x: grid.origin.x + x * grid.step.x, y: grid.origin.y + y * grid.step.y }))
+            .flat_map(|x| {
+                (0..((grid.bounds.bottom - grid.origin.y) / grid.step.y).max(0)).map(move |y| {
+                    Point {
+                        x: grid.origin.x + x * grid.step.x,
+                        y: grid.origin.y + y * grid.step.y,
+                    }
+                })
+            })
             .collect();
-        if slots.is_empty() && !self.entries.is_empty() { return Err("工作区没有可用的图标位置".into()); }
+        if slots.is_empty() && !self.entries.is_empty() {
+            return Err("工作区没有可用的图标位置".into());
+        }
         let mut occupied = std::collections::BTreeSet::new();
-        self.positions.retain(|id, p| self.entries.iter().any(|entry| entry.id == *id)
-            && slots.contains(p) && occupied.insert(*p));
+        self.positions.retain(|id, p| {
+            self.entries.iter().any(|entry| entry.id == *id)
+                && slots.contains(p)
+                && occupied.insert(*p)
+        });
         self.visuals.clear();
         let mut free = slots.iter().filter(|slot| !occupied.contains(slot));
         for entry in &self.entries {
-            let cell = if let Some(cell) = self.positions.get(&entry.id) { *cell }
-                else if let Some(cell) = free.next().copied() {
-                    self.positions.insert(entry.id, cell);
-                    cell
-                } else { break };
-            self.visuals.push(Visual::new(entry, cell, &self.profile, &self.text)?);
+            let cell = if let Some(cell) = self.positions.get(&entry.id) {
+                *cell
+            } else if let Some(cell) = free.next().copied() {
+                self.positions.insert(entry.id, cell);
+                cell
+            } else {
+                break;
+            };
+            self.visuals.push(
+                Visual::new(entry, cell, &self.profile, &self.text)
+                    .map_err(|error| format!("排布 {}：{error}", entry.name))?,
+            );
         }
         // Directional/Shift order is the visual order after a rearrangement.
-        self.visuals.sort_by_key(|visual| visual.item.cell);
+        self.visuals
+            .sort_by_key(|visual| (visual.item.cell.y, visual.item.cell.x));
+        self.send(Event::LayoutChanged);
         Ok(())
     }
     fn reorder(&mut self, placements: &[Placement]) -> Result<()> {
-        for p in placements { self.positions.insert(p.id, p.cell); }
+        for p in placements {
+            self.positions.insert(p.id, p.cell);
+        }
         self.layout()
     }
     fn reload(&mut self, host: &dyn Host) -> Result<()> {
@@ -94,26 +141,104 @@ impl Model {
         self.render.reset();
         self.layout()
     }
+    fn reconcile(&mut self, host: &dyn Host) -> Result<bool> {
+        let paths = host.item_paths()?;
+        if paths
+            .iter()
+            .map(PathBuf::as_path)
+            .eq(self.entries.iter().map(|entry| entry.path.as_path()))
+        {
+            return Ok(false);
+        }
+        self.reload(host)?;
+        Ok(true)
+    }
     fn send(&mut self, event: Event) -> Option<Action> {
-        let items: Vec<_> = self.visuals.iter().map(|visual| visual.hit(&self.input)).collect();
-        let layout = Layout { items: &items, grid: self.profile.grid };
+        match event {
+            Event::LeftDown(_, mods, _)
+            | Event::LeftUp(_, mods, _)
+            | Event::Move(_, mods)
+            | Event::Key(_, mods)
+            | Event::Modifiers(mods) => self.modifiers = mods,
+            _ => {}
+        }
+        let items: Vec<_> = self
+            .visuals
+            .iter()
+            .map(|visual| visual.hit(&self.input))
+            .collect();
+        let layout = Layout {
+            items: &items,
+            grid: self.profile.grid,
+        };
+        let event = match event {
+            Event::LeftDown(point, mut mods, time)
+                if !mods.ctrl && !mods.shift && !mods.alt && self.profile.checkboxes =>
+            {
+                if self
+                    .input
+                    .hit(&layout, point)
+                    .and_then(|id| self.visuals.iter().find(|v| v.item.id == id))
+                    .and_then(|v| v.checkbox(&self.profile))
+                    .is_some_and(|hit| hit.contains(point))
+                {
+                    mods.ctrl = true;
+                }
+                Event::LeftDown(point, mods, time)
+            }
+            event => event,
+        };
         self.input.handle(&layout, self.profile.limits, event)
     }
     fn scene(&self) -> Scene<'_> {
-        Scene { profile: &self.profile, background: &self.background, entries: &self.entries,
-            visuals: &self.visuals, input: &self.input, pointer: self.pointer,
-            active: self.active, effect: self.effect }
+        Scene {
+            profile: &self.profile,
+            background: &self.background,
+            entries: &self.entries,
+            visuals: &self.visuals,
+            input: &self.input,
+            pointer: self.pointer,
+            active: self.active,
+            effect: self.effect,
+        }
     }
     fn paint(&mut self, window: HWND) -> Result<()> {
-        let Self { profile, background, entries, visuals, input, pointer, active, effect, render, .. } = self;
-        render.draw(window, &Scene { profile, background, entries, visuals, input,
-            pointer: *pointer, active: *active, effect: *effect })
+        let Self {
+            profile,
+            background,
+            entries,
+            visuals,
+            input,
+            pointer,
+            active,
+            effect,
+            render,
+            ..
+        } = self;
+        render.draw(
+            window,
+            &Scene {
+                profile,
+                background,
+                entries,
+                visuals,
+                input,
+                pointer: *pointer,
+                active: *active,
+                effect: *effect,
+            },
+        )
     }
     fn paths(&self, ids: &[usize]) -> Result<Vec<PathBuf>> {
-        ids.iter().map(|id| {
-            self.entries.iter().find(|entry| entry.id == *id).map(|entry| entry.path.clone())
-                .ok_or_else(|| "选择的夹具项目已不存在".into())
-        }).collect()
+        ids.iter()
+            .map(|id| {
+                self.entries
+                    .iter()
+                    .find(|entry| entry.id == *id)
+                    .map(|entry| entry.path.clone())
+                    .ok_or_else(|| "选择的夹具项目已不存在".into())
+            })
+            .collect()
     }
     fn set_drag(&mut self, window: HWND, host: &dyn Host) {
         let target = self.input.drag().and_then(|d| d.target);
@@ -131,12 +256,26 @@ impl Model {
             });
             match prepared {
                 Ok(drag) => self.drag = Some((id, drag)),
-                Err(error) => { self.effect = DROPEFFECT_NONE; eprintln!("{error}"); return; }
+                Err(error) => {
+                    self.effect = DROPEFFECT_NONE;
+                    eprintln!("{error}");
+                    return;
+                }
             }
         }
-        self.effect = match self.drag.as_mut().unwrap().1.update(screen(window, point), modifiers()) {
+        self.effect = match self
+            .drag
+            .as_mut()
+            .unwrap()
+            .1
+            .update(screen(window, point), self.modifiers)
+        {
             Ok(effect) => effect,
-            Err(error) => { eprintln!("{error}"); self.drag = None; DROPEFFECT_NONE }
+            Err(error) => {
+                eprintln!("{error}");
+                self.drag = None;
+                DROPEFFECT_NONE
+            }
         };
     }
     fn inspect(&self) -> Value {
@@ -149,8 +288,8 @@ impl Model {
             "work_area_screen": [work.left, work.top, work.right, work.bottom],
             "grid": { "origin": pt(self.profile.grid.origin), "spacing": pt(self.profile.grid.step),
                 "icon_inset": pt(self.profile.inset), "icon_size": self.profile.icon },
-            "background": { "file": self.background.source, "color": [color & 255, (color >> 8) & 255, (color >> 16) & 255] },
-            "single_click": self.profile.limits.single_click, "active": self.active,
+            "background": { "wallpaper": self.background.image.is_some(), "color": [color & 255, (color >> 8) & 255, (color >> 16) & 255] },
+            "single_click": self.profile.limits.single_click, "checkboxes": self.profile.checkboxes, "active": self.active,
             "captured": !unsafe { keys::GetCapture() }.is_null(),
             "hover": self.scene().hot(), "focus": self.input.focus(), "anchor": self.input.anchor(),
             "selected": self.input.selected(), "marquee": self.input.marquee().map(rect),
@@ -162,26 +301,14 @@ impl Model {
                 let hit = v.hit(&self.input);
                 let entry = self.entries.iter().find(|entry| entry.id == hit.id)?;
                 Some(json!({
-                    "id":hit.id, "name":entry.name, "filename":entry.path.file_name(),
-                    "folder":hit.folder, "cell":pt(hit.cell), "icon":rect(hit.icon), "label":rect(hit.label),
-                    "label_lines":v.lines(&self.input), "icon_alpha_bounds": alpha_bounds(&entry.icon).map(rect),
+                    "id":hit.id, "name":entry.name, "filename":entry.path.file_name().map(|v| v.to_string_lossy()),
+                    "folder":hit.folder, "cell":pt(hit.cell), "icon":rect(v.icon), "label":rect(v.label_bounds(&self.input)),
+                    "hit_icon":rect(hit.icon), "hit_label":rect(hit.label),
+                    "label_lines":v.lines(&self.input), "icon_alpha_bounds": entry.icon.alpha_bounds().map(rect),
                 }))
             }).collect::<Vec<_>>(), "last_action":self.last,
         })
     }
-}
-
-fn alpha_bounds(image: &Raster) -> Option<Rect> {
-    let mut result = Rect { left: image.width as i32, top: image.height as i32, right: 0, bottom: 0 };
-    for (index, pixel) in image.bytes.chunks_exact(4).enumerate() {
-        if pixel[3] > 0 {
-            let x = (index % image.width as usize) as i32;
-            let y = (index / image.width as usize) as i32;
-            result.left = result.left.min(x); result.top = result.top.min(y);
-            result.right = result.right.max(x + 1); result.bottom = result.bottom.max(y + 1);
-        }
-    }
-    (result.left < result.right).then_some(result)
 }
 
 fn write_report(path: &Path, state: &Value) -> Result<()> {
@@ -195,57 +322,89 @@ fn write_report(path: &Path, state: &Value) -> Result<()> {
         fs::rename(&tmp, path)?;
         Ok(())
     })();
-    if result.is_err() { let _ = fs::remove_file(tmp); }
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
     result
 }
 
 fn effect_name(effect: DROPEFFECT) -> &'static str {
-    if effect.contains(DROPEFFECT_COPY) { "copy" }
-    else if effect.contains(DROPEFFECT_MOVE) { "move" }
-    else if effect.contains(DROPEFFECT_LINK) { "link" }
-    else { "none" }
+    if effect.contains(DROPEFFECT_COPY) {
+        "copy"
+    } else if effect.contains(DROPEFFECT_MOVE) {
+        "move"
+    } else if effect.contains(DROPEFFECT_LINK) {
+        "link"
+    } else {
+        "none"
+    }
 }
 
 impl Window {
     fn report(&self) {
         if let Some(path) = &self.inspect {
-            let Ok(state) = self.model.try_borrow() else { return };
-            if let Err(error) = write_report(path, &state.inspect()) { eprintln!("检查报告：{error}"); }
+            let Ok(state) = self.model.try_borrow() else {
+                return;
+            };
+            if let Err(error) = write_report(path, &state.inspect()) {
+                eprintln!("检查报告：{error}");
+            }
         }
     }
     fn dispatch(&self, window: HWND, event: Event, pointer: Option<Option<Point>>) {
-        if self.busy.get() && !matches!(event, Event::Focus(_) | Event::Cancel) { return; }
+        if self.busy.get() && !matches!(event, Event::Focus(_) | Event::Cancel) {
+            return;
+        }
         let Some((action, capture)) = (|| {
             let mut state = self.model.try_borrow_mut().ok()?;
-            if let Event::Focus(active) = event { state.active = active; }
-            if let Some(pointer) = pointer { state.pointer = pointer; }
+            if let Event::Focus(active) = event {
+                state.active = active;
+            }
+            if let Some(pointer) = pointer {
+                state.pointer = pointer;
+            }
             let action = state.send(event);
             if !matches!(action, Some(Action::Drop { .. })) {
                 state.set_drag(window, &*self.host);
             }
             Some((action, state.input.tracking()))
-        })() else { return };
+        })() else {
+            return;
+        };
         unsafe {
-            if capture && matches!(event, Event::LeftDown(..) | Event::RightDown(..)) && keys::GetCapture() != window.0 {
+            if capture
+                && matches!(event, Event::LeftDown(..) | Event::RightDown(..))
+                && keys::GetCapture() != window.0
+            {
                 keys::SetCapture(window.0);
             } else if !capture && keys::GetCapture() == window.0 {
                 keys::ReleaseCapture();
             }
             let _ = InvalidateRect(Some(window), None, false);
         }
-        if let Some(action) = action { self.act(window, action); }
+        if let Some(action) = action {
+            self.act(window, action);
+        }
         self.report();
     }
     fn act(&self, window: HWND, action: Action) {
         struct Busy<'a>(&'a Cell<bool>);
-        impl Drop for Busy<'_> { fn drop(&mut self) { self.0.set(false); } }
-        if self.busy.replace(true) { return; }
+        impl Drop for Busy<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        if self.busy.replace(true) {
+            return;
+        }
         let _busy = Busy(&self.busy);
         if let Err(error) = self.execute(window, action) {
             self.model.borrow_mut().last = json!({"kind":"error", "message":error.to_string()});
             eprintln!("{error}");
         }
-        unsafe { let _ = InvalidateRect(Some(window), None, false); }
+        unsafe {
+            let _ = InvalidateRect(Some(window), None, false);
+        }
     }
     fn execute(&self, window: HWND, action: Action) -> Result<()> {
         match action {
@@ -255,20 +414,40 @@ impl Window {
                 self.model.borrow_mut().last = json!({"kind":"open", "items":ids});
             }
             Action::Context { target, point } => {
-                let ids = match target { ContextTarget::Items(ids) => Some(ids), ContextTarget::Background => None };
-                let paths = ids.as_ref().map(|ids| self.model.borrow().paths(ids)).transpose()?;
-                let kind = if ids.is_some() { "item-menu" } else { "desktop-background-menu" };
+                let ids = match target {
+                    ContextTarget::Items(ids) => Some(ids),
+                    ContextTarget::Background => None,
+                };
+                let paths = ids
+                    .as_ref()
+                    .map(|ids| self.model.borrow().paths(ids))
+                    .transpose()?;
+                let kind = if ids.is_some() {
+                    "item-menu"
+                } else {
+                    "desktop-background-menu"
+                };
                 let context = self.host.menu(window, paths.as_deref())?;
                 self.model.borrow_mut().last = json!({"kind":kind,"items":ids,"state":"shown"});
                 self.report();
-                unsafe { let _ = UpdateWindow(window); }
-                let verb = shell::show_menu(window, context, screen(window, point), modifiers().shift)?;
-                let invoked = if verb.as_ref().is_some_and(|v| v.eq_ignore_ascii_case("open")) {
+                unsafe {
+                    let _ = UpdateWindow(window);
+                }
+                let verb =
+                    shell::show_menu(window, context, screen(window, point), modifiers().shift)?;
+                let invoked = if verb
+                    .as_ref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("open"))
+                {
                     if let Some(paths) = paths {
                         self.host.open(window, &paths)?;
                         true
-                    } else { false }
-                } else { false };
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 self.model.borrow_mut().last = json!({"kind":kind,"items":ids,
                     "state":if verb.is_none() {"dismissed"} else if invoked {"invoked"} else {"blocked"},
                     "verb":verb});
@@ -279,25 +458,41 @@ impl Window {
                 model.last = json!({"kind":"reorder","items":placements.iter().map(|p| p.id).collect::<Vec<_>>()});
             }
             Action::Drop { items, target } => {
-                let (drag, point, paths, folder) = {
+                let (drag, point, paths, folder, modifiers) = {
                     let mut model = self.model.borrow_mut();
                     model.effect = DROPEFFECT_NONE;
-                    (model.drag.take(), model.pointer.ok_or("拖放缺少指针位置")?,
-                        model.paths(&items)?, model.paths(&[target])?.remove(0))
+                    (
+                        model.drag.take(),
+                        model.pointer.ok_or("拖放缺少指针位置")?,
+                        model.paths(&items)?,
+                        model.paths(&[target])?.remove(0),
+                        model.modifiers,
+                    )
                 };
                 // Revalidate fixture paths for the commit, not only for hover.
                 // Drop stays off the window's model borrow: the Shell can pump.
                 let validated = self.host.drag(window, &paths, &folder)?;
-                let commit = drag.filter(|(current, _)| *current == target)
+                let commit = drag
+                    .filter(|(current, _)| *current == target)
                     .map_or(validated, |(_, prepared)| prepared);
-                let effect = commit.finish(screen(window, point), modifiers())?;
+                let mut effect = commit.finish(screen(window, point), modifiers)?;
+                if effect == DROPEFFECT_NONE
+                    && paths.iter().all(|path| {
+                        !path.exists()
+                            && path
+                                .file_name()
+                                .is_some_and(|name| folder.join(name).exists())
+                    })
+                {
+                    effect = DROPEFFECT_MOVE;
+                }
                 let mut model = self.model.borrow_mut();
                 model.last = json!({"kind":"folder-drop","items":items,"target":target,"effect":effect_name(effect)});
-                if effect != DROPEFFECT_NONE {
-                    model.reload(&*self.host)?;
-                    // Explorer's real filesystem drop target may complete on a
-                    // Shell worker; a short bounded series observes its result.
-                    unsafe { SetTimer(Some(window), 1, 150, None); }
+                model.reconcile(&*self.host)?;
+                // The returned DROPEFFECT is not an existence check; a Shell
+                // worker may complete after Drop, including optimized moves.
+                unsafe {
+                    SetTimer(Some(window), 1, 150, None);
                 }
             }
         }
@@ -315,8 +510,10 @@ impl Window {
         for cell in model.positions.values_mut() {
             let col = (cell.x - old.origin.x).div_euclid(old.step.x);
             let row = (cell.y - old.origin.y).div_euclid(old.step.y);
-            *cell = Point { x: profile.grid.origin.x + col * profile.grid.step.x,
-                y: profile.grid.origin.y + row * profile.grid.step.y };
+            *cell = Point {
+                x: profile.grid.origin.x + col * profile.grid.step.x,
+                y: profile.grid.origin.y + row * profile.grid.step.y,
+            };
         }
         model.area = area;
         model.profile = profile;
@@ -325,8 +522,15 @@ impl Window {
         model.reload(&*self.host)?;
         drop(model);
         unsafe {
-            SetWindowPos(window, None, area.work.left, area.work.top, area.work.right - area.work.left,
-                area.work.bottom - area.work.top, SWP_NOZORDER | SWP_NOACTIVATE)?;
+            SetWindowPos(
+                window,
+                None,
+                area.work.left,
+                area.work.top,
+                area.work.right - area.work.left,
+                area.work.bottom - area.work.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
             let _ = InvalidateRect(Some(window), None, false);
         }
         self.report();
@@ -335,22 +539,45 @@ impl Window {
 }
 
 fn screen(window: HWND, point: Point) -> POINT {
-    let mut p = POINT { x: point.x, y: point.y };
-    unsafe { let _ = ClientToScreen(window, &mut p); }
+    let mut p = POINT {
+        x: point.x,
+        y: point.y,
+    };
+    unsafe {
+        let _ = ClientToScreen(window, &mut p);
+    }
     p
 }
 fn client(long: LPARAM) -> Point {
-    Point { x: long.0 as i16 as i32, y: (long.0 >> 16) as i16 as i32 }
+    Point {
+        x: long.0 as i16 as i32,
+        y: (long.0 >> 16) as i16 as i32,
+    }
 }
 fn modifiers() -> Modifiers {
     let down = |v: u16| unsafe { keys::GetKeyState(v as i32) < 0 };
-    Modifiers { ctrl: down(keys::VK_CONTROL), shift: down(keys::VK_SHIFT), alt: down(keys::VK_MENU) }
+    Modifiers {
+        ctrl: down(keys::VK_CONTROL),
+        shift: down(keys::VK_SHIFT),
+        alt: down(keys::VK_MENU),
+    }
+}
+
+fn mouse_modifiers(word: WPARAM) -> Modifiers {
+    use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
+    Modifiers {
+        ctrl: word.0 & MK_CONTROL.0 as usize != 0,
+        shift: word.0 & MK_SHIFT.0 as usize != 0,
+        alt: modifiers().alt,
+    }
 }
 
 unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *const Window;
-        let Some(state) = state.as_ref() else { return DefWindowProcW(window, message, w, l) };
+        let Some(state) = state.as_ref() else {
+            return DefWindowProcW(window, message, w, l);
+        };
         match message {
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
@@ -358,7 +585,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 BeginPaint(window, &mut ps);
                 let _ = EndPaint(window, &ps);
                 if let Ok(mut model) = state.model.try_borrow_mut() {
-                    if let Err(error) = model.paint(window) { eprintln!("绘制：{error}"); }
+                    if let Err(error) = model.paint(window) {
+                        eprintln!("绘制：{error}");
+                    }
                 }
                 LRESULT(0)
             }
@@ -369,30 +598,51 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
                 let _ = keys::SetFocus(window.0);
                 let p = client(l);
-                let event = if message == WM_RBUTTONDOWN { Event::RightDown(p) }
-                    else { Event::LeftDown(p, modifiers(), GetMessageTime() as u32) };
+                let event = if message == WM_RBUTTONDOWN {
+                    Event::RightDown(p)
+                } else {
+                    Event::LeftDown(p, mouse_modifiers(w), GetMessageTime() as u32)
+                };
                 state.dispatch(window, event, Some(Some(p)));
                 LRESULT(0)
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
                 let p = client(l);
-                let event = if message == WM_RBUTTONUP { Event::RightUp(p) }
-                    else { Event::LeftUp(p, modifiers(), GetMessageTime() as u32) };
+                let event = if message == WM_RBUTTONUP {
+                    Event::RightUp(p)
+                } else {
+                    Event::LeftUp(p, mouse_modifiers(w), GetMessageTime() as u32)
+                };
                 state.dispatch(window, event, Some(Some(p)));
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 let p = client(l);
-                let mut track = keys::TRACKMOUSEEVENT { cbSize: std::mem::size_of::<keys::TRACKMOUSEEVENT>() as u32,
-                    dwFlags: keys::TME_LEAVE, hwndTrack: window.0, dwHoverTime: 0 };
+                let mut track = keys::TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<keys::TRACKMOUSEEVENT>() as u32,
+                    dwFlags: keys::TME_LEAVE,
+                    hwndTrack: window.0,
+                    dwHoverTime: 0,
+                };
                 keys::TrackMouseEvent(&mut track);
-                state.dispatch(window, Event::Move(p, modifiers()), Some(Some(p)));
+                state.dispatch(window, Event::Move(p, mouse_modifiers(w)), Some(Some(p)));
                 LRESULT(0)
             }
-            WM_MOUSELEAVE_LOCAL => {
+            WM_MOUSELEAVE => {
                 let mut point = POINT::default();
-                if GetCursorPos(&mut point).is_ok() && ScreenToClient(window, &mut point).as_bool() {
-                    state.dispatch(window, Event::Move(Point { x: point.x, y: point.y }, modifiers()), Some(None));
+                if GetCursorPos(&mut point).is_ok() && ScreenToClient(window, &mut point).as_bool()
+                {
+                    state.dispatch(
+                        window,
+                        Event::Move(
+                            Point {
+                                x: point.x,
+                                y: point.y,
+                            },
+                            modifiers(),
+                        ),
+                        Some(None),
+                    );
                 }
                 LRESULT(0)
             }
@@ -401,48 +651,72 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     let tracking = model.input.tracking();
                     model.send(Event::Cancel);
                     if tracking || message == WM_CANCELMODE {
-                        model.drag = None; model.effect = DROPEFFECT_NONE;
+                        model.drag = None;
+                        model.effect = DROPEFFECT_NONE;
                     }
                 }
-                if message == WM_CANCELMODE && keys::GetCapture() == window.0 { keys::ReleaseCapture(); }
+                if message == WM_CANCELMODE && keys::GetCapture() == window.0 {
+                    keys::ReleaseCapture();
+                }
                 let _ = InvalidateRect(Some(window), None, false);
                 state.report();
                 LRESULT(0)
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
                 let key = match w.0 as u16 {
-                    keys::VK_LEFT => Some(Key::Left), keys::VK_RIGHT => Some(Key::Right),
-                    keys::VK_UP => Some(Key::Up), keys::VK_DOWN => Some(Key::Down),
-                    keys::VK_RETURN => Some(Key::Enter), keys::VK_ESCAPE => Some(Key::Escape),
-                    keys::VK_APPS => Some(Key::Menu), keys::VK_F10 => Some(Key::F10),
-                    0x41 => Some(Key::A), _ => None,
+                    keys::VK_LEFT => Some(Key::Left),
+                    keys::VK_RIGHT => Some(Key::Right),
+                    keys::VK_UP => Some(Key::Up),
+                    keys::VK_DOWN => Some(Key::Down),
+                    keys::VK_RETURN => Some(Key::Enter),
+                    keys::VK_ESCAPE => Some(Key::Escape),
+                    keys::VK_APPS => Some(Key::Menu),
+                    keys::VK_F10 => Some(Key::F10),
+                    0x41 => Some(Key::A),
+                    _ => None,
                 };
-                if matches!(w.0 as u16, keys::VK_SHIFT | keys::VK_CONTROL | keys::VK_MENU) {
+                if matches!(
+                    w.0 as u16,
+                    keys::VK_SHIFT | keys::VK_CONTROL | keys::VK_MENU
+                ) {
                     state.dispatch(window, Event::Modifiers(modifiers()), None);
                     LRESULT(0)
-                } else if let Some(key) = key.filter(|key| message == WM_KEYDOWN || message == WM_SYSKEYDOWN
-                    && (matches!(key, Key::F10 | Key::Escape) || !modifiers().alt))
-                {
-                    state.dispatch(window, Event::Key(key, modifiers()), None);
+                } else if let Some(key) = key.filter(|key| {
+                    message == WM_KEYDOWN
+                        || message == WM_SYSKEYDOWN
+                            && (matches!(key, Key::F10 | Key::Escape) || !modifiers().alt)
+                }) {
+                    let repeating = l.0 & (1 << 30) != 0;
+                    if !repeating || matches!(key, Key::Left | Key::Right | Key::Up | Key::Down) {
+                        state.dispatch(window, Event::Key(key, modifiers()), None);
+                    }
                     LRESULT(0)
-                } else { DefWindowProcW(window, message, w, l) }
+                } else {
+                    DefWindowProcW(window, message, w, l)
+                }
             }
             WM_DPICHANGED | WM_DISPLAYCHANGE => {
-                if let Err(error) = state.reconfigure(window) { eprintln!("工作区变更：{error}"); }
+                if let Err(error) = state.reconfigure(window) {
+                    eprintln!("工作区变更：{error}");
+                }
                 LRESULT(0)
             }
             WM_TIMER if (1..=8).contains(&w.0) => {
                 KillTimer(Some(window), w.0).ok();
                 if let Ok(mut model) = state.model.try_borrow_mut() {
                     if !model.input.tracking() {
-                        let old: Vec<_> = model.entries.iter().map(|e| e.id).collect();
-                        if let Err(error) = model.reload(&*state.host) { eprintln!("夹具刷新：{error}"); }
-                        if model.entries.iter().map(|e| e.id).ne(old) {
-                            let _ = InvalidateRect(Some(window), None, false);
+                        match model.reconcile(&*state.host) {
+                            Ok(true) => {
+                                let _ = InvalidateRect(Some(window), None, false);
+                            }
+                            Ok(false) => {}
+                            Err(error) => eprintln!("夹具刷新：{error}"),
                         }
                     }
                 }
-                if w.0 < 8 { SetTimer(Some(window), w.0 + 1, 150, None); }
+                if w.0 < 8 {
+                    SetTimer(Some(window), w.0 + 1, 150, None);
+                }
                 state.report();
                 LRESULT(0)
             }
@@ -467,28 +741,60 @@ pub(crate) fn run(host: impl Host + 'static, inspect: Option<PathBuf>) -> Result
     let class = w!("DesktopOrganizer.SelfDrawDesktopPreview.v1");
     let area = Area::current(HWND::default())?;
     unsafe {
-        let instance = HINSTANCE(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()));
-        let config = WNDCLASSW { hInstance: instance, lpfnWndProc: Some(procedure),
-            hCursor: LoadCursorW(None, IDC_ARROW)?, lpszClassName: class,
-            ..Default::default() };
-        if RegisterClassW(&config) == 0 { return Err(windows::core::Error::from_thread().into()); }
-        let window = match CreateWindowExW(WS_EX_APPWINDOW, class, w!("自绘桌面预览"),
-            WS_POPUP | WS_SYSMENU, area.work.left, area.work.top,
-            area.work.right - area.work.left, area.work.bottom - area.work.top,
-            None, None, Some(instance), None)
-        {
+        let instance = HINSTANCE(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
+            std::ptr::null(),
+        ));
+        let config = WNDCLASSW {
+            hInstance: instance,
+            lpfnWndProc: Some(procedure),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        if RegisterClassW(&config) == 0 {
+            return Err(windows::core::Error::from_thread().into());
+        }
+        let window = match CreateWindowExW(
+            WS_EX_APPWINDOW,
+            class,
+            w!("自绘桌面预览"),
+            WS_POPUP | WS_SYSMENU,
+            area.work.left,
+            area.work.top,
+            area.work.right - area.work.left,
+            area.work.bottom - area.work.top,
+            None,
+            None,
+            Some(instance),
+            None,
+        ) {
             Ok(window) => window,
-            Err(error) => { let _ = UnregisterClassW(class, Some(instance)); return Err(error.into()); }
+            Err(error) => {
+                let _ = UnregisterClassW(class, Some(instance));
+                return Err(error.into());
+            }
         };
         let result = (|| -> Result<()> {
             let dpi = GetDpiForWindow(window.0).max(96);
-            let state = Box::new(Window { model: RefCell::new(Model::new(&host, area, dpi)?),
-                host: Rc::new(host), busy: Cell::new(false), inspect });
+            let state = Box::new(Window {
+                model: RefCell::new(Model::new(&host, area, dpi)?),
+                host: Rc::new(host),
+                busy: Cell::new(false),
+                inspect,
+            });
             SetWindowLongPtrW(window, GWLP_USERDATA, &*state as *const Window as isize);
             let result = (|| -> Result<()> {
                 let _ = ShowWindow(window, SW_SHOW);
                 if !IsWindowVisible(window).as_bool() {
-                    SetWindowPos(window, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW)?;
+                    SetWindowPos(
+                        window,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                    )?;
                 }
                 let _ = SetForegroundWindow(window);
                 let _ = keys::SetFocus(window.0);
@@ -499,7 +805,10 @@ pub(crate) fn run(host: impl Host + 'static, inspect: Option<PathBuf>) -> Result
                     match GetMessageW(&mut message, None, 0, 0).0 {
                         -1 => return Err(windows::core::Error::from_thread().into()),
                         0 => return Ok(()),
-                        _ => { let _ = TranslateMessage(&message); DispatchMessageW(&message); }
+                        _ => {
+                            let _ = TranslateMessage(&message);
+                            DispatchMessageW(&message);
+                        }
                     }
                 }
             })();
@@ -510,7 +819,9 @@ pub(crate) fn run(host: impl Host + 'static, inspect: Option<PathBuf>) -> Result
             }
             result
         })();
-        if IsWindow(Some(window)).as_bool() { let _ = DestroyWindow(window); }
+        if IsWindow(Some(window)).as_bool() {
+            let _ = DestroyWindow(window);
+        }
         let _ = UnregisterClassW(class, Some(instance));
         result
     }
