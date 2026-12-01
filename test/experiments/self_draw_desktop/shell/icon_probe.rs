@@ -7,6 +7,7 @@ use std::{
     io::Write,
     time::{SystemTime, UNIX_EPOCH},
 };
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 
 const EDGE: i32 = 74;
 const BG: [u8; 3] = [64, 48, 32];

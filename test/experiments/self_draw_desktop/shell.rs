@@ -3,7 +3,6 @@ use crate::{
     Result,
     badge_settings::{Appearances, BadgeMode},
     desktop::{Pidl, Raster, ShellText},
-    input::Modifiers,
 };
 use std::{
     ffi::OsString,
@@ -15,18 +14,12 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, POINT, POINTL, SIZE},
+        Foundation::{HWND, POINT, SIZE},
         Graphics::{
             Gdi::{DeleteObject, HPALETTE},
             Imaging::*,
         },
-        System::{
-            Com::*,
-            DataExchange::RegisterClipboardFormatW,
-            Memory::*,
-            Ole::*,
-            SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS},
-        },
+        System::Com::*,
         UI::{
             Controls::{IImageList, ILD_TRANSPARENT},
             Shell::{Common::ITEMIDLIST, *},
@@ -38,6 +31,8 @@ use windows::{
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 
 pub(crate) mod background;
+pub(crate) mod drag_drop;
+pub(crate) use drag_drop::FolderDrag;
 mod icon_resource;
 mod rename_item;
 use icon_resource::IconScale;
@@ -145,20 +140,52 @@ pub(crate) fn icon_with_appearance(
     #[cfg(test)]
     let _lane = icon_test_lane();
     let mut body = icon_body(path, size, wic, appearance.arrow)?;
+    apply_shield(path, wic, appearance.shield, &mut body);
+    Ok(body)
+}
+
+fn apply_shield(path: &Path, wic: &IWICImagingFactory, mode: BadgeMode, body: &mut Raster) {
     let subject = BadgeSubject::for_path(path);
-    if appearance.shield != BadgeMode::Hide && subject.shield() {
+    if mode != BadgeMode::Hide && subject.shield() {
         let native_shield = elevated_icon_flags(path)
             .is_some_and(|v| v & GIL_SHIELD != 0 && v & GIL_FORCENOSHIELD == 0);
-        let known_run_as = appearance.shield == BadgeMode::Show
+        let known_run_as = mode == BadgeMode::Show
             && matches!(subject, BadgeSubject::Link)
             && shortcut_run_as(path);
         if (native_shield || known_run_as)
             && let Ok(badge) = stock_icon(SIID_SHIELD, wic)
         {
-            stamp_badge(&mut body, &badge, true);
+            stamp_badge(body, &badge, true);
         }
     }
-    Ok(body)
+}
+
+/// Preserve the item's own known Shell badges over a user-selected base raster.
+pub(crate) fn apply_known_badges(
+    path: &Path,
+    wic: &IWICImagingFactory,
+    appearance: Appearances,
+    body: &mut Raster,
+) {
+    if appearance.arrow != BadgeMode::Hide && BadgeSubject::for_path(path).arrow() {
+        let name = wide(path);
+        let slot = unsafe { SHGetIconOverlayIndexW(PCWSTR::null(), IDO_SHGIOI_LINK as i32) };
+        let overlay =
+            ShellIcon::query(PCWSTR(name.as_ptr()), INDEXED_ICON).map(|icon| icon.overlay);
+        let show = match overlay {
+            Some(overlay) => shortcut_overlay(overlay, slot, appearance.arrow).1,
+            None => appearance.arrow == BadgeMode::Show,
+        };
+        if show {
+            let edge = body.width.max(body.height) as i32;
+            if let Some(badge) = best_arrow(&image_lists(edge), slot, edge, wic)
+                .or_else(|| stock_icon(SIID_LINK, wic).ok())
+            {
+                stamp_badge(body, &badge, false);
+            }
+        }
+    }
+    apply_shield(path, wic, appearance.shield, body);
 }
 
 fn load_shortcut(path: &Path) -> windows::core::Result<IShellLinkW> {
@@ -746,6 +773,13 @@ pub(crate) fn open_namespace(window: HWND, item: &IShellItem) -> Result<()> {
     )
 }
 
+pub(crate) fn show_in_folder(item: &IShellItem) -> Result<()> {
+    let pidl = Pidl(unsafe { SHGetIDListFromObject(item)? });
+    // An empty children list selects this exact absolute item in its parent.
+    // For a shortcut this means the .lnk, not the shortcut's destination.
+    Ok(unsafe { SHOpenFolderAndSelectItems(pidl.0, None, 0)? })
+}
+
 fn execute_item(window: HWND, item: &IShellItem, verb: PCWSTR, mask: u32) -> Result<()> {
     use windows_sys::Win32::UI::Shell as sys;
     let pidl = Pidl(unsafe { SHGetIDListFromObject(item)? });
@@ -794,6 +828,8 @@ impl Drop for Menu {
 }
 const FIRST_COMMAND: u32 = 1;
 const LAST_COMMAND: u32 = 0x6fff;
+const FIRST_APP_COMMAND: u32 = 0x7000;
+const MAX_APP_COMMANDS: usize = 0x100;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MenuAccess {
@@ -816,6 +852,13 @@ pub(crate) enum MenuChoice {
     Native(NativeCommand),
     Rename,
     Refresh,
+    App(u32),
+}
+
+pub(crate) struct AppMenuItem<'a> {
+    pub id: u32,
+    pub label: &'a str,
+    pub enabled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -949,16 +992,24 @@ struct Forwarder {
     menu2: Option<IContextMenu2>,
     root: HMENU,
     policy: MenuPolicy,
+    app_count: usize,
 }
 struct Subclass(HWND, Box<Forwarder>);
 impl Subclass {
-    fn new(window: HWND, context: &IContextMenu, root: HMENU, policy: MenuPolicy) -> Result<Self> {
+    fn new(
+        window: HWND,
+        context: &IContextMenu,
+        root: HMENU,
+        policy: MenuPolicy,
+        app_count: usize,
+    ) -> Result<Self> {
         let forward = Box::new(Forwarder {
             context: context.clone(),
             menu3: context.cast().ok(),
             menu2: context.cast().ok(),
             root,
             policy,
+            app_count,
         });
         let cookie = &*forward as *const Forwarder as usize;
         if unsafe { SetWindowSubclass(window.0, Some(on_menu), cookie, cookie) } == 0 {
@@ -1026,7 +1077,12 @@ unsafe extern "system" fn on_menu(
                 if contains_popup(forward.root, popup, 0) {
                     // Dynamic submenu entries exist only after the Shell
                     // provider handles WM_INITMENUPOPUP.
-                    apply_policy(popup, &forward.context, forward.policy);
+                    let app_count = if popup == forward.root {
+                        forward.app_count
+                    } else {
+                        0
+                    };
+                    apply_policy(popup, &forward.context, forward.policy, app_count);
                 }
             }
             if let Some(result) = handled {
@@ -1044,6 +1100,22 @@ pub(crate) fn show_menu(
     extended: bool,
     policy: MenuPolicy,
 ) -> Result<MenuChoice> {
+    show_menu_with_app(window, context, point, extended, policy, &[])
+}
+
+pub(crate) fn show_menu_with_app(
+    window: HWND,
+    context: &IContextMenu,
+    point: POINT,
+    extended: bool,
+    policy: MenuPolicy,
+    app: &[AppMenuItem<'_>],
+) -> Result<MenuChoice> {
+    if app.len() > MAX_APP_COMMANDS
+        || (!app.is_empty() && matches!(policy, MenuPolicy::NativeBackground))
+    {
+        return Err("自定义命令只用于项目菜单".into());
+    }
     unsafe {
         let menu = Menu(CreatePopupMenu()?);
         let flags = if extended {
@@ -1068,8 +1140,9 @@ pub(crate) fn show_menu(
         } else {
             None
         };
-        apply_policy(menu.0, context, policy);
-        let _subclass = Subclass::new(window, context, menu.0, policy)?;
+        apply_policy(menu.0, context, policy, 0);
+        append_app_commands(menu.0, app)?;
+        let _subclass = Subclass::new(window, context, menu.0, policy, app.len())?;
         let _ = SetForegroundWindow(window);
         let choice = TrackPopupMenu(
             menu.0,
@@ -1087,6 +1160,12 @@ pub(crate) fn show_menu(
         } else if IsWindow(Some(window)).as_bool() && enabled_leaf(menu.0, choice, 0) {
             if refresh == Some(choice) {
                 MenuChoice::Refresh
+            } else if let Some(action) = choice
+                .checked_sub(FIRST_APP_COMMAND)
+                .and_then(|index| app.get(index as usize))
+                .filter(|action| action.enabled)
+            {
+                MenuChoice::App(action.id)
             } else {
                 select_command(context, policy, command_count, choice)
             }
@@ -1096,11 +1175,36 @@ pub(crate) fn show_menu(
     }
 }
 
-fn apply_policy(menu: HMENU, context: &IContextMenu, policy: MenuPolicy) {
+fn append_app_commands(menu: HMENU, app: &[AppMenuItem<'_>]) -> Result<()> {
+    if app.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        if GetMenuItemCount(Some(menu)) > 0 {
+            AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+        }
+        for (index, item) in app.iter().enumerate() {
+            let label: Vec<_> = item.label.encode_utf16().chain([0]).collect();
+            let flags = MF_STRING | if item.enabled { MF_ENABLED } else { MF_GRAYED };
+            AppendMenuW(
+                menu,
+                flags,
+                FIRST_APP_COMMAND as usize + index,
+                PCWSTR(label.as_ptr()),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_policy(menu: HMENU, context: &IContextMenu, policy: MenuPolicy, app_count: usize) {
     match policy {
         MenuPolicy::Restricted(access) => restrict(
             menu,
-            &|id| matches!(classify(context, id, access), MenuChoice::Blocked),
+            &|id| {
+                !(FIRST_APP_COMMAND..FIRST_APP_COMMAND + app_count as u32).contains(&id)
+                    && matches!(classify(context, id, access), MenuChoice::Blocked)
+            },
             0,
         ),
         MenuPolicy::NativeItems { can_rename: false } => restrict(
@@ -1193,130 +1297,10 @@ pub(crate) fn operation_cancelled(error: &(dyn std::error::Error + 'static)) -> 
         })
 }
 
-pub(crate) struct FolderDrag {
-    data: IDataObject,
-    target: IDropTarget,
-    entered: bool,
-}
-impl FolderDrag {
-    pub fn new(window: HWND, paths: &[PathBuf], folder: &Path) -> Result<Self> {
-        let (parent, children, _owners) = siblings(paths)?;
-        let (drop_parent, drop_children, _drop_owner) = siblings(&[folder.to_owned()])?;
-        unsafe {
-            Ok(Self {
-                data: parent.GetUIObjectOf(window, &children, None)?,
-                target: drop_parent.GetUIObjectOf(window, &drop_children, None)?,
-                entered: false,
-            })
-        }
-    }
-
-    pub fn update(&mut self, point: POINT, mods: Modifiers) -> Result<DROPEFFECT> {
-        let mut effect = DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK;
-        let position = POINTL {
-            x: point.x,
-            y: point.y,
-        };
-        unsafe {
-            if !self.entered {
-                self.target
-                    .DragEnter(&self.data, mouse_keys(mods, true), position, &mut effect)?;
-                self.entered = true;
-            } else {
-                self.target
-                    .DragOver(mouse_keys(mods, true), position, &mut effect)?;
-            }
-        }
-        Ok(effect & (DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK))
-    }
-
-    pub fn finish(mut self, point: POINT, mods: Modifiers) -> Result<DROPEFFECT> {
-        let mut effect = self.update(point, mods)?;
-        if effect != DROPEFFECT_NONE {
-            self.entered = false;
-            unsafe {
-                self.target.Drop(
-                    &self.data,
-                    mouse_keys(mods, false),
-                    POINTL {
-                        x: point.x,
-                        y: point.y,
-                    },
-                    &mut effect,
-                )?;
-            }
-            // Explorer optimized moves can set the output effect to NONE to
-            // tell the source not to delete. The logical format records what
-            // the user actually received, separately from source cleanup.
-            if let Some(logical) = data_effect(&self.data, CFSTR_LOGICALPERFORMEDDROPEFFECT)
-                .or_else(|| data_effect(&self.data, CFSTR_PERFORMEDDROPEFFECT))
-            {
-                effect = logical;
-            }
-        }
-        Ok(effect & (DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK))
-    }
-}
-
-fn data_effect(data: &IDataObject, key: PCWSTR) -> Option<DROPEFFECT> {
-    unsafe {
-        let format = RegisterClipboardFormatW(key);
-        if format == 0 {
-            return None;
-        }
-        let format = FORMATETC {
-            cfFormat: format as u16,
-            dwAspect: DVASPECT_CONTENT.0,
-            lindex: -1,
-            tymed: TYMED_HGLOBAL.0 as u32,
-            ..Default::default()
-        };
-        let mut medium = data.GetData(&format).ok()?;
-        let result = if medium.tymed == TYMED_HGLOBAL.0 as u32 && GlobalSize(medium.u.hGlobal) >= 4
-        {
-            let memory = GlobalLock(medium.u.hGlobal);
-            if memory.is_null() {
-                None
-            } else {
-                let effect = DROPEFFECT(memory.cast::<u32>().read_unaligned());
-                let _ = GlobalUnlock(medium.u.hGlobal);
-                (effect != DROPEFFECT_NONE).then_some(effect)
-            }
-        } else {
-            None
-        };
-        ReleaseStgMedium(&mut medium);
-        result
-    }
-}
-
-impl Drop for FolderDrag {
-    fn drop(&mut self) {
-        if self.entered {
-            unsafe {
-                let _ = self.target.DragLeave();
-            }
-        }
-    }
-}
-
-fn mouse_keys(mods: Modifiers, pressed: bool) -> MODIFIERKEYS_FLAGS {
-    let mut result = MODIFIERKEYS_FLAGS(0);
-    if mods.ctrl || mods.alt {
-        result |= MK_CONTROL;
-    }
-    if mods.shift || mods.alt {
-        result |= MK_SHIFT;
-    }
-    if pressed {
-        result |= MK_LBUTTON;
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 
     fn popup(context: IContextMenu, can_rename: bool) -> (IContextMenu, Menu, u32) {
         let menu = Menu(unsafe { CreatePopupMenu().unwrap() });
@@ -1345,7 +1329,6 @@ mod tests {
 
     #[test]
     fn native_menus_keep_commands_for_real_shell_selections() {
-        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
         let root = crate::fixture::Fixture::standalone().unwrap().root;
         let originals = [root.join("01 计划.txt"), root.join("03 备忘.txt")];
         unsafe { OleInitialize(None).unwrap() };
@@ -1398,6 +1381,41 @@ mod tests {
                     MenuChoice::Native(_)
                 ));
             }
+        }
+        unsafe { OleUninitialize() };
+    }
+
+    #[test]
+    fn project_commands_do_not_open_restricted_shell_verbs() {
+        unsafe { OleInitialize(None).unwrap() };
+        {
+            let root = crate::fixture::Fixture::standalone().unwrap().root;
+            let context = item_menu(HWND::default(), &[root.join("01 计划.txt")]).unwrap();
+            let (context, menu, _) = popup(context, false);
+            let native = menu_ids_for(&context, menu.0, "delete");
+            assert_eq!(native.len(), 1);
+            let entries = [
+                AppMenuItem {
+                    id: 17,
+                    label: "移出盒子",
+                    enabled: true,
+                },
+                AppMenuItem {
+                    id: 23,
+                    label: "恢复图标",
+                    enabled: false,
+                },
+            ];
+            append_app_commands(menu.0, &entries).unwrap();
+            apply_policy(
+                menu.0,
+                &context,
+                MenuPolicy::Restricted(MenuAccess::default()),
+                entries.len(),
+            );
+            assert!(!enabled_leaf(menu.0, native[0], 0));
+            assert!(enabled_leaf(menu.0, FIRST_APP_COMMAND, 0));
+            assert!(!enabled_leaf(menu.0, FIRST_APP_COMMAND + 1, 0));
         }
         unsafe { OleUninitialize() };
     }
