@@ -1,12 +1,7 @@
 //! Managed, read-only artwork imports and the shared desktop/Dock body resolver.
 use super::*;
 use organizer::{Command, ItemId};
-use std::{
-    io::{Read, Write},
-    os::windows::ffi::OsStringExt,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::os::windows::ffi::OsStringExt;
 use windows::{
     Win32::{
         Foundation::{GENERIC_READ, SIZE},
@@ -17,169 +12,12 @@ use windows::{
     core::{Interface, PCWSTR},
 };
 
-const MAX_FILE: u64 = 16 * 1024 * 1024;
+#[path = "appearance/store.rs"]
+mod store;
+use store::StagedArt;
+pub(super) use store::Store;
+
 const MAX_PIXELS: u64 = 32 * 1024 * 1024;
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-pub(super) struct Store {
-    root: PathBuf,
-    ephemeral: bool,
-}
-
-impl Store {
-    pub(super) fn new(layout: Option<&Path>) -> Self {
-        let root = layout
-            .map(|layout| layout.with_extension("icons"))
-            .unwrap_or_else(|| {
-                std::env::temp_dir().join(format!(
-                    "desktop-drawing-art-{}-{}",
-                    std::process::id(),
-                    sequence()
-                ))
-            });
-        Self {
-            root,
-            ephemeral: layout.is_none(),
-        }
-    }
-
-    fn open_token(&self, token: &Path) -> Result<PathBuf> {
-        let name = token.file_name().ok_or("图标资源名无效")?;
-        let recognized = token
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .and_then(|stem| stem.strip_prefix("art-"))
-            .and_then(|stem| stem.split_once('-'))
-            .is_some_and(|(nonce, pid)| {
-                nonce.len() == 28
-                    && nonce.bytes().all(|b| b.is_ascii_hexdigit())
-                    && !pid.is_empty()
-                    && pid.bytes().all(|b| b.is_ascii_digit())
-            });
-        if token != Path::new(name) || !recognized || suffix(token).is_none() {
-            return Err("图标覆盖不是受管理的图像资源".into());
-        }
-        Ok(self.root.join(name))
-    }
-
-    pub(super) fn stage(&self, source: &Path, size: i32) -> Result<StagedArt> {
-        let format = suffix(source).ok_or("请选择 PNG、JPG、BMP 或 ICO 图像")?;
-        if !source.is_absolute()
-            || source
-                .components()
-                .any(|part| part == std::path::Component::ParentDir)
-        {
-            return Err("图标覆盖需要绝对图像路径".into());
-        }
-        let file = fs::File::open(source).map_err(|e| format!("无法读取选择的图像：{e}"))?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_FILE {
-            return Err("图像须是小于 16 MB 的文件".into());
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_FILE {
-            return Err("图像超过 16 MB".into());
-        }
-        fs::create_dir_all(&self.root)?;
-        let token = PathBuf::from(format!(
-            "art-{}-{}.{}",
-            sequence(),
-            std::process::id(),
-            format
-        ));
-        let path = self.open_token(&token)?;
-        let mut target = fs::File::create_new(&path)?;
-        let staged = StagedArt {
-            token,
-            path,
-            published: false,
-        };
-        target.write_all(&bytes)?;
-        target.sync_all()?;
-        drop(target);
-        // Decode the exact staged asset, not a source that could change
-        // between validation and the copy.
-        self.decode(&staged.token, size)?;
-        Ok(staged)
-    }
-
-    pub(super) fn decode(&self, token: &Path, size: i32) -> Result<Raster> {
-        let path = self.open_token(token)?;
-        read_body(&path, size)
-    }
-
-    pub(super) fn sweep_on_open(&self, referenced: impl Fn(&Path) -> bool) {
-        if self.ephemeral {
-            return;
-        }
-        // The layout lock is held before sweeping. Restart has no Undo
-        // history; stale assets are otherwise retained through session Undo.
-        let Ok(files) = fs::read_dir(&self.root) else {
-            return;
-        };
-        for file in files.flatten() {
-            let name = PathBuf::from(file.file_name());
-            if self.open_token(&name).is_ok()
-                && file.file_type().is_ok_and(|kind| kind.is_file())
-                && !referenced(&name)
-            {
-                let _ = fs::remove_file(file.path());
-            }
-        }
-    }
-}
-
-impl Drop for Store {
-    fn drop(&mut self) {
-        if self.ephemeral
-            && let Ok(files) = fs::read_dir(&self.root)
-        {
-            for file in files.flatten() {
-                if self.open_token(Path::new(&file.file_name())).is_ok()
-                    && file.file_type().is_ok_and(|kind| kind.is_file())
-                {
-                    let _ = fs::remove_file(file.path());
-                }
-            }
-            let _ = fs::remove_dir(&self.root);
-        }
-    }
-}
-
-pub(super) struct StagedArt {
-    token: PathBuf,
-    path: PathBuf,
-    published: bool,
-}
-
-impl StagedArt {
-    fn token(&self) -> PathBuf {
-        self.token.clone()
-    }
-    fn publish(mut self) {
-        self.published = true;
-    }
-}
-
-impl Drop for StagedArt {
-    fn drop(&mut self) {
-        if !self.published {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn sequence() -> String {
-    let micros = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros();
-    format!(
-        "{micros:020x}{:08x}",
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    )
-}
 
 fn suffix(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?;
