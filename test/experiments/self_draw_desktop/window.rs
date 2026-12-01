@@ -445,8 +445,24 @@ impl Model {
             .as_ref()
             .map(|workspace| workspace.model.clone());
         if let Some(organizer) = &mut organizer {
+            // A roster may temporarily contain both names of the same file.
+            // Let the controller retry without publishing either speculative binding.
+            let mut identities = BTreeSet::new();
+            for entry in &entries {
+                if !identities.insert(entry.identity.clone()) {
+                    return Err(organizer::ModelError::DuplicateItem(entry.identity.clone()).into());
+                }
+            }
+            let incoming_paths: BTreeSet<_> = entries.iter().map(|row| row.path.clone()).collect();
             for entry in &mut entries {
-                if self.entries.iter().any(|before| {
+                if let Some(before) = self.entries.iter().find(|before| {
+                    before.identity == entry.identity
+                        && before.path != entry.path
+                        && !incoming_paths.contains(&before.path)
+                }) {
+                    ids.carry_renamed_binding(&before.path, &entry.path, before.id, entry.id);
+                    entry.id = before.id;
+                } else if self.entries.iter().any(|before| {
                     before.id == entry.id
                         && before.path == entry.path
                         && before.identity != entry.identity

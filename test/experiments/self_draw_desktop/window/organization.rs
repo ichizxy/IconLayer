@@ -116,6 +116,7 @@ pub(crate) struct Geometry {
     pub(crate) create: Option<Rect>,
     pub(crate) panels: Vec<Panel>,
     pub(crate) overflow: Vec<usize>,
+    pending_boxes: Vec<BoxId>,
     pub(crate) overflow_label: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
     pub(super) homes: BTreeMap<usize, (ItemId, Home)>,
 }
@@ -254,10 +255,20 @@ impl Geometry {
                 .iter()
                 .filter_map(|id| by_item.get(id).copied())
                 .collect();
-            let frame = panel_rect(p, view.bounds, view.members.len())?;
-            if reserved.iter().any(|r| frame.intersection(*r).is_some()) {
-                return Err("盒子不能覆盖其他盒子或新建按钮".into());
-            }
+            let frame = panel_rect(p, view.bounds, view.members.len())
+                .ok()
+                .filter(|frame| {
+                    reserved
+                        .iter()
+                        .all(|other| frame.intersection(*other).is_none())
+                });
+            let Some(frame) = frame else {
+                // A narrower work area can invalidate yesterday's geometry.
+                // Keep the saved box and its members reachable from overflow.
+                geometry.pending_boxes.push(view.id);
+                geometry.overflow.extend(active);
+                continue;
+            };
             reserved.push(frame);
             let body = Rect {
                 top: frame.top + head,
@@ -382,8 +393,8 @@ impl Geometry {
             positions.insert(id, best);
             occupied.push(loose_footprint(p, best));
         }
-        if !geometry.overflow.is_empty() {
-            let n = geometry.overflow.len();
+        if geometry.has_overflow() {
+            let n = geometry.overflow.len() + geometry.pending_boxes.len();
             let count = if n > 99 {
                 "99+".to_owned()
             } else {
@@ -412,41 +423,57 @@ impl Geometry {
     }
 
     pub(super) fn default_box(&self, profile: &Profile, name: String) -> Result<Command> {
-        let mut bounds = Bounds::default();
-        bounds.width = bounds
-            .width
-            .max(dip(2 * profile.grid.step.x + profile.px(16), profile.dpi) + 1);
-        bounds.height = bounds
-            .height
-            .max(dip(2 * profile.grid.step.y + profile.px(52), profile.dpi) + 1);
+        Ok(Command::AddBox {
+            title: name,
+            bounds: self.available_box_bounds(profile, 0)?,
+        })
+    }
+
+    fn available_box_bounds(&self, profile: &Profile, members: usize) -> Result<Bounds> {
         let usable = profile.grid.bounds;
-        for y in (16..dip(usable.bottom, profile.dpi)).step_by(24) {
-            for x in (16..dip(usable.right, profile.dpi)).rev().step_by(24) {
-                let candidate = Bounds { x, y, ..bounds };
-                let frame = panel_rect(profile, candidate, 0)?;
-                if self
-                    .create
-                    .is_none_or(|button| button.intersection(frame).is_none())
-                    && self
-                        .panels
-                        .iter()
-                        .all(|other| other.rect.intersection(frame).is_none())
-                {
-                    return Ok(Command::AddBox {
-                        title: name,
-                        bounds: Bounds {
-                            x: dip(frame.left, profile.dpi),
-                            y: dip(frame.top, profile.dpi),
-                            width: dip(width(frame), profile.dpi),
-                            height: dip(height(frame), profile.dpi),
-                        },
-                    });
+        let max_columns = ((width(usable) - profile.px(16)) / profile.grid.step.x).max(1) as usize;
+        let measures = |slots: usize, step: i32, chrome: i32| {
+            dip(slots as i32 * step + profile.px(chrome), profile.dpi) + 1
+        };
+        let search_order = (2..=max_columns).chain(1..=1);
+        for columns in search_order {
+            let rows = members.div_ceil(columns).max(2);
+            let w = Bounds::default()
+                .width
+                .max(measures(columns, profile.grid.step.x, 16));
+            let h = Bounds::default()
+                .height
+                .max(measures(rows, profile.grid.step.y, 52));
+            for y in (16..dip(usable.bottom, profile.dpi)).step_by(24) {
+                for x in (16..dip(usable.right, profile.dpi)).rev().step_by(24) {
+                    let candidate = Bounds {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    };
+                    let Ok(frame) = panel_rect(profile, candidate, members) else {
+                        break;
+                    };
+                    if self
+                        .create
+                        .is_none_or(|button| button.intersection(frame).is_none())
+                        && self
+                            .panels
+                            .iter()
+                            .all(|other| other.rect.intersection(frame).is_none())
+                    {
+                        return Ok(applied_bounds(profile, frame));
+                    }
                 }
             }
         }
-        Err("没有可放置新盒子的空位".into())
+        Err("没有可放置盒子的空位；可先移动其他盒子或解散此盒".into())
     }
 
+    fn has_overflow(&self) -> bool {
+        !self.overflow.is_empty() || !self.pending_boxes.is_empty()
+    }
     pub(super) fn drop_command(
         &self,
         profile: &Profile,
@@ -568,7 +595,7 @@ impl Geometry {
 
     pub(super) fn inspect(&self) -> Value {
         let r = |r: Rect| [r.left, r.top, r.right, r.bottom];
-        json!({"snap_dip": SNAP, "create": self.create.map(r), "overflow": self.overflow.iter().filter_map(|id| self.homes.get(id).map(|(key, _)| key)).collect::<Vec<_>>(), "boxes": self.panels.iter().map(|panel| json!({
+        json!({"snap_dip": SNAP, "create": self.create.map(r), "pending_boxes": self.pending_boxes, "overflow": self.overflow.iter().filter_map(|id| self.homes.get(id).map(|(key, _)| key)).collect::<Vec<_>>(), "boxes": self.panels.iter().map(|panel| json!({
             "id": panel.id,"rect":r(panel.rect), "header":r(panel.header),"body":r(panel.body),
             "menu":r(panel.menu),"resize":r(panel.resize)
         })).collect::<Vec<_>>()})
@@ -679,6 +706,14 @@ impl Model {
         let commit = candidate.apply(command)?;
         if commit.change.is_some() {
             let projection = self.project(&self.entries, Some(&candidate))?;
+            if projection
+                .geometry
+                .pending_boxes
+                .iter()
+                .any(|id| !self.geometry.pending_boxes.contains(id))
+            {
+                return Err("盒子空间不足，或覆盖其他盒子或新建按钮".into());
+            }
             if exact_positions.iter().any(|(item, wanted)| {
                 let wanted = physical(&self.profile, *wanted);
                 !projection.visuals.iter().any(|v| {
@@ -872,7 +907,7 @@ impl Model {
                         Press::Create
                             if self.geometry.create.is_some_and(|r| r.contains(point)) =>
                         {
-                            Some(if self.geometry.overflow.is_empty() {
+                            Some(if !self.geometry.has_overflow() {
                                 Intent::Create
                             } else {
                                 Intent::Overflow(point)
@@ -1072,7 +1107,7 @@ impl Window {
                 self.execute_organizer(window, next)?;
             }
             Intent::Overflow(point) => {
-                let (rows, boxes) = {
+                let (rows, boxes, hidden) = {
                     let model = self.model.borrow();
                     let rows: Vec<_> = model
                         .entries
@@ -1087,19 +1122,55 @@ impl Window {
                         .model
                         .snapshot()
                         .boxes;
-                    (rows, boxes)
+                    let hidden = model.geometry.pending_boxes.clone();
+                    (rows, boxes, hidden)
                 };
                 let menu = Menu::new()?;
                 for (index, (_, name, _)) in rows.iter().enumerate() {
                     menu.add(index + 1, name, true)?;
                 }
-                menu.add(rows.len() + 1, "新建盒子", true)?;
+                for (index, id) in hidden.iter().enumerate() {
+                    let view = boxes
+                        .iter()
+                        .find(|view| view.id == *id)
+                        .ok_or("盒子已不存在")?;
+                    menu.add(
+                        rows.len() + index + 1,
+                        &format!("{}（待放置）", view.title.replace('&', "&&")),
+                        true,
+                    )?;
+                }
+                menu.add(rows.len() + hidden.len() + 1, "新建盒子", true)?;
                 let picked = menu.open(window, point)? as usize;
                 if picked == 0 {
                     return Ok(());
                 }
-                if picked == rows.len() + 1 {
+                if picked == rows.len() + hidden.len() + 1 {
                     return self.execute_organizer(window, Intent::Create);
+                }
+                if picked > rows.len() {
+                    let id = *hidden.get(picked - rows.len() - 1).ok_or("盒子已不存在")?;
+                    let view = boxes
+                        .iter()
+                        .find(|view| view.id == id)
+                        .ok_or("盒子已不存在")?;
+                    let actions = Menu::new()?;
+                    actions.add(1, "重新摆放", true)?;
+                    actions.add(2, "解散盒子（保留文件）", true)?;
+                    let choice = actions.open(window, point)?;
+                    let mut model = self.model.borrow_mut();
+                    let command = match choice {
+                        1 => Command::SetBoxBounds {
+                            id,
+                            bounds: model
+                                .geometry
+                                .available_box_bounds(&model.profile, view.members.len())?,
+                        },
+                        2 => Command::DissolveBox { id },
+                        _ => return Ok(()),
+                    };
+                    model.commit_organizer(command)?;
+                    return Ok(());
                 }
                 let (id, _, item) = rows.get(picked - 1).ok_or("该项目已不在待放置列表")?;
                 let actions = Menu::new()?;
@@ -1193,7 +1264,7 @@ impl Window {
                 let Some(button) = model
                     .geometry
                     .create
-                    .filter(|_| !model.geometry.overflow.is_empty())
+                    .filter(|_| model.geometry.has_overflow())
                 else {
                     return false;
                 };

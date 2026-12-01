@@ -140,7 +140,7 @@ pub(crate) struct Ids {
     seen: BTreeMap<PathBuf, usize>,
     projected: BTreeMap<organizer::ItemId, usize>,
     next: usize,
-    origins: BTreeMap<organizer::ItemId, (organizer::ItemId, organizer::ItemId)>,
+    origins: BTreeMap<organizer::ItemId, (organizer::ItemId, Option<organizer::ItemId>)>,
 }
 
 impl Ids {
@@ -187,21 +187,34 @@ impl Ids {
         let source = shell_identity(path);
         let previous = self.origins.get(&source);
         let Some(file) = observed else {
-            // Unavailable attributes are not evidence that the Shell name
-            // now points at a different object.
-            return previous.map(|(id, _)| id.clone()).unwrap_or(source);
+            // A path-only observation is tentative, not evidence of a
+            // replacement. Preserve the same key when attributes recover.
+            return self
+                .origins
+                .entry(source.clone())
+                .or_insert((source, None))
+                .0
+                .clone();
         };
         if let Some((id, file_key)) = previous
-            && *file_key == file.key
+            && (file_key.is_none() || file_key.as_ref() == Some(&file.key))
         {
-            return id.clone();
+            let id = id.clone();
+            self.origins.insert(source, (id.clone(), Some(file.key)));
+            return id;
         }
         let id = if file.links == 1 {
-            file.key.clone()
+            self.origins
+                .values()
+                .find(|(id, witness)| {
+                    !id.as_str().starts_with("link:") && witness.as_ref() == Some(&file.key)
+                })
+                .map(|(id, _)| id.clone())
+                .unwrap_or_else(|| file.key.clone())
         } else {
             organizer::ItemId::new(format!("link:{}:{}", file.key.as_str(), source.as_str()))
         };
-        self.origins.insert(source, (id.clone(), file.key));
+        self.origins.insert(source, (id.clone(), Some(file.key)));
         id
     }
     pub(crate) fn rekey<K, Q>(
@@ -240,6 +253,24 @@ impl Ids {
         id
     }
 
+    pub(crate) fn carry_renamed_binding(
+        &mut self,
+        before: &Path,
+        after: &Path,
+        retained: usize,
+        temporary: usize,
+    ) {
+        if self.seen.get(after) == Some(&temporary) {
+            self.seen.remove(before);
+            self.seen.insert(after.to_owned(), retained);
+        } else {
+            let key = shell_identity(after);
+            if self.projected.get(&key) == Some(&temporary) {
+                self.projected.remove(&shell_identity(before));
+                self.projected.insert(key, retained);
+            }
+        }
+    }
     /// Retire the render number when a newly observed object reused this
     /// pathname. A retained selection must never activate the replacement.
     pub(crate) fn replace_render_binding(&mut self, path: &Path, before: usize) -> usize {
@@ -280,6 +311,46 @@ mod tests {
     };
 
     #[test]
+    fn tentative_same_name_keeps_the_identity_when_first_file_attributes_arrive()
+    -> crate::Result<()> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "desktop-tentative-{}-{nonce}.txt",
+            std::process::id()
+        ));
+        fs::write(&path, "known later")?;
+        let mut ids = Ids::default();
+        let tentative = ids.identity(&path, None);
+        assert!(tentative.as_str().starts_with("shell:"));
+        let mut organizer = Organizer::from_catalog([CatalogItem {
+            id: tentative.clone(),
+            label: "Project".into(),
+            source: path.clone(),
+        }])?;
+        organizer.apply(Command::CreateBox {
+            id: BoxId(1),
+            title: "待验证".into(),
+        })?;
+        organizer.apply(Command::Place {
+            item: tentative.clone(),
+            home: Home::Box(BoxId(1)),
+        })?;
+        organizer.remember_origins([(
+            tentative.clone(),
+            organizer::OriginWitness {
+                source_key: shell_identity(&path),
+                file_key: None,
+            },
+        )]);
+        let mut restart = Ids::default();
+        restart.restore_origins(organizer.layout());
+        assert_eq!(ids.identity(&path, observe_file(&path)), tentative);
+        assert_eq!(restart.identity(&path, observe_file(&path)), tentative);
+        assert_eq!(organizer.snapshot().items[0].home, Home::Box(BoxId(1)));
+        fs::remove_file(path)?;
+        Ok(())
+    }
+    #[test]
     fn retained_project_survives_real_hardlinks_missing_witness_and_restart() -> crate::Result<()> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let root =
@@ -311,7 +382,7 @@ mod tests {
             previous.clone(),
             organizer::OriginWitness {
                 source_key: shell_identity(&original),
-                file_key: file.key.clone(),
+                file_key: Some(file.key.clone()),
             },
         )]);
         fs::hard_link(&original, &other)?;

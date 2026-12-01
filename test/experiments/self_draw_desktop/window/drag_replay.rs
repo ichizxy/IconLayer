@@ -828,3 +828,108 @@ fn exact_agent_and_ui_placement_share_conflict_and_bounds_validation() -> Result
     assert_eq!(saved, model.geometry.panels[0].logical);
     Ok(())
 }
+
+#[test]
+fn a_transient_rename_roster_keeps_selection_and_rebinds_only_after_converging() -> Result<()> {
+    use organizer::{BoxId, Command, ModelError};
+    let seeds = [(p(45, 60), false)];
+    let host = ReplayHost { seeds: &seeds };
+    let mut model = organizer_replay(&seeds, None)?;
+    model_box(&mut model, "引用", 210, 65, 320, 280)?;
+    let item = model.entries[0].identity.clone();
+    let initial_id = model.entries[0].id;
+    model.commit_organizer(Command::Place {
+        item: item.clone(),
+        home: Home::Box(BoxId(1)),
+    })?;
+    let hot = model.visuals[0].icon;
+    let at = p(hot.left + 8, hot.top + 8);
+    model.send(Event::Focus(true));
+    model.send(Event::LeftDown(at, Modifiers::default(), 1));
+    model.send(Event::LeftUp(at, Modifiers::default(), 2));
+    assert_eq!(model.input.selected(), &BTreeSet::from([initial_id]));
+    let retained = model.organizer.as_ref().unwrap().model.snapshot();
+    let new_path = PathBuf::from("renamed-B");
+    let trouble = model.prepare_reload(|size, ids| {
+        let mut rows = host.entries(size, ids)?;
+        let mut new = host.entries(size, ids)?.remove(0);
+        new.id = ids.id(&new_path);
+        new.path = new_path.clone();
+        rows.push(new);
+        Ok(rows)
+    });
+    assert!(
+        matches!(trouble, Err(error) if matches!(error.downcast_ref::<ModelError>(), Some(ModelError::DuplicateItem(id)) if id == &item))
+    );
+    assert_eq!(model.input.selected(), &BTreeSet::from([initial_id]));
+    assert_eq!(model.organizer.as_ref().unwrap().model.snapshot(), retained);
+    let next = model.prepare_reload(|size, ids| {
+        let mut replacement = host.entries(size, ids)?.remove(0);
+        replacement.id = ids.id(&new_path);
+        replacement.path = new_path.clone();
+        Ok(vec![replacement])
+    })?;
+    model.commit_reload(next);
+    assert_eq!(model.entries[0].path, new_path);
+    assert_eq!(model.entries[0].id, initial_id);
+    assert_eq!(model.input.selected(), &BTreeSet::from([initial_id]));
+    assert_eq!(
+        model.organizer.as_ref().unwrap().model.snapshot().items[0].home,
+        Home::Box(BoxId(1))
+    );
+    Ok(())
+}
+
+#[test]
+fn narrow_restart_preserves_pending_box_and_restores_without_a_layout_reset() -> Result<()> {
+    use organizer::{BoxId, Command};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let name = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let store =
+        std::env::temp_dir().join(format!("desktop-narrow-{}-{name}.json", std::process::id()));
+    let seeds = [(p(45, 430), false)];
+    let mut model = organizer_replay(&seeds, Some(store.clone()))?;
+    model_box(&mut model, "左边", 16, 80, 320, 240)?;
+    model_box(&mut model, "右边", 380, 80, 320, 240)?;
+    let item = model.entries[0].identity.clone();
+    model.commit_organizer(Command::Place {
+        item: item.clone(),
+        home: Home::Box(BoxId(2)),
+    })?;
+    let journal = model.organizer.as_ref().unwrap().model.snapshot();
+    drop(model);
+
+    let frame = RECT {
+        left: 0,
+        top: 0,
+        right: 620,
+        bottom: 800,
+    };
+    let host = ReplayHost { seeds: &seeds };
+    let mut narrow = Model::with_organizer(
+        &host,
+        Area {
+            work: frame,
+            monitor: frame,
+        },
+        144,
+        Some(Some(store.clone())),
+    )?;
+    assert_eq!(narrow.organizer.as_ref().unwrap().model.snapshot(), journal);
+    assert_eq!(narrow.geometry.inspect()["pending_boxes"], json!([2]));
+    assert_eq!(narrow.geometry.inspect()["overflow"], json!([item]));
+    assert!(
+        narrow
+            .geometry
+            .overflow
+            .iter()
+            .any(|id| narrow.paths(&[*id]).is_ok())
+    );
+    narrow.commit_organizer(Command::DissolveBox { id: BoxId(2) })?;
+    assert_eq!(narrow.geometry.inspect()["pending_boxes"], json!([]));
+    assert_eq!(narrow.visuals.len() + narrow.geometry.overflow.len(), 1);
+    drop(narrow);
+    fs::remove_file(store.with_extension("lock"))?;
+    fs::remove_file(store)?;
+    Ok(())
+}

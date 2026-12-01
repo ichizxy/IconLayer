@@ -244,7 +244,7 @@ impl std::error::Error for ModelError {}
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct OriginWitness {
     pub source_key: ItemId,
-    pub file_key: ItemId,
+    pub file_key: Option<ItemId>,
 }
 
 /// Disk state contains logical records only; paths of observed catalogue items

@@ -440,7 +440,18 @@ fn reconcile(
                     .borrow()
                     .prepare_reload(|size, ids| layer.host.entries_from(&new, size, ids))
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>();
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error)
+                if error
+                    .downcast_ref::<organizer::ModelError>()
+                    .is_some_and(|e| matches!(e, organizer::ModelError::DuplicateItem(_))) =>
+            {
+                return Ok(Reconcile::Unsettled);
+            }
+            Err(error) => return Err(error),
+        };
         *inventory.borrow_mut() = new;
         for (layer, prepared) in layers.iter().zip(prepared) {
             layer.state.model.borrow_mut().commit_reload(prepared);
