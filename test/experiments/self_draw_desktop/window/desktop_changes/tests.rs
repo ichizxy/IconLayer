@@ -174,7 +174,19 @@ fn same_path_icon_and_shortcut_edits_emit_exact_notifications() -> Result<()> {
     write_ico(&icon, blue)?;
     write_link(&link, &first)?;
     let wic = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
-    let before = crate::shell::icon(&icon, 32, &wic)?;
+    let center = |image: &crate::desktop::Raster| {
+        let pixel = ((image.height / 2) * image.width + (image.width / 2)) as usize * 4;
+        let color: [u8; 4] = image.bytes[pixel..pixel + 4].try_into().unwrap();
+        color
+    };
+    assert_eq!(
+        center(&crate::shell::refreshed_icon(&icon, 32, &wic)?),
+        blue
+    );
+    assert_eq!(
+        center(&crate::shell::refreshed_icon(&link, 32, &wic)?),
+        blue
+    );
 
     let mut files = FileChanges::new(fixture.window)?;
     files.sync_roots([fixture.root.as_path()]);
@@ -193,8 +205,13 @@ fn same_path_icon_and_shortcut_edits_emit_exact_notifications() -> Result<()> {
             changed.icons, files.roots
         )
     })?;
-    let after = crate::shell::icon(&icon, 32, &wic)?;
-    assert!(before.bytes != after.bytes, "the ICO must be re-read");
+    for path in changed.icons.intersection(&expected) {
+        assert_eq!(
+            center(&crate::shell::refreshed_icon(path, 32, &wic)?),
+            red,
+            "the exact notified icon must be re-extracted: {path:?}"
+        );
+    }
     Ok(())
 }
 
