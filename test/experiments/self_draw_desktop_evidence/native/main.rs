@@ -147,15 +147,16 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [arg, output] if arg == "--desktop" => write_json(Path::new(output), &desktop_snapshot()?),
-        [arg] if arg == "--real-check" => real::run(false),
-        [arg] if arg == "--real-fixture-authorized" => real::run(true),
+        [arg] if arg == "--real-check" => real::run(real::Run::Check),
+        [arg] if arg == "--real-fixture-authorized" => real::run(real::Run::Messages),
+        [arg] if arg == "--real-pointer-authorized" => real::run(real::Run::Pointer),
         [arg, root, output] if arg == "--proxy" => {
             run_proxy(Path::new(root), Path::new(output), false)
         }
         [arg, root, output, visible] if arg == "--proxy" && visible == "--visible" => {
             run_proxy(Path::new(root), Path::new(output), true)
         }
-        _ => Err("Usage: --desktop JSON | --proxy FIXTURE JSON [--visible] | --real-check | --real-fixture-authorized".into()),
+        _ => Err("Usage: --desktop JSON | --proxy FIXTURE JSON [--visible] | --real-check | --real-fixture-authorized | --real-pointer-authorized".into()),
     }
 }
 

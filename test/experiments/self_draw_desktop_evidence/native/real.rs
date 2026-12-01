@@ -42,6 +42,7 @@ struct Snapshot {
     selected: BTreeSet<String>,
     focus: Option<String>,
     anchor: Option<String>,
+    anchor_query_ok: bool,
 }
 
 impl Live {
@@ -96,7 +97,9 @@ impl Live {
                     .map(|v| v.key.clone())
             };
             let focus = name(self.view.GetFocusedItem().ok());
-            let anchor = name(self.view.GetSelectionMarkedItem().ok());
+            let raw_anchor = self.view.GetSelectionMarkedItem();
+            let anchor_query_ok = raw_anchor.is_ok();
+            let anchor = name(raw_anchor.ok());
             let count = self.view.ItemCount(SVGIO_SELECTION)?;
             let (mut selected, mut idx) = (BTreeSet::new(), -1);
             for _ in 0..count {
@@ -111,6 +114,7 @@ impl Live {
                 selected,
                 focus,
                 anchor,
+                anchor_query_ok,
             })
         }
     }
@@ -558,9 +562,26 @@ fn window_named(h: HWND, name: &str) -> bool {
         && String::from_utf16_lossy(&title[..n]) == name
 }
 
-pub(super) fn run(act: bool) -> Result<()> {
+#[path = "real_pointer.rs"]
+mod pointer;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Run {
+    Check,
+    Messages,
+    Pointer,
+}
+
+pub(super) fn run(mode_of_test: Run) -> Result<()> {
     let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let out = output_root()?;
+    let base_output = output_root()?;
+    let out = if mode_of_test == Run::Pointer {
+        let p = base_output.join("pointer");
+        fs::create_dir_all(&p)?;
+        p
+    } else {
+        base_output.clone()
+    };
     let l = Live::get()?;
     let root = read_desktop_dir()?;
     let before = l.snapshot()?;
@@ -572,19 +593,22 @@ pub(super) fn run(act: bool) -> Result<()> {
     let (band, slots) = free_band(&before, &l)?;
     let base = json!({"real_desktop_hWnd":l.list.0 as usize,"shell_flags":flags,"auto_arrange":enabled,"snap_to_grid":snap,"view_mode":mode.0,"shell_icon_size":sz,"dpi":unsafe{GetDpiForWindow(l.list)},"spacing":pair(l.step),"verified_exposed_band":rect(band),"slots":slots.map(pair),"original_shell_items":before.items.len(),"original_local_members":files.len(),"original_selection_count":before.selected.len(),"has_focused_item":before.focus.is_some(),"has_anchor":before.anchor.is_some(),"input_idle_seconds":idle()});
     write_json(&out.join("real-preflight.json"), &base)?;
-    if !act {
+    if mode_of_test == Run::Check {
         return Ok(());
     }
     if enabled
         || !snap
         || mode != FVM_ICON
         || sz != 49
-        || idle() < 3
+        || (mode_of_test == Run::Messages && idle() < 3)
         || l.gui()?.hwndCapture != HWND::default()
         || before.focus.is_none()
         || before.anchor.is_none()
     {
         return Err("Live test preconditions unmet: desktop arrangement, active input, or restorable focus/anchor".into());
+    }
+    if mode_of_test == Run::Pointer {
+        pointer::quiet(&l)?;
     }
     let run = format!(
         "验{:04x}",
@@ -598,7 +622,11 @@ pub(super) fn run(act: bool) -> Result<()> {
     let paths = names
         .clone()
         .map(|n| root.join(n).to_string_lossy().into_owned());
-    let child = projection(out.parent().unwrap(), &run, &names)?;
+    let child = if mode_of_test == Run::Messages {
+        Some(projection(base_output.parent().unwrap(), &run, &names)?)
+    } else {
+        None
+    };
     let mut owned = Owned::default();
     let foreground = unsafe { GetForegroundWindow() };
     let work = (|| -> Result<Value> {
@@ -640,6 +668,9 @@ pub(super) fn run(act: bool) -> Result<()> {
             || !l.exposed(band)
         {
             return Err("Original positions or fixture placement/visibility changed".into());
+        }
+        if mode_of_test == Run::Pointer {
+            return pointer::run(&l, &paths, band, slots, &out);
         }
         let mut geometry = Vec::new();
         for (i, p) in slots.iter().enumerate() {
@@ -724,6 +755,30 @@ pub(super) fn run(act: bool) -> Result<()> {
     let after = l.snapshot()?;
     let preservation = json!({"existing_positions_identical":layout(&before)==layout(&after),"existing_local_members_identical":files==file_set(&root)?,"selection_restored":before.selected==after.selected,"focus_restored":before.focus==after.focus,"anchor_restored":before.anchor==after.anchor,"cleaned_fixture":removed.is_ok(),"restore_call_ok":restored.is_ok(),"foreground_preserved":unsafe{GetForegroundWindow()}==foreground});
     write_json(&out.join("real-preservation.json"), &preservation)?;
+    if mode_of_test == Run::Pointer {
+        let role = |h| {
+            if h == HWND::default() {
+                "none"
+            } else if unsafe { GetAncestor(h, GA_ROOT) } == unsafe { GetAncestor(l.list, GA_ROOT) }
+            {
+                "actual desktop"
+            } else {
+                "other window"
+            }
+        };
+        write_json(
+            &out.join("pointer-recovery-observation.json"),
+            &json!({
+                "anchor_before_query_succeeded": before.anchor_query_ok,
+                "anchor_before_identified": before.anchor.is_some(),
+                "anchor_after_query_succeeded": after.anchor_query_ok,
+                "anchor_after_identified": after.anchor.is_some(),
+                "anchor_after_equals_before": before.anchor==after.anchor,
+                "foreground_before_role": role(foreground),
+                "foreground_after_role": role(unsafe{GetForegroundWindow()}),
+            }),
+        )?;
+    }
     let work = match work {
         Ok(data) => write_json(&out.join("real-live.json"), &data),
         Err(e) => {
