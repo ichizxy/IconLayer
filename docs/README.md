@@ -4,13 +4,20 @@
 
 ## 从这里开始
 
-[正式 Release：desktop-drawing.exe](../target/desktop-drawing-organizer/release/desktop-drawing.exe) 是本次唯一候选，包含散放、盒、图标外观、外部拖放、Dock 和桌面显隐。从仓库根目录打开安全预览：
+[在用正式 Release：desktop-drawing.exe](../target/desktop-drawing-organizer/release/desktop-drawing.exe)（生产源码 `2e36917`）已接管当前双屏。它包含散放、盒、图标外观、外部拖放、Dock 和桌面显隐。从仓库根目录打开安全预览：
 
 ```powershell
 & .\target\desktop-drawing-organizer\release\desktop-drawing.exe --preview
 ```
 
-预览用可丢弃样例，不读取个人布局或接管桌面。直接双击 EXE 或裸 `cargo run` 会尝试接管真实桌面。现驻会话的位置无法导出，尚未换版；获准舍弃这份会话位置后，先用现驻版托盘「恢复原生桌面并退出」、**Ctrl+Alt+Shift+D** 或其 `--restore-desktop` 恢复原生，再启动候选。回退时用实际启动会话的程序，勿覆盖在用 EXE。
+预览用可丢弃样例，不读取个人布局或接管桌面。直接双击 EXE 或裸 `cargo run` 会尝试接管真实桌面。回到原生桌面可用托盘「恢复原生桌面并退出」、**Ctrl+Alt+Shift+D**，或从仓库根目录运行：
+
+```powershell
+& .\target\desktop-drawing-organizer\release\desktop-drawing.exe --restore-desktop
+& .\target\desktop-drawing-organizer\release\desktop-drawing.exe --status-desktop
+```
+
+换版时先用实际接管会话的程序恢复原生，确认原生图标恢复且主进程和守护退出，再启动另一版；勿覆盖在用 EXE。[看本机验收与复测](开发与验证.md#本次正式版实机验收)。
 
 ## 桌面收纳与 Dock
 
@@ -26,7 +33,7 @@
 
 项目右键提供「更换图标…」「恢复默认图标」「打开所在位置」，与系统「删除」「重命名」分开。
 
-[外观和真实 OLE 复测](开发与验证.md#外来引用与实际文件拖放)使用本页的正式候选，早期阶段的 EXE 仅用于历史复现。
+[外观和真实 OLE 复测](开发与验证.md#外来引用与实际文件拖放)使用本页的正式版，早期阶段的 EXE 仅用于历史复现。
 
 ## 正式桌面双击打开
 
@@ -46,7 +53,7 @@
 
 背景菜单关闭后，自绘用完整快照重读所有屏幕，保留仍显示项目的会话位置和选区；空白右键本身仍会清除所在图层的选择。普通预览仍用隔离样例。
 
-[现驻旧版的实机证据与复测](开发与验证.md#验证-explorer-空白菜单与刷新)。
+[Explorer 空白菜单的实机证据与复测](开发与验证.md#验证-explorer-空白菜单与刷新)。
 
 ## 按任务找源码
 

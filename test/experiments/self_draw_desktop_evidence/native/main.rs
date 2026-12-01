@@ -150,13 +150,16 @@ fn main() -> Result<()> {
         [arg] if arg == "--real-check" => real::run(real::Run::Check),
         [arg] if arg == "--real-fixture-authorized" => real::run(real::Run::Messages),
         [arg] if arg == "--real-pointer-authorized" => real::run(real::Run::Pointer),
+        [arg, manifest, action] if arg == "--organizer-live" => {
+            organizer_live::run(Path::new(manifest), action.to_str().ok_or("Invalid action")?)
+        }
         [arg, root, output] if arg == "--proxy" => {
             run_proxy(Path::new(root), Path::new(output), false)
         }
         [arg, root, output, visible] if arg == "--proxy" && visible == "--visible" => {
             run_proxy(Path::new(root), Path::new(output), true)
         }
-        _ => Err("Usage: --desktop JSON | --proxy FIXTURE JSON [--visible] | --real-check | --real-fixture-authorized | --real-pointer-authorized".into()),
+        _ => Err("Usage: --desktop JSON | --proxy FIXTURE JSON [--visible] | --real-check | --real-fixture-authorized | --real-pointer-authorized | --organizer-live MANIFEST ACTION".into()),
     }
 }
 
@@ -167,4 +170,5 @@ fn write_json(path: &Path, data: &Value) -> Result<()> {
 
 mod proxy;
 mod real;
+mod organizer_live;
 use proxy::run_proxy;

@@ -274,7 +274,7 @@ fn idle() -> u32 {
         0
     }
 }
-fn read_desktop_dir() -> Result<PathBuf> {
+pub(super) fn read_desktop_dir() -> Result<PathBuf> {
     let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KNOWN_FOLDER_FLAG(0), None)? };
     let root = unsafe { raw.to_string() };
     unsafe { CoTaskMemFree(Some(raw.0.cast())) };

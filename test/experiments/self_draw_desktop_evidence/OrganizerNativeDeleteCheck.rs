@@ -35,6 +35,100 @@ fn ordinary(path: &Path, directory: bool) -> Result<fs::Metadata> {
     Ok(metadata)
 }
 
+#[test]
+#[ignore = "requires an authorized live session and the previously verified owned Explorer Source window"]
+fn organizer_live_reveal_exact_source_fixture() -> Result<()> {
+    use windows::{
+        Win32::{
+            System::{
+                Com::{
+                    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+                    CoInitializeEx, CoTaskMemFree, CoUninitialize, IServiceProvider,
+                },
+                Variant::VARIANT,
+            },
+            UI::Shell::{
+                IFolderView2, IPersistFolder2, IShellBrowser, IShellItem, IShellWindows,
+                SHCreateItemFromParsingName, SHGetNameFromIDList, SID_STopLevelBrowser,
+                SIGDN_FILESYSPATH, ShellWindows,
+            },
+        },
+        core::{HSTRING, Interface},
+    };
+
+    let token = std::env::var("DD_LIVE_REVEAL_TOKEN")?;
+    if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Not a LIVE fixture token".into());
+    }
+    let dir = std::env::temp_dir()
+        .join(format!("m1-shell-canary-{token}"))
+        .join("Source");
+    if !dir.is_absolute() {
+        return Err("Expected absolute fixture root".into());
+    }
+    for parent in dir.ancestors() {
+        ordinary(parent, true)?;
+    }
+    let source = dir.join(format!("DDLive-{}-OLE.lnk", &token[..8]));
+    ordinary(&source, false)?;
+    let window: usize = std::env::var("DD_LIVE_SOURCE_HWND")?.parse()?;
+    let h = HWND(window as *mut _);
+    let mut name = [0; 64];
+    let len = unsafe { GetClassNameW(h, &mut name).max(0) } as usize;
+    if !unsafe { IsWindowVisible(h).as_bool() }
+        || String::from_utf16_lossy(&name[..len]) != "CabinetWClass"
+    {
+        return Err("Previously owned source Explorer window is not present".into());
+    }
+
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    let result = (|| -> Result<()> {
+        let windows: IShellWindows =
+            unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)? };
+        let count = unsafe { windows.Count()? };
+        let mut matched = 0;
+        for index in 0..count {
+            let Ok((shell, view)) = (|| -> windows::core::Result<_> {
+                let provider: IServiceProvider =
+                    unsafe { windows.Item(&VARIANT::from(index))? }.cast()?;
+                let browser: IShellBrowser =
+                    unsafe { provider.QueryService(&SID_STopLevelBrowser)? };
+                let shell = unsafe { browser.QueryActiveShellView()? };
+                let view: IFolderView2 = shell.cast()?;
+                Ok((shell, view))
+            })() else {
+                continue;
+            };
+            if unsafe { GetAncestor(shell.GetWindow()?, GA_ROOT) } != h {
+                continue;
+            }
+            // Only ask for a path after verifying this is the owned window.
+            let folder: IPersistFolder2 = unsafe { view.GetFolder()? };
+            let pidl = unsafe { folder.GetCurFolder()? };
+            let location = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH) };
+            unsafe { CoTaskMemFree(Some(pidl.cast())) };
+            let location = location?;
+            let path = unsafe { location.to_string() };
+            unsafe { CoTaskMemFree(Some(location.0.cast())) };
+            if Path::new(&path?) == dir {
+                matched += 1;
+            }
+        }
+        if matched != 1 {
+            return Err(
+                "The owned Explorer HWND is not uniquely bound to the fixture Source view".into(),
+            );
+        }
+        let item: IShellItem =
+            unsafe { SHCreateItemFromParsingName(&HSTRING::from(source.as_os_str()), None)? };
+        crate::shell::show_in_folder(&item)?;
+        println!("production show_in_folder returned S_OK on the fixture source PIDL");
+        Ok(())
+    })();
+    unsafe { CoUninitialize() };
+    result
+}
+
 fn source(path: &Path) -> Result<Value> {
     let metadata = ordinary(path, false)?;
     Ok(
