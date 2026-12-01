@@ -80,7 +80,14 @@ impl Changes {
             event.kind,
             EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
         );
-        self.catalogue |= structural;
+        // ReadDirectoryChangesW reports attributes (including Hidden) as
+        // Modify(Any) on Windows. Membership can change even if ItemCount
+        // stays the same, e.g. a hide and a creation in the same batch.
+        self.catalogue |= structural
+            || matches!(
+                event.kind,
+                EventKind::Modify(ModifyKind::Any | ModifyKind::Metadata(_))
+            );
         for path in event.paths {
             if structural {
                 self.rebind.insert(path.clone());
@@ -136,6 +143,7 @@ impl ShellChanges {
             | SHCNE_RENAMEITEM
             | SHCNE_RENAMEFOLDER
             | SHCNE_UPDATEDIR
+            | SHCNE_ATTRIBUTES
             | SHCNE_UPDATEITEM;
         let id = unsafe {
             SHChangeNotifyRegister(

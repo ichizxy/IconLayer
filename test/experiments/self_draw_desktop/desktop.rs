@@ -35,6 +35,63 @@ pub(crate) struct NativeView {
     folder: IFolderView2,
 }
 
+/// Hidden/protected item settings from the Shell, not an app preference.
+#[derive(Clone, Copy)]
+pub(crate) struct ViewVisibility {
+    show_hidden: bool,
+    show_protected: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub(crate) enum MissingFile {
+    Removed,
+    Filtered,
+    Unconfirmed,
+}
+
+impl ViewVisibility {
+    pub(crate) fn current() -> Self {
+        // SHGetSetSettings(FALSE) only reads the documented SHELLSTATE
+        // fShowAllObjects and fShowSuperHidden fields; no preference writes.
+        let mut state = SHELLSTATEA::default();
+        unsafe {
+            SHGetSetSettings(
+                Some(&mut state),
+                SSF_SHOWALLOBJECTS | SSF_SHOWSUPERHIDDEN,
+                false,
+            )
+        };
+        Self::from_shell_bits(state._bitfield1)
+    }
+
+    pub(crate) fn from_shell_bits(bits: i32) -> Self {
+        Self {
+            show_hidden: bits & 1 != 0,
+            show_protected: bits & (1 << 15) != 0,
+        }
+    }
+
+    pub(crate) fn missing_file(self, path: &std::path::Path) -> MissingFile {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                let attrs = metadata.file_attributes();
+                if attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0
+                    && (!self.show_hidden
+                        || (!self.show_protected && attrs & FILE_ATTRIBUTE_SYSTEM.0 != 0))
+                {
+                    MissingFile::Filtered
+                } else {
+                    MissingFile::Unconfirmed
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => MissingFile::Removed,
+            Err(_) => MissingFile::Unconfirmed,
+        }
+    }
+}
+
 /// Report only the API, row ordinal and HRESULT: never a desktop name/path.
 #[derive(Debug)]
 pub(crate) struct CatalogueError {

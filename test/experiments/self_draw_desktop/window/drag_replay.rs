@@ -882,6 +882,69 @@ fn a_transient_rename_roster_keeps_selection_and_rebinds_only_after_converging()
 }
 
 #[test]
+fn confirmed_view_omission_round_trips_original_organizer_placement() -> Result<()> {
+    use organizer::{BoxId, Command};
+    let seeds = [(p(45, 60), false), (p(45, 160), false), (p(45, 260), false)];
+    let host = ReplayHost { seeds: &seeds };
+    let mut model = organizer_replay(&seeds[..2], None)?;
+    model_box(&mut model, "配置保持", 210, 65, 320, 280)?;
+    let a = model.entries[0].identity.clone();
+    let id = model.entries[0].id;
+    model.commit_organizer(Command::Place {
+        item: a.clone(),
+        home: Home::Box(BoxId(1)),
+    })?;
+    let cell = model
+        .visuals
+        .iter()
+        .find(|v| v.item.id == id)
+        .unwrap()
+        .item
+        .cell;
+    let saved = model.organizer.as_ref().unwrap().model.layout().clone();
+    for visible_rows in [
+        [false, true, true],
+        [false, true, false],
+        [true, true, false],
+    ] {
+        let staged = model.prepare_reload(|size, ids| {
+            Ok(host
+                .entries(size, ids)?
+                .into_iter()
+                .zip(visible_rows)
+                .filter_map(|(row, visible)| visible.then_some(row))
+                .collect())
+        })?;
+        model.persist_reload(&staged)?;
+        model.commit_reload(staged);
+        assert_eq!(model.organizer.as_ref().unwrap().model.layout(), &saved);
+        assert_eq!(
+            model.entries.iter().any(|row| row.identity == a),
+            visible_rows[0]
+        );
+        assert_eq!(
+            model
+                .entries
+                .iter()
+                .any(|row| row.path == Path::new("fixture-2")),
+            visible_rows[2]
+        );
+    }
+    assert_eq!(
+        model
+            .visuals
+            .iter()
+            .find(|v| v.item.id == id)
+            .unwrap()
+            .item
+            .cell,
+        cell
+    );
+    assert_eq!(model.geometry.homes[&id].1, Home::Box(BoxId(1)));
+    Ok(())
+}
+
+#[test]
 fn narrow_restart_preserves_pending_box_and_restores_without_a_layout_reset() -> Result<()> {
     use organizer::{BoxId, Command};
     use std::time::{SystemTime, UNIX_EPOCH};

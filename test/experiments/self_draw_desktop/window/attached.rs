@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     badge_settings::{Appearances, Choices, Control, Overrides, Store},
-    desktop::{CatalogueError, NativeView},
+    desktop::{CatalogueError, MissingFile, NativeView, ViewVisibility},
     live::{Inventory, LiveHost, preserve_confirmed_renames},
     shell::background::{REFRESH_MESSAGE, explorer},
     takeover_recovery::{self, Recovery},
@@ -302,7 +302,7 @@ fn raw_visible(window: HWND) -> bool {
 #[derive(Default)]
 struct CatalogueSync {
     after_background: Option<Instant>,
-    tentative_virtual: Option<(Vec<PathBuf>, Instant)>,
+    tentative_absence: Option<(Vec<PathBuf>, Instant)>,
     retry: Option<CatalogueRetry>,
 }
 
@@ -316,7 +316,7 @@ struct CatalogueRetry {
 impl CatalogueSync {
     fn after_background(&mut self, now: Instant) {
         self.after_background = Some(now + Duration::from_millis(240));
-        self.tentative_virtual = None;
+        self.tentative_absence = None;
     }
 
     fn ready_to_read(&self, now: Instant) -> bool {
@@ -324,7 +324,7 @@ impl CatalogueSync {
             && self.retry.as_ref().is_none_or(|retry| now >= retry.next)
     }
 
-    fn defer(&mut self, now: Instant, reason: String, retained: usize) {
+    fn defer(&mut self, now: Instant, reason: String, retained: usize) -> Result<()> {
         let retry = self.retry.get_or_insert_with(|| {
             eprintln!("desktop_catalogue_pending retained={retained} {reason}");
             CatalogueRetry {
@@ -337,6 +337,13 @@ impl CatalogueSync {
         if retry.reason != reason {
             eprintln!("desktop_catalogue_pending retained={retained} {reason}");
             retry.reason = reason;
+        }
+        if now.duration_since(retry.started) >= Duration::from_secs(18) {
+            return Err(format!(
+                "Explorer 目录连续未收敛，恢复原生桌面 retained={retained} {}",
+                retry.reason
+            )
+            .into());
         }
         if !retry.prolonged && now.duration_since(retry.started) >= Duration::from_secs(6) {
             retry.prolonged = true;
@@ -351,6 +358,7 @@ impl CatalogueSync {
             } else {
                 Duration::from_millis(300)
             };
+        Ok(())
     }
 
     fn finish(&mut self, now: Instant, count: usize) -> bool {
@@ -360,32 +368,39 @@ impl CatalogueSync {
                 json!({"event":"desktop_catalogue_recovered", "items":count, "wait_ms":now.duration_since(retry.started).as_millis()})
             );
         }
-        self.tentative_virtual = None;
+        self.tentative_absence = None;
         self.after_background.take().is_some()
     }
 
     fn catalogue_ready(
         &mut self,
         files: &[&Path],
-        virtual_paths: Vec<PathBuf>,
+        mut omissions: Vec<PathBuf>,
         now: Instant,
-        mut exists: impl FnMut(&Path) -> bool,
+        mut classify: impl FnMut(&Path) -> MissingFile,
     ) -> bool {
-        if files.iter().any(|path| exists(path)) {
-            self.tentative_virtual = None;
-            return false;
+        for &path in files {
+            match classify(path) {
+                MissingFile::Removed => {}
+                MissingFile::Filtered => omissions.push(path.to_owned()),
+                MissingFile::Unconfirmed => {
+                    self.tentative_absence = None;
+                    return false;
+                }
+            }
         }
-        if virtual_paths.is_empty() {
+        if omissions.is_empty() {
             return true;
         }
-        // Unlike a filesystem item, a virtual item has no independent
-        // existence check. Confirm that its absence outlasts one health tick.
+        // View filtering is not deletion. Confirm the same omissions in
+        // two complete reads separated in time, including virtual rows.
+        omissions.sort_unstable();
         let Some((_, since)) = self
-            .tentative_virtual
+            .tentative_absence
             .as_ref()
-            .filter(|(paths, _)| *paths == virtual_paths)
+            .filter(|(paths, _)| *paths == omissions)
         else {
-            self.tentative_virtual = Some((virtual_paths, now));
+            self.tentative_absence = Some((omissions, now));
             return false;
         };
         now.duration_since(*since) >= Duration::from_millis(600)
@@ -402,10 +417,10 @@ mod background_sync_tests {
         let a = Path::new("a.lnk");
         let b = Path::new("b.lnk");
         let mut sync = CatalogueSync::default();
-        assert!(!sync.catalogue_ready(&[a, b], vec![], now, |_| true));
-        assert!(!sync.catalogue_ready(&[b], vec![], now, |_| true));
-        assert!(sync.catalogue_ready(&[], vec![], now, |_| true));
-        assert!(sync.catalogue_ready(&[a, b], vec![], now, |_| false));
+        assert!(!sync.catalogue_ready(&[a, b], vec![], now, |_| MissingFile::Unconfirmed));
+        assert!(!sync.catalogue_ready(&[b], vec![], now, |_| MissingFile::Unconfirmed));
+        assert!(sync.catalogue_ready(&[], vec![], now, |_| unreachable!()));
+        assert!(sync.catalogue_ready(&[a, b], vec![], now, |_| MissingFile::Removed));
     }
 
     #[test]
@@ -414,10 +429,19 @@ mod background_sync_tests {
         let later = now + Duration::from_millis(750);
         let virtuals = vec![PathBuf::from("shell namespace A")];
         let mut sync = CatalogueSync::default();
-        assert!(!sync.catalogue_ready(&[], virtuals.clone(), now, |_| true));
-        assert!(!sync.catalogue_ready(&[Path::new("b.lnk")], virtuals.clone(), later, |_| true));
-        assert!(!sync.catalogue_ready(&[], virtuals.clone(), later, |_| true));
-        assert!(sync.catalogue_ready(&[], virtuals, later + Duration::from_secs(1), |_| true));
+        assert!(!sync.catalogue_ready(&[], virtuals.clone(), now, |_| unreachable!()));
+        assert!(
+            !sync.catalogue_ready(&[Path::new("b.lnk")], virtuals.clone(), later, |_| {
+                MissingFile::Unconfirmed
+            })
+        );
+        assert!(!sync.catalogue_ready(&[], virtuals.clone(), later, |_| unreachable!()));
+        assert!(sync.catalogue_ready(
+            &[],
+            virtuals,
+            later + Duration::from_secs(1),
+            |_| unreachable!()
+        ));
     }
 
     #[test]
@@ -435,16 +459,85 @@ mod background_sync_tests {
         else {
             panic!("a short view race is retryable outside the background menu");
         };
-        sync.defer(start, first.clone(), 84);
+        sync.defer(start, first.clone(), 84)?;
         assert!(!sync.ready_to_read(start + Duration::from_millis(299)));
         assert!(sync.ready_to_read(start + Duration::from_millis(300)));
         let prolonged = start + Duration::from_secs(6);
-        sync.defer(prolonged, first, 84);
+        sync.defer(prolonged, first.clone(), 84)?;
         assert!(!sync.ready_to_read(prolonged + Duration::from_secs(2)));
         assert!(sync.ready_to_read(prolonged + Duration::from_secs(3)));
+        assert!(
+            sync.defer(start + Duration::from_secs(18), first, 84)
+                .is_err()
+        );
         assert!(!sync.finish(prolonged + Duration::from_secs(3), 86));
         assert!(sync.retry.is_none());
         assert!(catalogue_failure(reason(0x80010108u32), &mut sync).is_err()); // RPC_E_DISCONNECTED
+        Ok(())
+    }
+
+    #[test]
+    fn attribute_filter_converges_and_does_not_block_other_changes() -> Result<()> {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW,
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "desktop-view-filter-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir(&root)?;
+        let a = root.join("A.txt");
+        let original = root.join("Original.txt");
+        let added = root.join("Added.txt");
+        fs::write(&a, "a")?;
+        fs::write(&original, "body")?;
+        let files = ViewVisibility::from_shell_bits(0);
+        let show_hidden = ViewVisibility::from_shell_bits(1);
+        let classify = |path: &Path| files.missing_file(path);
+        let now = Instant::now();
+        let after_tick = now + Duration::from_millis(750);
+        let hidden = after_tick + Duration::from_millis(750);
+        let mut sync = CatalogueSync::default();
+        assert!(!sync.catalogue_ready(&[&a, &original], vec![], now, classify));
+        unsafe {
+            SetFileAttributesW(PCWSTR(shell::wide(&a).as_ptr()), FILE_ATTRIBUTE_HIDDEN)?;
+        }
+        assert_eq!(files.missing_file(&a), MissingFile::Filtered);
+        assert_eq!(show_hidden.missing_file(&a), MissingFile::Unconfirmed);
+        assert!(!sync.catalogue_ready(&[&a], vec![], after_tick, classify));
+        // A genuinely filtered source must not excuse an extra omission.
+        assert!(!sync.catalogue_ready(&[&a, &original], vec![], hidden, classify));
+        fs::write(&added, "new")?;
+        let accept = hidden + Duration::from_millis(750);
+        assert!(!sync.catalogue_ready(&[&a], vec![], hidden, classify));
+        assert!(sync.catalogue_ready(&[&a], vec![], accept, classify));
+        sync.finish(accept, 2); // new view includes Original and Added
+        fs::remove_file(&added)?;
+        assert!(sync.catalogue_ready(&[&added], vec![], accept, classify));
+        assert!(a.try_exists()?);
+        unsafe {
+            SetFileAttributesW(
+                PCWSTR(shell::wide(&a).as_ptr()),
+                FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
+            )?;
+        }
+        assert_eq!(show_hidden.missing_file(&a), MissingFile::Filtered);
+        assert_eq!(
+            ViewVisibility::from_shell_bits(1 | (1 << 15)).missing_file(&a),
+            MissingFile::Unconfirmed
+        );
+        unsafe {
+            SetFileAttributesW(PCWSTR(shell::wide(&a).as_ptr()), FILE_ATTRIBUTE_NORMAL)?;
+        }
+        assert_eq!(files.missing_file(&a), MissingFile::Unconfirmed);
+        assert!(sync.catalogue_ready(&[], vec![], accept, classify)); // view can include A again
+        assert_eq!(fs::read(&a)?, b"a");
+        fs::remove_file(&a)?;
+        fs::remove_file(&original)?;
+        fs::remove_dir(root)?;
         Ok(())
     }
 }
@@ -458,7 +551,7 @@ enum Reconcile {
 
 fn catalogue_failure(error: CatalogueError, sync: &mut CatalogueSync) -> Result<Reconcile> {
     if error.temporary() {
-        sync.tentative_virtual = None;
+        sync.tentative_absence = None;
         return Ok(Reconcile::Unsettled(error.to_string()));
     }
     Err(error.into())
@@ -480,12 +573,12 @@ fn reconcile(
         preserve_confirmed_renames(&current, &mut new, std::time::Instant::now());
         // DefView rebuilds asynchronously on both explicit Refresh and
         // ordinary Shell/file events. Apply the same continuity rule to both.
-        // A snapshot missing files which still exist is not ready to replace
-        // any layer: a transient disappearance would retire layout and selection.
+        // Disk presence and view membership are separate. An unexplained
+        // absence can be a short scan; a known Explorer filter may converge.
         {
             let incoming: BTreeSet<_> = new.iter().map(|r| r.path.as_path()).collect();
             if incoming.len() != new.len() {
-                sync.tentative_virtual = None;
+                sync.tentative_absence = None;
                 return Ok(Reconcile::Unsettled(
                     "stage=catalogue-identity/duplicate-path".into(),
                 ));
@@ -495,15 +588,15 @@ fn reconcile(
                 .filter(|row| !incoming.contains(row.path.as_path()))
                 .partition(|row| row.filesystem);
             let files: Vec<_> = files.into_iter().map(|row| row.path.as_path()).collect();
-            let mut virtual_paths: Vec<_> = virtual_rows
+            let virtual_paths: Vec<_> = virtual_rows
                 .into_iter()
                 .map(|row| row.path.clone())
                 .collect();
-            virtual_paths.sort_unstable();
             let missing_virtual = virtual_paths.len();
             let now = Instant::now();
+            let filters = (!files.is_empty()).then(ViewVisibility::current);
             if !sync.catalogue_ready(&files, virtual_paths, now, |path| {
-                path.try_exists().unwrap_or(true)
+                filters.unwrap().missing_file(path)
             }) {
                 return Ok(Reconcile::Unsettled(format!(
                     "stage=continuity missing_files={} missing_virtual={}",
@@ -1014,7 +1107,7 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                                             Instant::now(),
                                             reason,
                                             inventory.borrow().len(),
-                                        );
+                                        )?;
                                     }
                                     // The eventual forced reload needs to reread
                                     // every icon, even if the watcher batch is empty.
