@@ -770,9 +770,9 @@ impl Device {
                     },
                 );
             }
-            if let Some((point, badge)) = scene.pointer.zip(scene.drop_badge) {
-                self.badge(point, badge, scene.profile);
-            }
+        }
+        if let Some((point, badge)) = scene.pointer.zip(scene.drop_badge) {
+            self.badge(point, badge, scene.profile);
         }
         if let Some(r) = scene.box_preview {
             self.border(r, color(112, 190, 255, 255));

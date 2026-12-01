@@ -90,7 +90,7 @@ const CLASS: PCWSTR = w!("DesktopOrganizer.LiveOpenCheck.v1");
 struct Probe {
     hwnd: HWND,
     instance: HINSTANCE,
-    state: Box<Window>,
+    state: Rc<Window>,
     host: Rc<LiveHost>,
     point: LPARAM,
     id: usize,
@@ -143,11 +143,12 @@ impl Probe {
         let icon = model.hits[0].icon;
         let id = model.hits[0].id;
         let (x, y) = ((icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2);
-        let state = Box::new(Window {
+        let state = Rc::new(Window {
             host: host.clone(),
             model: RefCell::new(model),
             busy: Cell::new(false),
             inspect: None,
+            transfer: RefCell::new(None),
             folder_icons: RefCell::new(None),
         });
         unsafe {
@@ -228,6 +229,7 @@ impl Probe {
 }
 impl Drop for Probe {
     fn drop(&mut self) {
+        self.state.unbind_transfer();
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
@@ -926,6 +928,19 @@ fn check_organizer_art() -> Result<()> {
             model.artwork.raster(id).is_some(),
         ))
     };
+    let out = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+        .join("test/output/self-draw-desktop/organizer-artwork");
+    fs::create_dir_all(&out)?;
+    let frame = Rect {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 520,
+    };
+    let record_frame = |probe: &Probe, name: &str| -> Result<()> {
+        let state = probe.state.model.borrow();
+        write_bitmap(&out.join(name), frame, &state.render.presented_icon(frame))
+    };
     let b_before = sample_pixels(&probe, b)?;
     let id = probe
         .state
@@ -947,6 +962,7 @@ fn check_organizer_art() -> Result<()> {
         .borrow_mut()
         .set_art(&*probe.host, id.clone(), Some(red.clone()))?;
     assert!(rgb(&probe, a, 0x000000f1)?);
+    record_frame(&probe, "loose-override.bmp")?;
     {
         let mut model = probe.state.model.borrow_mut();
         model.commit_organizer(Command::AddBox {
@@ -970,6 +986,7 @@ fn check_organizer_art() -> Result<()> {
         .borrow_mut()
         .set_art(&*probe.host, id.clone(), Some(green.clone()))?;
     assert!(rgb(&probe, a, 0x0000c800)?);
+    record_frame(&probe, "boxed-replaced.bmp")?;
     assert_eq!(sample_pixels(&probe, b)?, b_before);
     fs::remove_file(red)?;
     fs::remove_file(green)?;
@@ -997,27 +1014,14 @@ fn check_organizer_art() -> Result<()> {
         expected
     );
     assert!(rgb(&restarted, a, 0x0000c800)?);
-    let out = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
-        .join("test/output/self-draw-desktop/organizer-artwork");
-    fs::create_dir_all(&out)?;
-    let frame = Rect {
-        left: 0,
-        top: 0,
-        right: 800,
-        bottom: 520,
-    };
-    let record_frame = |name: &str| -> Result<()> {
-        let state = restarted.state.model.borrow();
-        write_bitmap(&out.join(name), frame, &state.render.presented_icon(frame))
-    };
-    record_frame("restarted-override.bmp")?;
+    record_frame(&restarted, "restarted-override.bmp")?;
     restarted
         .state
         .model
         .borrow_mut()
         .set_art(&*restarted.host, id.clone(), None)?;
     assert!(!sample_pixels(&restarted, a)?.1);
-    record_frame("restored-default.bmp")?;
+    record_frame(&restarted, "restored-default.bmp")?;
     restarted
         .state
         .model
@@ -1030,5 +1034,288 @@ fn check_organizer_art() -> Result<()> {
         "Actual custom/default frames and original bytes: {}",
         out.display()
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "registers the production Window on a private desktop and uses disposable OLE files"]
+fn organizer_live_registered_window_routes_external_and_directory() {
+    std::thread::spawn(|| check_organizer_transfer().map_err(|error| error.to_string()))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+fn check_organizer_transfer() -> Result<()> {
+    use organizer::{Bounds, BoxId, Command, Home};
+    use windows::Win32::{
+        Foundation::POINTL,
+        System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS},
+    };
+    let _isolated = IsolatedDesktop::enter()?;
+    unsafe { OleInitialize(None)? };
+    struct Ole;
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() }
+        }
+    }
+    let _ole = Ole;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let out = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+        .join("test/output/self-draw-desktop")
+        .join(format!("organizer-transfer-{}-{stamp}", std::process::id()));
+    let native_folder = out.join("real-directory");
+    fs::create_dir_all(&native_folder)?;
+    let incoming = out.join("outside");
+    fs::create_dir(&incoming)?;
+    let payload = incoming.join("loose.txt");
+    let boxed_target = incoming.join("target.txt");
+    let boxed_link = incoming.join("boxed.lnk");
+    let copied = incoming.join("copied.txt");
+    let rejected = incoming.join("rejected.txt");
+    let agent = incoming.join("agent-reference.txt");
+    let cancelled = incoming.join("cancelled.txt");
+    for path in [
+        &payload,
+        &boxed_target,
+        &copied,
+        &rejected,
+        &cancelled,
+        &agent,
+    ] {
+        fs::write(
+            path,
+            format!("exclusively owned {} fixture", path.display()),
+        )?;
+    }
+    shortcut(&boxed_link, &boxed_target, None)?;
+    let source_bytes = fs::read(&boxed_link)?;
+    let state_path = out.join("layout.json");
+    let probe = Probe::new_in(&[native_folder.as_path()], true, Some(state_path.clone()))?;
+    probe.state.bind_transfer(probe.hwnd)?;
+    let target = probe
+        .state
+        .transfer
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .registered_target_for_test();
+    let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
+    let no_keys = MODIFIERKEYS_FLAGS(0);
+    {
+        let mut model = probe.state.model.borrow_mut();
+        model.commit_organizer(Command::AddBox {
+            title: "收纳".into(),
+            bounds: Bounds {
+                x: 320,
+                y: 72,
+                width: 252,
+                height: 232,
+            },
+        })?;
+        model.paint(probe.hwnd, &*probe.host)?;
+    }
+    let loose = Point { x: 220, y: 460 };
+    let boxed = Point { x: 500, y: 235 };
+    let native = {
+        let model = probe.state.model.borrow();
+        let icon = model.visuals.iter().find(|v| v.item.folder).unwrap().icon;
+        Point {
+            x: (icon.left + icon.right) / 2,
+            y: (icon.top + icon.bottom) / 2,
+        }
+    };
+    let physical = |client: Point| -> POINTL {
+        let screen = screen(probe.hwnd, client);
+        POINTL {
+            x: screen.x,
+            y: screen.y,
+        }
+    };
+    let start =
+        |path: &Path, at: Point, keys: MODIFIERKEYS_FLAGS, offered: DROPEFFECT| -> Result<_> {
+            let data = shell::drag_drop::explorer_file_data_for_test(probe.hwnd, path)?;
+            let mut effect = offered;
+            unsafe {
+                target.DragEnter(&data, keys | MK_LBUTTON, physical(at), &mut effect)?;
+            }
+            Ok((data, effect))
+        };
+    let submit =
+        |path: &Path, at: Point, keys: MODIFIERKEYS_FLAGS, offered: DROPEFFECT| -> Result<_> {
+            let (data, hover) = start(path, at, keys, offered)?;
+            let mut dropped = offered;
+            unsafe {
+                target.Drop(&data, keys, physical(at), &mut dropped)?;
+            }
+            Ok((hover, dropped))
+        };
+    assert_eq!(
+        submit(&payload, loose, no_keys, allowed)?,
+        (DROPEFFECT_LINK, DROPEFFECT_LINK)
+    );
+    assert_eq!(
+        submit(&boxed_link, boxed, MK_SHIFT, allowed)?,
+        (DROPEFFECT_LINK, DROPEFFECT_LINK)
+    );
+    assert_eq!(
+        submit(&rejected, boxed, MK_SHIFT, DROPEFFECT_MOVE)?.1,
+        DROPEFFECT_NONE
+    );
+    let (cancel_data, _) = start(&cancelled, boxed, no_keys, allowed)?;
+    unsafe {
+        target.DragLeave()?;
+    }
+    let mut cancel_effect = allowed;
+    unsafe {
+        target.Drop(&cancel_data, no_keys, physical(boxed), &mut cancel_effect)?;
+    }
+    assert_eq!(cancel_effect, DROPEFFECT_NONE);
+    assert_eq!(
+        submit(&copied, native, MK_CONTROL, allowed)?,
+        (DROPEFFECT_COPY, DROPEFFECT_COPY)
+    );
+    let destination = native_folder.join("copied.txt");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !destination.is_file() && Instant::now() < deadline {
+        pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fs::read(&destination)?, fs::read(&copied)?);
+    let snapshot = probe
+        .state
+        .model
+        .borrow()
+        .organizer
+        .as_ref()
+        .unwrap()
+        .model
+        .snapshot();
+    let loose_id = snapshot
+        .items
+        .iter()
+        .find(|v| v.item.source == payload && v.external_reference && v.home == Home::Desktop)
+        .unwrap()
+        .item
+        .id
+        .clone();
+    let boxed_id = snapshot
+        .items
+        .iter()
+        .find(|v| {
+            v.item.source == boxed_link && v.external_reference && v.home == Home::Box(BoxId(1))
+        })
+        .unwrap()
+        .item
+        .id
+        .clone();
+    assert_eq!(snapshot.items.len(), 3);
+    assert!(snapshot.items.iter().all(|v| v.item.source != rejected
+        && v.item.source != cancelled
+        && v.item.source != copied));
+    let actual_shell_path = |value: &IShellItem| -> Result<PathBuf> {
+        unsafe {
+            let name = value.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+            windows::Win32::System::Com::CoTaskMemFree(Some(name.0.cast()));
+            Ok(path)
+        }
+    };
+    let shell_link = actual_shell_path(&probe.host.transfer_item(&boxed_link)?)?;
+    assert_eq!(shell_link, boxed_link);
+    drop(probe);
+    let restarted = Probe::new_in(&[native_folder.as_path()], true, Some(state_path))?;
+    assert_eq!(
+        restarted
+            .state
+            .model
+            .borrow()
+            .organizer
+            .as_ref()
+            .unwrap()
+            .model
+            .snapshot(),
+        snapshot
+    );
+    assert_eq!(
+        actual_shell_path(&restarted.host.transfer_item(&boxed_link)?)?,
+        boxed_link
+    );
+    {
+        let mut model = restarted.state.model.borrow_mut();
+        model.commit_organizer(Command::ForgetExternal {
+            item: boxed_id.clone(),
+        })?;
+        restarted.host.install_external(&model.entries);
+        assert!(!model.entries.iter().any(|entry| entry.identity == boxed_id));
+        assert!(restarted.host.transfer_item(&boxed_link).is_err());
+        assert_eq!(fs::read(&boxed_link)?, source_bytes);
+        model.commit_organizer(Command::Undo)?;
+        restarted.host.install_external(&model.entries);
+        assert_eq!(
+            actual_shell_path(&restarted.host.transfer_item(&boxed_link)?)?,
+            boxed_link
+        );
+    }
+    restarted.state.bind_transfer(restarted.hwnd)?;
+    let before_agent = restarted
+        .state
+        .model
+        .borrow()
+        .organizer
+        .as_ref()
+        .unwrap()
+        .model
+        .revision();
+    assert!(
+        restarted
+            .state
+            .link_paths(
+                restarted.hwnd,
+                vec![agent.clone()],
+                Home::Desktop,
+                Some(before_agent + 1)
+            )
+            .is_err()
+    );
+    assert_eq!(
+        restarted
+            .state
+            .model
+            .borrow()
+            .organizer
+            .as_ref()
+            .unwrap()
+            .model
+            .revision(),
+        before_agent
+    );
+    let linked = restarted.state.link_paths(
+        restarted.hwnd,
+        vec![agent.clone()],
+        Home::Desktop,
+        Some(before_agent),
+    )?;
+    assert_eq!(linked.revision, before_agent + 1);
+    assert_eq!(
+        actual_shell_path(&restarted.host.transfer_item(&agent)?)?,
+        agent
+    );
+    let result = out.join("result.json");
+    fs::write(
+        &result,
+        serde_json::to_vec_pretty(&json!({
+            "same_registered_com_target":true, "native_file_data_object":true,
+            "physical_mouse_delivery":false,
+            "loose_reference":loose_id,"boxed_reference":boxed_id,
+            "restart_restored_reference":true,"undo_restored_removed_reference":true,"agent_link_and_stale_revision":true,
+            "shortcut_shell_object_is_source":shell_link,
+            "reference_effect":"link","move_only_rejected":true,"cancel_without_ghost":true,
+            "explicit_directory_effect":"copy","copied_path":destination,"original_copy_source_retained":copied.is_file(),
+            "link_bytes_unchanged":fs::read(&boxed_link)? == source_bytes,
+        }))?,
+    )?;
+    println!("{}", result.display());
     Ok(())
 }

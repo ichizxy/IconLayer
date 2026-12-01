@@ -23,6 +23,12 @@ enum Request {
     Snapshot {
         version: u32,
     },
+    LinkPaths {
+        version: u32,
+        paths: Vec<PathBuf>,
+        home: Home,
+        if_revision: Option<u64>,
+    },
     Commit {
         version: u32,
         command: Command,
@@ -33,7 +39,9 @@ enum Request {
 impl Request {
     fn version(&self) -> u32 {
         match self {
-            Self::Snapshot { version } | Self::Commit { version, .. } => *version,
+            Self::Snapshot { version }
+            | Self::Commit { version, .. }
+            | Self::LinkPaths { version, .. } => *version,
         }
     }
 }
@@ -128,6 +136,21 @@ impl Window {
         if request.version() != 1 {
             return Err("不支持此收纳协议版本；请用 --organizer-help".into());
         }
+        if let Request::LinkPaths {
+            paths,
+            home,
+            if_revision,
+            ..
+        } = request
+        {
+            let commit = self.link_paths(window, paths, home, if_revision)?;
+            let model = self.model.borrow();
+            let workspace = model.organizer.as_ref().ok_or("当前没有收纳图层")?;
+            return Ok(
+                json!({"version":1,"ok":true,"snapshot":workspace.model.snapshot(),
+                "ui":model.geometry.inspect(),"can_undo":workspace.model.can_undo(),"commit":commit}),
+            );
+        }
         let mut state = self
             .model
             .try_borrow_mut()
@@ -138,6 +161,7 @@ impl Window {
             .ok_or("收纳只在正式桌面的主显示器或正式预览中可用")?;
         let commit = match request {
             Request::Snapshot { .. } => None,
+            Request::LinkPaths { .. } => unreachable!(),
             Request::Commit {
                 command,
                 if_revision,
@@ -151,7 +175,9 @@ impl Window {
                 }
                 if matches!(
                     command,
-                    Command::SetPinned { .. } | Command::CreateBox { .. }
+                    Command::SetPinned { .. }
+                        | Command::CreateBox { .. }
+                        | Command::AttachExternal { .. }
                 ) {
                     return Err("此命令未开放给桌面收纳；请用 --organizer-help 查看可用命令".into());
                 }
@@ -172,6 +198,7 @@ impl Window {
             "ui":state.geometry.inspect(),"can_undo":workspace.model.can_undo(),"commit":commit});
         drop(state);
         if commit.is_some() {
+            self.host.install_external(&self.model.borrow().entries);
             self.report();
         }
         Ok(response)
@@ -184,10 +211,11 @@ pub(crate) fn help() {
   读取: {"version":1,"op":"snapshot"}
   写入: {"version":1,"op":"commit","if_revision":7,"command":{"kind":"undo"}}
   command: add_box(title,bounds), rename_box(id,title), set_box_bounds(id,bounds), dissolve_box(id),
-           place_items(items,home,before?), set_icon(item,icon), undo
+           place_items(items,home,before?), set_icon(item,icon), forget_external(item), undo
   bounds: {"x":100,"y":80,"width":256,"height":232}，单位为 96-DPI 逻辑像素。
   items: [{"item":"快照中的稳定 ID","position":{"x":96,"y":80}}]；position 仅对散放有效。
   home: {"kind":"desktop"} 或 {"kind":"box","box_id":1}；before 是目标盒内的项目 ID。
+  正式桌面也接受 op=link_paths，提供 paths（绝对 Shell 路径数组）、home、if_revision（可选）。
   icon: PNG/JPG/BMP/ICO 绝对路径，或 null 恢复默认图标；样例只读夹具内图像。
   结果在 stdout：ok、snapshot、ui、can_undo、commit；失败返回非零状态。"#;
     println!("{HELP}");

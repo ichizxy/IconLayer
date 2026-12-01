@@ -155,7 +155,7 @@ fn text(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn explorer_data(window: HWND, path: &Path) -> Result<IDataObject> {
+pub(super) fn explorer_data(window: HWND, path: &Path) -> Result<IDataObject> {
     // This is the same filesystem Shell folder IDataObject used by Explorer,
     // without the app's outgoing receipt guard or synthetic file paths.
     let (parent, children, _pidls) = siblings(&[path.to_owned()])?;

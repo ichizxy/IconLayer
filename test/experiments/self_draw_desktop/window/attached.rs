@@ -71,7 +71,7 @@ impl Drop for WindowHandle {
 struct DesktopLayer {
     // Windows callbacks are detached before dropping their Model.
     window: WindowHandle,
-    state: Box<Window>,
+    state: Rc<Window>,
     host: Rc<LiveHost>,
     area: Area,
 }
@@ -126,19 +126,24 @@ impl DesktopLayer {
             if bounds != area.work || GetParent(window.0)? != parent {
                 return Err(format!("桌面子层物理工作区不符：{bounds:?} / {:?}", area.work).into());
             }
+            let transfer_enabled = layout_state.is_some();
             let mut model = Model::with_organizer(&host, area, dpi, layout_state.map(Some))?;
             // Publish a complete alpha frame while hidden, before acquiring
             // permission to touch the Explorer list's visibility.
             model.paint(window.0, &host)?;
             let host = Rc::new(host);
-            let state = Box::new(Window {
+            let state = Rc::new(Window {
                 host: host.clone(),
                 model: RefCell::new(model),
                 busy: Cell::new(false),
                 inspect: None,
+                transfer: RefCell::new(None),
                 folder_icons: RefCell::new(None),
             });
-            SetWindowLongPtrW(window.0, GWLP_USERDATA, &*state as *const Window as isize);
+            if transfer_enabled {
+                state.bind_transfer(window.0)?;
+            }
+            SetWindowLongPtrW(window.0, GWLP_USERDATA, Rc::as_ptr(&state) as isize);
             Ok(Self {
                 window,
                 state,
@@ -227,6 +232,11 @@ impl DesktopLayer {
             }
         }
         points
+    }
+}
+impl Drop for DesktopLayer {
+    fn drop(&mut self) {
+        self.state.unbind_transfer();
     }
 }
 fn point_in(r: RECT, p: POINT) -> bool {
@@ -360,6 +370,7 @@ mod background_sync_tests {
 
 #[derive(PartialEq, Eq)]
 enum Reconcile {
+    Ambiguous,
     Same,
     Reloaded,
     Unsettled,
@@ -448,13 +459,22 @@ fn reconcile(
                     .downcast_ref::<organizer::ModelError>()
                     .is_some_and(|e| matches!(e, organizer::ModelError::DuplicateItem(_))) =>
             {
-                return Ok(Reconcile::Unsettled);
+                return Ok(Reconcile::Ambiguous);
             }
             Err(error) => return Err(error),
         };
+        for (layer, update) in layers.iter().zip(&prepared) {
+            if let Err(error) = layer.state.model.borrow().persist_reload(update) {
+                eprintln!("保留上次桌面清单，身份保存未成功：{error}");
+                return Ok(Reconcile::Unsettled);
+            }
+        }
         *inventory.borrow_mut() = new;
         for (layer, prepared) in layers.iter().zip(prepared) {
             layer.state.model.borrow_mut().commit_reload(prepared);
+            layer
+                .host
+                .install_external(&layer.state.model.borrow().entries);
         }
         for layer in layers {
             unsafe {
@@ -613,7 +633,11 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
             .iter()
             .map(|layer| {
                 let model = layer.state.model.borrow();
-                model.visuals.len() + model.geometry.overflow.len()
+                model
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.external.is_none())
+                    .count()
             })
             .sum();
         if item_count != inventory.borrow().len() {
@@ -721,6 +745,7 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
             let mut changes = Changes::default();
             let mut refresh_requested = false;
             let mut background_sync = None;
+            let mut duplicate_roster_logged = false;
             loop {
                 match GetMessageW(&mut message, None, 0, 0).0 {
                     -1 => return Err(windows::core::Error::from_thread().into()),
@@ -856,10 +881,18 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                                         )?;
                                     }
                                     Ok(match outcome {
-                                        Reconcile::Unsettled => None,
+                                        Reconcile::Unsettled | Reconcile::Ambiguous => None,
                                         _ => Some(outcome == Reconcile::Reloaded),
                                     })
                                 })?;
+                                if outcome == Reconcile::Ambiguous && !duplicate_roster_logged {
+                                    eprintln!(
+                                        "Explorer 清单暂含同一对象的多个名称；保留上一帧，等待清单收敛"
+                                    );
+                                    duplicate_roster_logged = true;
+                                } else if outcome == Reconcile::Reloaded {
+                                    duplicate_roster_logged = false;
+                                }
                                 let Some(batch) = batch else {
                                     // The eventual forced reload needs to reread
                                     // every icon, even if the watcher batch is empty.

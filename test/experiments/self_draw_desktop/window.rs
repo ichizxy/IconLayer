@@ -39,6 +39,8 @@ mod application;
 pub(crate) mod organization;
 #[path = "window/organizer_ipc.rs"]
 pub(crate) mod organizer_ipc;
+#[path = "window/transfer.rs"]
+mod transfer;
 use organization::{Geometry, Workspace};
 use organizer::{Home, Organizer};
 #[path = "window/attached.rs"]
@@ -69,11 +71,14 @@ struct Window {
     busy: Cell<bool>,
     inspect: Option<PathBuf>,
     folder_icons: RefCell<Option<folder_icons::FolderIcons>>,
+    transfer: RefCell<Option<shell::drag_drop::Registration>>,
 }
 struct Model {
     live: bool,
     organizer: Option<Workspace>,
     artwork: appearance::Cache,
+    external_cache: BTreeMap<organizer::ItemId, Entry>,
+    ole_feedback: Option<(Point, DROPEFFECT)>,
     geometry: Geometry,
     organizer_press: Option<organization::Press>,
     organizer_aim: Option<Rect>,
@@ -131,9 +136,22 @@ impl Model {
         if let Some(workspace) = &organizer {
             ids.restore_origins(workspace.model.layout());
         }
-        let entries = host
+        let mut entries = host
             .entries(profile.icon, &mut ids)
             .map_err(|error| format!("读取桌面项目：{error}"))?;
+        let external_cache = if let Some(workspace) = &organizer {
+            let resolved = transfer::restore(
+                host,
+                workspace.model.layout().external(),
+                profile.icon,
+                &mut ids,
+            );
+            entries = transfer::combined(entries, &resolved, workspace.model.layout().external());
+            host.install_external(&entries);
+            resolved
+        } else {
+            BTreeMap::new()
+        };
         let background = host
             .background(area)
             .map_err(|error| format!("读取桌面背景：{error}"))?;
@@ -146,6 +164,8 @@ impl Model {
         let mut state = Self {
             organizer,
             artwork: appearance::Cache::default(),
+            external_cache,
+            ole_feedback: None,
             geometry: Geometry::default(),
             organizer_press: None,
             organizer_aim: None,
@@ -431,6 +451,7 @@ impl Model {
     }
     fn reload(&mut self, host: &dyn Host) -> Result<()> {
         let prepared = self.prepare_reload(|size, ids| host.entries(size, ids))?;
+        self.persist_reload(&prepared)?;
         self.commit_reload(prepared);
         Ok(())
     }
@@ -440,6 +461,13 @@ impl Model {
     ) -> Result<PreparedReload> {
         let mut ids = self.ids.clone();
         let mut entries = read(self.profile.icon, &mut ids)?;
+        if let Some(workspace) = &self.organizer {
+            entries = transfer::combined(
+                entries,
+                &self.external_cache,
+                workspace.model.layout().external(),
+            );
+        }
         let mut organizer = self
             .organizer
             .as_ref()
@@ -470,6 +498,17 @@ impl Model {
                     entry.id = ids.replace_render_binding(&entry.path, entry.id);
                 }
             }
+            for row in &self.entries {
+                if row.external.is_none()
+                    && row.path.is_absolute()
+                    && !incoming_paths.contains(&row.path)
+                    && matches!(row.path.try_exists(), Ok(false))
+                    && let Some(id) = ids.retire_unverified_name(&row.path)
+                {
+                    organizer.retire_tentative(&id);
+                }
+            }
+            organizer.remember_origins(ids.origins(&entries));
             organizer.update_catalog(organization::catalogue(&entries))?;
         }
         let projection = self.project(&entries, organizer.as_ref())?;
@@ -479,6 +518,14 @@ impl Model {
             organizer,
             projection,
         })
+    }
+    fn persist_reload(&self, prepared: &PreparedReload) -> Result<()> {
+        if let (Some(workspace), Some(model)) = (&self.organizer, &prepared.organizer)
+            && workspace.model.layout() != model.layout()
+        {
+            workspace.save(model)?;
+        }
+        Ok(())
     }
     fn commit_reload(&mut self, prepared: PreparedReload) {
         self.ids = prepared.ids;
@@ -526,12 +573,20 @@ impl Model {
         self.ids.rename_origin(before, &result.path);
         entry.identity = host.organizer_identity(&result.path, &mut self.ids);
         let identity = entry.identity.clone();
+        if let Some(binding) = &mut entry.external {
+            binding.item = result.item.clone();
+        }
         entry.path = result.path;
         entry.name = result.name;
         self.visuals[index] = visual;
         if let Some(workspace) = &mut self.organizer {
             let mut organizer = workspace.model.clone();
             organizer.retain_renamed_identity(&old_identity, &identity)?;
+            organizer.update_external_locator(&identity, &entry.path);
+            if entry.external.is_some() {
+                self.external_cache.remove(&old_identity);
+                self.external_cache.insert(identity.clone(), entry.clone());
+            }
             organizer.update_catalog(organization::catalogue(&self.entries))?;
             organizer.remember_origins(self.ids.origins(&self.entries));
             // The confirmed Shell operation cannot be undone by reverting a
@@ -543,6 +598,7 @@ impl Model {
             };
             workspace.model = organizer;
             self.layout()?;
+            host.install_external(&self.entries);
             saved?;
         } else if self.live {
             // Native re-sorting/refresh may move the Explorer slot. Our
@@ -649,6 +705,17 @@ impl Model {
             )?;
         }
         let placement_preview = self.organizer_placement_preview();
+        let ole_point = self
+            .ole_feedback
+            .filter(|(_, effect)| *effect != DROPEFFECT_NONE)
+            .map(|(at, _)| at);
+        let ole_folder = ole_point
+            .and_then(|at| self.input.hit(&self.hit_layout(), at))
+            .filter(|id| {
+                self.entries
+                    .iter()
+                    .any(|entry| entry.id == *id && entry.folder)
+            });
         let Self {
             profile,
             background,
@@ -662,14 +729,16 @@ impl Model {
             live,
             geometry,
             artwork,
+            ole_feedback,
             organizer_aim,
             ..
         } = self;
         let drag = input.drag();
         let target = drag.and_then(|drag| drag.target);
-        let drop_badge = if effect.contains(DROPEFFECT_COPY) {
+        let painted_effect = ole_feedback.map_or(*effect, |(_, value)| value);
+        let drop_badge = if painted_effect.contains(DROPEFFECT_COPY) {
             Some(DropBadge::Copy)
-        } else if effect.contains(DROPEFFECT_LINK) {
+        } else if painted_effect.contains(DROPEFFECT_LINK) {
             Some(DropBadge::Link)
         } else if target.is_some() && *effect == DROPEFFECT_NONE && placement_preview.is_none() {
             Some(DropBadge::Blocked)
@@ -682,7 +751,7 @@ impl Model {
                 profile,
                 background,
                 visuals,
-                pointer: *pointer,
+                pointer: ole_point.or(*pointer),
                 active: input.active(),
                 selected: input.selected(),
                 focus: input.focus(),
@@ -690,13 +759,16 @@ impl Model {
                 hot: *hover,
                 marquee: input.marquee(),
                 drag,
-                folder_highlight: target.filter(|_| *effect != DROPEFFECT_NONE),
+                folder_highlight: ole_folder
+                    .or_else(|| target.filter(|_| *effect != DROPEFFECT_NONE)),
                 drop_badge,
                 organizer: geometry,
                 box_preview: *organizer_aim,
                 placement_preview: placement_preview.as_deref(),
-                box_target: drag
-                    .and_then(|_| pointer.and_then(|p| geometry.panel_at(p).map(|panel| panel.id))),
+                box_target: ole_point
+                    .filter(|_| ole_folder.is_none())
+                    .or_else(|| drag.and(*pointer))
+                    .and_then(|p| geometry.panel_at(p).map(|panel| panel.id)),
             },
             *live,
             entries
@@ -922,7 +994,7 @@ impl Window {
         if self.busy.get() && !matches!(event, Event::Focus(_) | Event::Cancel) {
             return;
         }
-        let Some((action, intent, capture, repaint)) = (|| {
+        let Some((action, intent, native_drag, capture, repaint)) = (|| {
             let mut state = self.model.try_borrow_mut().ok()?;
             let old_hot = state.hover;
             let furniture_hot = state.geometry.furniture_hot(state.pointer);
@@ -936,12 +1008,16 @@ impl Window {
             if !matches!(action, Some(Action::Drop { .. })) {
                 state.set_drag(window, &*self.host);
             }
+            let native_drag = match event {
+                Event::Move(point, mods) => self.should_transfer(window, &state, point, mods),
+                _ => None,
+            };
             let tracking = state.tracking();
             let repaint = !matches!(event, Event::Move(..))
                 || tracking
                 || old_hot != state.hover
                 || furniture_hot != state.geometry.furniture_hot(state.pointer);
-            Some((action, intent, tracking, repaint))
+            Some((action, intent, native_drag, tracking, repaint))
         })() else {
             return;
         };
@@ -957,6 +1033,10 @@ impl Window {
             if repaint {
                 let _ = InvalidateRect(Some(window), None, false);
             }
+        }
+        if let Some(items) = native_drag {
+            self.start_transfer(window, items);
+            return;
         }
         if let Some(action) = action {
             self.act(window, action);
@@ -1082,11 +1162,11 @@ impl Window {
                 let (state, verb) = match choice {
                     shell::MenuChoice::Dismissed => ("dismissed", None),
                     shell::MenuChoice::Blocked => ("blocked", None),
-                    shell::MenuChoice::App(command) => self.execute_app_action(
+                    shell::MenuChoice::App(command) => native_result(self.execute_app_action(
                         window,
                         command,
                         ids.as_deref().ok_or("收纳需要选择项目")?,
-                    )?,
+                    )),
                     shell::MenuChoice::Open => {
                         self.host
                             .open(window, paths.as_deref().ok_or("背景菜单没有项目")?)?;
@@ -1489,6 +1569,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 LRESULT(0)
             }
             WM_DESTROY => {
+                shell::drag_drop::window_destroying(window);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -1569,6 +1650,7 @@ pub(crate) fn run_preview(
                 host: Rc::new(host),
                 busy: Cell::new(false),
                 inspect,
+                transfer: RefCell::new(None),
             });
             SetWindowLongPtrW(window, GWLP_USERDATA, &*state as *const Window as isize);
             let result = (|| -> Result<()> {

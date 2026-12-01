@@ -11,9 +11,10 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{HWND, POINT},
-    UI::Shell::IContextMenu,
+    UI::Shell::{IContextMenu, IShellItem},
 };
 
+#[derive(Clone)]
 pub(crate) struct Entry {
     pub id: usize,
     pub identity: organizer::ItemId,
@@ -22,8 +23,15 @@ pub(crate) struct Entry {
     pub folder: bool,
     pub icon: Raster,
     pub native_position: Option<Point>,
+    pub external: Option<ExternalBinding>,
 }
 
+#[derive(Clone)]
+pub(crate) struct ExternalBinding {
+    pub item: IShellItem,
+    pub filesystem: bool,
+    pub file_key: Option<organizer::ItemId>,
+}
 pub(crate) fn shell_identity(path: &Path) -> organizer::ItemId {
     use std::{fmt::Write, os::windows::ffi::OsStrExt};
     let mut key = String::from("shell:");
@@ -80,6 +88,21 @@ pub(crate) fn observe_file(path: &Path) -> Option<FileObservation> {
 }
 
 pub(crate) trait Host {
+    fn picker_root(&self) -> Option<&Path> {
+        None
+    }
+    fn read_external(
+        &self,
+        _: crate::shell::drag_drop::ShellItem,
+        _: i32,
+        _: &mut Ids,
+    ) -> Result<Entry> {
+        Err("当前视图不能添加外部项目".into())
+    }
+    fn install_external(&self, _: &[Entry]) {}
+    fn transfer_item(&self, _: &Path) -> Result<IShellItem> {
+        Err("当前视图不能执行实际拖放".into())
+    }
     fn allow_art_source(&self, _: &Path) -> Result<()> {
         Ok(())
     }
@@ -141,11 +164,16 @@ pub(crate) struct Ids {
     projected: BTreeMap<organizer::ItemId, usize>,
     next: usize,
     origins: BTreeMap<organizer::ItemId, (organizer::ItemId, Option<organizer::ItemId>)>,
+    retired_names: std::collections::BTreeSet<organizer::ItemId>,
 }
 
 impl Ids {
     pub(crate) fn restore_origins(&mut self, layout: &organizer::LayoutState) {
         for (id, witness) in layout.origin_witnesses() {
+            if witness.retired {
+                self.retired_names.insert(witness.source_key.clone());
+                continue;
+            }
             self.origins.insert(
                 witness.source_key.clone(),
                 (id.clone(), witness.file_key.clone()),
@@ -166,12 +194,24 @@ impl Ids {
                     organizer::OriginWitness {
                         source_key,
                         file_key: file_key.clone(),
+                        retired: false,
                     },
                 )
             })
         })
     }
 
+    pub(crate) fn retire_unverified_name(&mut self, before: &Path) -> Option<organizer::ItemId> {
+        let source = shell_identity(before);
+        let (id, key) = self.origins.get(&source)?;
+        if key.is_some() {
+            return None;
+        }
+        let id = id.clone();
+        self.origins.remove(&source);
+        self.retired_names.insert(source);
+        Some(id)
+    }
     pub(crate) fn rename_origin(&mut self, before: &Path, after: &Path) {
         let old = shell_identity(before);
         if let Some(known) = self.origins.remove(&old) {
@@ -189,10 +229,20 @@ impl Ids {
         let Some(file) = observed else {
             // A path-only observation is tentative, not evidence of a
             // replacement. Preserve the same key when attributes recover.
+            let effective = if self.retired_names.contains(&source) {
+                use std::time::{SystemTime, UNIX_EPOCH};
+                let nonce = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                organizer::ItemId::new(format!("unverified:{}:{nonce:032x}", source.as_str()))
+            } else {
+                source.clone()
+            };
             return self
                 .origins
-                .entry(source.clone())
-                .or_insert((source, None))
+                .entry(source)
+                .or_insert((effective, None))
                 .0
                 .clone();
         };
@@ -340,6 +390,7 @@ mod tests {
             organizer::OriginWitness {
                 source_key: shell_identity(&path),
                 file_key: None,
+                retired: false,
             },
         )]);
         let mut restart = Ids::default();
@@ -383,6 +434,7 @@ mod tests {
             organizer::OriginWitness {
                 source_key: shell_identity(&original),
                 file_key: Some(file.key.clone()),
+                retired: false,
             },
         )]);
         fs::hard_link(&original, &other)?;

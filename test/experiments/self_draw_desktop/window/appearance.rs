@@ -259,7 +259,7 @@ fn read_body(path: &Path, size: i32) -> Result<Raster> {
     Ok(canvas)
 }
 
-pub(super) fn pick(window: HWND) -> Result<Option<PathBuf>> {
+pub(super) fn pick(window: HWND, root: Option<&Path>) -> Result<Option<PathBuf>> {
     unsafe {
         let picker: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
@@ -268,13 +268,18 @@ pub(super) fn pick(window: HWND) -> Result<Option<PathBuf>> {
                 | FOS_FORCEFILESYSTEM
                 | FOS_FILEMUSTEXIST
                 | FOS_PATHMUSTEXIST
-                | FOS_NOCHANGEDIR,
+                | FOS_NOCHANGEDIR
+                | FOS_DONTADDTORECENT,
         )?;
         picker.SetTitle(w!("选择图标图像"))?;
         picker.SetFileTypes(&[COMDLG_FILTERSPEC {
             pszName: w!("图像"),
             pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.ico"),
         }])?;
+        if let Some(root) = root {
+            let item = shell::drag_drop::resolve(root)?;
+            picker.SetFolder(&item)?;
+        }
         match picker.Show(Some(window)) {
             Err(error) if shell::operation_cancelled(&error) => return Ok(None),
             result => result?,
@@ -421,6 +426,7 @@ const RESTORE: u32 = 2;
 const MOVE_HOME: u32 = 3;
 const RELEASE: u32 = 4;
 const REVEAL: u32 = 5;
+const FORGET: u32 = 6;
 
 impl Window {
     pub(super) fn app_actions(&self, ids: &[usize]) -> Vec<shell::AppMenuItem<'static>> {
@@ -454,6 +460,9 @@ impl Window {
             {
                 push(RESTORE, "恢复默认图标", true);
             }
+            if row.external.is_some() {
+                push(FORGET, "取消引用（保留原文件）", true);
+            }
             if model.live && row.path.is_absolute() {
                 push(REVEAL, "打开所在位置", true);
             }
@@ -481,7 +490,7 @@ impl Window {
                     .map(|row| row.identity.clone())
                     .ok_or("项目已不在桌面")?;
                 let source = if action == CHOOSE {
-                    let Some(path) = pick(window)? else {
+                    let Some(path) = pick(window, self.host.picker_root())? else {
                         return Ok(("dismissed", None));
                     };
                     Some(path)
@@ -514,6 +523,22 @@ impl Window {
                     })?;
                 }
                 "release"
+            }
+            FORGET => {
+                let [id] = ids else {
+                    return Err("请选择一个外部项目".into());
+                };
+                let mut model = self.model.borrow_mut();
+                let item = model
+                    .entries
+                    .iter()
+                    .find(|row| row.id == *id && row.external.is_some())
+                    .ok_or("该项目不是外部引用")?
+                    .identity
+                    .clone();
+                model.commit_organizer(Command::ForgetExternal { item })?;
+                self.host.install_external(&model.entries);
+                "forget-reference"
             }
             REVEAL => {
                 let [id] = ids else {

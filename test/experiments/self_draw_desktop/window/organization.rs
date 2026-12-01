@@ -103,8 +103,10 @@ impl Workspace {
     }
 }
 
-pub(super) fn catalogue(entries: &[Entry]) -> impl Iterator<Item = CatalogItem> + '_ {
-    entries.iter().map(|entry| CatalogItem {
+pub(super) fn catalogue<'a>(
+    entries: impl IntoIterator<Item = &'a Entry> + 'a,
+) -> impl Iterator<Item = CatalogItem> + 'a {
+    entries.into_iter().map(|entry| CatalogItem {
         id: entry.identity.clone(),
         label: entry.name.clone(),
         source: entry.path.clone(),
@@ -662,6 +664,14 @@ pub(super) enum Intent {
 
 impl Model {
     pub(super) fn commit_organizer(&mut self, command: Command) -> Result<organizer::Commit> {
+        self.commit_layout(command, None)
+    }
+
+    pub(super) fn commit_layout(
+        &mut self,
+        command: Command,
+        staged: Option<(Ids, BTreeMap<organizer::ItemId, Entry>)>,
+    ) -> Result<organizer::Commit> {
         let workspace = self
             .organizer
             .as_ref()
@@ -703,9 +713,47 @@ impl Model {
             _ => Vec::new(),
         };
         let mut candidate = workspace.model.clone();
+        if let Some((_, staged)) = &staged {
+            let mut rows: Vec<_> = organization::catalogue(&self.entries).collect();
+            rows.extend(organization::catalogue(staged.values()).filter(|row| {
+                !self
+                    .entries
+                    .iter()
+                    .any(|existing| existing.identity == row.id)
+            }));
+            candidate.update_catalog(rows)?;
+        }
         let commit = candidate.apply(command)?;
         if commit.change.is_some() {
-            let projection = self.project(&self.entries, Some(&candidate))?;
+            let new_entries =
+                if candidate.layout().external() != workspace.model.layout().external() {
+                    let mut merge = self.external_cache.clone();
+                    if let Some((_, staged)) = &staged {
+                        merge.extend(staged.clone());
+                    }
+                    let selected = super::transfer::combined(
+                        self.entries
+                            .iter()
+                            .filter(|entry| entry.external.is_none())
+                            .cloned()
+                            .collect(),
+                        &merge,
+                        candidate.layout().external(),
+                    );
+                    if let Some((_, incoming)) = &staged
+                        && incoming
+                            .keys()
+                            .any(|id| !selected.iter().any(|row| &row.identity == id))
+                    {
+                        return Err("外部来源已改变；未添加任何引用".into());
+                    }
+                    candidate.update_catalog(organization::catalogue(&selected))?;
+                    Some(selected)
+                } else {
+                    None
+                };
+            let entries = new_entries.as_deref().unwrap_or(&self.entries);
+            let projection = self.project(entries, Some(&candidate))?;
             if projection
                 .geometry
                 .pending_boxes
@@ -746,8 +794,17 @@ impl Model {
             }
             // A single commit order for every caller: validate both model and
             // visible addresses, atomically save, then publish both consumers.
-            candidate.remember_origins(self.ids.origins(&self.entries));
+            let bindings = staged.as_ref().map(|(ids, _)| ids).unwrap_or(&self.ids);
+            candidate.remember_origins(bindings.origins(entries));
             workspace.save(&candidate)?;
+            if let Some((ids, staged)) = staged {
+                self.ids = ids;
+                self.external_cache.extend(staged);
+            }
+            if let Some(entries) = new_entries {
+                self.entries = entries;
+                self.render.reset();
+            }
             self.organizer.as_mut().unwrap().model = candidate;
             self.install(projection);
         }
@@ -987,6 +1044,7 @@ impl Window {
             return;
         }
         let result = self.execute_organizer(window, intent);
+        self.host.install_external(&self.model.borrow().entries);
         self.busy.set(false);
         if let Err(error) = result {
             self.model.borrow_mut().last = json!({"kind":"error","message":error.to_string()});

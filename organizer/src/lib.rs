@@ -94,6 +94,7 @@ pub struct ItemView {
     pub position: Option<Position>,
     /// Application artwork only; None uses the host's normal icon.
     pub icon_override: Option<PathBuf>,
+    pub external_reference: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -105,6 +106,13 @@ pub struct Snapshot {
     pub dock: Vec<ItemId>,
 }
 
+/// Durable Shell locator for an item deliberately added by reference.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ExternalSource {
+    pub id: ItemId,
+    pub source: PathBuf,
+    pub filesystem: bool,
+}
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ItemPlacement {
@@ -153,6 +161,14 @@ pub enum Command {
         item: ItemId,
         icon: Option<PathBuf>,
     },
+    AttachExternal {
+        sources: Vec<ExternalSource>,
+        items: Vec<ItemId>,
+        home: Home,
+    },
+    ForgetExternal {
+        item: ItemId,
+    },
     Undo,
 }
 
@@ -190,6 +206,13 @@ pub enum Change {
     IconChanged {
         item: ItemId,
         icon_override: Option<PathBuf>,
+    },
+    ExternalAttached {
+        items: Vec<ItemId>,
+        home: Home,
+    },
+    ExternalForgotten {
+        item: ItemId,
     },
     Undone,
 }
@@ -245,6 +268,8 @@ impl std::error::Error for ModelError {}
 pub struct OriginWitness {
     pub source_key: ItemId,
     pub file_key: Option<ItemId>,
+    #[serde(default)]
+    pub retired: bool,
 }
 
 /// Disk state contains logical records only; paths of observed catalogue items
@@ -259,9 +284,13 @@ pub struct LayoutState {
     icons: BTreeMap<ItemId, PathBuf>,
     dock: Vec<ItemId>,
     origin_witnesses: BTreeMap<ItemId, OriginWitness>,
+    external: BTreeMap<ItemId, ExternalSource>,
 }
 
 impl LayoutState {
+    pub fn external(&self) -> &BTreeMap<ItemId, ExternalSource> {
+        &self.external
+    }
     pub fn references_icon(&self, path: &std::path::Path) -> bool {
         self.icons.values().any(|icon| icon == path)
     }
@@ -271,7 +300,8 @@ impl LayoutState {
     }
 
     fn uses(&self, item: &ItemId) -> bool {
-        self.positions.contains_key(item)
+        self.external.contains_key(item)
+            || self.positions.contains_key(item)
             || self.icons.contains_key(item)
             || self.dock.contains(item)
             || self.home(item) != Home::Desktop
@@ -316,6 +346,10 @@ impl LayoutState {
 
     fn rekey(&mut self, old: &ItemId, new: &ItemId) {
         self.origin_witnesses.remove(old);
+        if let Some(mut source) = self.external.remove(old) {
+            source.id = new.clone();
+            self.external.insert(new.clone(), source);
+        }
         if let Some(position) = self.positions.remove(old) {
             self.positions.insert(new.clone(), position);
         }
@@ -413,6 +447,7 @@ impl Organizer {
             for layout in self.undo.iter_mut().chain([&mut self.layout]) {
                 // A retired record for this path cannot own the confirmed object.
                 layout.origin_witnesses.remove(new);
+                layout.external.remove(new);
                 layout.positions.remove(new);
                 layout.icons.remove(new);
                 layout.dock.retain(|item| item != new);
@@ -425,29 +460,45 @@ impl Organizer {
         Ok(())
     }
 
-    pub fn remember_origins(&mut self, current: impl IntoIterator<Item = (ItemId, OriginWitness)>) {
-        let retired: Vec<_> = self
-            .layout
-            .origin_witnesses
-            .keys()
-            .filter(|id| !self.layout.uses(id))
-            .cloned()
-            .collect();
-        for id in retired {
-            self.layout.origin_witnesses.remove(&id);
+    pub fn update_external_locator(&mut self, item: &ItemId, source: &std::path::Path) {
+        for state in self.undo.iter_mut().chain([&mut self.layout]) {
+            if let Some(binding) = state.external.get_mut(item) {
+                binding.source = source.to_owned();
+            }
         }
-        for (id, origin) in current {
-            if self.layout.uses(&id) {
-                // A replacement with a distinct file key does not become
-                // the prior record merely because it used the same name.
-                self.layout
-                    .origin_witnesses
-                    .retain(|other, known| *other == id || known.source_key != origin.source_key);
-                self.layout.origin_witnesses.insert(id, origin);
+    }
+    pub fn remember_origins(&mut self, current: impl IntoIterator<Item = (ItemId, OriginWitness)>) {
+        let current: Vec<_> = current.into_iter().collect();
+        for layout in self.undo.iter_mut().chain([&mut self.layout]) {
+            let stale: Vec<_> = layout
+                .origin_witnesses
+                .iter()
+                .filter(|(id, origin)| !origin.retired && !layout.uses(id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in stale {
+                layout.origin_witnesses.remove(&id);
+            }
+            for (id, origin) in &current {
+                if layout.uses(id) {
+                    layout.origin_witnesses.retain(|other, known| {
+                        *other == *id || known.retired || known.source_key != origin.source_key
+                    });
+                    layout.origin_witnesses.insert(id.clone(), origin.clone());
+                }
             }
         }
     }
 
+    pub fn retire_tentative(&mut self, item: &ItemId) {
+        for layout in self.undo.iter_mut().chain([&mut self.layout]) {
+            if let Some(witness) = layout.origin_witnesses.get_mut(item)
+                && witness.file_key.is_none()
+            {
+                witness.retired = true;
+            }
+        }
+    }
     pub fn revision(&self) -> u64 {
         self.layout.revision
     }
@@ -474,6 +525,7 @@ impl Organizer {
                     home: self.layout.home(&item.id),
                     position: self.layout.positions.get(&item.id).copied(),
                     icon_override: self.layout.icons.get(&item.id).cloned(),
+                    external_reference: self.layout.external.contains_key(&item.id),
                 })
                 .collect(),
             dock: self.layout.dock.clone(),
@@ -648,6 +700,54 @@ impl Organizer {
                         icon_override: icon,
                     }
                 })
+            }
+            Command::AttachExternal {
+                sources,
+                items,
+                home,
+            } => {
+                Self::require_box(next, home)?;
+                let moving: BTreeSet<_> = items.iter().collect();
+                if moving.len() != items.len() {
+                    return Err(ModelError::InvalidPlacement);
+                }
+                for id in &items {
+                    self.require(id)?;
+                }
+                for source in sources {
+                    if !moving.contains(&source.id)
+                        || self
+                            .catalogue
+                            .get(&source.id)
+                            .is_none_or(|item| item.source != source.source)
+                    {
+                        return Err(ModelError::InvalidPlacement);
+                    }
+                    next.external.insert(source.id.clone(), source);
+                }
+                // Preserve order of members already at this destination.
+                let changes: Vec<_> = items.iter().filter(|id| next.home(id) != home).collect();
+                for view in next.boxes.values_mut() {
+                    view.members.retain(|id| !changes.contains(&id));
+                }
+                if let Home::Box(box_id) = home {
+                    next.boxes
+                        .get_mut(&box_id)
+                        .unwrap()
+                        .members
+                        .extend(changes.into_iter().cloned());
+                }
+                (*next != self.layout).then_some(Change::ExternalAttached { items, home })
+            }
+            Command::ForgetExternal { item } => {
+                if next.external.remove(&item).is_none() {
+                    return Err(ModelError::MissingItem(item));
+                }
+                for view in next.boxes.values_mut() {
+                    view.members.retain(|id| *id != item);
+                }
+                next.positions.remove(&item);
+                Some(Change::ExternalForgotten { item })
             }
             Command::Undo => unreachable!(),
         })

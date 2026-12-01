@@ -137,6 +137,7 @@ impl HeldWindow {
             model: RefCell::new(model),
             busy: Cell::new(false),
             inspect: None,
+            transfer: RefCell::new(None),
         });
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, &*state as *const Window as isize);

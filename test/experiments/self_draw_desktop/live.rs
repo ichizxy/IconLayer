@@ -4,7 +4,7 @@ use crate::{
     Result,
     badge_settings::Appearances,
     desktop::{Area, Background, ConfirmedRename, NativeEntry, NativeView, Pidl, Profile, Raster},
-    host::{Entry, Host, Ids, observe_file, shell_identity},
+    host::{Entry, ExternalBinding, Host, Ids, observe_file, shell_identity},
     shell::{
         self, FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename,
         background::explorer::ExplorerBackground,
@@ -22,7 +22,10 @@ use windows::{
     Win32::{
         Foundation::{HWND, POINT},
         Graphics::Imaging::*,
-        System::Com::*,
+        System::{
+            Com::*,
+            SystemServices::{SFGAO_FILESYSTEM, SFGAO_FOLDER},
+        },
         UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
     },
     core::{PCWSTR, w},
@@ -66,6 +69,7 @@ pub(crate) fn preserve_confirmed_renames(
 pub(crate) struct LiveHost {
     profile: ProfileSource,
     inventory: Inventory,
+    external: RefCell<BTreeMap<PathBuf, ExternalBinding>>,
     area: Area,
     wic: IWICImagingFactory,
     product: bool,
@@ -109,6 +113,7 @@ impl LiveHost {
         Ok(Self {
             profile,
             inventory,
+            external: RefCell::new(BTreeMap::new()),
             area,
             wic,
             product,
@@ -144,15 +149,36 @@ impl LiveHost {
     }
 
     fn visible_shell_item(&self, path: &Path) -> Result<IShellItem> {
-        self.inventory
+        if let Some(item) = self
+            .inventory
             .borrow()
             .iter()
             .find(|row| row.path == path && self.area.contains(row.position))
             .map(|row| row.item.clone())
-            .ok_or_else(|| "桌面项目已变更".into())
+        {
+            return Ok(item);
+        }
+        let binding = self
+            .external
+            .borrow()
+            .get(path)
+            .cloned()
+            .ok_or("桌面项目已变更")?;
+        if binding.filesystem && observe_file(path).map(|file| file.key) != binding.file_key {
+            return Err("外部源已移走或更换；不会打开同名替代文件".into());
+        }
+        Ok(binding.item)
     }
-
     pub(crate) fn item_icon(&self, path: &Path, size: i32) -> Result<Raster> {
+        if let Some(binding) = self.external.borrow().get(path).cloned() {
+            let item = self.visible_shell_item(path)?;
+            return if binding.filesystem {
+                shell::icon_with_appearance(path, size, &self.wic, self.badges.get())
+                    .or_else(|_| shell::namespace_icon(&item, size, &self.wic))
+            } else {
+                shell::namespace_icon(&item, size, &self.wic)
+            };
+        }
         LiveItems::new(&self.inventory.borrow(), self.area, &self.wic)
             .with_badges(self.badges.get())
             .item_icon(path, size)
@@ -254,6 +280,7 @@ impl<'a> LiveItems<'a> {
                     folder: row.folder,
                     icon: self.entry_icon(row, icons)?,
                     native_position: Some(row.position),
+                    external: None,
                 })
             })
             .collect()
@@ -281,6 +308,7 @@ impl<'a> LiveItems<'a> {
                     folder: row.folder,
                     icon: self.entry_icon(row, icons)?,
                     native_position: Some(row.position),
+                    external: None,
                 })
             })
             .collect()
@@ -330,6 +358,82 @@ fn restricted_open(item: &NativeEntry) -> bool {
 }
 
 impl Host for LiveHost {
+    fn transfer_item(&self, path: &Path) -> Result<IShellItem> {
+        if !self.product {
+            return Err("原型不执行外部拖放".into());
+        }
+        self.visible_shell_item(path)
+    }
+
+    fn read_external(
+        &self,
+        incoming: shell::drag_drop::ShellItem,
+        size: i32,
+        ids: &mut Ids,
+    ) -> Result<Entry> {
+        if !self.product {
+            return Err("原型不添加外部项目".into());
+        }
+        let shell::drag_drop::ShellItem {
+            item,
+            path,
+            filesystem,
+        } = incoming;
+        let attrs = unsafe { item.GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM)? };
+        if attrs.contains(SFGAO_FILESYSTEM) != filesystem {
+            return Err("Shell 项目类型已经变化".into());
+        }
+        let witness = if filesystem {
+            Some(observe_file(&path).ok_or("外部文件当前不可验证；未添加引用")?)
+        } else {
+            None
+        };
+        let file_key = witness.as_ref().map(|file| file.key.clone());
+        let identity = if filesystem {
+            ids.identity(&path, witness)
+        } else {
+            shell_identity(&path)
+        };
+        let icon = if filesystem {
+            shell::icon_with_appearance(&path, size, &self.wic, self.badges.get())
+                .or_else(|_| shell::namespace_icon(&item, size, &self.wic))?
+        } else {
+            shell::namespace_icon(&item, size, &self.wic)?
+        };
+        let name = unsafe {
+            use windows::Win32::System::Com::CoTaskMemFree;
+            let name = item.GetDisplayName(SIGDN_NORMALDISPLAY)?;
+            let label = name.to_string();
+            CoTaskMemFree(Some(name.0.cast()));
+            label?
+        };
+        Ok(Entry {
+            id: ids.projected(&shell_identity(&path)),
+            identity,
+            path,
+            name,
+            folder: attrs.contains(SFGAO_FOLDER),
+            icon,
+            native_position: None,
+            external: Some(ExternalBinding {
+                item,
+                filesystem,
+                file_key,
+            }),
+        })
+    }
+
+    fn install_external(&self, entries: &[Entry]) {
+        *self.external.borrow_mut() = entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .external
+                    .as_ref()
+                    .map(|binding| (entry.path.clone(), binding.clone()))
+            })
+            .collect();
+    }
     fn reveal(&self, path: &Path) -> Result<()> {
         shell::show_in_folder(&self.visible_shell_item(path)?)
     }
@@ -345,7 +449,13 @@ impl Host for LiveHost {
                 .borrow()
                 .iter()
                 .any(|row| row.path == path && row.filesystem);
-        if filesystem {
+        if filesystem
+            || self
+                .external
+                .borrow()
+                .get(path)
+                .is_some_and(|binding| binding.filesystem)
+        {
             ids.identity(path, observe_file(path))
         } else {
             shell_identity(path)
@@ -395,6 +505,21 @@ impl Host for LiveHost {
         if let Some(paths) = paths {
             if let [path] = paths {
                 return shell::desktop_item_menu(window, &self.visible_shell_item(path)?);
+            }
+            if self.product
+                && paths
+                    .iter()
+                    .any(|path| self.external.borrow().contains_key(path))
+            {
+                let selected = paths
+                    .iter()
+                    .map(|path| {
+                        self.visible_shell_item(path)
+                            .and_then(|item| Ok(Pidl(unsafe { SHGetIDListFromObject(&item)? })))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let pointers: Vec<_> = selected.iter().map(|id| id.0.cast_const()).collect();
+                return shell::desktop_selection_menu(window, &pointers);
             }
             let inventory = self.inventory.borrow();
             let selection = paths
@@ -450,6 +575,15 @@ impl Host for LiveHost {
         result: &Rename,
         id: usize,
     ) -> Result<()> {
+        let external_before = self.external.borrow().get(before).cloned();
+        if let Some(mut binding) = external_before {
+            ids.rekey_projected(&shell_identity(before), shell_identity(&result.path), id)?;
+            binding.item = result.item.clone();
+            let mut external = self.external.borrow_mut();
+            external.remove(before);
+            external.insert(result.path.clone(), binding);
+            return Ok(());
+        }
         let desktop_pidl = result.desktop_pidl().unwrap_or(Pidl(std::ptr::null_mut()));
         {
             let mut inventory = self.inventory.borrow_mut();

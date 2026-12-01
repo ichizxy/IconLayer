@@ -401,6 +401,9 @@ impl PreviewHost {
     }
 }
 impl Host for PreviewHost {
+    fn picker_root(&self) -> Option<&Path> {
+        Some(&self.fixture.root)
+    }
     fn allow_art_source(&self, path: &Path) -> Result<()> {
         if !self.fixture.validate(path)?.is_file() {
             return Err("请选择夹具内的图像文件".into());
@@ -444,6 +447,7 @@ impl Host for PreviewHost {
                     name: shell::display_name(&path)?,
                     icon: shell::icon_with_appearance(&path, icons, &self.wic, self.badges)?,
                     native_position: None,
+                    external: None,
                     path,
                 })
             })

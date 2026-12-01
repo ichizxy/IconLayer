@@ -18,6 +18,12 @@ cargo run -p organizer -- smoke
 
 正式预览与主屏共用命令、投影和保存。用 `--organizer-help` 查看 Agent 命令。见[隔离验证与协议](开发与验证.md#验证正式收纳)；[独立 M1 Release](../target/desktop-drawing-organizer-m1/release/desktop-drawing.exe) 不替换已运行的版本。
 
+## 外来引用、实际拖放和图标外观 · M2
+
+主屏可从 Explorer 将项目拖入散放区或盒子；添加的是引用，不会把源复制到桌面。拖到真正的文件夹图标则交给 Windows 文件操作。项目右键提供「更换图标…」「恢复默认图标」「打开所在位置」，与系统「删除」「重命名」分开。
+
+[独立 M2 Release](../target/desktop-drawing-organizer-m2/release/desktop-drawing.exe) · [外观和真实 OLE 复测](开发与验证.md#外来引用与实际文件拖放)
+
 ## 已交付：正式桌面双击打开
 
 正式接管下，双击所选图标（或按 Enter）由 Windows Shell 执行该项目的默认操作，不再按扩展名拒绝快捷方式或文件。普通预览仍只打开受限的夹具目标。

@@ -482,6 +482,7 @@ impl Profile {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Raster {
     pub width: u32,
     pub height: u32,

@@ -87,6 +87,7 @@ impl Probe {
             model: RefCell::new(model),
             busy: Cell::new(false),
             inspect: None,
+            transfer: RefCell::new(None),
             folder_icons: RefCell::new(None),
         });
         let hwnd = unsafe {

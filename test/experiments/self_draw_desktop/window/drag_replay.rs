@@ -95,6 +95,7 @@ impl Host for ReplayHost<'_> {
                     bytes: vec![255; (4 * icons * icons) as usize],
                 },
                 native_position: Some(position),
+                external: None,
             })
             .collect())
     }
@@ -931,5 +932,84 @@ fn narrow_restart_preserves_pending_box_and_restores_without_a_layout_reset() ->
     drop(narrow);
     fs::remove_file(store.with_extension("lock"))?;
     fs::remove_file(store)?;
+    Ok(())
+}
+
+#[test]
+fn stable_reload_saves_first_file_witness_and_retires_confirmed_absent_names_without_undo()
+-> Result<()> {
+    use crate::host::observe_file;
+    use organizer::{BoxId, Command};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let root = std::env::temp_dir().join(format!("desktop-witness-{}-{stamp}", std::process::id()));
+    fs::create_dir(&root)?;
+    let seeds = [(p(45, 60), false)];
+    let host = ReplayHost { seeds: &seeds };
+    let stage = |model: &Model, path: &Path, known: bool| {
+        model.prepare_reload(|size, ids| {
+            let mut row = host.entries(size, ids)?.remove(0);
+            row.path = path.to_owned();
+            row.id = ids.id(path);
+            row.identity = ids.identity(path, known.then(|| observe_file(path)).flatten());
+            Ok(vec![row])
+        })
+    };
+    for (label, confirm_attributes) in [("confirmed", true), ("disappeared", false)] {
+        let path = root.join(format!("{label}.txt"));
+        let old = root.join(format!("{label}.old"));
+        let store = root.join(format!("{label}.json"));
+        fs::write(&path, "original physical file")?;
+        let mut model = organizer_replay(&seeds, Some(store.clone()))?;
+        let staged = stage(&model, &path, false)?;
+        model.persist_reload(&staged)?;
+        model.commit_reload(staged);
+        model_box(&mut model, "原项", 210, 65, 320, 280)?;
+        let original = model.entries[0].identity.clone();
+        model.commit_organizer(Command::Place {
+            item: original.clone(),
+            home: Home::Box(BoxId(1)),
+        })?;
+        let revision = model.organizer.as_ref().unwrap().model.revision();
+        if confirm_attributes {
+            let staged = stage(&model, &path, true)?;
+            model.persist_reload(&staged)?;
+            model.commit_reload(staged);
+            assert_eq!(model.entries[0].identity, original);
+            assert_eq!(model.organizer.as_ref().unwrap().model.revision(), revision);
+            fs::rename(&path, &old)?;
+        } else {
+            // Omission while the original file still exists is not a
+            // confirmation of death, even if no file attributes had arrived.
+            let partial = model.prepare_reload(|_, _| Ok(Vec::new()))?;
+            assert_eq!(
+                partial.organizer.as_ref().unwrap().layout(),
+                model.organizer.as_ref().unwrap().model.layout()
+            );
+            fs::rename(&path, &old)?;
+            let staged = model.prepare_reload(|_, _| Ok(Vec::new()))?;
+            model.persist_reload(&staged)?;
+            model.commit_reload(staged);
+            assert_eq!(model.organizer.as_ref().unwrap().model.revision(), revision);
+        }
+        drop(model);
+        fs::write(&path, "replacement at original name")?;
+        let mut restarted = organizer_replay(&seeds, Some(store.clone()))?;
+        let probed = stage(&restarted, &path, confirm_attributes)?;
+        restarted.persist_reload(&probed)?;
+        restarted.commit_reload(probed);
+        let checkpoint = restarted.organizer.as_ref().unwrap().model.snapshot();
+        assert_eq!(checkpoint.revision, revision);
+        assert_eq!(checkpoint.boxes[0].members, std::slice::from_ref(&original));
+        assert_ne!(checkpoint.items[0].item.id, original);
+        assert_eq!(checkpoint.items[0].home, Home::Desktop);
+        assert!(!restarted.organizer.as_ref().unwrap().model.can_undo());
+        drop(restarted);
+        fs::remove_file(&path)?;
+        fs::remove_file(&old)?;
+        fs::remove_file(store.with_extension("lock"))?;
+        fs::remove_file(&store)?;
+    }
+    fs::remove_dir(root)?;
     Ok(())
 }

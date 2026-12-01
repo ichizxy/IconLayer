@@ -33,6 +33,11 @@ use windows::{
 const WINDOW_TOKEN: windows::core::PCWSTR = w!("DesktopDrawing.OleRegistration.v1");
 const TRANSFER: DROPEFFECT = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
 
+#[cfg(test)]
+pub(crate) fn explorer_file_data_for_test(window: HWND, path: &Path) -> Result<IDataObject> {
+    tests::explorer_data(window, path)
+}
+
 pub(crate) fn resolve(path: &Path) -> Result<IShellItem> {
     super::item(path)
 }
@@ -107,6 +112,14 @@ impl Registration {
         self.lease.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn registered_target_for_test(&self) -> IDropTarget {
+        assert!(
+            self.lease.valid(),
+            "test must use the actual registered target"
+        );
+        self._target.clone()
+    }
     pub(crate) fn revoke(&self) {
         if self.lease.valid() {
             window_destroying(self.lease.window);

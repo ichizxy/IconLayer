@@ -1,0 +1,401 @@
+//! The only bridge between the organized window and native OLE transfers.
+use super::*;
+use organizer::{Command, ExternalSource, ItemId};
+use shell::drag_drop::{self, Destination, Registration, ShellItem};
+
+pub(super) fn restore(
+    host: &dyn Host,
+    references: &BTreeMap<ItemId, ExternalSource>,
+    size: i32,
+    ids: &mut Ids,
+) -> BTreeMap<ItemId, Entry> {
+    let mut resolved = BTreeMap::new();
+    for (id, source) in references {
+        let attempt = || -> Result<_> {
+            let item = drag_drop::resolve(&source.source)?;
+            Ok(ShellItem {
+                item,
+                path: source.source.clone(),
+                filesystem: source.filesystem,
+            })
+        };
+        if let Ok(shell) = attempt()
+            && let Ok(entry) = host.read_external(shell, size, ids)
+            && &entry.identity == id
+        {
+            resolved.insert(id.clone(), entry);
+        }
+    }
+    resolved
+}
+
+pub(super) fn combined(
+    mut native: Vec<Entry>,
+    cached: &BTreeMap<ItemId, Entry>,
+    references: &BTreeMap<ItemId, ExternalSource>,
+) -> Vec<Entry> {
+    let mut seen: BTreeSet<_> = native.iter().map(|row| row.path.clone()).collect();
+    for (id, record) in references {
+        if let Some(row) = cached.get(id)
+            && row.path == record.source
+            && row.external.as_ref().is_some_and(|binding| {
+                !binding.filesystem
+                    || crate::host::observe_file(&row.path).map(|file| file.key) == binding.file_key
+            })
+            && seen.insert(row.path.clone())
+        {
+            native.push(row.clone());
+        }
+    }
+    native
+}
+
+fn to_client(window: HWND, position: POINT) -> Option<Point> {
+    let mut position = position;
+    unsafe { ScreenToClient(window, &mut position) }
+        .as_bool()
+        .then_some(Point {
+            x: position.x,
+            y: position.y,
+        })
+}
+
+impl Model {
+    fn managed_location(&self, point: Point) -> Option<Home> {
+        self.organizer.as_ref()?;
+        if !self.profile.grid.bounds.contains(point)
+            || self
+                .geometry
+                .create
+                .is_some_and(|control| control.contains(point))
+        {
+            return None;
+        }
+        Some(
+            self.geometry
+                .panel_at(point)
+                .map_or(Home::Desktop, |panel| Home::Box(panel.id)),
+        )
+    }
+
+    fn physical_folder_at(&self, point: Point) -> Option<&Path> {
+        let id = self.input.hit(&self.hit_layout(), point)?;
+        self.entries
+            .iter()
+            .find(|entry| entry.id == id && entry.folder && entry.path.is_absolute())
+            .map(|row| row.path.as_path())
+    }
+}
+
+impl Window {
+    pub(super) fn bind_transfer(self: &Rc<Self>, window: HWND) -> Result<()> {
+        let locate = Rc::downgrade(self);
+        let reference = locate.clone();
+        let feedback = locate.clone();
+        let registered = Registration::new(
+            window,
+            move |screen, local| {
+                locate
+                    .upgrade()?
+                    .transfer_destination(window, screen, local)
+            },
+            move |screen, local, items| {
+                let Some(state) = reference.upgrade() else {
+                    return Ok(false);
+                };
+                state.reference_drop(window, screen, local, items)
+            },
+            move |screen| {
+                if let Some(state) = feedback.upgrade() {
+                    state.ole_motion(window, screen);
+                }
+            },
+        )?;
+        *self.transfer.borrow_mut() = Some(registered);
+        Ok(())
+    }
+
+    pub(super) fn unbind_transfer(&self) {
+        // Never run COM DragLeave with the storage or model borrowed.
+        let registration = self.transfer.borrow_mut().take();
+        if let Some(registration) = registration {
+            registration.revoke();
+        }
+    }
+
+    fn transfer_destination(&self, window: HWND, at: POINT, local: bool) -> Option<Destination> {
+        if self.busy.get() && !local {
+            return None;
+        }
+        let point = to_client(window, at)?;
+        let model = self.model.try_borrow().ok()?;
+        model.managed_location(point)?;
+        let folder = model.physical_folder_at(point).map(Path::to_owned);
+        drop(model);
+        if let Some(folder) = folder
+            && folder.is_dir()
+        {
+            return self
+                .host
+                .transfer_item(&folder)
+                .ok()
+                .map(Destination::Folder);
+        }
+        Some(Destination::Reference)
+    }
+
+    fn reference_drop(
+        &self,
+        window: HWND,
+        at: POINT,
+        local: bool,
+        items: Vec<ShellItem>,
+    ) -> Result<bool> {
+        if self.busy.get() && !local {
+            return Ok(false);
+        }
+        let Some(point) = to_client(window, at) else {
+            return Ok(false);
+        };
+        if !matches!(
+            self.transfer_destination(window, at, local),
+            Some(Destination::Reference)
+        ) {
+            return Ok(false);
+        }
+        struct DropGuard<'a>(&'a Cell<bool>, bool);
+        impl Drop for DropGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _guard = DropGuard(&self.busy, self.busy.replace(true));
+        let commit = self.commit_references(items, |model| {
+            model
+                .managed_location(point)
+                .ok_or_else(|| "投放位置已改变".into())
+        })?;
+        let published = commit.change.is_some();
+        if published {
+            unsafe {
+                let _ = InvalidateRect(Some(window), None, false);
+            }
+            self.report();
+        }
+        Ok(published)
+    }
+
+    pub(super) fn link_paths(
+        &self,
+        window: HWND,
+        sources: Vec<PathBuf>,
+        home: Home,
+        base: Option<u64>,
+    ) -> Result<organizer::Commit> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::{
+            System::{Com::CoTaskMemFree, SystemServices::SFGAO_FILESYSTEM},
+            UI::Shell::{SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH},
+        };
+        if self.transfer.borrow().is_none() || self.busy.get() || self.model.borrow().tracking() {
+            return Err("只有空闲的正式桌面可引入外部引用；普通预览不接受外部来源".into());
+        }
+        if sources.is_empty() || sources.len() > 128 {
+            return Err("一次可添加 1 至 128 个 Shell 项目".into());
+        }
+        struct Busy<'a>(&'a Cell<bool>);
+        impl Drop for Busy<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        self.busy.set(true);
+        let _busy = Busy(&self.busy);
+        let selected = sources
+            .into_iter()
+            .map(|source| -> Result<_> {
+                if !source.is_absolute() && !source.to_string_lossy().starts_with("::{") {
+                    return Err("外部引用需要绝对文件路径或 Shell 解析名称".into());
+                }
+                let item = drag_drop::resolve(&source)?;
+                let filesystem =
+                    unsafe { item.GetAttributes(SFGAO_FILESYSTEM)? }.contains(SFGAO_FILESYSTEM);
+                let path = unsafe {
+                    let value = item.GetDisplayName(if filesystem {
+                        SIGDN_FILESYSPATH
+                    } else {
+                        SIGDN_DESKTOPABSOLUTEPARSING
+                    })?;
+                    let path = PathBuf::from(std::ffi::OsString::from_wide(value.as_wide()));
+                    CoTaskMemFree(Some(value.0.cast()));
+                    path
+                };
+                Ok(ShellItem {
+                    item,
+                    path,
+                    filesystem,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let commit = self.commit_references(selected, |model| {
+            let ws = model.organizer.as_ref().ok_or("当前没有收纳图层")?;
+            if base.is_some_and(|rev| rev != ws.model.revision()) {
+                return Err("布局版本已变；请重新读取快照".into());
+            }
+            if let Home::Box(id) = home
+                && !model.geometry.panels.iter().any(|panel| panel.id == id)
+            {
+                return Err("目标盒当前未在画布上放置".into());
+            }
+            Ok(home)
+        })?;
+        if commit.change.is_some() {
+            unsafe {
+                let _ = InvalidateRect(Some(window), None, false);
+            }
+            self.report();
+        }
+        Ok(commit)
+    }
+
+    fn commit_references(
+        &self,
+        items: Vec<ShellItem>,
+        locate: impl FnOnce(&Model) -> Result<Home>,
+    ) -> Result<organizer::Commit> {
+        // Read Shell objects outside window state. A provider can pump messages.
+        let (mut ids, size) = {
+            let model = self.model.try_borrow().map_err(|_| "桌面正忙")?;
+            (model.ids.clone(), model.profile.icon)
+        };
+        let read = items
+            .into_iter()
+            .map(|item| self.host.read_external(item, size, &mut ids))
+            .collect::<Result<Vec<_>>>()?;
+        let mut model = self.model.try_borrow_mut().map_err(|_| "桌面正忙")?;
+        let home = locate(&model)?;
+        let mut ordered = Vec::new();
+        let mut sources = Vec::new();
+        let mut staged = BTreeMap::new();
+        for row in read {
+            let id = row.identity.clone();
+            if ordered.contains(&id) {
+                continue;
+            }
+            if let Some(previous) = model.entries.iter().find(|e| e.path == row.path) {
+                if previous.identity != id {
+                    return Err("目标路径的项目已变化，请刷新后重试".into());
+                }
+            } else {
+                let binding = row.external.as_ref().ok_or("没有可用的外部 Shell 项目")?;
+                sources.push(ExternalSource {
+                    id: id.clone(),
+                    source: row.path.clone(),
+                    filesystem: binding.filesystem,
+                });
+                staged.insert(id.clone(), row);
+            }
+            ordered.push(id);
+        }
+        if ordered.is_empty() {
+            return Err("没有可添加的项目".into());
+        }
+        let commit = model.commit_layout(
+            Command::AttachExternal {
+                sources,
+                items: ordered,
+                home,
+            },
+            Some((ids, staged)),
+        )?;
+        self.host.install_external(&model.entries);
+        Ok(commit)
+    }
+
+    fn ole_motion(&self, window: HWND, feedback: Option<(POINT, DROPEFFECT)>) {
+        let new = feedback
+            .and_then(|(screen, effect)| to_client(window, screen).map(|point| (point, effect)));
+        if let Ok(mut model) = self.model.try_borrow_mut()
+            && model.ole_feedback != new
+        {
+            model.ole_feedback = new;
+            unsafe {
+                let _ = InvalidateRect(Some(window), None, false);
+            }
+        }
+    }
+
+    pub(super) fn should_transfer(
+        &self,
+        window: HWND,
+        model: &Model,
+        point: Point,
+        mods: Modifiers,
+    ) -> Option<Vec<usize>> {
+        if self.transfer.borrow().is_none()
+            || self.busy.get()
+            || unsafe { keys::GetKeyState(keys::VK_LBUTTON as i32) } >= 0
+        {
+            return None;
+        }
+        model.input.organized_drag(point, model.profile.limits)?;
+        let at = screen(window, point);
+        let receiver = unsafe { WindowFromPoint(at) };
+        let on_other_window = !receiver.is_invalid()
+            && receiver != window
+            && !unsafe { IsChild(window, receiver) }.as_bool();
+        let explicit_folder =
+            (mods.ctrl || mods.shift) && model.physical_folder_at(point).is_some_and(Path::is_dir);
+        (on_other_window || explicit_folder).then(|| {
+            model
+                .visuals
+                .iter()
+                .filter(|row| model.input.selected().contains(&row.item.id))
+                .map(|row| row.item.id)
+                .collect()
+        })
+    }
+
+    pub(super) fn start_transfer(&self, window: HWND, ids: Vec<usize>) {
+        if ids.is_empty() || self.busy.replace(true) {
+            return;
+        }
+        let result = (|| -> Result<DROPEFFECT> {
+            let lease = self
+                .transfer
+                .borrow()
+                .as_ref()
+                .ok_or("桌面拖放已关闭")?
+                .lease();
+            let sources = self.model.borrow().paths(&ids)?;
+            let items = sources
+                .iter()
+                .map(|path| self.host.transfer_item(path))
+                .collect::<Result<Vec<_>>>()?;
+            if let Ok(mut model) = self.model.try_borrow_mut() {
+                model.send(Event::Cancel);
+            }
+            unsafe {
+                if keys::GetCapture() == window.0 {
+                    keys::ReleaseCapture();
+                }
+                let _ = InvalidateRect(Some(window), None, false);
+            }
+            drag_drop::start_drag(&lease, &items)
+        })();
+        self.busy.set(false);
+        if let Ok(mut model) = self.model.try_borrow_mut() {
+            model.ole_feedback = None;
+            model.last = match result {
+                Ok(effect) => json!({"kind":"external-drag","effect":effect_name(effect)}),
+                Err(error) => {
+                    json!({"kind":"external-drag","effect":"none","error":error.to_string()})
+                }
+            };
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(window), None, false);
+        }
+        self.report();
+    }
+}
