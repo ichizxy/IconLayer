@@ -732,14 +732,28 @@ pub(crate) fn can_rename_fixture(path: &Path) -> bool {
     item(path).is_ok_and(|item| can_rename(&item))
 }
 
+pub(crate) fn open_default_item(window: HWND, item: &IShellItem) -> Result<()> {
+    // No verb override: the Shell chooses the default for this item.
+    execute_item(window, item, PCWSTR::null(), SEE_MASK_INVOKEIDLIST)
+}
+
 pub(crate) fn open_namespace(window: HWND, item: &IShellItem) -> Result<()> {
+    execute_item(
+        window,
+        item,
+        windows::core::w!("open"),
+        SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI,
+    )
+}
+
+fn execute_item(window: HWND, item: &IShellItem, verb: PCWSTR, mask: u32) -> Result<()> {
     use windows_sys::Win32::UI::Shell as sys;
     let pidl = Pidl(unsafe { SHGetIDListFromObject(item)? });
     let mut request = sys::SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<sys::SHELLEXECUTEINFOW>() as u32,
         hwnd: window.0,
-        fMask: sys::SEE_MASK_IDLIST | sys::SEE_MASK_NOASYNC | sys::SEE_MASK_FLAG_NO_UI,
-        lpVerb: windows::core::w!("open").as_ptr(),
+        fMask: mask | sys::SEE_MASK_NOASYNC,
+        lpVerb: verb.as_ptr(),
         lpIDList: pidl.0.cast(),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()

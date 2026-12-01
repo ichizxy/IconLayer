@@ -62,13 +62,22 @@ pub(crate) fn preserve_confirmed_renames(
 }
 
 pub(crate) struct LiveHost {
-    native: Rc<NativeView>,
+    profile: ProfileSource,
     inventory: Inventory,
     area: Area,
     wic: IWICImagingFactory,
     product: bool,
     controller: Option<HWND>,
+    #[cfg(test)]
+    pub(crate) open_calls: std::cell::Cell<usize>,
 }
+
+enum ProfileSource {
+    Explorer(Rc<NativeView>),
+    #[cfg(test)]
+    Fixture,
+}
+
 impl LiveHost {
     pub fn new(
         native: Rc<NativeView>,
@@ -76,15 +85,31 @@ impl LiveHost {
         area: Area,
         product: bool,
     ) -> Result<Self> {
+        Self::from_inventory(ProfileSource::Explorer(native), inventory, area, product)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_open_check(inventory: Inventory, area: Area, product: bool) -> Result<Self> {
+        Self::from_inventory(ProfileSource::Fixture, inventory, area, product)
+    }
+
+    fn from_inventory(
+        profile: ProfileSource,
+        inventory: Inventory,
+        area: Area,
+        product: bool,
+    ) -> Result<Self> {
         let wic =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
         Ok(Self {
-            native,
+            profile,
             inventory,
             area,
             wic,
             product,
             controller: None,
+            #[cfg(test)]
+            open_calls: std::cell::Cell::new(0),
         })
     }
 
@@ -93,7 +118,7 @@ impl LiveHost {
         self
     }
 
-    fn menu_item(&self, path: &Path) -> Result<IShellItem> {
+    fn visible_shell_item(&self, path: &Path) -> Result<IShellItem> {
         self.inventory
             .borrow()
             .iter()
@@ -211,7 +236,7 @@ fn catalog_id(path: &Path) -> ItemId {
     ItemId::new(key)
 }
 
-fn safe_open(item: &NativeEntry) -> bool {
+fn restricted_open(item: &NativeEntry) -> bool {
     if !item.filesystem {
         // Only built-in navigable namespace folders, never arbitrary verbs
         // exported by Control Panel, third-party extensions, or protocol links.
@@ -250,7 +275,15 @@ impl Host for LiveHost {
         true
     }
     fn profile(&self, area: Area, dpi: u32) -> Result<Profile> {
-        self.native.profile(area, dpi)
+        match &self.profile {
+            ProfileSource::Explorer(native) => native.profile(area, dpi),
+            #[cfg(test)]
+            ProfileSource::Fixture => {
+                let mut profile = Profile::standalone(area, dpi);
+                profile.limits.single_click = false;
+                Ok(profile)
+            }
+        }
     }
     fn background(&self, _: Area) -> Result<Background> {
         Ok(Background::transparent())
@@ -278,7 +311,7 @@ impl Host for LiveHost {
             .inventory
             .borrow()
             .iter()
-            .any(|row| row.path == path && row.folder && row.filesystem && safe_open(row))
+            .any(|row| row.path == path && row.folder && row.filesystem && restricted_open(row))
         {
             return Err("桌面目录已变更".into());
         }
@@ -287,7 +320,7 @@ impl Host for LiveHost {
     fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu> {
         if let Some(paths) = paths {
             if let [path] = paths {
-                return shell::desktop_item_menu(window, &self.menu_item(path)?);
+                return shell::desktop_item_menu(window, &self.visible_shell_item(path)?);
             }
             let inventory = self.inventory.borrow();
             let selection = paths
@@ -311,7 +344,7 @@ impl Host for LiveHost {
     fn menu_policy(&self, paths: Option<&[PathBuf]>) -> MenuPolicy {
         match (self.product, paths) {
             (true, Some(paths)) => MenuPolicy::NativeItems {
-                can_rename: matches!(paths, [path] if self.menu_item(path).is_ok_and(|item| shell::can_rename(&item))),
+                can_rename: matches!(paths, [path] if self.visible_shell_item(path).is_ok_and(|item| shell::can_rename(&item))),
             },
             (true, None) => MenuPolicy::NativeBackground,
             _ => MenuPolicy::Restricted(self.menu_access(paths)),
@@ -321,7 +354,7 @@ impl Host for LiveHost {
         if !self.product {
             return Err("仅正式桌面支持重命名".into());
         }
-        shell::rename(window, &self.menu_item(path)?)
+        shell::rename(window, &self.visible_shell_item(path)?)
     }
     fn retain_renamed_id(
         &self,
@@ -376,19 +409,26 @@ impl Host for LiveHost {
                         .inventory
                         .borrow()
                         .iter()
-                        .any(|row| row.path == paths[0] && safe_open(row))
+                        .any(|row| row.path == paths[0] && restricted_open(row))
             }),
             properties: false,
         }
     }
     fn open(&self, window: HWND, paths: &[PathBuf]) -> Result<()> {
+        #[cfg(test)]
+        self.open_calls.set(self.open_calls.get() + 1);
         let [path] = paths else {
             return Err("真实桌面一次只打开一个项目".into());
         };
+        if self.product {
+            // Only the selected item from this live layer's Shell inventory.
+            // Let Windows resolve links, default apps and system prompts.
+            return shell::open_default_item(window, &self.visible_shell_item(path)?);
+        }
         let inventory = self.inventory.borrow();
         let row = inventory
             .iter()
-            .find(|row| row.path == *path && safe_open(row))
+            .find(|row| row.path == *path && restricted_open(row))
             .ok_or("此项目未纳入真实桌面接管的安全打开范围")?;
         if !row.filesystem {
             let item = row.item.clone();

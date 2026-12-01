@@ -44,6 +44,9 @@ mod folder_icons;
 #[path = "window/folder_refresh_check.rs"]
 mod folder_refresh_check;
 #[cfg(test)]
+#[path = "window/live_open_check.rs"]
+mod live_open_check;
+#[cfg(test)]
 #[path = "window/real_replay.rs"]
 mod real_replay;
 #[path = "window/tray.rs"]
