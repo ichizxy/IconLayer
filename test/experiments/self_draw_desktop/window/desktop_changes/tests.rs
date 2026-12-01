@@ -8,6 +8,7 @@ use std::{
 };
 use windows::{
     Win32::{
+        Foundation::ERROR_NOT_ENOUGH_QUOTA,
         Graphics::Imaging::CLSID_WICImagingFactory,
         System::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile},
@@ -15,7 +16,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::*,
     },
-    core::{Interface, PCWSTR, w},
+    core::{HRESULT, Interface, PCWSTR, w},
 };
 
 struct Fixture {
@@ -150,6 +151,14 @@ fn write_link(path: &Path, icon: &Path) -> Result<()> {
     Ok(())
 }
 
+const BLUE: [u8; 4] = [255, 0, 0, 255];
+const RED: [u8; 4] = [0, 0, 255, 255];
+
+fn center(image: &crate::desktop::Raster) -> [u8; 4] {
+    let pixel = ((image.height / 2) * image.width + (image.width / 2)) as usize * 4;
+    image.bytes[pixel..pixel + 4].try_into().unwrap()
+}
+
 #[test]
 fn shell_item_update_keeps_the_exact_target() {
     let path = PathBuf::from(r"C:\Desktop\same.ico");
@@ -167,31 +176,18 @@ fn same_path_icon_and_shortcut_edits_emit_exact_notifications() -> Result<()> {
     let first = fixture.root.join("first.ico");
     let second = fixture.root.join("second.ico");
     let expected = BTreeSet::from([icon.clone(), link.clone()]);
-    let blue = [255, 0, 0, 255];
-    let red = [0, 0, 255, 255];
-    write_ico(&first, blue)?;
-    write_ico(&second, red)?;
-    write_ico(&icon, blue)?;
+    write_ico(&first, BLUE)?;
+    write_ico(&second, RED)?;
+    write_ico(&icon, BLUE)?;
     write_link(&link, &first)?;
     let wic = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
-    let center = |image: &crate::desktop::Raster| {
-        let pixel = ((image.height / 2) * image.width + (image.width / 2)) as usize * 4;
-        let color: [u8; 4] = image.bytes[pixel..pixel + 4].try_into().unwrap();
-        color
-    };
-    assert_eq!(
-        center(&crate::shell::refreshed_icon(&icon, 32, &wic)?),
-        blue
-    );
-    assert_eq!(
-        center(&crate::shell::refreshed_icon(&link, 32, &wic)?),
-        blue
-    );
+    assert_eq!(center(&crate::shell::icon(&icon, 32, &wic)?), BLUE);
+    assert_eq!(center(&crate::shell::icon(&link, 32, &wic)?), BLUE);
 
     let mut files = FileChanges::new(fixture.window)?;
     files.sync_roots([fixture.root.as_path()]);
     let mut changed = Changes::default();
-    write_ico(&icon, red)?;
+    write_ico(&icon, RED)?;
     write_link(&link, &second)?;
     let delivery = fixture.wait(|msg| {
         if msg.message == FILES {
@@ -207,11 +203,142 @@ fn same_path_icon_and_shortcut_edits_emit_exact_notifications() -> Result<()> {
     })?;
     for path in changed.icons.intersection(&expected) {
         assert_eq!(
-            center(&crate::shell::refreshed_icon(path, 32, &wic)?),
-            red,
+            center(&crate::shell::icon(path, 32, &wic)?),
+            RED,
             "the exact notified icon must be re-extracted: {path:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn full_message_queue_does_not_lose_a_real_file_notice() -> Result<()> {
+    const FILL: u32 = WM_APP + 98;
+    let fixture = Fixture::new()?;
+    let path = fixture.root.join("same.ico");
+    write_ico(&path, BLUE)?;
+    let mut files = FileChanges::new(fixture.window)?;
+    files.sync_roots([fixture.root.as_path()]);
+
+    let count = (0..100_000)
+        .find_map(|count| {
+            let post = unsafe { PostMessageW(Some(fixture.window), FILL, WPARAM(0), LPARAM(0)) };
+            post.err().map(|error| (count, error))
+        })
+        .ok_or("测试未能填满自己的消息队列")?;
+    assert!(count.0 > 0);
+    assert_eq!(
+        count.1.code(),
+        HRESULT::from_win32(ERROR_NOT_ENOUGH_QUOTA.0)
+    );
+    write_ico(&path, RED)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !files
+        .inbox
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|pending| pending.icons.contains(&path))
+    {
+        if Instant::now() >= deadline {
+            return Err("消息队列满时，真实文件通知未留在待消费队列".into());
+        }
+        // Do not pump until the watcher has processed this write.
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut msg = MSG::default();
+    for _ in 0..count.0 {
+        assert!(
+            unsafe { PeekMessageW(&mut msg, Some(fixture.window), FILL, FILL, PM_REMOVE) }
+                .as_bool()
+        );
+    }
+
+    // No file wakeup was queued; the real WM_TIMER drives the same health
+    // handler as the controller and retrieves the original pending path.
+    let mut applied = None;
+    let check = super::super::CHECK;
+    assert_ne!(
+        unsafe { SetTimer(Some(fixture.window), check, 10, None) },
+        0
+    );
+    fixture.wait(|msg| {
+        assert_ne!(msg.message, FILES);
+        if msg.message == WM_TIMER && msg.wParam.0 == check {
+            applied = Some(files.on_health_check(&mut Changes::default(), |catalogue| {
+                assert!(!catalogue, "in-place write does not change the catalogue");
+                Ok(false)
+            }));
+        }
+        applied.is_some()
+    })?;
+    assert_eq!(applied.unwrap()?.icons, BTreeSet::from([path]));
+    let inbox = files.inbox.clone();
+    drop(files);
+    assert!(inbox.lock().unwrap().is_none(), "window delivery is closed");
+    Ok(())
+}
+
+#[test]
+fn mixed_file_and_directory_notifications_rebuild_with_fresh_art_once() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let link = fixture.root.join("same.lnk");
+    let first = fixture.root.join("first.ico");
+    let second = fixture.root.join("second.ico");
+    let removed = fixture.root.join("folder");
+    let added = fixture.root.join("waiting");
+    write_ico(&first, BLUE)?;
+    write_ico(&second, RED)?;
+    write_link(&link, &first)?;
+    fs::create_dir(&removed)?;
+    let catalogue = || -> std::io::Result<BTreeSet<PathBuf>> {
+        fs::read_dir(&fixture.root)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect()
+    };
+    let mut entries = catalogue()?;
+    let wic = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+    let mut retained_pixel = center(&crate::shell::icon(&link, 32, &wic)?);
+    assert_eq!(retained_pixel, BLUE);
+
+    let mut files = FileChanges::new(fixture.window)?;
+    files.sync_roots([fixture.root.as_path()]);
+    write_link(&link, &second)?;
+    fs::remove_dir(&removed)?;
+    fs::create_dir(&added)?;
+    let mut pending = Changes::default();
+    fixture.wait(|msg| {
+        if msg.message == FILES {
+            files.read(&mut pending);
+        }
+        pending.icons.contains(&link)
+            && pending.rebind.contains(&removed)
+            && pending.rebind.contains(&added)
+    })?;
+
+    let mut image_reads = 0;
+    let batch = files.on_health_check(&mut pending, |dirty| {
+        let next = catalogue()?;
+        assert_eq!(entries.len(), next.len());
+        assert!(dirty, "file notices detect equal-count directory churn");
+        if entries == next {
+            return Ok(false);
+        }
+        assert!(next.contains(&link));
+        retained_pixel = center(&crate::shell::icon(&link, 32, &wic)?);
+        image_reads += 1;
+        entries = next;
+        Ok(true)
+    })?;
+    assert!(batch.reloaded);
+    assert!(batch.rebind.contains(&removed) && batch.rebind.contains(&added));
+    assert!(
+        batch.icons.is_empty(),
+        "do not re-extract already reloaded icons"
+    );
+    assert!(entries.contains(&added) && !entries.contains(&removed));
+    assert_eq!(retained_pixel, RED);
+    assert_eq!(image_reads, 1);
     Ok(())
 }
 

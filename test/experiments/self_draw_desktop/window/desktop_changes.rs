@@ -33,6 +33,12 @@ pub(super) struct Changes {
     pub rebind: BTreeSet<PathBuf>,
 }
 
+pub(super) struct RefreshBatch {
+    pub reloaded: bool,
+    pub icons: BTreeSet<PathBuf>,
+    pub rebind: BTreeSet<PathBuf>,
+}
+
 impl Changes {
     fn shell_event(&mut self, event: SHCNE_ID, paths: impl IntoIterator<Item = PathBuf>) {
         self.catalogue = true;
@@ -157,12 +163,12 @@ impl Drop for ShellChanges {
 
 pub(super) struct FileChanges {
     watcher: RecommendedWatcher,
-    inbox: Arc<Mutex<Changes>>,
+    inbox: Arc<Mutex<Option<Changes>>>,
     roots: BTreeSet<PathBuf>,
 }
 impl FileChanges {
     pub fn new(window: HWND) -> Result<Self> {
-        let inbox = Arc::new(Mutex::new(Changes::default()));
+        let inbox = Arc::new(Mutex::new(Some(Changes::default())));
         let pending = inbox.clone();
         let handle = window.0 as usize;
         let watcher = RecommendedWatcher::new(
@@ -174,14 +180,17 @@ impl FileChanges {
                 let Ok(mut inbox) = pending.lock() else {
                     return;
                 };
+                let Some(inbox) = inbox.as_mut() else {
+                    return;
+                };
                 let wake = inbox.is_empty();
                 inbox.file_event(event);
-                if wake
-                    && !inbox.is_empty()
-                    && unsafe { PostMessageW(Some(HWND(handle as _)), FILES, WPARAM(0), LPARAM(0)) }
-                        .is_err()
-                {
-                    *inbox = Changes::default();
+                // A wakeup can fail (for example, when the controller's queue
+                // is full). The next health check still drains the same batch.
+                if wake && !inbox.is_empty() {
+                    let _ = unsafe {
+                        PostMessageW(Some(HWND(handle as _)), FILES, WPARAM(0), LPARAM(0))
+                    };
                 }
             },
             Config::default(),
@@ -226,11 +235,41 @@ impl FileChanges {
     }
 
     pub fn read(&self, into: &mut Changes) {
-        if let Ok(mut inbox) = self.inbox.lock() {
-            let changes = std::mem::take(&mut *inbox);
+        if let Ok(mut inbox) = self.inbox.lock()
+            && let Some(inbox) = inbox.as_mut()
+        {
+            let changes = std::mem::take(inbox);
             into.catalogue |= changes.catalogue;
             into.icons.extend(changes.icons);
             into.rebind.extend(changes.rebind);
+        }
+    }
+
+    pub fn on_health_check(
+        &self,
+        pending: &mut Changes,
+        reconcile: impl FnOnce(bool) -> Result<bool>,
+    ) -> Result<RefreshBatch> {
+        self.read(pending);
+        let reloaded = reconcile(pending.catalogue)?;
+        let Changes { icons, rebind, .. } = std::mem::take(pending);
+        Ok(RefreshBatch {
+            reloaded,
+            // Structural reload already reads every surviving item using the
+            // same fresh icon source as the targeted path.
+            icons: if reloaded { BTreeSet::new() } else { icons },
+            rebind,
+        })
+    }
+}
+
+impl Drop for FileChanges {
+    fn drop(&mut self) {
+        // notify stops its worker asynchronously. Close the delivery gate
+        // under the same lock as PostMessage so no callback can post after
+        // the controller is allowed to be destroyed and its HWND reused.
+        if let Ok(mut inbox) = self.inbox.lock() {
+            *inbox = None;
         }
     }
 }

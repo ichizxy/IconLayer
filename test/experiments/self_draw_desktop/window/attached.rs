@@ -467,19 +467,20 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
                                 .iter()
                                 .any(|layer| layer.state.model.borrow().input.tracking())
                             {
-                                let reconciled = (changes.catalogue
-                                    || native.item_count()? != inventory.borrow().len())
-                                    && reconcile(&native, &inventory, &layers)?;
-                                if reconciled {
+                                let batch = files.on_health_check(&mut changes, |catalogue| {
+                                    Ok((catalogue
+                                        || native.item_count()? != inventory.borrow().len())
+                                        && reconcile(&native, &inventory, &layers)?)
+                                })?;
+                                if batch.reloaded {
                                     report_count(inventory.borrow().len());
                                     files.sync(&inventory.borrow());
                                 }
-                                if reconciled || !changes.rebind.is_empty() {
-                                    folders.sync_rebinding(folder_paths(), &changes.rebind);
+                                if batch.reloaded || !batch.rebind.is_empty() {
+                                    folders.sync_rebinding(folder_paths(), &batch.rebind);
                                 }
-                                let pending = std::mem::take(&mut changes);
-                                if !reconciled && !pending.icons.is_empty() {
-                                    let paths: Vec<_> = pending.icons.into_iter().collect();
+                                if !batch.icons.is_empty() {
+                                    let paths: Vec<_> = batch.icons.into_iter().collect();
                                     for layer in &layers {
                                         layer.state.refresh_item_paths(
                                             layer.window.0,
