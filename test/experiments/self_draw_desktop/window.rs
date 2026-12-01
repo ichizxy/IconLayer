@@ -89,6 +89,12 @@ struct Projection {
     visuals: Vec<Visual>,
 }
 
+struct PreparedReload {
+    ids: Ids,
+    entries: Vec<Entry>,
+    projection: Projection,
+}
+
 impl Model {
     fn new(host: &dyn Host, area: Area, dpi: u32) -> Result<Self> {
         let profile = host
@@ -333,12 +339,28 @@ impl Model {
         Ok(())
     }
     fn reload(&mut self, host: &dyn Host) -> Result<()> {
-        let entries = host.entries(self.profile.icon, &mut self.ids)?;
-        let projection = self.project(&entries)?;
-        self.entries = entries;
-        self.render.reset();
-        self.install(projection);
+        let prepared = self.prepare_reload(|size, ids| host.entries(size, ids))?;
+        self.commit_reload(prepared);
         Ok(())
+    }
+    fn prepare_reload(
+        &self,
+        read: impl FnOnce(i32, &mut Ids) -> Result<Vec<Entry>>,
+    ) -> Result<PreparedReload> {
+        let mut ids = self.ids.clone();
+        let entries = read(self.profile.icon, &mut ids)?;
+        let projection = self.project(&entries)?;
+        Ok(PreparedReload {
+            ids,
+            entries,
+            projection,
+        })
+    }
+    fn commit_reload(&mut self, prepared: PreparedReload) {
+        self.ids = prepared.ids;
+        self.entries = prepared.entries;
+        self.render.reset();
+        self.install(prepared.projection);
     }
     fn install_rename(
         &mut self,

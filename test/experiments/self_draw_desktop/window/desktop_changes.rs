@@ -248,18 +248,20 @@ impl FileChanges {
     pub fn on_health_check(
         &self,
         pending: &mut Changes,
-        reconcile: impl FnOnce(bool) -> Result<bool>,
-    ) -> Result<RefreshBatch> {
+        reconcile: impl FnOnce(bool) -> Result<Option<bool>>,
+    ) -> Result<Option<RefreshBatch>> {
         self.read(pending);
-        let reloaded = reconcile(pending.catalogue)?;
+        let Some(reloaded) = reconcile(pending.catalogue)? else {
+            return Ok(None);
+        };
         let Changes { icons, rebind, .. } = std::mem::take(pending);
-        Ok(RefreshBatch {
+        Ok(Some(RefreshBatch {
             reloaded,
             // Structural reload already reads every surviving item using the
             // same fresh icon source as the targeted path.
             icons: if reloaded { BTreeSet::new() } else { icons },
             rebind,
-        })
+        }))
     }
 }
 

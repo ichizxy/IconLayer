@@ -173,6 +173,14 @@ impl ExplorerBackground {
         })
     }
 
+    pub(crate) fn holding_catalogue(&self) -> bool {
+        REQUEST.with(|slot| {
+            slot.get().is_some_and(|request| {
+                request.controller == self.controller && !matches!(request.phase, Phase::Expired)
+            })
+        })
+    }
+
     fn clear(&self) {
         REQUEST.with(|slot| {
             if slot.get().is_some_and(|r| r.controller == self.controller) {

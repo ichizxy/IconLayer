@@ -267,12 +267,12 @@ fn full_message_queue_does_not_lose_a_real_file_notice() -> Result<()> {
         if msg.message == WM_TIMER && msg.wParam.0 == check {
             applied = Some(files.on_health_check(&mut Changes::default(), |catalogue| {
                 assert!(!catalogue, "in-place write does not change the catalogue");
-                Ok(false)
+                Ok(Some(false))
             }));
         }
         applied.is_some()
     })?;
-    assert_eq!(applied.unwrap()?.icons, BTreeSet::from([path]));
+    assert_eq!(applied.unwrap()?.unwrap().icons, BTreeSet::from([path]));
     let inbox = files.inbox.clone();
     drop(files);
     assert!(inbox.lock().unwrap().is_none(), "window delivery is closed");
@@ -316,20 +316,32 @@ fn mixed_file_and_directory_notifications_rebuild_with_fresh_art_once() -> Resul
             && pending.rebind.contains(&added)
     })?;
 
+    assert!(
+        files
+            .on_health_check(&mut pending, |dirty| {
+                assert!(dirty);
+                Ok(None)
+            })?
+            .is_none()
+    );
+    assert!(pending.icons.contains(&link));
+    assert!(pending.rebind.contains(&removed) && pending.rebind.contains(&added));
     let mut image_reads = 0;
-    let batch = files.on_health_check(&mut pending, |dirty| {
-        let next = catalogue()?;
-        assert_eq!(entries.len(), next.len());
-        assert!(dirty, "file notices detect equal-count directory churn");
-        if entries == next {
-            return Ok(false);
-        }
-        assert!(next.contains(&link));
-        retained_pixel = center(&crate::shell::icon(&link, 32, &wic)?);
-        image_reads += 1;
-        entries = next;
-        Ok(true)
-    })?;
+    let batch = files
+        .on_health_check(&mut pending, |dirty| {
+            let next = catalogue()?;
+            assert_eq!(entries.len(), next.len());
+            assert!(dirty, "file notices detect equal-count directory churn");
+            if entries == next {
+                return Ok(Some(false));
+            }
+            assert!(next.contains(&link));
+            retained_pixel = center(&crate::shell::icon(&link, 32, &wic)?);
+            image_reads += 1;
+            entries = next;
+            Ok(Some(true))
+        })?
+        .unwrap();
     assert!(batch.reloaded);
     assert!(batch.rebind.contains(&removed) && batch.rebind.contains(&added));
     assert!(

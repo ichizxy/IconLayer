@@ -8,6 +8,7 @@ use crate::{
     shell::background::{REFRESH_MESSAGE, explorer},
     takeover_recovery::{self, Recovery},
 };
+use std::time::{Duration, Instant};
 use windows::{Win32::Foundation::RECT, core::PCWSTR};
 use windows_sys::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext};
 
@@ -267,16 +268,131 @@ fn raw_visible(window: HWND) -> bool {
     unsafe { GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 }
 }
 
+struct BackgroundSync {
+    earliest: Instant,
+    deadline: Instant,
+    tentative_virtual: Option<(Vec<PathBuf>, Instant)>,
+}
+
+impl BackgroundSync {
+    fn new(now: Instant) -> Self {
+        Self {
+            earliest: now + Duration::from_millis(240),
+            deadline: now + Duration::from_secs(6),
+            tentative_virtual: None,
+        }
+    }
+
+    fn catalogue_ready(
+        &mut self,
+        files: &[&Path],
+        virtual_paths: Vec<PathBuf>,
+        now: Instant,
+        mut exists: impl FnMut(&Path) -> bool,
+    ) -> bool {
+        if files.iter().any(|path| exists(path)) {
+            self.tentative_virtual = None;
+            return false;
+        }
+        if virtual_paths.is_empty() {
+            return true;
+        }
+        // Unlike a filesystem item, a virtual item has no independent
+        // existence check. Confirm that its absence outlasts one health tick.
+        let Some((_, since)) = self
+            .tentative_virtual
+            .as_ref()
+            .filter(|(paths, _)| *paths == virtual_paths)
+        else {
+            self.tentative_virtual = Some((virtual_paths, now));
+            return false;
+        };
+        now.duration_since(*since) >= Duration::from_millis(600)
+    }
+}
+
+#[cfg(test)]
+mod background_sync_tests {
+    use super::*;
+
+    #[test]
+    fn refuses_partial_lists_but_converges_after_real_deletion_including_empty_desktop() {
+        let now = Instant::now();
+        let a = Path::new("a.lnk");
+        let b = Path::new("b.lnk");
+        let mut sync = BackgroundSync::new(now);
+        assert!(!sync.catalogue_ready(&[a, b], vec![], now, |_| true));
+        assert!(!sync.catalogue_ready(&[b], vec![], now, |_| true));
+        assert!(sync.catalogue_ready(&[], vec![], now, |_| true));
+        assert!(sync.catalogue_ready(&[a, b], vec![], now, |_| false));
+    }
+
+    #[test]
+    fn missing_virtual_rows_must_be_confirmed_and_a_partial_file_snapshot_resets_confirmation() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(750);
+        let virtuals = vec![PathBuf::from("shell namespace A")];
+        let mut sync = BackgroundSync::new(now);
+        assert!(!sync.catalogue_ready(&[], virtuals.clone(), now, |_| true));
+        assert!(!sync.catalogue_ready(&[Path::new("b.lnk")], virtuals.clone(), later, |_| true));
+        assert!(!sync.catalogue_ready(&[], virtuals.clone(), later, |_| true));
+        assert!(sync.catalogue_ready(&[], virtuals, later + Duration::from_secs(1), |_| true));
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Reconcile {
+    Same,
+    Reloaded,
+    Unsettled,
+}
+
 fn reconcile(
     native: &NativeView,
     inventory: &Inventory,
     layers: &[DesktopLayer],
     force_reload: bool,
-) -> Result<bool> {
-    let mut new = native.catalogue()?;
+    mut background: Option<&mut BackgroundSync>,
+) -> Result<Reconcile> {
+    let mut new = match native.catalogue() {
+        Ok(items) => items,
+        Err(_)
+            if background
+                .as_ref()
+                .is_some_and(|sync| Instant::now() < sync.deadline) =>
+        {
+            return Ok(Reconcile::Unsettled);
+        }
+        Err(error) => return Err(error),
+    };
     let different = {
         let current = inventory.borrow();
         preserve_confirmed_renames(&current, &mut new, std::time::Instant::now());
+        // Explorer rebuilds the DefView item list asynchronously on Refresh.
+        // A snapshot missing files which still exist is not ready to replace
+        // any layer: a transient disappearance would retire layout and selection.
+        if let Some(sync) = background.as_mut() {
+            let incoming: BTreeSet<_> = new.iter().map(|r| r.path.as_path()).collect();
+            let (files, virtual_rows): (Vec<_>, Vec<_>) = current
+                .iter()
+                .filter(|row| !incoming.contains(row.path.as_path()))
+                .partition(|row| row.filesystem);
+            let files: Vec<_> = files.into_iter().map(|row| row.path.as_path()).collect();
+            let mut virtual_paths: Vec<_> = virtual_rows
+                .into_iter()
+                .map(|row| row.path.clone())
+                .collect();
+            virtual_paths.sort_unstable();
+            let now = Instant::now();
+            if !sync.catalogue_ready(&files, virtual_paths, now, |path| {
+                path.try_exists().unwrap_or(true)
+            }) {
+                if now < sync.deadline {
+                    return Ok(Reconcile::Unsettled);
+                }
+                return Err("Explorer 刷新后未能返回完整桌面；已恢复原生桌面".into());
+            }
+        }
         force_reload
             || new.len() != current.len()
             || new.iter().zip(current.iter()).any(|(a, b)| {
@@ -295,15 +411,33 @@ fn reconcile(
         {
             return Err("桌面加入工作区外项目；恢复原生桌面".into());
         }
+        // Use the candidate inventory only for preparation. Do not publish
+        // changes to any screen if another one cannot project the same snapshot.
+        let prepared = layers
+            .iter()
+            .map(|layer| {
+                layer
+                    .state
+                    .model
+                    .borrow()
+                    .prepare_reload(|size, ids| layer.host.entries_from(&new, size, ids))
+            })
+            .collect::<Result<Vec<_>>>()?;
         *inventory.borrow_mut() = new;
+        for (layer, prepared) in layers.iter().zip(prepared) {
+            layer.state.model.borrow_mut().commit_reload(prepared);
+        }
         for layer in layers {
-            layer.state.model.borrow_mut().reload(&*layer.state.host)?;
             unsafe {
                 let _ = InvalidateRect(Some(layer.window.0), None, false);
             }
         }
     }
-    Ok(different)
+    Ok(if different {
+        Reconcile::Reloaded
+    } else {
+        Reconcile::Same
+    })
 }
 
 fn choose_badge(
@@ -496,7 +630,7 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
             let mut message = MSG::default();
             let mut changes = Changes::default();
             let mut refresh_requested = false;
-            let mut background_sync = false;
+            let mut background_sync = None;
             loop {
                 match GetMessageW(&mut message, None, 0, 0).0 {
                     -1 => return Err(windows::core::Error::from_thread().into()),
@@ -575,7 +709,9 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                             && explorer_background
                                 .as_ref()
                                 .is_some_and(|menu| menu.take_refresh());
-                        background_sync |= background_returned;
+                        if background_returned {
+                            background_sync = Some(BackgroundSync::new(Instant::now()));
+                        }
                         let refresh = product
                             && controller_message
                             && (message.message == REFRESH_MESSAGE || background_returned);
@@ -601,24 +737,63 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                                 .iter()
                                 .any(|layer| layer.state.model.borrow().input.tracking())
                             {
+                                if explorer_background
+                                    .as_ref()
+                                    .is_some_and(|menu| menu.holding_catalogue())
+                                    || background_sync
+                                        .as_ref()
+                                        .is_some_and(|sync| Instant::now() < sync.earliest)
+                                {
+                                    continue;
+                                }
                                 let force_reload = std::mem::take(&mut refresh_requested);
+                                let mut outcome = Reconcile::Same;
                                 let batch = files.on_health_check(&mut changes, |catalogue| {
-                                    Ok((force_reload
+                                    if force_reload
                                         || catalogue
                                         || inventory
                                             .borrow()
                                             .iter()
                                             .any(|row| row.renamed.is_some())
-                                        || native.item_count()? != inventory.borrow().len())
-                                        && reconcile(&native, &inventory, &layers, force_reload)?)
+                                        || native.item_count()? != inventory.borrow().len()
+                                    {
+                                        outcome = reconcile(
+                                            &native,
+                                            &inventory,
+                                            &layers,
+                                            force_reload,
+                                            background_sync.as_mut(),
+                                        )?;
+                                    }
+                                    Ok(match outcome {
+                                        Reconcile::Unsettled => None,
+                                        _ => Some(outcome == Reconcile::Reloaded),
+                                    })
                                 })?;
+                                let Some(batch) = batch else {
+                                    // The eventual forced reload needs to reread
+                                    // every icon, even if the watcher batch is empty.
+                                    refresh_requested = true;
+                                    continue;
+                                };
                                 if batch.reloaded {
                                     report_count(inventory.borrow().len());
                                     files.sync(&inventory.borrow());
-                                    if std::mem::take(&mut background_sync) {
+                                    if background_sync.take().is_some() {
+                                        let (selected, rearranged) = layers.iter().fold(
+                                            (0, 0),
+                                            |(selected, rearranged), layer| {
+                                                let model = layer.state.model.borrow();
+                                                (
+                                                    selected + model.input.selected().len(),
+                                                    rearranged + model.reordered.len(),
+                                                )
+                                            },
+                                        );
                                         println!(
                                             "{}",
-                                            json!({"event":"explorer_background_sync","monitors":layers.len(),"items":inventory.borrow().len()})
+                                            json!({"event":"explorer_background_sync","monitors":layers.len(),"items":inventory.borrow().len(),
+                                            "selected_items":selected,"session_moved_items":rearranged})
                                         );
                                     }
                                 }

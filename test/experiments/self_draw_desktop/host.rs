@@ -69,7 +69,7 @@ pub(crate) trait Host {
     fn drag(&self, window: HWND, paths: &[PathBuf], folder: &Path) -> Result<FolderDrag>;
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Ids {
     seen: BTreeMap<PathBuf, usize>,
     projected: BTreeMap<organizer::ItemId, usize>,

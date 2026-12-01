@@ -153,6 +153,20 @@ impl LiveHost {
             .item_icon(path, size)
     }
 
+    pub(crate) fn entries_from(
+        &self,
+        inventory: &[NativeEntry],
+        icons: i32,
+        ids: &mut Ids,
+    ) -> Result<Vec<Entry>> {
+        let items = LiveItems::new(inventory, self.area, &self.wic).with_badges(self.badges.get());
+        if self.product {
+            items.product_entries(icons, ids)
+        } else {
+            items.entries(icons, ids)
+        }
+    }
+
     pub(crate) fn badge_updates(
         &self,
         entries: &[Entry],
@@ -355,13 +369,7 @@ impl Host for LiveHost {
             .collect())
     }
     fn entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>> {
-        let inventory = self.inventory.borrow();
-        let items = LiveItems::new(&inventory, self.area, &self.wic).with_badges(self.badges.get());
-        if self.product {
-            items.product_entries(icons, ids)
-        } else {
-            items.entries(icons, ids)
-        }
+        self.entries_from(&self.inventory.borrow(), icons, ids)
     }
     fn folder_icon(&self, path: &Path, size: i32) -> Result<Raster> {
         if !self
