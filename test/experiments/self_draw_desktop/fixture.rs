@@ -253,6 +253,7 @@ pub(crate) trait Host {
     fn background(&self, area: Area) -> Result<Background>;
     fn item_paths(&self) -> Result<Vec<PathBuf>>;
     fn entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>>;
+    fn folder_icon(&self, path: &Path, size: i32) -> Result<Raster>;
     fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu>;
     fn menu_access(&self, paths: Option<&[PathBuf]>) -> MenuAccess;
     fn properties(
@@ -335,6 +336,12 @@ impl Host for PreviewHost {
                 })
             })
             .collect()
+    }
+    fn folder_icon(&self, path: &Path, size: i32) -> Result<Raster> {
+        if !self.fixture.validate(path)?.is_dir() {
+            return Err("夹具目录已改变".into());
+        }
+        shell::icon(path, size, &self.wic)
     }
     fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu> {
         if let Some(paths) = paths {

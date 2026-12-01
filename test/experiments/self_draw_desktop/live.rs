@@ -2,7 +2,7 @@
 //! This host neither inherits the fixture mutation permissions nor writes the view.
 use crate::{
     Result,
-    desktop::{Area, Background, NativeEntry, NativeView, Profile},
+    desktop::{Area, Background, NativeEntry, NativeView, Profile, Raster},
     fixture::{Entry, Host, Ids},
     shell::{self, FolderDrag, MenuAccess, PropertiesCommand},
 };
@@ -118,6 +118,15 @@ impl Host for LiveHost {
                 })
             })
             .collect()
+    }
+    fn folder_icon(&self, path: &Path, size: i32) -> Result<Raster> {
+        let inventory = self.inventory.borrow();
+        let row = inventory
+            .iter()
+            .find(|row| row.path == path && row.folder && row.filesystem && safe_open(row))
+            .ok_or("桌面目录已变更")?;
+        shell::icon(path, size, &self.wic)
+            .or_else(|_| shell::namespace_icon(&row.item, size, &self.wic))
     }
     fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu> {
         if let Some(paths) = paths {

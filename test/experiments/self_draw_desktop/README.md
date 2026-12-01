@@ -19,6 +19,26 @@ cargo run --example self_draw_desktop -- --takeover-desktop
 
 真实模式的整理只在当前会话有效，框选和重排不跨屏。可以明确打开单个本地普通目录、文本文档、PDF、常见图片，以及「此电脑」「回收站」「网络」系统项；离线文件、重解析点、快捷方式、脚本和可执行文件不启动。不会执行真实桌面文件的拖放、属性页或背景菜单命令。恢复后原生 Explorer 操作照常。
 
+普通文件夹的内容变化时，自绘窗口只更新受影响的 Shell 图标，保留现有排布和选择。
+
+### 独立控制左下箭头和右下盾牌
+
+预览和接管都接受 `--shortcut-arrow system|hide|show`、`--admin-shield system|hide|show`。省略任一选项等于 `system`，按 Shell 外观绘制。 `hide` 只隐藏可分离的相应标志；`show` 强制显示可分离的快捷方式箭头，或仅给 Shell 明确要求盾牌、或已设置 RunAs 的快捷方式加上盾牌。嵌在图片中的标志和第三方 Shell 角标不受这两个选项控制。
+
+开关只影响本次启动的画面，不更改运行权限、快捷方式、UAC 或 Explorer。例：预览时隐藏箭头，对已知提升项目显示盾牌：
+
+```powershell
+cargo run --example self_draw_desktop --target-dir target/self-draw-icon-check -- --shortcut-arrow hide --admin-shield show
+```
+
+当前接管仍运行旧版时，先用旧版恢复，再选用新版和新参数：
+
+```powershell
+$new = (Resolve-Path .\target\self-draw-icon-check\debug\examples\self_draw_desktop.exe).Path
+& .\target\debug\examples\self_draw_desktop.exe --restore-desktop
+if ($LASTEXITCODE -eq 0) { & $new --takeover-desktop --shortcut-arrow hide --admin-shield show }
+```
+
 ## 夹具预览
 
 在 Windows 上，从仓库根目录运行：

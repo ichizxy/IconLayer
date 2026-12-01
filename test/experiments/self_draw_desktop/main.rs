@@ -46,10 +46,18 @@ fn run() -> Result<()> {
     }
     let mut args = arguments.into_iter();
     let mut live = None;
+    let mut arrow = None;
+    let mut shield = None;
     let (mut fixture_path, mut inspect, mut matte) = (None, None, false);
     while let Some(arg) = args.next() {
         let path = |value: Option<OsString>| -> Result<PathBuf> {
             Ok(PathBuf::from(value.ok_or("选项缺少路径")?))
+        };
+        let badge = |value: Option<OsString>| -> Result<shell::BadgeMode> {
+            Ok(value
+                .and_then(|s| s.into_string().ok())
+                .ok_or("角标选项缺少模式")?
+                .parse()?)
         };
         match arg.to_str() {
             Some("--fixture") if fixture_path.is_none() => fixture_path = Some(path(args.next())?),
@@ -58,6 +66,8 @@ fn run() -> Result<()> {
             Some("--takeover-desktop") if live.is_none() => live = Some("takeover"),
             Some("--takeover-preflight") if live.is_none() => live = Some("preflight"),
             Some("--status-desktop") if live.is_none() => live = Some("status"),
+            Some("--shortcut-arrow") if arrow.is_none() => arrow = Some(badge(args.next())?),
+            Some("--admin-shield") if shield.is_none() => shield = Some(badge(args.next())?),
             Some("--help" | "-h") => {
                 println!(
                     "cargo run --example self_draw_desktop -- [--fixture 路径] [--inspect 路径] [--matte]"
@@ -65,6 +75,7 @@ fn run() -> Result<()> {
                 println!(
                     "  --takeover-desktop | --takeover-preflight | --status-desktop | --restore-desktop"
                 );
+                println!("  --shortcut-arrow system|hide|show    --admin-shield system|hide|show");
                 return Ok(());
             }
             _ => return Err(format!("未知或重复的选项：{}", arg.to_string_lossy()).into()),
@@ -83,6 +94,13 @@ fn run() -> Result<()> {
         }
     }
     let _ole = Ole;
+    if live == Some("status") && (arrow.is_some() || shield.is_some()) {
+        return Err("查询既有会话状态不改变角标外观".into());
+    }
+    shell::configure_badges(shell::Appearances {
+        arrow: arrow.unwrap_or_default(),
+        shield: shield.unwrap_or_default(),
+    });
     if let Some(mode) = live {
         if fixture_path.is_some() || inspect.is_some() || matte {
             return Err("真实桌面模式不使用夹具、覆盖背景或输出个人项目明细".into());

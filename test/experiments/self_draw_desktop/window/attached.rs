@@ -121,6 +121,7 @@ impl DesktopLayer {
                 model: RefCell::new(model),
                 busy: Cell::new(false),
                 inspect: None,
+                folder_icons: RefCell::new(None),
             });
             SetWindowLongPtrW(window.0, GWLP_USERDATA, &*state as *const Window as isize);
             Ok(Self {
@@ -394,6 +395,14 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
         }
         let _changes = ShellChanges::register(controller.0)?;
         let mut recovery = Recovery::arm(icons, controller.0)?;
+        let folder_paths = || {
+            layers
+                .iter()
+                .flat_map(|layer| layer.state.model.borrow().folder_paths())
+                .collect::<Vec<_>>()
+        };
+        let mut folders = folder_icons::FolderIcons::new(controller.0);
+        folders.sync(folder_paths());
         let live = (|| -> Result<()> {
             recovery.hide()?;
             for layer in &layers {
@@ -429,7 +438,11 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
             }
             let report_count = |items| {
                 let encoded = layers.len() | (items << 5) | (blanks << 18) | (item_hits << 23);
-                SetWindowLongPtrW(controller.0, GWLP_USERDATA, (encoded | (1usize << 28)) as isize);
+                SetWindowLongPtrW(
+                    controller.0,
+                    GWLP_USERDATA,
+                    (encoded | (1usize << 28)) as isize,
+                );
             };
             report_count(item_count);
             if SetTimer(Some(controller.0), CHECK, 750, None) == 0 {
@@ -458,6 +471,21 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
                             inventory_dirty = true;
                             continue;
                         }
+                        if message.hwnd == controller.0 && message.message == folder_icons::CHANGED
+                        {
+                            folders.changed();
+                            continue;
+                        }
+                        if message.hwnd == controller.0
+                            && message.message == WM_TIMER
+                            && message.wParam.0 == folder_icons::TIMER
+                        {
+                            let paths = folders.due();
+                            for layer in &layers {
+                                layer.state.refresh_folder_paths(layer.window.0, &paths);
+                            }
+                            continue;
+                        }
                         if message.hwnd == controller.0
                             && message.message == WM_TIMER
                             && message.wParam.0 == CHECK
@@ -482,6 +510,7 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
                                     || native.item_count()? != inventory.borrow().len())
                             {
                                 report_count(reconcile(&native, &inventory, &layers)?);
+                                folders.sync(folder_paths());
                                 inventory_dirty = false;
                             }
                             continue;
@@ -493,6 +522,7 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
             }
         })();
         SetWindowLongPtrW(controller.0, GWLP_USERDATA, 0);
+        drop(folders);
         drop(layers);
         recovery.restore()?;
         live

@@ -30,6 +30,11 @@ use windows_sys::Win32::UI::{
 
 #[path = "window/attached.rs"]
 mod attached;
+#[path = "window/folder_icons.rs"]
+mod folder_icons;
+#[cfg(test)]
+#[path = "window/folder_refresh_check.rs"]
+mod folder_refresh_check;
 #[cfg(test)]
 #[path = "window/real_replay.rs"]
 mod real_replay;
@@ -40,6 +45,7 @@ struct Window {
     model: RefCell<Model>,
     busy: Cell<bool>,
     inspect: Option<PathBuf>,
+    folder_icons: RefCell<Option<folder_icons::FolderIcons>>,
 }
 struct Model {
     live: bool,
@@ -170,6 +176,31 @@ impl Model {
             return Ok(false);
         }
         self.reload(host)?;
+        Ok(true)
+    }
+    fn folder_paths(&self) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.folder)
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+    fn refresh_folder_icon(&mut self, host: &dyn Host, path: &Path) -> Result<bool> {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.folder && entry.path == path)
+        else {
+            return Ok(false);
+        };
+        let image = host.folder_icon(path, self.profile.icon)?;
+        if (image.width, image.height) == (entry.icon.width, entry.icon.height)
+            && image.bytes == entry.icon.bytes
+        {
+            return Ok(false);
+        }
+        self.render.replace_icon(entry.id, &image)?;
+        entry.icon = image;
         Ok(true)
     }
     fn send(&mut self, event: Event) -> Option<Action> {
@@ -365,6 +396,32 @@ fn effect_name(effect: DROPEFFECT) -> &'static str {
 }
 
 impl Window {
+    fn watch_folders(window: HWND, model: &Model) -> RefCell<Option<folder_icons::FolderIcons>> {
+        let mut images = folder_icons::FolderIcons::new(window);
+        images.sync(model.folder_paths());
+        RefCell::new(Some(images))
+    }
+    fn refresh_folder_paths(&self, window: HWND, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let Ok(mut model) = self.model.try_borrow_mut() else {
+            return;
+        };
+        let mut display_changed = false;
+        for path in paths {
+            display_changed |= model
+                .refresh_folder_icon(&*self.host, path)
+                .unwrap_or(false);
+        }
+        drop(model);
+        if display_changed {
+            unsafe {
+                let _ = InvalidateRect(Some(window), None, false);
+            }
+            self.report();
+        }
+    }
     fn report(&self) {
         if let Some(path) = &self.inspect {
             let Ok(state) = self.model.try_borrow() else {
@@ -528,6 +585,10 @@ impl Window {
                 let mut model = self.model.borrow_mut();
                 model.last = json!({"kind":"folder-drop","items":items,"target":target,"effect":effect_name(effect)});
                 model.reconcile(&*self.host)?;
+                if let Some(images) = self.folder_icons.borrow_mut().as_mut() {
+                    images.sync(model.folder_paths());
+                    images.invalidate(folder);
+                }
                 // The returned DROPEFFECT is not an existence check; a Shell
                 // worker may complete after Drop, including optimized moves.
                 unsafe {
@@ -559,6 +620,9 @@ impl Window {
         model.background = background;
         model.text = text;
         model.reload(&*self.host)?;
+        if let Some(images) = self.folder_icons.borrow_mut().as_mut() {
+            images.sync(model.folder_paths());
+        }
         drop(model);
         unsafe {
             SetWindowPos(
@@ -745,12 +809,30 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 }
                 LRESULT(0)
             }
+            folder_icons::CHANGED => {
+                if let Some(images) = state.folder_icons.borrow_mut().as_mut() {
+                    images.changed();
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == folder_icons::TIMER => {
+                let paths = state
+                    .folder_icons
+                    .borrow_mut()
+                    .as_mut()
+                    .map_or_else(Vec::new, |images| images.due());
+                state.refresh_folder_paths(window, &paths);
+                LRESULT(0)
+            }
             WM_TIMER if (1..=8).contains(&w.0) => {
                 KillTimer(Some(window), w.0).ok();
                 if let Ok(mut model) = state.model.try_borrow_mut() {
                     if !model.input.tracking() {
                         match model.reconcile(&*state.host) {
                             Ok(true) => {
+                                if let Some(images) = state.folder_icons.borrow_mut().as_mut() {
+                                    images.sync(model.folder_paths());
+                                }
                                 let _ = InvalidateRect(Some(window), None, false);
                             }
                             Ok(false) => {}
@@ -765,6 +847,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 LRESULT(0)
             }
             WM_CLOSE => {
+                state.folder_icons.borrow_mut().take();
                 let _ = DestroyWindow(window);
                 LRESULT(0)
             }
@@ -820,8 +903,10 @@ pub(crate) fn run(host: impl Host + 'static, inspect: Option<PathBuf>) -> Result
         };
         let result = (|| -> Result<()> {
             let dpi = GetDpiForWindow(window.0).max(96);
+            let model = Model::new(&host, area, dpi)?;
             let state = Box::new(Window {
-                model: RefCell::new(Model::new(&host, area, dpi)?),
+                folder_icons: Window::watch_folders(window, &model),
+                model: RefCell::new(model),
                 host: Rc::new(host),
                 busy: Cell::new(false),
                 inspect,
@@ -856,6 +941,7 @@ pub(crate) fn run(host: impl Host + 'static, inspect: Option<PathBuf>) -> Result
                     }
                 }
             })();
+            state.folder_icons.borrow_mut().take();
             // A failing loop still detaches the HWND before its Rust state.
             if IsWindow(Some(window)).as_bool() {
                 SetWindowLongPtrW(window, GWLP_USERDATA, 0);

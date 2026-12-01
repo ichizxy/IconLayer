@@ -365,6 +365,24 @@ impl Render {
         self.device = None;
         self.layered = None;
     }
+    pub fn replace_icon(&mut self, id: usize, image: &Raster) -> Result<()> {
+        if let Some(device) = &mut self.device {
+            match Device::upload(&device.target, image) {
+                Ok(uploaded) => {
+                    device.icons.insert(id, uploaded);
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<windows::core::Error>()
+                        .is_some_and(|native| native.code() == D2DERR_RECREATE_TARGET) =>
+                {
+                    self.reset()
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
     pub fn draw(&mut self, window: HWND, scene: &Scene<'_>, live: bool) -> Result<()> {
         let w = scene.profile.grid.bounds.right as u32;
         let h = scene.profile.grid.bounds.bottom as u32;

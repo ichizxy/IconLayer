@@ -5,8 +5,9 @@ use crate::{
     input::Modifiers,
 };
 use std::{
-    os::windows::ffi::OsStrExt,
+    os::windows::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 use windows::{
     Win32::{
@@ -72,7 +73,132 @@ pub(crate) fn display_name(path: &Path) -> Result<String> {
     Ok(unsafe { name.0.to_string()? })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BadgeMode {
+    #[default]
+    System,
+    Hide,
+    Show,
+}
+
+impl std::str::FromStr for BadgeMode {
+    type Err = &'static str;
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "system" => Ok(Self::System),
+            "hide" => Ok(Self::Hide),
+            "show" => Ok(Self::Show),
+            _ => Err("角标模式应为 system、hide 或 show"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Appearances {
+    pub arrow: BadgeMode,
+    pub shield: BadgeMode,
+}
+static APPEARANCE: OnceLock<Appearances> = OnceLock::new();
+
+pub(crate) fn configure_badges(appearance: Appearances) {
+    // A single immutable configuration, set before either host starts to
+    // resolve icons. It is not read from or written to system preferences.
+    let _ = APPEARANCE.set(appearance);
+}
+
 pub(crate) fn icon(path: &Path, size: i32, wic: &IWICImagingFactory) -> Result<Raster> {
+    icon_with_appearance(
+        path,
+        size,
+        wic,
+        APPEARANCE.get().copied().unwrap_or_default(),
+    )
+}
+
+fn icon_with_appearance(
+    path: &Path,
+    size: i32,
+    wic: &IWICImagingFactory,
+    appearance: Appearances,
+) -> Result<Raster> {
+    let mut body = icon_body(path, size, wic, appearance.arrow)?;
+    let extension = path
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default();
+    let can_have_elevation_mark = ["lnk", "exe", "msi", "com"]
+        .iter()
+        .any(|v| extension.eq_ignore_ascii_case(v));
+    if appearance.shield != BadgeMode::Hide && can_have_elevation_mark {
+        let native_shield = elevated_icon_flags(path)
+            .is_some_and(|v| v & GIL_SHIELD != 0 && v & GIL_FORCENOSHIELD == 0);
+        let known_run_as = appearance.shield == BadgeMode::Show
+            && extension.eq_ignore_ascii_case("lnk")
+            && shortcut_run_as(path);
+        if (native_shield || known_run_as)
+            && let Ok(badge) = stock_icon(SIID_SHIELD, wic)
+        {
+            stamp_badge(&mut body, &badge, true);
+        }
+    }
+    Ok(body)
+}
+
+fn shortcut_run_as(path: &Path) -> bool {
+    if !std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && m.file_attributes() & (0x400 | 0x1000) == 0)
+    {
+        return false;
+    }
+    let read = || -> windows::core::Result<bool> {
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            let persist: IPersistFile = link.cast()?;
+            let path = wide(path);
+            persist.Load(PCWSTR(path.as_ptr()), STGM_READ)?;
+            Ok(link.cast::<IShellLinkDataList>()?.GetFlags()? & SLDF_RUNAS_USER.0 as u32 != 0)
+        }
+    };
+    read().unwrap_or(false)
+}
+
+fn elevated_icon_flags(path: &Path) -> Option<u32> {
+    unsafe {
+        let (folder, items, _keep) = siblings(&[path.to_owned()]).ok()?;
+        let extract: IExtractIconW = folder.GetUIObjectOf(HWND::default(), &items, None).ok()?;
+        let mut file = [0u16; 520];
+        let (mut index, mut flags) = (0, 0);
+        extract
+            .GetIconLocation(
+                GIL_CHECKSHIELD | GIL_FORSHELL,
+                &mut file,
+                &mut index,
+                &mut flags,
+            )
+            .ok()?;
+        Some(flags)
+    }
+}
+
+fn stock_icon(id: SHSTOCKICONID, wic: &IWICImagingFactory) -> Result<Raster> {
+    unsafe {
+        let mut info = SHSTOCKICONINFO {
+            cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+            ..Default::default()
+        };
+        SHGetStockIconInfo(id, SHGSI_ICON | SHGSI_SMALLICON, &mut info)?;
+        let icon = Icon(info.hIcon);
+        let bitmap = wic.CreateBitmapFromHICON(icon.0)?;
+        Raster::from_wic(wic, &bitmap.cast()?, None)
+    }
+}
+
+fn icon_body(
+    path: &Path,
+    size: i32,
+    wic: &IWICImagingFactory,
+    arrow_mode: BadgeMode,
+) -> Result<Raster> {
     unsafe {
         let name = wide(path);
         let desired = SIZE { cx: size, cy: size };
@@ -93,13 +219,10 @@ pub(crate) fn icon(path: &Path, size: i32, wic: &IWICImagingFactory) -> Result<R
             }
         }
         let mut info = SHFILEINFOW::default();
-        let mut flags = SHGFI_ICON | SHGFI_SYSICONINDEX | SHGFI_ADDOVERLAYS | SHGFI_OVERLAYINDEX;
-        if path
+        let flags = SHGFI_ICON | SHGFI_SYSICONINDEX | SHGFI_ADDOVERLAYS | SHGFI_OVERLAYINDEX;
+        let shortcut = path
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
-        {
-            flags |= SHGFI_LINKOVERLAY;
-        }
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
         let ok = SHGetFileInfoW(
             PCWSTR(name.as_ptr()),
             Default::default(),
@@ -131,21 +254,29 @@ pub(crate) fn icon(path: &Path, size: i32, wic: &IWICImagingFactory) -> Result<R
                 1024 + size - *width
             }
         });
-        // Exact stock-list size preserves the complete native HICON, including
-        // its overlay/transparent margins, without a second resampling pass.
-        let desired_overlay = flags.contains(SHGFI_LINKOVERLAY);
-        if desired_overlay && overlay != 0 {
-            // Explorer's desktop paints the shortcut badge separately from the
-            // artwork. Stretching an already overlaid HICON makes its arrow too
-            // large when the desktop size lies between Shell image-list tiers.
-            if let Ok(image) = icon_with_arrow(&lists, index, overlay, desired, wic) {
+        if shortcut {
+            let arrow_slot = SHGetIconOverlayIndexW(PCWSTR::null(), IDO_SHGIOI_LINK as i32);
+            let native_arrow = (1..=15).contains(&arrow_slot) && overlay == arrow_slot as u32;
+            let other_overlay = if native_arrow { 0 } else { overlay };
+            if let Ok(mut image) = shortcut_body(&lists, index, other_overlay, desired, wic) {
+                // Known third-party overlays stay untouched. A shortcut arrow
+                // must not replace an existing, unidentified Shell overlay.
+                if other_overlay == 0
+                    && (arrow_mode == BadgeMode::Show
+                        || arrow_mode == BadgeMode::System && native_arrow)
+                {
+                    let badge = best_arrow(&lists, arrow_slot, size, wic)
+                        .or_else(|| stock_icon(SIID_LINK, wic).ok());
+                    if let Some(badge) = badge {
+                        stamp_badge(&mut image, &badge, false);
+                    }
+                }
                 return Ok(image);
             }
         }
+        // If a Shell provider does not expose a separable raster, keep its
+        // original result. Never erase pixels on the basis of their colors.
         for (_, list) in lists.iter().filter(|(width, _)| *width == size) {
-            if overlay == 0 && desired_overlay {
-                break;
-            }
             if let Ok(image) = list.GetIcon(index, ILD_TRANSPARENT.0 | (overlay << 8)) {
                 let icon = Icon(image);
                 let bitmap = wic.CreateBitmapFromHICON(icon.0)?;
@@ -155,7 +286,7 @@ pub(crate) fn icon(path: &Path, size: i32, wic: &IWICImagingFactory) -> Result<R
         // ImageFactory picks the closest available resource instead of painting
         // a 32 px Shell raster into a much larger viewport. Link overlays are
         // explicitly composed by the system image list or HICON path below.
-        if !desired_overlay && overlay == 0 {
+        if !shortcut && overlay == 0 {
             if let Ok(image) =
                 factory_icon(path, desired, wic, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
             {
@@ -229,7 +360,7 @@ fn icon_file(path: PCWSTR, desired: SIZE, wic: &IWICImagingFactory) -> Result<Ra
             GENERIC_READ,
             WICDecodeMetadataCacheOnDemand,
         )?;
-        let mut best = None;
+        let mut best: Option<(u32, IWICBitmapFrameDecode, u32, u32)> = None;
         for index in 0..decoder.GetFrameCount()?.min(256) {
             let frame = decoder.GetFrame(index)?;
             let (mut width, mut height) = (0, 0);
@@ -238,75 +369,182 @@ fn icon_file(path: PCWSTR, desired: SIZE, wic: &IWICImagingFactory) -> Result<Ra
                 continue;
             }
             let size = desired.cx as u32;
-            let rank = if width >= size {
-                width - size
+            let edge = width.max(height);
+            let rank = if edge >= size {
+                edge - size
             } else {
-                1024 + size - width
+                1024 + size - edge
             };
-            if best.as_ref().is_none_or(|(prior, _)| rank < *prior) {
-                best = Some((rank, frame));
+            if best.as_ref().is_none_or(|(prior, ..)| rank < *prior) {
+                best = Some((rank, frame, width, height));
             }
         }
-        let (_, frame) = best.ok_or("ICO 没有可用图像")?;
-        Raster::from_wic(wic, &frame.cast()?, Some(desired))
+        let (_, frame, width, height) = best.ok_or("ICO 没有可用图像")?;
+        let source: IWICBitmapSource = frame.cast()?;
+        let (target_w, target_h) = (desired.cx as u32, desired.cy as u32);
+        let scaled =
+            if u64::from(width) * u64::from(target_h) >= u64::from(height) * u64::from(target_w) {
+                (target_w, scaled_side(height, width, target_w))
+            } else {
+                (scaled_side(width, height, target_h), target_h)
+            };
+        let image = Raster::from_wic(
+            wic,
+            &source,
+            Some(SIZE {
+                cx: scaled.0 as i32,
+                cy: scaled.1 as i32,
+            }),
+        )?;
+        if scaled == (target_w, target_h) {
+            return Ok(image);
+        }
+        let x = ((target_w - scaled.0) / 2) as usize;
+        let y = ((target_h - scaled.1) / 2) as usize;
+        let pitch = (target_w * 4) as usize;
+        let mut bytes = vec![0; (target_h as usize) * pitch];
+        for (row, source) in image
+            .bytes
+            .chunks_exact((scaled.0 * 4) as usize)
+            .enumerate()
+        {
+            let offset = (y + row) * pitch + x * 4;
+            bytes[offset..offset + source.len()].copy_from_slice(source);
+        }
+        Ok(Raster {
+            width: target_w,
+            height: target_h,
+            bytes,
+        })
     }
 }
 
-fn icon_with_arrow(
+fn scaled_side(short: u32, long: u32, target: u32) -> u32 {
+    ((u64::from(short) * u64::from(target) + u64::from(long / 2)) / u64::from(long)).max(1) as u32
+}
+
+fn alpha_mass(image: &Raster) -> u64 {
+    image.bytes.chunks_exact(4).map(|p| u64::from(p[3])).sum()
+}
+
+fn underfilled_jumbo(edge: i32, body: &Raster) -> bool {
+    edge >= 256 && alpha_mass(body) < u64::from(body.width) * u64::from(body.height) * 255 / 8
+}
+
+fn list_image(
+    list: &IImageList,
+    index: i32,
+    overlay: u32,
+    wic: &IWICImagingFactory,
+    desired: Option<SIZE>,
+) -> Result<Raster> {
+    unsafe {
+        let icon = Icon(list.GetIcon(index, ILD_TRANSPARENT.0 | overlay << 8)?);
+        let bitmap = wic.CreateBitmapFromHICON(icon.0)?;
+        Raster::from_wic(wic, &bitmap.cast()?, desired)
+    }
+}
+
+fn shortcut_body(
     lists: &[(i32, IImageList)],
     index: i32,
     overlay: u32,
     desired: SIZE,
     wic: &IWICImagingFactory,
 ) -> Result<Raster> {
-    let mut body = None;
-    let mut arrow = None;
-    let edge = ((desired.cx + 3) / 4).max(8) as usize;
+    let mut body: Option<(i32, Raster, &IImageList)> = None;
+    for (source_edge, list) in lists {
+        if body.as_ref().is_none_or(|(primary_edge, base, _)| {
+            source_edge < primary_edge && underfilled_jumbo(*primary_edge, base)
+        }) && let Ok(candidate) = list_image(list, index, 0, wic, Some(desired))
+        {
+            // A low-resolution link may have 72px of artwork at the corner of
+            // a 256px canvas. A genuinely sparse resource stays sparse at
+            // the smaller tiers; never crop its intentional transparency.
+            let mass = alpha_mass(&candidate);
+            if mass > 0
+                && body
+                    .as_ref()
+                    .is_none_or(|(_, base, _)| mass >= alpha_mass(base) * 4)
+            {
+                body = Some((*source_edge, candidate, list));
+            }
+        }
+    }
+    let (_, body, list) = body.ok_or("系统图像列表没有快捷方式图案")?;
+    if overlay != 0 {
+        list_image(list, index, overlay, wic, Some(desired))
+    } else {
+        Ok(body)
+    }
+}
+
+fn best_arrow(
+    lists: &[(i32, IImageList)],
+    slot: i32,
+    edge: i32,
+    wic: &IWICImagingFactory,
+) -> Option<Raster> {
+    if !(1..=15).contains(&slot) {
+        return None;
+    }
+    let edge = ((edge + 3) / 4).max(8) as usize;
+    let mut best = None;
     for (_, list) in lists {
         unsafe {
-            if body.is_none() {
-                if let Ok(handle) = list.GetIcon(index, ILD_TRANSPARENT.0) {
-                    let icon = Icon(handle);
-                    let bitmap = wic.CreateBitmapFromHICON(icon.0)?;
-                    body = Some(Raster::from_wic(wic, &bitmap.cast()?, Some(desired))?);
-                }
-            }
-            let Ok(arrow_index) = list.GetOverlayImage(overlay as i32) else {
+            let Ok(arrow_index) = list.GetOverlayImage(slot) else {
                 continue;
             };
-            let Ok(handle) = list.GetIcon(arrow_index, ILD_TRANSPARENT.0) else {
+            let Ok(raster) = list_image(list, arrow_index, 0, wic, None) else {
                 continue;
             };
-            let icon = Icon(handle);
-            let bitmap = wic.CreateBitmapFromHICON(icon.0)?;
-            let raster = Raster::from_wic(wic, &bitmap.cast()?, None)?;
             if let Some(bounds) = raster.alpha_bounds() {
                 let distance = ((bounds.right - bounds.left).max(bounds.bottom - bounds.top)
                     as usize)
                     .abs_diff(edge);
-                if arrow.as_ref().is_none_or(|(prior, _, _)| distance < *prior) {
-                    arrow = Some((distance, raster, bounds));
+                if best.as_ref().is_none_or(|(prior, _)| distance < *prior) {
+                    best = Some((distance, raster));
                 }
             }
         }
     }
-    let mut body = body.ok_or("系统图像列表没有快捷方式图案")?;
-    let (_, badge, bounds) = arrow.ok_or("系统图像列表没有快捷方式角标")?;
+    best.map(|(_, raster)| raster)
+}
+
+fn stamp_badge(body: &mut Raster, badge: &Raster, right: bool) {
+    let Some(bounds) = badge.alpha_bounds() else {
+        return;
+    };
     let (source_w, source_h) = (
         (bounds.right - bounds.left) as usize,
         (bounds.bottom - bounds.top) as usize,
     );
-    let pitch = body.width as usize * 4;
-    let bottom = body.height as usize - edge;
-    for y in 0..edge {
-        for x in 0..edge {
+    let edge = body
+        .width
+        .div_ceil(4)
+        .max(8)
+        .min(body.width.min(body.height));
+    let (paint_w, paint_h) = if source_w >= source_h {
+        (edge, scaled_side(source_h as u32, source_w as u32, edge))
+    } else {
+        (scaled_side(source_w as u32, source_h as u32, edge), edge)
+    };
+    let (paint_w, paint_h) = (paint_w as usize, paint_h as usize);
+    let origin_x = if right {
+        body.width as usize - paint_w
+    } else {
+        0
+    };
+    let origin_y = body.height as usize - paint_h;
+    for y in 0..paint_h {
+        for x in 0..paint_w {
             // Scale only the alpha-trimmed badge. All other icon pixels remain
             // unchanged, and BGRA color and alpha are interpolated together.
-            let sample = |dest: usize, source: usize| {
-                (((dest as f32 + 0.5) * source as f32 / edge as f32) - 0.5)
+            let sample = |dest: usize, source: usize, output: usize| {
+                (((dest as f32 + 0.5) * source as f32 / output as f32) - 0.5)
                     .clamp(0., (source - 1) as f32)
             };
-            let (sx, sy) = (sample(x, source_w), sample(y, source_h));
+            let (sx, sy) = (sample(x, source_w, paint_w), sample(y, source_h, paint_h));
             let (x0, y0) = (sx as usize, sy as usize);
             let (x1, y1) = ((x0 + 1).min(source_w - 1), (y0 + 1).min(source_h - 1));
             let (fx, fy) = (sx.fract(), sy.fract());
@@ -321,7 +559,7 @@ fn icon_with_arrow(
                 let bottom = alpha(x0, y1, channel) * (1. - fx) + alpha(x1, y1, channel) * fx;
                 (top * (1. - fy) + bottom * fy).round() as u16
             });
-            let i = (bottom + y) * pitch + x * 4;
+            let i = ((origin_y + y) * body.width as usize + origin_x + x) * 4;
             for (channel, front) in channels.into_iter().enumerate() {
                 body.bytes[i + channel] = (front
                     + (u16::from(body.bytes[i + channel]) * (255 - channels[3]) + 127) / 255)
@@ -329,7 +567,6 @@ fn icon_with_arrow(
             }
         }
     }
-    Ok(body)
 }
 
 pub(crate) fn background_menu(window: HWND) -> Result<IContextMenu> {
@@ -338,6 +575,10 @@ pub(crate) fn background_menu(window: HWND) -> Result<IContextMenu> {
     // in-process. Do not bind FOLDERID_DesktopDirectory or the fixture path.
     Ok(unsafe { SHGetDesktopFolder()?.CreateViewObject(window)? })
 }
+
+#[cfg(test)]
+#[path = "shell/icon_probe.rs"]
+mod icon_probe;
 
 pub(crate) fn item_menu(window: HWND, paths: &[PathBuf]) -> Result<IContextMenu> {
     let (folder, children, _owners) = siblings(paths)?;
