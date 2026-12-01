@@ -2,7 +2,7 @@
 //! This host neither inherits the fixture mutation permissions nor writes the view.
 use crate::{
     Result,
-    desktop::{Area, Background, NativeEntry, NativeView, Profile, Raster},
+    desktop::{Area, Background, ConfirmedRename, NativeEntry, NativeView, Pidl, Profile, Raster},
     host::{Entry, Host, Ids},
     shell::{self, FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename},
 };
@@ -14,6 +14,7 @@ use std::{
     os::windows::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     rc::Rc,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -26,6 +27,103 @@ use windows::{
 };
 
 pub(crate) type Inventory = Rc<RefCell<Vec<NativeEntry>>>;
+
+pub(crate) fn preserve_confirmed_renames(
+    current: &[NativeEntry],
+    incoming: &mut [NativeEntry],
+    now: Instant,
+) {
+    for row in current {
+        let Some(change) = row.renamed.as_ref().filter(|change| now < change.until) else {
+            continue;
+        };
+        // Explorer's view catches up asynchronously to SetNameOf. Prefer the
+        // confirmed object over a stale old label / vanished old file, never
+        // over a different file born at the old path or after the new one left.
+        if incoming
+            .iter()
+            .any(|entry| entry.path == row.path && entry.name == row.name)
+            || (row.filesystem && !matches!(row.path.try_exists(), Ok(true)))
+        {
+            continue;
+        }
+        let stale = incoming.iter_mut().find(|entry| {
+            if !change.previous.contains(&entry.path) {
+                return false;
+            }
+            !row.filesystem
+                || entry.path == row.path
+                || matches!(entry.path.try_exists(), Ok(false))
+        });
+        if let Some(entry) = stale {
+            *entry = row.clone();
+        }
+    }
+}
+
+#[cfg(test)]
+mod rename_handoff_tests {
+    use super::*;
+
+    #[test]
+    fn preserve_confirmed_name_through_stale_explorer_roster_only() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+        let root = crate::fixture::Fixture::standalone().unwrap().root;
+        let old = root.join("03 备忘.txt");
+        let new = root.join("06 改名.txt");
+        let now = Instant::now();
+        unsafe { OleInitialize(None).unwrap() };
+        {
+            let make = |path: &Path| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let path_w = shell::wide(path);
+                let item =
+                    unsafe { SHCreateItemFromParsingName(PCWSTR(path_w.as_ptr()), None).unwrap() };
+                NativeEntry {
+                    path: path.to_owned(),
+                    name,
+                    item,
+                    desktop_pidl: Rc::new(Pidl(std::ptr::null_mut())),
+                    position: crate::input::Point { x: 10, y: 20 },
+                    folder: false,
+                    filesystem: true,
+                    renamed: None,
+                }
+            };
+            let stale = make(&old);
+            std::fs::rename(&old, &new).unwrap();
+            let acknowledgement = make(&new);
+            let mut renamed = acknowledgement.clone();
+            renamed.renamed = Some(ConfirmedRename {
+                previous: vec![old.clone()],
+                until: now + Duration::from_secs(2),
+            });
+            let mut delayed = [stale.clone()];
+            preserve_confirmed_renames(std::slice::from_ref(&renamed), &mut delayed, now);
+            assert_eq!(delayed[0].path, new);
+            assert!(delayed[0].renamed.is_some());
+
+            let mut acknowledged = [acknowledgement];
+            preserve_confirmed_renames(std::slice::from_ref(&renamed), &mut acknowledged, now);
+            assert!(acknowledged[0].renamed.is_none());
+
+            let mut expired = [stale];
+            preserve_confirmed_renames(
+                std::slice::from_ref(&renamed),
+                &mut expired,
+                now + Duration::from_secs(2),
+            );
+            assert_eq!(expired[0].path, old);
+
+            std::fs::write(&old, "new file with old name").unwrap();
+            let mut replacement = [make(&old)];
+            preserve_confirmed_renames(&[renamed], &mut replacement, now);
+            assert_eq!(replacement[0].path, old);
+            assert!(replacement[0].renamed.is_none());
+        }
+        unsafe { OleUninitialize() };
+    }
+}
 
 pub(crate) struct LiveHost {
     native: Rc<NativeView>,
@@ -262,7 +360,10 @@ impl Host for LiveHost {
                     inventory
                         .iter()
                         .find(|row| &row.path == path && self.area.contains(row.position))
-                        .map(|row| row.desktop_pidl.0.cast_const())
+                        .and_then(|row| {
+                            (!row.desktop_pidl.0.is_null())
+                                .then_some(row.desktop_pidl.0.cast_const())
+                        })
                         .ok_or("桌面选择已变更")
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -290,10 +391,43 @@ impl Host for LiveHost {
         &self,
         ids: &mut Ids,
         before: &Path,
-        after: &Path,
+        result: &Rename,
         id: usize,
     ) -> Result<()> {
-        ids.rekey_projected(&catalog_id(before), catalog_id(after), id)
+        let desktop_pidl = result.desktop_pidl().unwrap_or(Pidl(std::ptr::null_mut()));
+        {
+            let mut inventory = self.inventory.borrow_mut();
+            if before != result.path && inventory.iter().any(|row| row.path == result.path) {
+                return Err("改名结果与另一桌面项目重叠；请刷新桌面".into());
+            }
+            let row = inventory
+                .iter_mut()
+                .find(|row| row.path == before && self.area.contains(row.position))
+                .ok_or("改名时原项目已离开工作区；请刷新桌面")?;
+            ids.rekey_projected(&catalog_id(before), catalog_id(&result.path), id)?;
+            // The next right-click uses the object returned by SetNameOf,
+            // not the old path or a different item found with the new name.
+            row.path.clone_from(&result.path);
+            row.name.clone_from(&result.name);
+            row.item = result.item.clone();
+            row.desktop_pidl = Rc::new(desktop_pidl);
+            let now = Instant::now();
+            let mut previous = row
+                .renamed
+                .take()
+                .filter(|change| now < change.until)
+                .map_or_else(Vec::new, |change| change.previous);
+            previous.push(before.to_owned());
+            row.renamed = Some(ConfirmedRename {
+                previous,
+                until: now + Duration::from_secs(2),
+            });
+        }
+        // Rebind Win32 watchers and load the new icon in the ordinary
+        // catalogue refresh, rather than enumerating from inside a command.
+        // Native rename notifications remain active if posting fails.
+        let _ = self.refresh_background();
+        Ok(())
     }
     fn refresh_background(&self) -> Result<()> {
         shell::background::request_refresh(self.controller.ok_or("当前桌面无法刷新")?)

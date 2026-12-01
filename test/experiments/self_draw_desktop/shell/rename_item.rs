@@ -30,6 +30,18 @@ pub(crate) fn can_rename(item: &IShellItem) -> bool {
 pub(crate) struct Rename {
     pub path: PathBuf,
     pub name: String,
+    pub item: IShellItem,
+}
+
+impl Rename {
+    pub(crate) fn desktop_pidl(&self) -> Option<Pidl> {
+        // The result might expose an absolute path through a physical
+        // parent. Never pass that to Desktop as a direct child PIDL.
+        unsafe {
+            let id = Pidl(SHGetIDListFromObject(&self.item).ok()?);
+            (!id.0.is_null() && ILFindLastID(id.0) == id.0).then_some(id)
+        }
+    }
 }
 
 pub(crate) fn rename(owner: HWND, item: &IShellItem) -> Result<Option<Rename>> {
@@ -85,6 +97,7 @@ fn renamed_entry(item: &IShellItem) -> Result<Rename> {
         Ok(Rename {
             path: PathBuf::from(std::ffi::OsString::from_wide(identity.0.as_wide())),
             name: name.0.to_string()?,
+            item: item.clone(),
         })
     }
 }

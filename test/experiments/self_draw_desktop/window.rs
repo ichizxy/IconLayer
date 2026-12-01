@@ -367,7 +367,7 @@ impl Model {
         )?;
         // Move only the exact selected binding returned from SetNameOf. The
         // old path no longer aliases this ID if a new item arrives there.
-        host.retain_renamed_id(&mut self.ids, before, &result.path, id)?;
+        host.retain_renamed_id(&mut self.ids, before, &result, id)?;
         entry.path = result.path;
         entry.name = result.name;
         self.visuals[index] = visual;

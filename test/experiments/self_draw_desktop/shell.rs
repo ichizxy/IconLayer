@@ -1,7 +1,7 @@
 //! UI-thread Shell identities, icon rasters, menus, and true folder targets.
 use crate::{
     Result,
-    desktop::{Raster, ShellText},
+    desktop::{Pidl, Raster, ShellText},
     input::Modifiers,
 };
 use std::{
@@ -61,12 +61,6 @@ fn item(path: &Path) -> Result<IShellItem> {
     Ok(unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None)? })
 }
 
-struct Pidl(*mut ITEMIDLIST);
-impl Drop for Pidl {
-    fn drop(&mut self) {
-        unsafe { CoTaskMemFree(Some(self.0.cast())) };
-    }
-}
 struct Icon(HICON);
 impl Drop for Icon {
     fn drop(&mut self) {

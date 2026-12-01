@@ -3,7 +3,9 @@ use crate::{
     Result,
     input::{Grid, Limits, Point, Rect},
 };
-use std::{collections::BTreeMap, os::windows::ffi::OsStringExt, path::PathBuf};
+use std::{
+    collections::BTreeMap, os::windows::ffi::OsStringExt, path::PathBuf, rc::Rc, time::Instant,
+};
 use windows::{
     Win32::{
         Foundation::{COLORREF, GENERIC_READ, HWND, LPARAM, POINT, RECT, SIZE, WPARAM},
@@ -33,14 +35,22 @@ pub(crate) struct NativeView {
     folder: IFolderView2,
 }
 
+#[derive(Clone)]
 pub(crate) struct NativeEntry {
     pub path: PathBuf,
     pub name: String,
     pub item: IShellItem,
-    pub desktop_pidl: Pidl,
+    pub desktop_pidl: Rc<Pidl>,
     pub position: Point,
     pub folder: bool,
     pub filesystem: bool,
+    pub renamed: Option<ConfirmedRename>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ConfirmedRename {
+    pub previous: Vec<PathBuf>,
+    pub until: Instant,
 }
 
 impl NativeView {
@@ -110,9 +120,10 @@ impl NativeView {
                     path,
                     name,
                     item,
-                    desktop_pidl: pidl,
+                    desktop_pidl: Rc::new(pidl),
                     folder,
                     filesystem,
+                    renamed: None,
                     position: Point {
                         x: p.x + origin.x,
                         y: p.y + origin.y,

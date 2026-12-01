@@ -44,10 +44,10 @@ pub(crate) trait Host {
         &self,
         ids: &mut Ids,
         before: &Path,
-        after: &Path,
+        result: &Rename,
         id: usize,
     ) -> Result<()> {
-        Ids::rekey(&mut ids.seen, before, after.to_owned(), id)
+        Ids::rekey(&mut ids.seen, before, result.path.clone(), id)
     }
     fn refresh_background(&self) -> Result<()> {
         Err("当前视图不提供桌面刷新".into())

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     desktop::NativeView,
-    live::{Inventory, LiveHost},
+    live::{Inventory, LiveHost, preserve_confirmed_renames},
     shell::background::REFRESH_MESSAGE,
     takeover_recovery::{self, Recovery},
 };
@@ -257,16 +257,21 @@ fn reconcile(
     layers: &[DesktopLayer],
     force_reload: bool,
 ) -> Result<bool> {
-    let new = native.catalogue()?;
-    let different = force_reload
-        || new.len() != inventory.borrow().len()
-        || new.iter().zip(inventory.borrow().iter()).any(|(a, b)| {
-            a.path != b.path
-                || a.name != b.name
-                || a.position != b.position
-                || a.folder != b.folder
-                || a.filesystem != b.filesystem
-        });
+    let mut new = native.catalogue()?;
+    let different = {
+        let current = inventory.borrow();
+        preserve_confirmed_renames(&current, &mut new, std::time::Instant::now());
+        force_reload
+            || new.len() != current.len()
+            || new.iter().zip(current.iter()).any(|(a, b)| {
+                a.path != b.path
+                    || a.name != b.name
+                    || a.position != b.position
+                    || a.folder != b.folder
+                    || a.filesystem != b.filesystem
+                    || (a.renamed.is_none() && b.renamed.is_some())
+            })
+    };
     if different {
         if new
             .iter()
@@ -502,6 +507,10 @@ pub(crate) fn run_live(preflight: bool, product: bool) -> Result<()> {
                                 let batch = files.on_health_check(&mut changes, |catalogue| {
                                     Ok((force_reload
                                         || catalogue
+                                        || inventory
+                                            .borrow()
+                                            .iter()
+                                            .any(|row| row.renamed.is_some())
                                         || native.item_count()? != inventory.borrow().len())
                                         && reconcile(&native, &inventory, &layers, force_reload)?)
                                 })?;
