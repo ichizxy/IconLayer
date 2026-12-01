@@ -777,7 +777,8 @@ pub(crate) fn show_in_folder(item: &IShellItem) -> Result<()> {
     let pidl = Pidl(unsafe { SHGetIDListFromObject(item)? });
     // An empty children list selects this exact absolute item in its parent.
     // For a shortcut this means the .lnk, not the shortcut's destination.
-    Ok(unsafe { SHOpenFolderAndSelectItems(pidl.0, None, 0)? })
+    unsafe { SHOpenFolderAndSelectItems(pidl.0, None, 0)? };
+    Ok(())
 }
 
 fn execute_item(window: HWND, item: &IShellItem, verb: PCWSTR, mask: u32) -> Result<()> {

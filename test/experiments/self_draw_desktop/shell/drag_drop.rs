@@ -162,10 +162,10 @@ impl Incoming {
     }
 
     fn folder(&mut self, lease: &Lease, item: IShellItem) -> Result<&mut folder::NativeFolder> {
-        if !self
+        if self
             .folder
             .as_ref()
-            .is_some_and(|(old, _)| old.as_raw() == item.as_raw())
+            .is_none_or(|(old, _)| old.as_raw() != item.as_raw())
         {
             self.folder = None; // DragLeave before any other target enters.
             self.folder = Some((
@@ -277,7 +277,7 @@ impl Target {
                 // Only the native target communicates transfer receipts to
                 // Explorer. Its immediate effect may intentionally be NONE
                 // after an optimized move; do not substitute logical MOVE.
-                folder.finish(&data, point, keys, negotiated)
+                folder.finish(&data, point, keys, allowed)
             }
             Some(Destination::Reference) if self.lease.valid() => {
                 incoming.folder = None;

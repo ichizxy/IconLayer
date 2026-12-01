@@ -260,7 +260,7 @@ fn native_ole_private_reference_and_cancel() -> Result<()> {
     ));
     let (hover, effect) = raw_drop(&reg._target, &data, REFERENCE, MK_SHIFT, TRANSFER)?;
     assert_eq!((hover, effect), (DROPEFFECT_LINK, DROPEFFECT_LINK));
-    assert_eq!(*observed.borrow(), [file.clone()]);
+    assert_eq!(observed.borrow().as_slice(), std::slice::from_ref(&file));
     assert_eq!(reports.borrow().as_slice(), [Some(DROPEFFECT_LINK.0), None]);
     assert_eq!(data::effect(&data, CFSTR_LOGICALPERFORMEDDROPEFFECT), None);
     assert_eq!(text(&file)?.as_deref(), Some(PAYLOAD));
@@ -414,7 +414,7 @@ fn native_ole_directory_transfers() -> Result<()> {
         let hover = folder.update(&data, FOLDER, MK_LBUTTON | keys, offered)?;
         assert_eq!(hover, want);
         eprintln!("outgoing native Shell {phase}");
-        let immediate = folder.finish(&data, FOLDER, keys, hover)?;
+        let immediate = folder.finish(&data, FOLDER, keys, offered)?;
         rows.push(verify_fs(&file, &outside, phase, hover, immediate, &data)?);
 
         let file = incoming.join(format!("Explorer-{phase}.txt"));
