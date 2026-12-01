@@ -393,9 +393,9 @@ impl Geometry {
             let start = page * page_capacity;
             let end = start + page_capacity;
             let mut decorations = Vec::new();
-            let mut separators: BTreeMap<usize, Vec<TileKey>> = BTreeMap::new();
+            let mut separators: BTreeMap<usize, Vec<(usize, TileKey)>> = BTreeMap::new();
             let mut next_item = 0;
-            for tile in visible {
+            for (order, tile) in visible.into_iter().enumerate() {
                 let Some(item) = tile.item() else {
                     // A page boundary belongs to the page containing the
                     // following item; a trailing separator stays on the last.
@@ -405,7 +405,7 @@ impl Geometry {
                         separators
                             .entry(next_item - start)
                             .or_default()
-                            .push(tile.key());
+                            .push((order, tile.key()));
                     }
                     continue;
                 };
@@ -426,26 +426,33 @@ impl Geometry {
                     let mut visual =
                         Visual::new(entry.id, &entry.name, entry.folder, cell, p, text)?;
                     visual.constrain_label();
-                    decorations.push(Decoration {
-                        key: tile.key(),
-                        cell: loose_footprint(p, cell),
-                        visual: Some(visual),
-                    });
+                    decorations.push((
+                        order,
+                        Decoration {
+                            key: tile.key(),
+                            cell: loose_footprint(p, cell),
+                            visual: Some(visual),
+                        },
+                    ));
                 }
             }
             for (boundary, keys) in separators {
                 let band = separator_band(p, body, origin, columns, boundary);
                 let segments = separator_segments(band, keys.len());
-                decorations.extend(
-                    keys.into_iter()
-                        .zip(segments)
-                        .map(|(key, cell)| Decoration {
+                decorations.extend(keys.into_iter().zip(segments).map(|((order, key), cell)| {
+                    (
+                        order,
+                        Decoration {
                             key,
                             cell,
                             visual: None,
-                        }),
-                );
+                        },
+                    )
+                }));
             }
+            // Boundary placement groups adjacent separators for geometry only.
+            // Keep their order relative to independent pins for UI readback.
+            decorations.sort_unstable_by_key(|(order, _)| *order);
             let normalized = logical(
                 p,
                 Point {
@@ -471,7 +478,7 @@ impl Geometry {
                 last_page,
                 item_count,
                 page_capacity,
-                decorations,
+                decorations: decorations.into_iter().map(|(_, tile)| tile).collect(),
                 logical: Bounds {
                     x: normalized.x,
                     y: normalized.y,

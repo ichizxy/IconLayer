@@ -14,6 +14,151 @@ const FRAME: Rect = Rect {
 const DOCK: BoxId = BoxId(2);
 
 #[test]
+#[ignore = "records the official painted frame of a converted 2×2 box on a private desktop"]
+fn organizer_m4_box_separators_keep_four_tiles_on_one_page() {
+    std::thread::spawn(|| check_box_separators().map_err(|error| error.to_string()))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+fn check_box_separators() -> Result<()> {
+    let _desktop = IsolatedDesktop::enter()?;
+    unsafe { OleInitialize(None)? };
+    struct Ole;
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() };
+        }
+    }
+    let _ole = Ole;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let out = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+        .join("test/output/self-draw-desktop")
+        .join(format!("box-separators-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&out)?;
+    let paths = [
+        "A notes.txt",
+        "B plan.txt",
+        "C draft.txt",
+        "D reference.txt",
+    ]
+    .map(|name| out.join(name));
+    for path in &paths {
+        fs::write(path, "private divider fixture")?;
+    }
+    let probe = Probe::new_in(
+        &paths.each_ref().map(PathBuf::as_path),
+        true,
+        Some(out.join("layout.json")),
+    )?;
+    let [a, b, c, d] = paths.each_ref().map(|path| id(&probe, path));
+    let grid = probe.state.model.borrow().profile.grid;
+    let container = BoxId(1);
+    commit(
+        &probe,
+        Command::AddBox {
+            title: "Project".into(),
+            bounds: Bounds {
+                x: 248,
+                y: 80,
+                width: 2 * grid.step.x + 16,
+                height: 2 * grid.step.y + 52,
+            },
+        },
+    )?;
+    for item in [&a, &b, &c] {
+        commit(
+            &probe,
+            Command::Place {
+                item: item.clone(),
+                home: Home::Box(container),
+            },
+        )?;
+    }
+    let form = |form| Command::SetContainerForm {
+        id: container,
+        form,
+        first_box_bounds: None,
+    };
+    commit(&probe, form(ContainerForm::Dock))?;
+    commit(
+        &probe,
+        Command::PinItems {
+            id: container,
+            items: vec![d.clone()],
+            sources: Vec::new(),
+            before: None,
+        },
+    )?;
+    for item in [&b, &c] {
+        commit(
+            &probe,
+            Command::AddSeparator {
+                id: container,
+                before: Some(TileKey::Item { item: item.clone() }),
+            },
+        )?;
+    }
+    commit(&probe, form(ContainerForm::Box))?;
+
+    let (report, _) = record(&probe, &out, "converted-box", FRAME)?;
+    let panel = &report["organizer_ui"]["boxes"][0];
+    assert_eq!(panel["item_count"], 4);
+    assert_eq!(panel["page_capacity"], 4);
+    assert_eq!(panel["last_page"], 0);
+    assert!(panel["pages"].is_null());
+    let decorations = panel["decorations"].as_array().unwrap();
+    assert_eq!(decorations.len(), 3);
+    assert_eq!(decorations[0]["key"]["kind"], "separator");
+    assert_eq!(decorations[1]["key"]["kind"], "separator");
+    assert_eq!(decorations[2]["key"]["item"], d.as_str());
+    let separators = decorations
+        .iter()
+        .filter(|tile| tile["key"]["kind"] == "separator")
+        .map(|tile| rect_from(&tile["cell"]))
+        .collect::<Vec<_>>();
+    assert_eq!(separators.len(), 2);
+    let [vertical, horizontal] = separators.as_slice() else {
+        unreachable!()
+    };
+    assert!(vertical.right - vertical.left <= 6 && vertical.bottom - vertical.top > 10);
+    assert!(horizontal.bottom - horizontal.top <= 6 && horizontal.right - horizontal.left > 100);
+    let pin = decorations
+        .iter()
+        .find(|tile| tile["key"]["item"] == d.as_str())
+        .unwrap();
+    assert!(!pin["icon"].is_null());
+    let model = probe.state.model.borrow();
+    let projected = &model.geometry.panels[0];
+    let pixel = |x, y| {
+        model.render.presented_icon(Rect {
+            left: x,
+            top: y,
+            right: x + 1,
+            bottom: y + 1,
+        })[0]
+    };
+    let cx = (vertical.left + vertical.right - 1) / 2;
+    let cy = (horizontal.top + horizontal.bottom - 1) / 2;
+    assert_ne!(
+        pixel(cx, center(*vertical).y),
+        pixel(cx + 2, center(*vertical).y)
+    );
+    assert_ne!(
+        pixel(center(*horizontal).x, cy),
+        pixel(center(*horizontal).x, cy + 2)
+    );
+    write_bitmap(
+        &out.join("box.bmp"),
+        projected.rect,
+        &model.render.presented_icon(projected.rect),
+    )?;
+    println!("{}", out.join("converted-box.json").display());
+    Ok(())
+}
+
+#[test]
 #[ignore = "observes the production layer, native Shell and private HWND without taking over the input desktop"]
 fn organizer_m3_dock_presents_and_launches_on_private_desktop() {
     std::thread::spawn(|| check().map_err(|error| error.to_string()))
