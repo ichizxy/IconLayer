@@ -61,70 +61,6 @@ pub(crate) fn preserve_confirmed_renames(
     }
 }
 
-#[cfg(test)]
-mod rename_handoff_tests {
-    use super::*;
-
-    #[test]
-    fn preserve_confirmed_name_through_stale_explorer_roster_only() {
-        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
-        let root = crate::fixture::Fixture::standalone().unwrap().root;
-        let old = root.join("03 备忘.txt");
-        let new = root.join("06 改名.txt");
-        let now = Instant::now();
-        unsafe { OleInitialize(None).unwrap() };
-        {
-            let make = |path: &Path| {
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                let path_w = shell::wide(path);
-                let item =
-                    unsafe { SHCreateItemFromParsingName(PCWSTR(path_w.as_ptr()), None).unwrap() };
-                NativeEntry {
-                    path: path.to_owned(),
-                    name,
-                    item,
-                    desktop_pidl: Rc::new(Pidl(std::ptr::null_mut())),
-                    position: crate::input::Point { x: 10, y: 20 },
-                    folder: false,
-                    filesystem: true,
-                    renamed: None,
-                }
-            };
-            let stale = make(&old);
-            std::fs::rename(&old, &new).unwrap();
-            let acknowledgement = make(&new);
-            let mut renamed = acknowledgement.clone();
-            renamed.renamed = Some(ConfirmedRename {
-                previous: vec![old.clone()],
-                until: now + Duration::from_secs(2),
-            });
-            let mut delayed = [stale.clone()];
-            preserve_confirmed_renames(std::slice::from_ref(&renamed), &mut delayed, now);
-            assert_eq!(delayed[0].path, new);
-            assert!(delayed[0].renamed.is_some());
-
-            let mut acknowledged = [acknowledgement];
-            preserve_confirmed_renames(std::slice::from_ref(&renamed), &mut acknowledged, now);
-            assert!(acknowledged[0].renamed.is_none());
-
-            let mut expired = [stale];
-            preserve_confirmed_renames(
-                std::slice::from_ref(&renamed),
-                &mut expired,
-                now + Duration::from_secs(2),
-            );
-            assert_eq!(expired[0].path, old);
-
-            std::fs::write(&old, "new file with old name").unwrap();
-            let mut replacement = [make(&old)];
-            preserve_confirmed_renames(&[renamed], &mut replacement, now);
-            assert_eq!(replacement[0].path, old);
-            assert!(replacement[0].renamed.is_none());
-        }
-        unsafe { OleUninitialize() };
-    }
-}
-
 pub(crate) struct LiveHost {
     native: Rc<NativeView>,
     inventory: Inventory,
@@ -488,5 +424,69 @@ impl Host for LiveHost {
     }
     fn drag(&self, _: HWND, _: &[PathBuf], _: &Path) -> Result<FolderDrag> {
         Err("真实桌面接管仅允许在会话内重新排布".into())
+    }
+}
+
+#[cfg(test)]
+mod rename_handoff_tests {
+    use super::*;
+
+    #[test]
+    fn preserve_confirmed_name_through_stale_explorer_roster_only() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+        let root = crate::fixture::Fixture::standalone().unwrap().root;
+        let old = root.join("03 备忘.txt");
+        let new = root.join("06 改名.txt");
+        let now = Instant::now();
+        unsafe { OleInitialize(None).unwrap() };
+        {
+            let make = |path: &Path| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let path_w = shell::wide(path);
+                let item =
+                    unsafe { SHCreateItemFromParsingName(PCWSTR(path_w.as_ptr()), None).unwrap() };
+                NativeEntry {
+                    path: path.to_owned(),
+                    name,
+                    item,
+                    desktop_pidl: Rc::new(Pidl(std::ptr::null_mut())),
+                    position: crate::input::Point { x: 10, y: 20 },
+                    folder: false,
+                    filesystem: true,
+                    renamed: None,
+                }
+            };
+            let stale = make(&old);
+            std::fs::rename(&old, &new).unwrap();
+            let acknowledgement = make(&new);
+            let mut renamed = acknowledgement.clone();
+            renamed.renamed = Some(ConfirmedRename {
+                previous: vec![old.clone()],
+                until: now + Duration::from_secs(2),
+            });
+            let mut delayed = [stale.clone()];
+            preserve_confirmed_renames(std::slice::from_ref(&renamed), &mut delayed, now);
+            assert_eq!(delayed[0].path, new);
+            assert!(delayed[0].renamed.is_some());
+
+            let mut acknowledged = [acknowledgement];
+            preserve_confirmed_renames(std::slice::from_ref(&renamed), &mut acknowledged, now);
+            assert!(acknowledged[0].renamed.is_none());
+
+            let mut expired = [stale];
+            preserve_confirmed_renames(
+                std::slice::from_ref(&renamed),
+                &mut expired,
+                now + Duration::from_secs(2),
+            );
+            assert_eq!(expired[0].path, old);
+
+            std::fs::write(&old, "new file with old name").unwrap();
+            let mut replacement = [make(&old)];
+            preserve_confirmed_renames(&[renamed], &mut replacement, now);
+            assert_eq!(replacement[0].path, old);
+            assert!(replacement[0].renamed.is_none());
+        }
+        unsafe { OleUninitialize() };
     }
 }
