@@ -31,6 +31,8 @@ use windows_sys::Win32::UI::{
     Controls::WM_MOUSELEAVE, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse as keys,
 };
 
+#[path = "window/appearance.rs"]
+mod appearance;
 #[path = "window/application.rs"]
 mod application;
 #[path = "window/organization.rs"]
@@ -71,6 +73,7 @@ struct Window {
 struct Model {
     live: bool,
     organizer: Option<Workspace>,
+    artwork: appearance::Cache,
     geometry: Geometry,
     organizer_press: Option<organization::Press>,
     organizer_aim: Option<Rect>,
@@ -142,6 +145,7 @@ impl Model {
         }
         let mut state = Self {
             organizer,
+            artwork: appearance::Cache::default(),
             geometry: Geometry::default(),
             organizer_press: None,
             organizer_aim: None,
@@ -372,6 +376,7 @@ impl Model {
         }: Projection,
     ) {
         self.geometry = geometry;
+        self.artwork.dirty();
         self.organizer_press = None;
         self.organizer_aim = None;
         self.reordered.retain(|id| positions.contains_key(id));
@@ -571,7 +576,11 @@ impl Model {
         {
             return Ok(false);
         }
-        self.render.replace_icon(entry.id, &image)?;
+        if self.artwork.raster(entry.id).is_some() {
+            self.artwork.invalidate(entry.id);
+        } else {
+            self.render.replace_icon(entry.id, &image)?;
+        }
         entry.icon = image;
         Ok(true)
     }
@@ -613,7 +622,16 @@ impl Model {
             .and_then(|point| self.input.hit(&layout, point));
         action
     }
-    fn paint(&mut self, window: HWND) -> Result<()> {
+    fn paint(&mut self, window: HWND, host: &dyn Host) -> Result<()> {
+        if let Some(workspace) = &self.organizer {
+            self.artwork.sync(
+                host,
+                workspace,
+                &self.entries,
+                self.profile.icon,
+                &mut self.render,
+            )?;
+        }
         let placement_preview = self.organizer_placement_preview();
         let Self {
             profile,
@@ -627,6 +645,7 @@ impl Model {
             render,
             live,
             geometry,
+            artwork,
             organizer_aim,
             ..
         } = self;
@@ -664,7 +683,9 @@ impl Model {
                     .and_then(|_| pointer.and_then(|p| geometry.panel_at(p).map(|panel| panel.id))),
             },
             *live,
-            entries.iter().map(|entry| (entry.id, &entry.icon)),
+            entries
+                .iter()
+                .map(|entry| (entry.id, artwork.raster(entry.id).unwrap_or(&entry.icon))),
         )
     }
     fn paths(&self, ids: &[usize]) -> Result<Vec<PathBuf>> {
@@ -754,7 +775,7 @@ impl Model {
                     "id":hit.id, "organizer_id":entry.identity, "source":entry.path, "name":entry.name, "filename":entry.path.file_name().map(|v| v.to_string_lossy()),
                     "folder":hit.folder, "cell":pt(hit.cell), "icon":rect(v.icon), "label":rect(v.label_bounds(expanded)),
                     "hit_icon":rect(hit.icon), "hit_label":rect(hit.label_at(expanded)),
-                    "label_lines":v.lines(expanded), "icon_alpha_bounds": entry.icon.alpha_bounds().map(rect),
+                    "label_lines":v.lines(expanded), "artwork_rendered":self.artwork.raster(entry.id).is_some(), "icon_alpha_bounds": self.artwork.raster(entry.id).unwrap_or(&entry.icon).alpha_bounds().map(rect),
                 }))
             }).collect::<Vec<_>>(), "last_action":self.last,
         })
@@ -792,13 +813,27 @@ fn effect_name(effect: DROPEFFECT) -> &'static str {
 
 impl Window {
     fn install_badge_rasters(&self, window: HWND, updates: Vec<(usize, Raster)>) {
-        if updates.is_empty() {
+        let mut model = self.model.borrow_mut();
+        let mut has_custom = false;
+        for id in model
+            .entries
+            .iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>()
+        {
+            if model.artwork.raster(id).is_some() {
+                model.artwork.invalidate(id);
+                has_custom = true;
+            }
+        }
+        if updates.is_empty() && !has_custom {
             return;
         }
-        let mut model = self.model.borrow_mut();
         for (index, raster) in updates {
             let id = model.entries[index].id;
-            if let Err(error) = model.render.replace_icon(id, &raster) {
+            if model.artwork.raster(id).is_none()
+                && let Err(error) = model.render.replace_icon(id, &raster)
+            {
                 // A subsequent paint rebuilds the target from the new CPU
                 // rasters. Do not leave an old texture resident on failure.
                 eprintln!("刷新角标位图：{error}");
@@ -995,7 +1030,19 @@ impl Window {
                 unsafe {
                     let _ = UpdateWindow(window);
                 }
-                let choice = shell::show_menu(window, &context, anchor, modifiers().shift, policy)?;
+                let choice = if let Some(ids) = &ids {
+                    let app = self.app_actions(ids);
+                    shell::show_menu_with_app(
+                        window,
+                        &context,
+                        anchor,
+                        modifiers().shift,
+                        policy,
+                        &app,
+                    )?
+                } else {
+                    shell::show_menu(window, &context, anchor, modifiers().shift, policy)?
+                };
                 let native_result = |result: Result<(&'static str, Option<String>)>| match result {
                     Ok(state) => state,
                     Err(error) if shell::operation_cancelled(&*error) => ("dismissed", None),
@@ -1019,6 +1066,11 @@ impl Window {
                 let (state, verb) = match choice {
                     shell::MenuChoice::Dismissed => ("dismissed", None),
                     shell::MenuChoice::Blocked => ("blocked", None),
+                    shell::MenuChoice::App(command) => self.execute_app_action(
+                        window,
+                        command,
+                        ids.as_deref().ok_or("收纳需要选择项目")?,
+                    )?,
                     shell::MenuChoice::Open => {
                         self.host
                             .open(window, paths.as_deref().ok_or("背景菜单没有项目")?)?;
@@ -1214,7 +1266,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 BeginPaint(window, &mut ps);
                 let _ = EndPaint(window, &ps);
                 if let Ok(mut model) = state.model.try_borrow_mut()
-                    && let Err(error) = model.paint(window)
+                    && let Err(error) = model.paint(window, &*state.host)
                 {
                     eprintln!("绘制：{error}");
                     if model.live {

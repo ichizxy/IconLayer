@@ -345,7 +345,7 @@ fn isolated_badge_settings_window_updates_live_layers() -> Result<()> {
             .each_ref()
             .map(|layer| {
                 let mut model = layer.state.model.borrow_mut();
-                model.paint(layer.window.0)?;
+                model.paint(layer.window.0, &*layer.host)?;
                 Ok::<_, Box<dyn std::error::Error>>(
                     model
                         .visuals

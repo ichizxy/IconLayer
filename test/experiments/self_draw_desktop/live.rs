@@ -330,6 +330,14 @@ fn restricted_open(item: &NativeEntry) -> bool {
 }
 
 impl Host for LiveHost {
+    fn reveal(&self, path: &Path) -> Result<()> {
+        shell::show_in_folder(&self.visible_shell_item(path)?)
+    }
+    fn decorate_art(&self, path: &Path, raster: &mut Raster) {
+        if path.is_absolute() {
+            shell::apply_known_badges(path, &self.wic, self.badges.get(), raster);
+        }
+    }
     fn organizer_identity(&self, path: &Path, ids: &mut Ids) -> organizer::ItemId {
         let filesystem = self.organizer_identity
             && self

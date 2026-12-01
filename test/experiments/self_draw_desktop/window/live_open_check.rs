@@ -581,7 +581,7 @@ fn check_organizer_frame() -> Result<()> {
         let mut state = probe.state.model.borrow_mut();
         // The production WM_PAINT path uses this exact surface and publishes
         // the DIB through UpdateLayeredWindow on the private desktop.
-        state.paint(probe.hwnd)?;
+        state.paint(probe.hwnd, &*probe.host)?;
         let panel = &state.geometry.panels[0];
         let visual = state
             .visuals
@@ -779,7 +779,7 @@ fn check_organizer_shell_open() -> Result<()> {
             item: id,
             home: Home::Box(BoxId(1)),
         })?;
-        model.paint(probe.hwnd)?;
+        model.paint(probe.hwnd, &*probe.host)?;
     }
     probe.use_click_target(&a)?;
     let recorded = |path: &Path, token: &str| -> Result<Vec<Value>> {
@@ -864,5 +864,171 @@ fn check_organizer_shell_open() -> Result<()> {
         }))?,
     )?;
     println!("{}", result.display());
+    Ok(())
+}
+
+#[test]
+#[ignore = "publishes actual source and custom artwork frames on a private desktop"]
+fn organizer_custom_icon_replace_restart_restore() {
+    std::thread::spawn(|| check_organizer_art().map_err(|error| error.to_string()))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+fn check_organizer_art() -> Result<()> {
+    use organizer::{Bounds, BoxId, Command, Home};
+    let _isolated = IsolatedDesktop::enter()?;
+    unsafe { OleInitialize(None)? };
+    struct Ole;
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() }
+        }
+    }
+    let _ole = Ole;
+    let fixture = Fixture::standalone()?;
+    let paths = fixture.item_paths()?;
+    let [a, b, ..] = paths.as_slice() else {
+        unreachable!()
+    };
+    let original_a = fs::read(a)?;
+    let store = fixture.root.join("appearance-layout.json");
+    let red = fixture.root.join("picked-red.bmp");
+    let green = fixture.root.join("picked-green.bmp");
+    let body = Rect {
+        left: 0,
+        top: 0,
+        right: 48,
+        bottom: 32,
+    };
+    write_bitmap(&red, body, &vec![0x000000f1; 48 * 32])?;
+    write_bitmap(&green, body, &vec![0x0000c800; 48 * 32])?;
+    let probe = Probe::new_in(&[a.as_path(), b.as_path()], true, Some(store.clone()))?;
+    let sample_pixels = |probe: &Probe, path: &Path| -> Result<(Vec<u32>, bool)> {
+        let mut model = probe.state.model.borrow_mut();
+        model.paint(probe.hwnd, &*probe.host)?;
+        let id = model
+            .entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .unwrap()
+            .id;
+        let icon = model.visuals.iter().find(|v| v.item.id == id).unwrap().icon;
+        let crop = Rect {
+            left: (icon.left + icon.right) / 2 - 3,
+            top: (icon.top + icon.bottom) / 2 - 3,
+            right: (icon.left + icon.right) / 2 + 3,
+            bottom: (icon.top + icon.bottom) / 2 + 3,
+        };
+        Ok((
+            model.render.presented_icon(crop),
+            model.artwork.raster(id).is_some(),
+        ))
+    };
+    let b_before = sample_pixels(&probe, b)?;
+    let id = probe
+        .state
+        .model
+        .borrow()
+        .entries
+        .iter()
+        .find(|entry| entry.path == *a)
+        .unwrap()
+        .identity
+        .clone();
+    let rgb = |probe: &Probe, path: &Path, wanted| -> Result<bool> {
+        let (pixels, styled) = sample_pixels(probe, path)?;
+        Ok(styled && pixels.iter().all(|p| *p == wanted))
+    };
+    probe
+        .state
+        .model
+        .borrow_mut()
+        .set_art(&*probe.host, id.clone(), Some(red.clone()))?;
+    assert!(rgb(&probe, a, 0x000000f1)?);
+    {
+        let mut model = probe.state.model.borrow_mut();
+        model.commit_organizer(Command::AddBox {
+            title: "外观".into(),
+            bounds: Bounds {
+                x: 350,
+                y: 64,
+                width: 280,
+                height: 232,
+            },
+        })?;
+        model.commit_organizer(Command::Place {
+            item: id.clone(),
+            home: Home::Box(BoxId(1)),
+        })?;
+    }
+    assert!(rgb(&probe, a, 0x000000f1)?);
+    probe
+        .state
+        .model
+        .borrow_mut()
+        .set_art(&*probe.host, id.clone(), Some(green.clone()))?;
+    assert!(rgb(&probe, a, 0x0000c800)?);
+    assert_eq!(sample_pixels(&probe, b)?, b_before);
+    fs::remove_file(red)?;
+    fs::remove_file(green)?;
+    let expected = probe
+        .state
+        .model
+        .borrow()
+        .organizer
+        .as_ref()
+        .unwrap()
+        .model
+        .snapshot();
+    drop(probe);
+    let restarted = Probe::new_in(&[a.as_path(), b.as_path()], true, Some(store))?;
+    assert_eq!(
+        restarted
+            .state
+            .model
+            .borrow()
+            .organizer
+            .as_ref()
+            .unwrap()
+            .model
+            .snapshot(),
+        expected
+    );
+    assert!(rgb(&restarted, a, 0x0000c800)?);
+    let out = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+        .join("test/output/self-draw-desktop/organizer-artwork");
+    fs::create_dir_all(&out)?;
+    let frame = Rect {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 520,
+    };
+    let record_frame = |name: &str| -> Result<()> {
+        let state = restarted.state.model.borrow();
+        write_bitmap(&out.join(name), frame, &state.render.presented_icon(frame))
+    };
+    record_frame("restarted-override.bmp")?;
+    restarted
+        .state
+        .model
+        .borrow_mut()
+        .set_art(&*restarted.host, id.clone(), None)?;
+    assert!(!sample_pixels(&restarted, a)?.1);
+    record_frame("restored-default.bmp")?;
+    restarted
+        .state
+        .model
+        .borrow_mut()
+        .commit_organizer(Command::Undo)?;
+    assert!(rgb(&restarted, a, 0x0000c800)?);
+    assert_eq!(sample_pixels(&restarted, b)?, b_before);
+    assert_eq!(original_a, fs::read(a)?);
+    println!(
+        "Actual custom/default frames and original bytes: {}",
+        out.display()
+    );
     Ok(())
 }

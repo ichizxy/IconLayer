@@ -129,7 +129,7 @@ impl DesktopLayer {
             let mut model = Model::with_organizer(&host, area, dpi, layout_state.map(Some))?;
             // Publish a complete alpha frame while hidden, before acquiring
             // permission to touch the Explorer list's visibility.
-            model.paint(window.0)?;
+            model.paint(window.0, &host)?;
             let host = Rc::new(host);
             let state = Box::new(Window {
                 host: host.clone(),

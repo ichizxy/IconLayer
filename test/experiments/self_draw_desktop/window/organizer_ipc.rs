@@ -151,11 +151,14 @@ impl Window {
                 }
                 if matches!(
                     command,
-                    Command::SetPinned { .. } | Command::SetIcon { .. } | Command::CreateBox { .. }
+                    Command::SetPinned { .. } | Command::CreateBox { .. }
                 ) {
                     return Err("此命令未开放给桌面收纳；请用 --organizer-help 查看可用命令".into());
                 }
-                let commit = state.commit_organizer(command)?;
+                let commit = match command {
+                    Command::SetIcon { item, icon } => state.set_art(&*self.host, item, icon)?,
+                    command => state.commit_organizer(command)?,
+                };
                 if commit.change.is_some() {
                     unsafe {
                         let _ = InvalidateRect(Some(window), None, false);
@@ -181,10 +184,11 @@ pub(crate) fn help() {
   读取: {"version":1,"op":"snapshot"}
   写入: {"version":1,"op":"commit","if_revision":7,"command":{"kind":"undo"}}
   command: add_box(title,bounds), rename_box(id,title), set_box_bounds(id,bounds), dissolve_box(id),
-           place_items(items,home,before?), undo
+           place_items(items,home,before?), set_icon(item,icon), undo
   bounds: {"x":100,"y":80,"width":256,"height":232}，单位为 96-DPI 逻辑像素。
   items: [{"item":"快照中的稳定 ID","position":{"x":96,"y":80}}]；position 仅对散放有效。
   home: {"kind":"desktop"} 或 {"kind":"box","box_id":1}；before 是目标盒内的项目 ID。
+  icon: PNG/JPG/BMP/ICO 绝对路径，或 null 恢复默认图标；样例只读夹具内图像。
   结果在 stdout：ok、snapshot、ui、can_undo、commit；失败返回非零状态。"#;
     println!("{HELP}");
 }

@@ -22,6 +22,7 @@ pub(super) struct Workspace {
     pub(super) model: Organizer,
     store: Option<PathBuf>,
     _lock: Option<File>,
+    pub(super) art: super::appearance::Store,
 }
 
 impl Workspace {
@@ -61,10 +62,14 @@ impl Workspace {
             Err(error) if error.kind() == ErrorKind::NotFound => LayoutState::default(),
             Err(error) => return Err(format!("读取收纳布局：{error}").into()),
         };
+        let art = super::appearance::Store::new(store.as_deref());
+        let model = Organizer::from_layout(catalogue(entries), layout)?;
+        art.sweep_on_open(|path| model.layout().references_icon(path));
         Ok(Self {
-            model: Organizer::from_layout(catalogue(entries), layout)?,
+            model,
             store,
             _lock: lock,
+            art,
         })
     }
 

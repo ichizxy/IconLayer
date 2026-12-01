@@ -413,7 +413,10 @@ fn folder_content_and_desktop_icon_refresh() -> Result<()> {
         true,
     )?);
     win.bind(host.clone(), Model::new(&*host, area, 144)?);
-    win.window().model.borrow_mut().paint(win.hwnd)?;
+    win.window()
+        .model
+        .borrow_mut()
+        .paint(win.hwnd, &*win.window().host)?;
     let first = icon(&win, &dest)?;
     let mut obs = Observations {
         window: &win,

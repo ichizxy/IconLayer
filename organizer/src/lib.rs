@@ -262,6 +262,10 @@ pub struct LayoutState {
 }
 
 impl LayoutState {
+    pub fn references_icon(&self, path: &std::path::Path) -> bool {
+        self.icons.values().any(|icon| icon == path)
+    }
+
     pub fn origin_witnesses(&self) -> &BTreeMap<ItemId, OriginWitness> {
         &self.origin_witnesses
     }

@@ -80,6 +80,13 @@ pub(crate) fn observe_file(path: &Path) -> Option<FileObservation> {
 }
 
 pub(crate) trait Host {
+    fn allow_art_source(&self, _: &Path) -> Result<()> {
+        Ok(())
+    }
+    fn decorate_art(&self, _: &Path, _: &mut Raster) {}
+    fn reveal(&self, _: &Path) -> Result<()> {
+        Err("当前视图不能打开项目所在位置".into())
+    }
     fn organizer_identity(&self, path: &Path, _: &mut Ids) -> organizer::ItemId {
         shell_identity(path)
     }

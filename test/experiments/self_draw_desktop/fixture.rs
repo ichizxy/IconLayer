@@ -401,6 +401,15 @@ impl PreviewHost {
     }
 }
 impl Host for PreviewHost {
+    fn allow_art_source(&self, path: &Path) -> Result<()> {
+        if !self.fixture.validate(path)?.is_file() {
+            return Err("请选择夹具内的图像文件".into());
+        }
+        Ok(())
+    }
+    fn decorate_art(&self, path: &Path, raster: &mut Raster) {
+        shell::apply_known_badges(path, &self.wic, self.badges, raster);
+    }
     fn organizer_identity(&self, path: &Path, ids: &mut Ids) -> organizer::ItemId {
         if self.native.is_none() {
             ids.identity(path, observe_file(path))
