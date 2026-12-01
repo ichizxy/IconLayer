@@ -4,7 +4,7 @@
 
 ## 从这里开始
 
-[在用正式 Release：desktop-drawing.exe](../target/desktop-drawing-organizer/release/desktop-drawing.exe)（生产源码 `2e36917`）已接管当前双屏。它包含散放、盒、图标外观、外部拖放、Dock 和桌面显隐。从仓库根目录打开安全预览：
+[在用正式 Release：desktop-drawing.exe](../target/desktop-drawing-organizer/release/desktop-drawing.exe)（生产源码 `923033a`）已接管当前双屏。它包含散放、盒、图标外观、外部拖放、Dock 和桌面显隐。从仓库根目录打开安全预览：
 
 ```powershell
 & .\target\desktop-drawing-organizer\release\desktop-drawing.exe --preview
