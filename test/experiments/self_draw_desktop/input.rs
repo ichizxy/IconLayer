@@ -2,6 +2,10 @@
 //! The host owns input capture and commits actions. Previews never edit layout.
 use std::collections::BTreeSet;
 
+#[path = "input/drag.rs"]
+mod drag;
+use drag::Moving;
+
 #[cfg(test)]
 #[path = "input/tests.rs"]
 mod tests;
@@ -50,8 +54,19 @@ pub struct Item {
     pub id: usize,
     pub icon: Rect,
     pub label: Rect,
+    pub expanded_label: Rect,
     pub cell: Point,
     pub folder: bool,
+}
+
+impl Item {
+    pub fn label_at(&self, expanded: Option<usize>) -> Rect {
+        if expanded == Some(self.id) {
+            self.expanded_label
+        } else {
+            self.label
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -79,7 +94,8 @@ impl Layout<'_> {
         if !self.grid.bounds.contains(p) {
             return None;
         }
-        let covers = |i: &&Item| accept(i) && (i.icon.contains(p) || i.label.contains(p));
+        let covers =
+            |i: &&Item| accept(i) && (i.icon.contains(p) || i.label_at(raised).contains(p));
         let top = raised.and_then(|id| self.item(id)).filter(covers);
         top.or_else(|| self.items.iter().rev().find(covers))
     }
@@ -226,7 +242,7 @@ struct Click {
 struct ItemPress {
     click: Click,
     plain: bool,
-    drag: Option<DragPreview>,
+    drag: Option<Moving>,
 }
 
 struct Marquee {
@@ -234,7 +250,7 @@ struct Marquee {
     baseline: Selection,
     // Selecting an item may grow its label. Do not let the resulting paint
     // change the selection footprint midway through this rubber band.
-    footprints: Vec<Item>,
+    expanded: Option<usize>,
     rect: Option<Rect>,
 }
 
@@ -264,6 +280,10 @@ impl Input {
         &self.selection.ids
     }
 
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
     pub fn focus(&self) -> Option<usize> {
         self.active.then_some(self.selection.focus).flatten()
     }
@@ -276,7 +296,7 @@ impl Input {
         layout.hit(p, self.raised(), |_| true).map(|i| i.id)
     }
 
-    fn raised(&self) -> Option<usize> {
+    pub fn raised(&self) -> Option<usize> {
         self.focus().filter(|id| self.selection.ids.contains(id))
     }
 
@@ -289,7 +309,7 @@ impl Input {
 
     pub fn drag(&self) -> Option<&DragPreview> {
         match self.gesture.as_ref() {
-            Some(Gesture::Item(press)) => press.drag.as_ref(),
+            Some(Gesture::Item(press)) => press.drag.as_ref().map(|drag| &drag.preview),
             _ => None,
         }
     }
@@ -311,7 +331,7 @@ impl Input {
                     self.range_base = None;
                 }
                 if let Some(Gesture::Marquee(m)) = self.gesture.as_mut() {
-                    update_marquee(m, &mut self.selection, mods);
+                    update_marquee(m, layout.items, &mut self.selection, mods);
                 }
             }
             Event::Focus(active) => {
@@ -387,13 +407,14 @@ impl Input {
             self.range_base = None;
             self.last_click = None;
             let baseline = self.selection.clone();
+            let expanded = self.raised();
             if !mods.ctrl && !mods.shift {
                 self.selection.clear();
             }
             self.gesture = Some(Gesture::Marquee(Marquee {
                 origin: p,
                 baseline,
-                footprints: layout.items.to_vec(),
+                expanded,
                 rect: None,
             }));
         }
@@ -415,6 +436,7 @@ impl Input {
             return None;
         };
         if let Some(drag) = press.drag {
+            let drag = drag.preview;
             if let Some(target) = drag.target {
                 return Some(Action::Drop {
                     items: layout.ids(self.selected()),
@@ -498,19 +520,17 @@ impl Input {
             {
                 self.last_click = None;
                 if self.selection.ids.contains(&press.click.id) {
-                    press.drag = Some(drag_preview(
-                        layout,
-                        &self.selection.ids,
-                        press.click.origin,
-                        p,
-                    ));
+                    press
+                        .drag
+                        .get_or_insert_with(|| Moving::new(layout, &self.selection.ids))
+                        .update(layout, &self.selection.ids, press.click.origin, p);
                 }
             }
             Some(Gesture::Marquee(m)) => {
                 if m.rect.is_some() || limits.dragged(m.origin, p) {
                     m.rect = Rect::covering(m.origin, p).intersection(layout.grid.bounds);
                 }
-                update_marquee(m, &mut self.selection, mods);
+                update_marquee(m, layout.items, &mut self.selection, mods);
             }
             Some(Gesture::Right(press)) => {
                 press.dragged |= limits.dragged(press.origin, p);
@@ -608,12 +628,13 @@ impl Input {
 
     fn keyboard_context(&mut self, layout: &Layout<'_>) -> Action {
         let point = if let Some(item) = self.selection.focus.and_then(|id| layout.item(id)) {
+            let label = item.label_at(self.raised());
             if !self.selection.ids.contains(&item.id) {
                 self.selection.single(item.id);
             }
             Point {
-                x: item.label.left,
-                y: item.label.bottom,
+                x: label.left,
+                y: label.bottom,
             }
         } else {
             Point {
@@ -633,7 +654,7 @@ impl Input {
     }
 }
 
-fn update_marquee(marquee: &Marquee, selected: &mut Selection, mods: Modifiers) {
+fn update_marquee(marquee: &Marquee, items: &[Item], selected: &mut Selection, mods: Modifiers) {
     let baseline = &marquee.baseline;
     let Some(rect) = marquee.rect else {
         if mods.ctrl || mods.shift {
@@ -643,8 +664,9 @@ fn update_marquee(marquee: &Marquee, selected: &mut Selection, mods: Modifiers) 
         }
         return;
     };
-    let inside = marquee.footprints.iter().filter(|item| {
-        rect.intersection(item.icon).is_some() || rect.intersection(item.label).is_some()
+    let inside = items.iter().filter(|item| {
+        rect.intersection(item.icon).is_some()
+            || rect.intersection(item.label_at(marquee.expanded)).is_some()
     });
     selected.ids = if mods.ctrl || mods.shift {
         baseline.ids.clone()
@@ -660,8 +682,7 @@ fn update_marquee(marquee: &Marquee, selected: &mut Selection, mods: Modifiers) 
         .focus
         .filter(|id| selected.ids.contains(id))
         .or_else(|| {
-            marquee
-                .footprints
+            items
                 .iter()
                 .find(|item| selected.ids.contains(&item.id))
                 .map(|item| item.id)
@@ -702,140 +723,4 @@ fn next_focus(layout: &Layout<'_>, current: Option<usize>, key: Key) -> Option<u
         })
         .min_by_key(|(rank, _)| *rank)
         .map(|(_, id)| id)
-}
-
-fn drag_preview(
-    layout: &Layout<'_>,
-    selected: &BTreeSet<usize>,
-    origin: Point,
-    p: Point,
-) -> DragPreview {
-    let mut preview = DragPreview {
-        delta: Point {
-            x: p.x.saturating_sub(origin.x),
-            y: p.y.saturating_sub(origin.y),
-        },
-        target: None,
-        placements: Vec::new(),
-    };
-    if !layout.grid.bounds.contains(p) {
-        return preview;
-    }
-    // A moving item is not a drop target. Depending on where it was grabbed,
-    // the pointer can still be over its old hit rectangle after the moving
-    // icon crosses the midpoint to a different grid slot.
-    if let Some(item) = layout.hit(p, None, |item| !selected.contains(&item.id)) {
-        // A Shell target and a local grid edit are mutually exclusive.
-        if item.folder {
-            preview.target = Some(item.id);
-        }
-    } else {
-        preview.placements = placement(layout, selected, preview.delta).unwrap_or_default();
-    }
-    preview
-}
-
-fn placement(
-    layout: &Layout<'_>,
-    selected: &BTreeSet<usize>,
-    delta: Point,
-) -> Option<Vec<Placement>> {
-    let Grid {
-        bounds,
-        origin,
-        step,
-    } = layout.grid;
-    if step.x <= 0 || step.y <= 0 || !bounds.contains(origin) {
-        return None;
-    }
-    let width = bounds.right.checked_sub(origin.x)?;
-    let height = bounds.bottom.checked_sub(origin.y)?;
-    let columns = width / step.x;
-    let rows = height / step.y;
-    if columns < 1 || rows < 1 {
-        return None;
-    }
-    // Keep the desktop grid's existing supported item and offset ranges.
-    const MAX_ITEMS: usize = 32_768;
-    const MAX_OFFSET: i32 = 65_536;
-    if layout.items.len() > MAX_ITEMS {
-        return None;
-    }
-    let mut ids = BTreeSet::new();
-    let mut occupied = BTreeSet::new();
-    let offsets: Option<Vec<_>> = layout
-        .items
-        .iter()
-        .map(|i| {
-            let x = i.cell.x.checked_sub(origin.x)?;
-            let y = i.cell.y.checked_sub(origin.y)?;
-            (x >= 0
-                && x < columns * step.x
-                && x <= MAX_OFFSET
-                && x % step.x == 0
-                && y >= 0
-                && y < rows * step.y
-                && y <= MAX_OFFSET
-                && y % step.y == 0
-                && ids.insert(i.id)
-                && occupied.insert((x, y)))
-            .then_some((i.id, x, y))
-        })
-        .collect();
-    let offsets = offsets?;
-    let mut moving = offsets.iter().filter(|(id, _, _)| selected.contains(id));
-    let &(_, x, y) = moving.next()?;
-    let (left, right, top, bottom) = moving.fold((x, x, y, y), |(l, r, t, b), &(_, x, y)| {
-        (l.min(x), r.max(x), t.min(y), b.max(y))
-    });
-    let snap = |value: i32, step: i32, min: i32, max: i32| {
-        let step = i64::from(step);
-        ((i64::from(value) + step / 2).div_euclid(step) * step)
-            .clamp(i64::from(min), i64::from(max)) as i32
-    };
-    let dx = snap(delta.x, step.x, -left, (columns - 1) * step.x - right);
-    let dy = snap(delta.y, step.y, -top, (rows - 1) * step.y - bottom);
-    if dx == 0 && dy == 0 {
-        return Some(Vec::new());
-    }
-    if right + dx > MAX_OFFSET || bottom + dy > MAX_OFFSET {
-        return None;
-    }
-    // All cells are already validated and snapped. Reserve the whole group
-    // first, then resolve collisions only into the group's genuinely vacant
-    // old cells. Keep layout order for both collision processing and ties.
-    let destinations: BTreeSet<_> = offsets
-        .iter()
-        .filter(|(id, _, _)| selected.contains(id))
-        .map(|&(_, x, y)| (x + dx, y + dy))
-        .collect();
-    let mut vacated: Vec<_> = offsets
-        .iter()
-        .filter_map(|&(id, x, y)| {
-            (selected.contains(&id) && !destinations.contains(&(x, y))).then_some((x, y))
-        })
-        .collect();
-    let mut result = Vec::new();
-    for (id, x, y) in offsets {
-        let (next_x, next_y) = if selected.contains(&id) {
-            (x + dx, y + dy)
-        } else if destinations.contains(&(x, y)) {
-            let (nearest, _) = vacated.iter().enumerate().min_by_key(|(_, (vx, vy))| {
-                let x_distance = i64::from(*vx) - i64::from(x);
-                let y_distance = i64::from(*vy) - i64::from(y);
-                x_distance * x_distance + y_distance * y_distance
-            })?;
-            vacated.remove(nearest)
-        } else {
-            continue;
-        };
-        result.push(Placement {
-            id,
-            cell: Point {
-                x: origin.x + next_x,
-                y: origin.y + next_y,
-            },
-        });
-    }
-    Some(result)
 }

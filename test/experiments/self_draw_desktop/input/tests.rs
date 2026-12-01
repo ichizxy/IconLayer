@@ -54,10 +54,12 @@ impl Driver {
     fn new() -> Self {
         let make = |id, col, row, folder| {
             let (x, y) = (10 + col * 100, 20 + row * 100);
+            let label = rect(x + 12, y + 55, x + 80, y + 73);
             Item {
                 id,
                 icon: rect(x + 25, y + 5, x + 65, y + 45),
-                label: rect(x + 12, y + 55, x + 80, y + 73),
+                label,
+                expanded_label: label,
                 cell: pt(x, y),
                 folder,
             }
@@ -160,7 +162,7 @@ fn icon_and_text_hit_but_their_gap_and_cell_edges_are_blank() {
 fn frontmost_expanded_label_wins_an_overlap_with_a_neighboring_icon() {
     let mut d = Driver::new();
     assert_eq!(d.click(A, PLAIN, 100), None);
-    d.items[0].label = rect(35, 75, 60, 165);
+    d.items[0].expanded_label = rect(35, 75, 60, 165);
     d.quiet(Event::RightDown(C));
     assert_eq!(
         d.fire(Event::RightUp(C)),
@@ -314,10 +316,10 @@ fn shrinking_marquee_keeps_the_prior_keyboard_focus() {
 #[test]
 fn expanded_labels_do_not_make_a_shrinking_marquee_stick() {
     let mut d = Driver::new();
+    d.items[0].expanded_label.bottom = 119;
     d.quiet(Event::LeftDown(pt(15, 115), PLAIN, 1_000));
     d.quiet(Event::Move(pt(70, 20), PLAIN));
     d.selection(&[10]);
-    d.items[0].label.bottom = 119; // the renderer unfolds the selected label
     d.quiet(Event::Move(pt(70, 108), PLAIN));
     d.selection(&[]);
     d.quiet(Event::LeftUp(pt(70, 108), PLAIN, 1_020));
@@ -405,11 +407,11 @@ fn occupied_destinations_use_the_nearest_vacated_grid_cell_with_a_stable_tie() {
         ..d.items[0]
     };
     let plan = |items: &[Item], dx, dy| {
-        placement(
-            &Layout { items, grid },
-            &BTreeSet::from([10, 20]),
-            pt(dx, dy),
-        )
+        let mut grid = drag::DragGrid::new(&Layout { items, grid }, &BTreeSet::from([10, 20]))?;
+        let delta = grid.snap(pt(dx, dy))?;
+        let mut cells = Vec::new();
+        grid.fill(delta, &mut cells);
+        Some(cells)
     };
     let places = |values: &[(usize, i32, i32)]| {
         values

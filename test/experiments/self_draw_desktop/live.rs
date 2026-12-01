@@ -3,7 +3,7 @@
 use crate::{
     Result,
     desktop::{Area, Background, NativeEntry, NativeView, Profile, Raster},
-    fixture::{Entry, Host, Ids},
+    host::{Entry, Host, Ids},
     shell::{self, FolderDrag, MenuAccess, PropertiesCommand},
 };
 use std::{

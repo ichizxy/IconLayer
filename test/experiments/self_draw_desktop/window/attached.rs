@@ -186,13 +186,11 @@ impl DesktopLayer {
             .filter(|(p, _)| point_in(self.area.work, *p))
             .collect();
         let bound = model.profile.grid.bounds;
+        let layout = model.hit_layout();
         for y in (12..bound.bottom).step_by(91) {
             for x in (12..bound.right).step_by(81) {
                 let p = Point { x, y };
-                if !model.visuals.iter().any(|v| {
-                    let hit = v.hit(&model.input);
-                    hit.icon.contains(p) || hit.label.contains(p)
-                }) {
+                if model.input.hit(&layout, p).is_none() {
                     points.push((to_screen(p), false));
                 }
             }

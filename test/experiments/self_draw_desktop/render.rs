@@ -1,11 +1,10 @@
-//! One physical-pixel layout drives both the Rust surface and its input.
+//! DirectWrite projects the shared hit geometry; Direct2D paints a resolved frame.
 use crate::{
     Result,
     desktop::{Background, Profile, Raster},
-    fixture::Entry,
-    input::{Input, Item, Point, Rect},
+    input::{DragPreview, Item, Point, Rect},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use windows::{
     Win32::{
         Foundation::{D2DERR_RECREATE_TARGET, HWND},
@@ -14,7 +13,6 @@ use windows::{
             DirectWrite::*,
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
         },
-        System::Ole::*,
         UI::Shell::{DWPOS_CENTER, DWPOS_FILL, DWPOS_FIT, DWPOS_SPAN, DWPOS_TILE},
     },
     core::{Interface, PCWSTR, w},
@@ -55,6 +53,7 @@ pub(crate) struct Text {
     ellipsis: IDWriteInlineObject,
     line: i32,
 }
+#[derive(Clone)]
 struct Label {
     layout: IDWriteTextLayout,
     /// Actual centered text metrics, not the whole cell.
@@ -221,6 +220,7 @@ fn is_cjk(c: char) -> bool {
     matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{20000}'..='\u{323af}')
 }
 
+#[derive(Clone)]
 pub(crate) struct Visual {
     pub item: Item,
     pub icon: Rect,
@@ -228,12 +228,20 @@ pub(crate) struct Visual {
     expanded: Label,
     underlined: Option<Label>,
     origin: Point,
-    width: i32,
-    label_pad: i32,
-    label_max: i32,
+    label_bounds: Rect,
+    expanded_bounds: Rect,
+    expanded_lines: i32,
+    pub checkbox: Option<Rect>,
 }
 impl Visual {
-    pub fn new(entry: &Entry, cell: Point, profile: &Profile, text: &Text) -> Result<Self> {
+    pub fn new(
+        id: usize,
+        name: &str,
+        folder: bool,
+        cell: Point,
+        profile: &Profile,
+        text: &Text,
+    ) -> Result<Self> {
         let left = cell.x + profile.inset.x;
         let top = cell.y + profile.inset.y;
         let icon = Rect {
@@ -245,13 +253,13 @@ impl Visual {
         let width = (profile.grid.step.x - profile.px(4)).max(1);
         let label_x = cell.x + (profile.grid.step.x - width) / 2;
         let label_y = icon.bottom + profile.px(2);
-        let expanded_lines = ((profile.grid.bounds.bottom - label_y) / text.line).clamp(2, 16);
-        let normal = text.label(&entry.name, width, 2, false)?;
-        let expanded = text.label(&entry.name, width, expanded_lines, false)?;
+        let expanded_lines = Self::expanded_limit(label_y, profile, text);
+        let normal = text.label(name, width, 2, false)?;
+        let expanded = text.label(name, width, expanded_lines, false)?;
         let underlined = profile
             .limits
             .single_click
-            .then(|| text.label(&entry.name, width, 2, true))
+            .then(|| text.label(name, width, 2, true))
             .transpose()?;
         let origin = Point {
             x: label_x,
@@ -265,24 +273,85 @@ impl Visual {
             right: cell.x + profile.grid.step.x - 1,
             bottom: icon.bottom + profile.px(1),
         };
-        let label = Self::bounds(&normal, width, origin, label_pad, label_max);
+        let label_bounds = Self::bounds(&normal, width, origin, label_pad, label_max);
+        let expanded_bounds = Self::bounds(&expanded, width, origin, label_pad, label_max);
+        let checkbox = profile.checkboxes.then(|| {
+            let edge = profile.px(13).min(profile.icon);
+            Rect {
+                right: icon.left + edge,
+                bottom: icon.top + edge,
+                ..icon
+            }
+        });
         Ok(Self {
             item: Item {
-                id: entry.id,
+                id,
                 icon: icon_hit,
-                label,
+                label: Self::hit_label(label_bounds, icon_hit),
+                expanded_label: Self::hit_label(expanded_bounds, icon_hit),
                 cell,
-                folder: entry.folder,
+                folder,
             },
             icon,
             normal,
             expanded,
             underlined,
             origin,
-            width,
-            label_pad,
-            label_max,
+            label_bounds,
+            expanded_bounds,
+            expanded_lines,
+            checkbox,
         })
+    }
+    pub fn relocated(
+        &self,
+        cell: Point,
+        name: &str,
+        profile: &Profile,
+        text: &Text,
+    ) -> Result<Self> {
+        let shift = Point {
+            x: cell.x - self.item.cell.x,
+            y: cell.y - self.item.cell.y,
+        };
+        let mut moved = self.clone();
+        moved.item.cell = cell;
+        moved.icon = offset(self.icon, shift);
+        moved.item.icon = offset(self.item.icon, shift);
+        moved.checkbox = self.checkbox.map(|check| offset(check, shift));
+        moved.origin = Point {
+            x: self.origin.x + shift.x,
+            y: self.origin.y + shift.y,
+        };
+        moved.label_bounds = offset(self.label_bounds, shift);
+        moved.item.label = offset(self.item.label, shift);
+        let lines = Self::expanded_limit(moved.origin.y, profile, text);
+        if lines == self.expanded_lines {
+            moved.expanded_bounds = offset(self.expanded_bounds, shift);
+        } else {
+            let width = (profile.grid.step.x - profile.px(4)).max(1);
+            moved.expanded = text.label(name, width, lines, false)?;
+            moved.expanded_lines = lines;
+            moved.expanded_bounds = Self::bounds(
+                &moved.expanded,
+                width,
+                moved.origin,
+                profile.px(1),
+                profile.grid.step.x - profile.px(2),
+            );
+        }
+        moved.item.expanded_label = Self::hit_label(moved.expanded_bounds, moved.item.icon);
+        Ok(moved)
+    }
+    fn expanded_limit(label_y: i32, profile: &Profile, text: &Text) -> i32 {
+        ((profile.grid.bounds.bottom - label_y) / text.line).clamp(2, 16)
+    }
+    fn hit_label(label: Rect, icon: Rect) -> Rect {
+        // The physical pixel between visible rectangles is label territory.
+        Rect {
+            top: label.top.min(icon.bottom),
+            ..label
+        }
     }
     fn bounds(label: &Label, width: i32, origin: Point, pad: i32, max: i32) -> Rect {
         let label_width = if label.clipped {
@@ -298,40 +367,18 @@ impl Visual {
             bottom: origin.y + label.height + pad,
         }
     }
-    pub fn hit(&self, input: &Input) -> Item {
-        let mut label = self.label_bounds(input);
-        // The one physical pixel between the visible rectangles is still
-        // label hit territory on the native list.
-        if label.top > self.item.icon.bottom {
-            label.top = self.item.icon.bottom;
+    pub fn label_bounds(&self, expanded: Option<usize>) -> Rect {
+        if expanded == Some(self.item.id) {
+            self.expanded_bounds
+        } else {
+            self.label_bounds
         }
-        Item { label, ..self.item }
     }
-    pub fn label_bounds(&self, input: &Input) -> Rect {
-        Self::bounds(
-            self.label(input, false),
-            self.width,
-            self.origin,
-            self.label_pad,
-            self.label_max,
-        )
+    pub fn lines(&self, expanded: Option<usize>) -> u32 {
+        self.label(expanded, false).lines
     }
-    pub fn lines(&self, input: &Input) -> u32 {
-        self.label(input, false).lines
-    }
-    pub fn checkbox(&self, profile: &Profile) -> Option<Rect> {
-        profile.checkboxes.then(|| {
-            let edge = profile.px(13).min(profile.icon);
-            Rect {
-                left: self.icon.left,
-                top: self.icon.top,
-                right: self.icon.left + edge,
-                bottom: self.icon.top + edge,
-            }
-        })
-    }
-    fn label(&self, input: &Input, hot: bool) -> &Label {
-        if input.selected().contains(&self.item.id) && input.focus() == Some(self.item.id) {
+    fn label(&self, expanded: Option<usize>, hot: bool) -> &Label {
+        if expanded == Some(self.item.id) {
             &self.expanded
         } else if hot {
             self.underlined.as_ref().unwrap_or(&self.normal)
@@ -383,7 +430,13 @@ impl Render {
         }
         Ok(())
     }
-    pub fn draw(&mut self, window: HWND, scene: &Scene<'_>, live: bool) -> Result<()> {
+    pub fn draw<'a>(
+        &mut self,
+        window: HWND,
+        scene: &Scene<'_>,
+        live: bool,
+        images: impl Iterator<Item = (usize, &'a Raster)>,
+    ) -> Result<()> {
         let w = scene.profile.grid.bounds.right as u32;
         let h = scene.profile.grid.bounds.bottom as u32;
         if w == 0 || h == 0 {
@@ -421,7 +474,7 @@ impl Render {
                         .cast()?
                 }
             };
-            self.device = Some(Device::new(target, scene, !live)?);
+            self.device = Some(Device::new(target, scene.background, !live, images)?);
         }
         let device = self.device.as_ref().unwrap();
         if let Some(layered) = &self.layered {
@@ -446,46 +499,44 @@ impl Render {
 pub(crate) struct Scene<'a> {
     pub profile: &'a Profile,
     pub background: &'a Background,
-    pub entries: &'a [Entry],
     pub visuals: &'a [Visual],
-    pub input: &'a Input,
     pub pointer: Option<Point>,
     pub active: bool,
-    pub effect: DROPEFFECT,
+    pub selected: &'a BTreeSet<usize>,
+    pub focus: Option<usize>,
+    pub expanded: Option<usize>,
+    pub hot: Option<usize>,
+    pub marquee: Option<Rect>,
+    pub drag: Option<&'a DragPreview>,
+    pub folder_highlight: Option<usize>,
+    pub drop_badge: Option<DropBadge>,
 }
-impl Scene<'_> {
-    pub fn hot(&self) -> Option<usize> {
-        if self.input.drag().is_some() || !self.active {
-            return None;
-        }
-        let point = self.pointer?;
-        let items: Vec<_> = self.visuals.iter().map(|v| v.hit(self.input)).collect();
-        self.input.hit(
-            &crate::input::Layout {
-                items: &items,
-                grid: self.profile.grid,
-            },
-            point,
-        )
-    }
+
+#[derive(Clone, Copy)]
+pub(crate) enum DropBadge {
+    Copy,
+    Link,
+    Blocked,
 }
 
 impl Device {
-    fn new(target: ID2D1RenderTarget, scene: &Scene<'_>, opaque: bool) -> Result<Self> {
+    fn new<'a>(
+        target: ID2D1RenderTarget,
+        background: &Background,
+        opaque: bool,
+        images: impl Iterator<Item = (usize, &'a Raster)>,
+    ) -> Result<Self> {
         unsafe {
             target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let ink = target.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
-            let wallpaper = scene
-                .background
+            let wallpaper = background
                 .image
                 .as_ref()
                 .map(|image| Self::upload(&target, image))
                 .transpose()?;
-            let icons = scene
-                .entries
-                .iter()
-                .map(|entry| Ok((entry.id, Self::upload(&target, &entry.icon)?)))
+            let icons = images
+                .map(|(id, image)| Ok((id, Self::upload(&target, image)?)))
                 .collect::<Result<_>>()?;
             Ok(Self {
                 target,
@@ -608,13 +659,9 @@ impl Device {
             self.target.BeginDraw();
         }
         self.background(scene.background);
-        let hot = scene.hot();
-        let drag = scene.input.drag();
+        let drag = scene.drag;
         // The expanded selected label belongs in front of neighboring icons.
-        let expanded = scene
-            .input
-            .focus()
-            .filter(|id| scene.input.selected().contains(id));
+        let expanded = scene.expanded;
         for visual in scene
             .visuals
             .iter()
@@ -622,10 +669,9 @@ impl Device {
             .chain(scene.visuals.iter().filter(|v| expanded == Some(v.item.id)))
         {
             let id = visual.item.id;
-            let selected = scene.input.selected().contains(&id);
-            let folder_target =
-                drag.is_some_and(|drag| drag.target == Some(id)) && scene.effect != DROPEFFECT_NONE;
-            let hot = hot == Some(id);
+            let selected = scene.selected.contains(&id);
+            let folder_target = scene.folder_highlight == Some(id);
+            let hot = scene.hot == Some(id);
             self.item(
                 visual,
                 scene,
@@ -638,7 +684,7 @@ impl Device {
                 },
             );
         }
-        if let Some(marquee) = scene.input.marquee() {
+        if let Some(marquee) = scene.marquee {
             self.fill(marquee, color(0, 120, 215, 48));
             self.border(marquee, color(0, 120, 215, 255));
         }
@@ -656,7 +702,7 @@ impl Device {
             for visual in scene
                 .visuals
                 .iter()
-                .filter(|v| scene.input.selected().contains(&v.item.id))
+                .filter(|v| scene.selected.contains(&v.item.id))
             {
                 self.item(
                     visual,
@@ -668,14 +714,14 @@ impl Device {
                     },
                 );
             }
-            if let Some(point) = scene.pointer {
-                self.badge(point, scene);
+            if let Some((point, badge)) = scene.pointer.zip(scene.drop_badge) {
+                self.badge(point, badge, scene.profile);
             }
         }
         unsafe { self.target.EndDraw(None, None) }
     }
     fn tile(visual: &Visual, scene: &Scene<'_>) -> Rect {
-        let label = visual.label_bounds(scene.input);
+        let label = visual.label_bounds(scene.expanded);
         Rect {
             bottom: label.bottom,
             ..visual.item.icon
@@ -700,10 +746,10 @@ impl Device {
                 self.border(tile, color(174, 213, 247, 128));
             }
         }
-        if scene.active && style.opacity == 1. && scene.input.focus() == Some(visual.item.id) {
+        if scene.active && style.opacity == 1. && scene.focus == Some(visual.item.id) {
             self.focus_rect(tile);
         }
-        let label = visual.label(scene.input, style.hot);
+        let label = visual.label(scene.expanded, style.hot);
         let origin = visual.origin;
         let alpha = (style.opacity * 255.) as u8;
         unsafe {
@@ -762,7 +808,7 @@ impl Device {
             );
         }
         if (style.selected || style.hot) && style.opacity == 1. {
-            if let Some(check) = visual.checkbox(scene.profile) {
+            if let Some(check) = visual.checkbox {
                 self.checkbox(check, style.selected);
             }
         }
@@ -824,19 +870,7 @@ impl Device {
             }
         }
     }
-    fn badge(&self, point: Point, scene: &Scene<'_>) {
-        let target = scene.input.drag().and_then(|drag| drag.target);
-        let glyph = if scene.effect.contains(DROPEFFECT_COPY) {
-            Some('+')
-        } else if scene.effect.contains(DROPEFFECT_LINK) {
-            Some('↗')
-        } else if target.is_some() && scene.effect == DROPEFFECT_NONE {
-            Some('×')
-        } else {
-            None
-        };
-        let Some(glyph) = glyph else { return };
-        let p = scene.profile;
+    fn badge(&self, point: Point, badge: DropBadge, p: &Profile) {
         let width = p.px(13);
         let r = Rect {
             left: point.x + p.px(12),
@@ -846,7 +880,7 @@ impl Device {
         };
         self.fill(
             r,
-            if glyph == '×' {
+            if matches!(badge, DropBadge::Blocked) {
                 color(130, 42, 42, 255)
             } else {
                 color(30, 106, 164, 255)
@@ -861,17 +895,17 @@ impl Device {
             self.target
                 .DrawLine(v(x1, y1), v(x2, y2), &self.ink, p.px(1).max(1) as f32, None);
         };
-        match glyph {
-            '+' => {
+        match badge {
+            DropBadge::Copy => {
                 line(3, 6, 10, 6);
                 line(6, 3, 6, 10);
             }
-            '↗' => {
+            DropBadge::Link => {
                 line(3, 9, 9, 3);
                 line(5, 3, 10, 3);
                 line(9, 3, 9, 8);
             }
-            _ => {
+            DropBadge::Blocked => {
                 line(3, 3, 10, 10);
                 line(10, 3, 3, 10);
             }
@@ -886,4 +920,73 @@ struct Appearance {
     folder_target: bool,
     opacity: f32,
     shift: Point,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{Grid, Limits};
+    use windows::Win32::{Foundation::COLORREF, Graphics::Gdi::LOGFONTW};
+
+    #[test]
+    fn relocation_reuses_text_except_edge_dependent_expansion() -> Result<()> {
+        let profile = Profile {
+            dpi: 144,
+            icon: 74,
+            inset: Point { x: 20, y: 5 },
+            grid: Grid {
+                bounds: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 230,
+                    bottom: 905,
+                },
+                origin: Point { x: 0, y: 2 },
+                step: Point { x: 115, y: 150 },
+            },
+            limits: Limits {
+                double_ms: 500,
+                double_width: 4,
+                double_height: 4,
+                drag_width: 4,
+                drag_height: 4,
+                single_click: true,
+            },
+            font: LOGFONTW::default(),
+            text_color: COLORREF(0x00ff_ffff),
+            text_shadow: true,
+            checkboxes: true,
+        };
+        let text = Text::new(&profile)?;
+        let name = "超长的桌面标签需要在靠近工作区底边时重新计算展开的行数".repeat(3) + ".txt";
+        let top = Visual::new(1, &name, false, profile.grid.origin, &profile, &text)?;
+        let across = top.relocated(Point { x: 115, y: 2 }, &name, &profile, &text)?;
+        assert_eq!(
+            across.expanded.layout.as_raw(),
+            top.expanded.layout.as_raw()
+        );
+        let corner = Point { x: 115, y: 752 };
+        let near_edge = across.relocated(corner, &name, &profile, &text)?;
+        let fresh = Visual::new(1, &name, false, corner, &profile, &text)?;
+        assert_eq!(near_edge.normal.layout.as_raw(), top.normal.layout.as_raw());
+        assert_eq!(
+            near_edge.underlined.as_ref().unwrap().layout.as_raw(),
+            top.underlined.as_ref().unwrap().layout.as_raw(),
+        );
+        assert!(near_edge.lines(Some(1)) < top.lines(Some(1)));
+        assert_eq!(near_edge.icon, fresh.icon);
+        assert_eq!(near_edge.checkbox, fresh.checkbox);
+        for expanded in [None, Some(1)] {
+            assert_eq!(
+                near_edge.label_bounds(expanded),
+                fresh.label_bounds(expanded)
+            );
+            assert_eq!(
+                near_edge.item.label_at(expanded),
+                fresh.item.label_at(expanded)
+            );
+            assert_eq!(near_edge.lines(expanded), fresh.lines(expanded));
+        }
+        Ok(())
+    }
 }

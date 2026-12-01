@@ -3,6 +3,8 @@
 mod desktop;
 #[cfg(windows)]
 mod fixture;
+#[cfg(windows)]
+mod host;
 #[cfg(any(test, windows))]
 mod input;
 #[cfg(windows)]

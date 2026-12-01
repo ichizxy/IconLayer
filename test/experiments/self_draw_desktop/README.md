@@ -71,4 +71,9 @@ cargo test --example self_draw_desktop
 
 保留了真实桌面采集与配对夹具时，可运行 `cargo test --locked --offline --example self_draw_desktop replay_real_desktop_fixture_without_window -- --ignored`，在不开窗、不发送输入的情况下复放同一格点的事件。新结果写到 `test/output/self-draw-desktop/real-desktop-test/model-replay/`，不覆盖原生采集或修复前的对照。框选缩回只留 A 时，选区和范围锚点应是 A，原有键盘焦点仍是 B；复放中的键盘接续只检验自绘模型。
 
-`fixture::Host` 提供工作区配置、数据、背景、打开入口、菜单和拖放目标。绘制器与输入状态机使用同一个物理像素布局；将来接入另一个桌面宿主时，替换 Host 和窗口接线即可保留这部分逻辑。
+## 接入与维护
+
+- `host.rs` 是夹具和 Explorer 的共同入口：提供工作区、项目、图标和允许的 Shell 操作。新宿主实现这份接口，不需要重写选择或绘制。
+- `window.rs` 把 Win32 消息转换为输入事件，维护当前物理像素布局，并执行返回的动作。只有项目、DPI 或位置变化才更新命中快照；移动图标只更新受影响的排版，靠近底边时才重新测量其展开文字。
+- `input.rs` 不访问窗口、文件或 Shell。单次拖动验证一次网格；光标同格移动只更新跟手偏移。 `render.rs` 只读取已解析的绘制状态，不重新命中，也不提取 Shell 图标。
+- `window/folder_icons.rs` 合并目录通知；宿主只重取被标记的文件夹图标，像素有变化时替换对应 D2D 位图。重排、选择和悬停不会重取图标。

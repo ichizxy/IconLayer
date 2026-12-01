@@ -2,9 +2,12 @@
 use crate::{
     Result,
     desktop::{Area, Background, Profile},
-    fixture::{Entry, Host, Ids, report_path},
-    input::{Action, ContextTarget, Event, Input, Key, Layout, Modifiers, Placement, Point, Rect},
-    render::{Render, Scene, Text, Visual},
+    fixture::report_path,
+    host::{Entry, Host, Ids},
+    input::{
+        Action, ContextTarget, Event, Input, Item, Key, Layout, Modifiers, Placement, Point, Rect,
+    },
+    render::{DropBadge, Render, Scene, Text, Visual},
     shell::{self, FolderDrag},
 };
 use serde_json::{Value, json};
@@ -57,13 +60,14 @@ struct Model {
     background: Background,
     entries: Vec<Entry>,
     visuals: Vec<Visual>,
+    hits: Vec<Item>,
     ids: Ids,
     positions: BTreeMap<usize, Point>,
     text: Text,
     render: Render,
     input: Input,
-    active: bool,
     pointer: Option<Point>,
+    hover: Option<usize>,
     modifiers: Modifiers,
     drag: Option<(usize, FolderDrag)>,
     effect: DROPEFFECT,
@@ -90,13 +94,14 @@ impl Model {
             background,
             entries,
             visuals: Vec::new(),
+            hits: Vec::new(),
             ids,
             positions: BTreeMap::new(),
             text,
             render: Render::new()?,
             input: Input::default(),
-            active: false,
             pointer: None,
+            hover: None,
             modifiers: Modifiers::default(),
             drag: None,
             effect: DROPEFFECT_NONE,
@@ -145,24 +150,63 @@ impl Model {
             } else {
                 break;
             };
-            let result = Visual::new(entry, cell, &self.profile, &self.text);
+            let result = Visual::new(
+                entry.id,
+                &entry.name,
+                entry.folder,
+                cell,
+                &self.profile,
+                &self.text,
+            );
             self.visuals.push(if self.live {
                 result?
             } else {
                 result.map_err(|error| format!("排布 {}：{error}", entry.name))?
             });
         }
-        // Directional/Shift order is the visual order after a rearrangement.
-        self.visuals
-            .sort_by_key(|visual| (visual.item.cell.y, visual.item.cell.x));
-        self.send(Event::LayoutChanged);
+        self.sync_hit_layout();
         Ok(())
     }
-    fn reorder(&mut self, placements: &[Placement]) -> Result<()> {
-        for p in placements {
-            self.positions.insert(p.id, p.cell);
+    fn sync_hit_layout(&mut self) {
+        // Both consumers see the same row order, including after a reorder.
+        self.visuals
+            .sort_by_key(|visual| (visual.item.cell.y, visual.item.cell.x));
+        self.hits.clear();
+        self.hits
+            .extend(self.visuals.iter().map(|visual| visual.item));
+        self.send(Event::LayoutChanged);
+    }
+    fn hit_layout(&self) -> Layout<'_> {
+        Layout {
+            items: &self.hits,
+            grid: self.profile.grid,
         }
-        self.layout()
+    }
+    fn reorder(&mut self, placements: &[Placement]) -> Result<()> {
+        let mut changes = Vec::with_capacity(placements.len());
+        for p in placements {
+            let index = self
+                .visuals
+                .iter()
+                .position(|visual| visual.item.id == p.id)
+                .ok_or("拖动项目已不在当前工作区")?;
+            let name = &self
+                .entries
+                .iter()
+                .find(|entry| entry.id == p.id)
+                .ok_or("拖动项目已不在当前工作区")?
+                .name;
+            changes.push((
+                index,
+                self.visuals[index].relocated(p.cell, name, &self.profile, &self.text)?,
+            ));
+        }
+        for (index, visual) in changes {
+            self.positions.insert(visual.item.id, visual.item.cell);
+            self.visuals[index] = visual;
+        }
+        self.sync_hit_layout();
+        Ok(())
     }
     fn reload(&mut self, host: &dyn Host) -> Result<()> {
         self.entries = host.entries(self.profile.icon, &mut self.ids)?;
@@ -215,13 +259,8 @@ impl Model {
             | Event::Modifiers(mods) => self.modifiers = mods,
             _ => {}
         }
-        let items: Vec<_> = self
-            .visuals
-            .iter()
-            .map(|visual| visual.hit(&self.input))
-            .collect();
         let layout = Layout {
-            items: &items,
+            items: &self.hits,
             grid: self.profile.grid,
         };
         let event = match event {
@@ -232,7 +271,7 @@ impl Model {
                     .input
                     .hit(&layout, point)
                     .and_then(|id| self.visuals.iter().find(|v| v.item.id == id))
-                    .and_then(|v| v.checkbox(&self.profile))
+                    .and_then(|v| v.checkbox)
                     .is_some_and(|hit| hit.contains(point))
                 {
                     mods.ctrl = true;
@@ -241,19 +280,12 @@ impl Model {
             }
             event => event,
         };
-        self.input.handle(&layout, self.profile.limits, event)
-    }
-    fn scene(&self) -> Scene<'_> {
-        Scene {
-            profile: &self.profile,
-            background: &self.background,
-            entries: &self.entries,
-            visuals: &self.visuals,
-            input: &self.input,
-            pointer: self.pointer,
-            active: self.active,
-            effect: self.effect,
-        }
+        let action = self.input.handle(&layout, self.profile.limits, event);
+        self.hover = self
+            .pointer
+            .filter(|_| self.input.active() && self.input.drag().is_none())
+            .and_then(|point| self.input.hit(&layout, point));
+        action
     }
     fn paint(&mut self, window: HWND) -> Result<()> {
         let Self {
@@ -263,25 +295,42 @@ impl Model {
             visuals,
             input,
             pointer,
-            active,
             effect,
+            hover,
             render,
             live,
             ..
         } = self;
+        let drag = input.drag();
+        let target = drag.and_then(|drag| drag.target);
+        let drop_badge = if effect.contains(DROPEFFECT_COPY) {
+            Some(DropBadge::Copy)
+        } else if effect.contains(DROPEFFECT_LINK) {
+            Some(DropBadge::Link)
+        } else if target.is_some() && *effect == DROPEFFECT_NONE {
+            Some(DropBadge::Blocked)
+        } else {
+            None
+        };
         render.draw(
             window,
             &Scene {
                 profile,
                 background,
-                entries,
                 visuals,
-                input,
                 pointer: *pointer,
-                active: *active,
-                effect: *effect,
+                active: input.active(),
+                selected: input.selected(),
+                focus: input.focus(),
+                expanded: input.raised(),
+                hot: *hover,
+                marquee: input.marquee(),
+                drag,
+                folder_highlight: target.filter(|_| *effect != DROPEFFECT_NONE),
+                drop_badge,
             },
             *live,
+            entries.iter().map(|entry| (entry.id, &entry.icon)),
         )
     }
     fn paths(&self, ids: &[usize]) -> Result<Vec<PathBuf>> {
@@ -341,28 +390,29 @@ impl Model {
         let pt = |p: Point| [p.x, p.y];
         let work = self.area.work;
         let color = self.background.color.0;
+        let expanded = self.input.raised();
         json!({
             "version": 1, "dpi": self.profile.dpi,
             "work_area_screen": [work.left, work.top, work.right, work.bottom],
             "grid": { "origin": pt(self.profile.grid.origin), "spacing": pt(self.profile.grid.step),
                 "icon_inset": pt(self.profile.inset), "icon_size": self.profile.icon },
             "background": { "wallpaper": self.background.image.is_some(), "color": [color & 255, (color >> 8) & 255, (color >> 16) & 255] },
-            "single_click": self.profile.limits.single_click, "checkboxes": self.profile.checkboxes, "active": self.active,
+            "single_click": self.profile.limits.single_click, "checkboxes": self.profile.checkboxes, "active": self.input.active(),
             "captured": !unsafe { keys::GetCapture() }.is_null(),
-            "hover": self.scene().hot(), "focus": self.input.focus(), "anchor": self.input.anchor(),
+            "hover": self.hover, "focus": self.input.focus(), "anchor": self.input.anchor(),
             "selected": self.input.selected(), "marquee": self.input.marquee().map(rect),
             "drag": self.input.drag().map(|drag| json!({
                 "delta": pt(drag.delta), "target": drag.target, "effect": effect_name(self.effect),
                 "placements": drag.placements.iter().map(|p| json!({"id":p.id, "cell":pt(p.cell)})).collect::<Vec<_>>()
             })),
             "items": self.visuals.iter().filter_map(|v| {
-                let hit = v.hit(&self.input);
+                let hit = v.item;
                 let entry = self.entries.iter().find(|entry| entry.id == hit.id)?;
                 Some(json!({
                     "id":hit.id, "name":entry.name, "filename":entry.path.file_name().map(|v| v.to_string_lossy()),
-                    "folder":hit.folder, "cell":pt(hit.cell), "icon":rect(v.icon), "label":rect(v.label_bounds(&self.input)),
-                    "hit_icon":rect(hit.icon), "hit_label":rect(hit.label),
-                    "label_lines":v.lines(&self.input), "icon_alpha_bounds": entry.icon.alpha_bounds().map(rect),
+                    "folder":hit.folder, "cell":pt(hit.cell), "icon":rect(v.icon), "label":rect(v.label_bounds(expanded)),
+                    "hit_icon":rect(hit.icon), "hit_label":rect(hit.label_at(expanded)),
+                    "label_lines":v.lines(expanded), "icon_alpha_bounds": entry.icon.alpha_bounds().map(rect),
                 }))
             }).collect::<Vec<_>>(), "last_action":self.last,
         })
@@ -441,10 +491,7 @@ impl Window {
         }
         let Some((action, capture, repaint)) = (|| {
             let mut state = self.model.try_borrow_mut().ok()?;
-            let old_hot = state.scene().hot();
-            if let Event::Focus(active) = event {
-                state.active = active;
-            }
+            let old_hot = state.hover;
             if let Some(pointer) = pointer {
                 state.pointer = pointer;
             }
@@ -453,8 +500,7 @@ impl Window {
                 state.set_drag(window, &*self.host);
             }
             let tracking = state.input.tracking();
-            let repaint =
-                !matches!(event, Event::Move(..)) || tracking || old_hot != state.scene().hot();
+            let repaint = !matches!(event, Event::Move(..)) || tracking || old_hot != state.hover;
             Some((action, tracking, repaint))
         })() else {
             return;
