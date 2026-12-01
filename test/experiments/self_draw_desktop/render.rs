@@ -30,14 +30,6 @@ fn rect(r: Rect) -> D2D_RECT_F {
         bottom: r.bottom as f32,
     }
 }
-fn offset(r: Rect, by: Point) -> Rect {
-    Rect {
-        left: r.left + by.x,
-        top: r.top + by.y,
-        right: r.right + by.x,
-        bottom: r.bottom + by.y,
-    }
-}
 fn color(red: u8, green: u8, blue: u8, alpha: u8) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: red as f32 / 255.,
@@ -234,6 +226,17 @@ pub(crate) struct Visual {
     pub checkbox: Option<Rect>,
 }
 impl Visual {
+    pub fn icon_rect(cell: Point, profile: &Profile) -> Rect {
+        let left = cell.x + profile.inset.x;
+        let top = cell.y + profile.inset.y;
+        Rect {
+            left,
+            top,
+            right: left + profile.icon,
+            bottom: top + profile.icon,
+        }
+    }
+
     pub fn new(
         id: usize,
         name: &str,
@@ -242,14 +245,7 @@ impl Visual {
         profile: &Profile,
         text: &Text,
     ) -> Result<Self> {
-        let left = cell.x + profile.inset.x;
-        let top = cell.y + profile.inset.y;
-        let icon = Rect {
-            left,
-            top,
-            right: left + profile.icon,
-            bottom: top + profile.icon,
-        };
+        let icon = Self::icon_rect(cell, profile);
         let width = (profile.grid.step.x - profile.px(4)).max(1);
         let label_x = cell.x + (profile.grid.step.x - width) / 2;
         let label_y = icon.bottom + profile.px(2);
@@ -286,6 +282,7 @@ impl Visual {
         Ok(Self {
             item: Item {
                 id,
+                image: icon,
                 icon: icon_hit,
                 label: Self::hit_label(label_bounds, icon_hit),
                 expanded_label: Self::hit_label(expanded_bounds, icon_hit),
@@ -316,18 +313,19 @@ impl Visual {
         };
         let mut moved = self.clone();
         moved.item.cell = cell;
-        moved.icon = offset(self.icon, shift);
-        moved.item.icon = offset(self.item.icon, shift);
-        moved.checkbox = self.checkbox.map(|check| offset(check, shift));
+        moved.icon = self.icon.translated(shift);
+        moved.item.image = moved.icon;
+        moved.item.icon = self.item.icon.translated(shift);
+        moved.checkbox = self.checkbox.map(|check| check.translated(shift));
         moved.origin = Point {
             x: self.origin.x + shift.x,
             y: self.origin.y + shift.y,
         };
-        moved.label_bounds = offset(self.label_bounds, shift);
-        moved.item.label = offset(self.item.label, shift);
+        moved.label_bounds = self.label_bounds.translated(shift);
+        moved.item.label = self.item.label.translated(shift);
         let lines = Self::expanded_limit(moved.origin.y, profile, text);
         if lines == self.expanded_lines {
-            moved.expanded_bounds = offset(self.expanded_bounds, shift);
+            moved.expanded_bounds = self.expanded_bounds.translated(shift);
         } else {
             let width = (profile.grid.step.x - profile.px(4)).max(1);
             moved.expanded = text.label(name, width, lines, false)?;
@@ -696,7 +694,7 @@ impl Device {
                         y: placement.cell.y - item.item.cell.y,
                     };
                     let tile = Self::tile(item, scene);
-                    self.border(offset(tile, delta), color(190, 222, 246, 145));
+                    self.border(tile.translated(delta), color(190, 222, 246, 145));
                 }
             }
             for visual in scene
@@ -728,7 +726,7 @@ impl Device {
         }
     }
     fn item(&self, visual: &Visual, scene: &Scene<'_>, style: Appearance) {
-        let tile = offset(Self::tile(visual, scene), style.shift);
+        let tile = Self::tile(visual, scene).translated(style.shift);
         if style.selected || style.hot || style.folder_target {
             let fill = if style.folder_target {
                 color(65, 152, 223, 105)
@@ -756,7 +754,7 @@ impl Device {
             if let Some(icon) = self.icons.get(&visual.item.id) {
                 self.target.DrawBitmap(
                     icon,
-                    Some(&rect(offset(visual.icon, style.shift))),
+                    Some(&rect(visual.icon.translated(style.shift))),
                     style.opacity,
                     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
                     None,

@@ -1,7 +1,7 @@
 //! Win32 message/capture adapter; gesture semantics stay in input.rs.
 use crate::{
     Result,
-    desktop::{Area, Background, Profile},
+    desktop::{Area, Background, Profile, Raster},
     fixture::report_path,
     host::{Entry, Host, Ids},
     input::{
@@ -13,7 +13,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -63,6 +63,7 @@ struct Model {
     hits: Vec<Item>,
     ids: Ids,
     positions: BTreeMap<usize, Point>,
+    reordered: BTreeSet<usize>,
     text: Text,
     render: Render,
     input: Input,
@@ -72,6 +73,11 @@ struct Model {
     drag: Option<(usize, FolderDrag)>,
     effect: DROPEFFECT,
     last: Value,
+}
+
+struct Projection {
+    positions: BTreeMap<usize, Point>,
+    visuals: Vec<Visual>,
 }
 
 impl Model {
@@ -97,6 +103,7 @@ impl Model {
             hits: Vec::new(),
             ids,
             positions: BTreeMap::new(),
+            reordered: BTreeSet::new(),
             text,
             render: Render::new()?,
             input: Input::default(),
@@ -111,6 +118,11 @@ impl Model {
         Ok(state)
     }
     fn layout(&mut self) -> Result<()> {
+        let projection = self.project(&self.entries)?;
+        self.install(projection);
+        Ok(())
+    }
+    fn project(&self, entries: &[Entry]) -> Result<Projection> {
         let grid = self.profile.grid;
         let slots: Vec<_> = (0..((grid.bounds.right - grid.origin.x) / grid.step.x).max(0))
             .flat_map(|x| {
@@ -122,50 +134,137 @@ impl Model {
                 })
             })
             .collect();
-        if slots.is_empty() && !self.entries.is_empty() {
-            return Err("工作区没有可用的图标位置".into());
-        }
-        let mut occupied = std::collections::BTreeSet::new();
-        self.positions.retain(|id, p| {
-            self.entries.iter().any(|entry| entry.id == *id)
-                && (self.live || slots.contains(p))
-                && (self.live || occupied.insert(*p))
-        });
-        for entry in &self.entries {
-            if let Some(native) = entry.native_position {
-                self.positions.entry(entry.id).or_insert(Point {
-                    x: native.x - self.area.work.left - self.profile.inset.x,
-                    y: native.y - self.area.work.top,
-                });
+        let positions = if self.live {
+            self.native_cells(entries, &slots)?
+        } else {
+            if slots.is_empty() && !entries.is_empty() {
+                return Err("工作区没有可用的图标位置".into());
+            }
+            let mut occupied = BTreeSet::new();
+            let mut positions: BTreeMap<_, _> = self
+                .positions
+                .iter()
+                .filter_map(|(&id, &cell)| {
+                    (entries.iter().any(|entry| entry.id == id)
+                        && slots.contains(&cell)
+                        && occupied.insert(cell))
+                    .then_some((id, cell))
+                })
+                .collect();
+            let mut free = slots.iter().filter(|cell| !occupied.contains(cell));
+            for entry in entries {
+                if let std::collections::btree_map::Entry::Vacant(position) =
+                    positions.entry(entry.id)
+                {
+                    let Some(&cell) = free.next() else { break };
+                    position.insert(cell);
+                }
+            }
+            positions
+        };
+        let visuals = entries
+            .iter()
+            .filter_map(|entry| positions.get(&entry.id).map(|&cell| (entry, cell)))
+            .map(|(entry, cell)| {
+                Visual::new(
+                    entry.id,
+                    &entry.name,
+                    entry.folder,
+                    cell,
+                    &self.profile,
+                    &self.text,
+                )
+                .map_err(|error| {
+                    if self.live {
+                        error
+                    } else {
+                        format!("排布 {}：{error}", entry.name).into()
+                    }
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Projection { positions, visuals })
+    }
+    fn native_cells(&self, entries: &[Entry], slots: &[Point]) -> Result<BTreeMap<usize, Point>> {
+        let old_native: BTreeMap<_, _> = self
+            .entries
+            .iter()
+            .map(|entry| (entry.id, entry.native_position))
+            .collect();
+        let bounds = self.profile.grid.bounds;
+        let icon_rect = |cell| Visual::icon_rect(cell, &self.profile);
+        let usable = |image: Rect, used: &[Rect]| {
+            let center = Point {
+                x: image.left + self.profile.icon / 2,
+                y: image.top + self.profile.icon / 2,
+            };
+            bounds.contains(center)
+                && used
+                    .iter()
+                    .all(|other| image.intersection(*other).is_none())
+        };
+        let native_cell = |entry: &Entry| {
+            entry.native_position.map(|p| Point {
+                x: p.x - self.area.work.left - self.profile.inset.x,
+                y: p.y - self.area.work.top,
+            })
+        };
+        let mut positions = BTreeMap::new();
+        let mut used = Vec::with_capacity(entries.len());
+        let mut ids = BTreeSet::new();
+        // Keep session edits and stable projections before looking at arrivals.
+        for entry in entries {
+            if !ids.insert(entry.id) {
+                return Err("桌面项目标识重复，无法安全排布".into());
+            }
+            if let Some(&cell) = self.positions.get(&entry.id).filter(|_| {
+                self.reordered.contains(&entry.id)
+                    || old_native.get(&entry.id) == Some(&entry.native_position)
+            }) {
+                let image = icon_rect(cell);
+                if usable(image, &used) {
+                    used.push(image);
+                    positions.insert(entry.id, cell);
+                }
             }
         }
-        self.visuals.clear();
-        let mut free = slots.iter().filter(|slot| !occupied.contains(slot));
-        for entry in &self.entries {
-            let cell = if let Some(cell) = self.positions.get(&entry.id) {
-                *cell
-            } else if let Some(cell) = free.next().copied() {
-                self.positions.insert(entry.id, cell);
-                cell
+        let mut conflicts = Vec::new();
+        for entry in entries {
+            if positions.contains_key(&entry.id) {
+                continue;
+            }
+            let preferred = native_cell(entry).unwrap_or(self.profile.grid.origin);
+            let image = icon_rect(preferred);
+            if usable(image, &used) {
+                used.push(image);
+                positions.insert(entry.id, preferred);
             } else {
-                break;
-            };
-            let result = Visual::new(
-                entry.id,
-                &entry.name,
-                entry.folder,
-                cell,
-                &self.profile,
-                &self.text,
-            );
-            self.visuals.push(if self.live {
-                result?
-            } else {
-                result.map_err(|error| format!("排布 {}：{error}", entry.name))?
-            });
+                conflicts.push((entry.id, preferred));
+            }
         }
+        // Only relocate actual conflicts, after all usable native anchors have
+        // been claimed. If we cannot show every item, leave Explorer in charge.
+        for (id, preferred) in conflicts {
+            let cell = slots
+                .iter()
+                .copied()
+                .filter(|&cell| usable(icon_rect(cell), &used))
+                .min_by_key(|cell| {
+                    let dx = i128::from(cell.x) - i128::from(preferred.x);
+                    let dy = i128::from(cell.y) - i128::from(preferred.y);
+                    (dx * dx + dy * dy, cell.y, cell.x)
+                })
+                .ok_or("当前工作区没有可安置全部原生项目的空位")?;
+            used.push(icon_rect(cell));
+            positions.insert(id, cell);
+        }
+        Ok(positions)
+    }
+    fn install(&mut self, Projection { positions, visuals }: Projection) {
+        self.reordered.retain(|id| positions.contains_key(id));
+        self.positions = positions;
+        self.visuals = visuals;
         self.sync_hit_layout();
-        Ok(())
     }
     fn sync_hit_layout(&mut self) {
         // Both consumers see the same row order, including after a reorder.
@@ -202,6 +301,9 @@ impl Model {
             ));
         }
         for (index, visual) in changes {
+            if self.live {
+                self.reordered.insert(visual.item.id);
+            }
             self.positions.insert(visual.item.id, visual.item.cell);
             self.visuals[index] = visual;
         }
@@ -209,9 +311,12 @@ impl Model {
         Ok(())
     }
     fn reload(&mut self, host: &dyn Host) -> Result<()> {
-        self.entries = host.entries(self.profile.icon, &mut self.ids)?;
+        let entries = host.entries(self.profile.icon, &mut self.ids)?;
+        let projection = self.project(&entries)?;
+        self.entries = entries;
         self.render.reset();
-        self.layout()
+        self.install(projection);
+        Ok(())
     }
     fn reconcile(&mut self, host: &dyn Host) -> Result<bool> {
         let paths = host.item_paths()?;
@@ -232,15 +337,20 @@ impl Model {
             .map(|entry| entry.path.clone())
             .collect()
     }
-    fn refresh_folder_icon(&mut self, host: &dyn Host, path: &Path) -> Result<bool> {
+    fn refresh_icon(
+        &mut self,
+        path: &Path,
+        folders_only: bool,
+        load: impl FnOnce(&Path, i32) -> Result<Raster>,
+    ) -> Result<bool> {
         let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|entry| entry.folder && entry.path == path)
+            .find(|entry| (!folders_only || entry.folder) && entry.path == path)
         else {
             return Ok(false);
         };
-        let image = host.folder_icon(path, self.profile.icon)?;
+        let image = load(path, self.profile.icon)?;
         if (image.width, image.height) == (entry.icon.width, entry.icon.height)
             && image.bytes == entry.icon.bytes
         {
@@ -455,6 +565,25 @@ impl Window {
         RefCell::new(Some(images))
     }
     fn refresh_folder_paths(&self, window: HWND, paths: &[PathBuf]) {
+        self.refresh_paths(window, paths, true, |path, size| {
+            self.host.folder_icon(path, size)
+        });
+    }
+    fn refresh_item_paths(
+        &self,
+        window: HWND,
+        paths: &[PathBuf],
+        load: impl FnMut(&Path, i32) -> Result<Raster>,
+    ) {
+        self.refresh_paths(window, paths, false, load);
+    }
+    fn refresh_paths(
+        &self,
+        window: HWND,
+        paths: &[PathBuf],
+        folders_only: bool,
+        mut load: impl FnMut(&Path, i32) -> Result<Raster>,
+    ) {
         if paths.is_empty() {
             return;
         }
@@ -464,7 +593,7 @@ impl Window {
         let mut display_changed = false;
         for path in paths {
             display_changed |= model
-                .refresh_folder_icon(&*self.host, path)
+                .refresh_icon(path, folders_only, &mut load)
                 .unwrap_or(false);
         }
         drop(model);

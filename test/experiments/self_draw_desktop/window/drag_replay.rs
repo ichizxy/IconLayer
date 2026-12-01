@@ -125,12 +125,19 @@ impl Host for ReplayHost<'_> {
 }
 
 fn replay(seeds: &[(Point, bool)], work_x: i32, work_y: i32) -> Model {
-    let work = RECT {
-        left: work_x,
-        top: work_y,
-        right: work_x + 2560,
-        bottom: work_y + 1394,
-    };
+    replay_in(
+        seeds,
+        RECT {
+            left: work_x,
+            top: work_y,
+            right: work_x + 2560,
+            bottom: work_y + 1394,
+        },
+    )
+    .unwrap()
+}
+
+fn replay_in(seeds: &[(Point, bool)], work: RECT) -> Result<Model> {
     let mut model = Model::new(
         &ReplayHost { seeds },
         Area {
@@ -138,10 +145,9 @@ fn replay(seeds: &[(Point, bool)], work_x: i32, work_y: i32) -> Model {
             monitor: work,
         },
         144,
-    )
-    .unwrap();
+    )?;
     model.send(Event::Focus(true));
-    model
+    Ok(model)
 }
 
 fn start(model: &mut Model, at: Point) {
@@ -310,4 +316,191 @@ fn live_drag_does_not_treat_an_unselected_items_hit_area_as_empty() {
     assert_eq!(release(&mut model, over_b), None);
     assert_eq!(model.positions[&0], p(1035, 1052));
     assert_eq!(model.positions[&1], p(1150, 1052));
+}
+
+#[test]
+fn live_arrival_cannot_cover_a_session_move_and_deletion_keeps_it() -> Result<()> {
+    let mut model = replay(&[(A, false)], 0, 0);
+    let from = p(A.x + 18, A.y + 40);
+    let to = p(from.x + STEP.x, from.y);
+    start(&mut model, from);
+    assert!(matches!(release(&mut model, to), Some(Action::Reorder(_))));
+
+    // Explorer still reports A's original anchor and puts the newcomer at B.
+    model.reload(&ReplayHost {
+        seeds: &[(A, false), (B, false)],
+    })?;
+    assert_eq!(model.visuals.len(), 2);
+    assert_eq!(model.positions[&0], p(B.x - 20, B.y));
+    assert_eq!(model.positions[&1], p(A.x - 20, A.y));
+    assert_eq!(model.input.hit(&model.hit_layout(), to), Some(0));
+    assert_eq!(model.input.hit(&model.hit_layout(), from), Some(1));
+    assert_eq!(model.input.selected(), &BTreeSet::from([0]));
+
+    model.reload(&ReplayHost {
+        seeds: &[(C, false)],
+    })?;
+    // The newcomer was deleted, and Explorer's new A anchor does not undo
+    // the explicit session edit.
+    assert_eq!(model.positions, BTreeMap::from([(0, p(B.x - 20, B.y))]));
+    assert_eq!(model.input.selected(), &BTreeSet::from([0]));
+    start(&mut model, to);
+    assert!(matches!(
+        release(&mut model, p(to.x + STEP.x, to.y)),
+        Some(Action::Reorder(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn live_unrelated_off_grid_item_does_not_stop_a_one_cell_move() {
+    let off_grid = p(C.x + 1, C.y);
+    let mut model = replay(&[(A, false), (off_grid, false)], 0, 0);
+    let from = p(A.x + 18, A.y + 40);
+    let to = p(from.x + STEP.x, from.y);
+    start(&mut model, from);
+    model.send(Event::Move(to, Modifiers::default()));
+    let preview = model.input.drag().unwrap().clone();
+    assert_eq!(preview.delta, p(115, 0));
+    assert_eq!(
+        preview.placements,
+        vec![Placement {
+            id: 0,
+            cell: p(B.x - 20, B.y)
+        }]
+    );
+    assert_eq!(
+        release(&mut model, to),
+        Some(Action::Reorder(preview.placements))
+    );
+    assert_eq!(model.positions[&1], p(off_grid.x - 20, off_grid.y));
+}
+
+#[test]
+fn live_mixed_group_moves_rigidly_and_never_partially_commits_a_collision() {
+    let free = p(C.x + 25, C.y + 4);
+    let blocker = p(free.x + STEP.x, free.y);
+    let mut model = replay(&[(A, false), (free, false), (blocker, false)], 0, 0);
+    let a = p(A.x + 18, A.y + 40);
+    let b = p(free.x + 18, free.y + 40);
+    let plain = Modifiers::default();
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..plain
+    };
+    start(&mut model, a);
+    assert_eq!(release(&mut model, a), None);
+    model.send(Event::LeftDown(b, ctrl, 200));
+    model.send(Event::LeftUp(b, ctrl, 250));
+    assert_eq!(model.input.selected(), &BTreeSet::from([0, 1]));
+
+    let original = model.positions.clone();
+    start(&mut model, a);
+    let blocked = p(a.x + STEP.x, a.y);
+    assert!(model.input.hit(&model.hit_layout(), blocked).is_none());
+    model.send(Event::Move(blocked, plain));
+    assert!(model.input.drag().unwrap().placements.is_empty());
+    assert_eq!(release(&mut model, blocked), None);
+    assert_eq!(model.positions, original);
+
+    start(&mut model, a);
+    let clear = p(a.x + STEP.x * 2, a.y);
+    model.send(Event::Move(clear, plain));
+    let preview = model.input.drag().unwrap().clone();
+    assert_eq!(preview.placements.len(), 2);
+    assert_eq!(
+        release(&mut model, clear),
+        Some(Action::Reorder(preview.placements))
+    );
+    for id in [0, 1] {
+        assert_eq!(
+            model.positions[&id],
+            p(original[&id].x + STEP.x * 2, original[&id].y)
+        );
+    }
+    assert_eq!(model.positions[&2], original[&2]);
+}
+
+#[test]
+fn live_free_image_wins_over_a_neighbors_invisible_hit_padding() {
+    let free = p(A.x + 75, A.y);
+    let mut model = replay(&[(A, false), (free, false)], 0, 0);
+    let a = p(A.x + 65, A.y + 40);
+    assert!(model.visuals[1].item.icon.contains(a));
+    assert!(!model.visuals[1].icon.contains(a));
+    assert_eq!(model.input.hit(&model.hit_layout(), a), Some(0));
+
+    let b = p(free.x + 18, free.y + 40);
+    start(&mut model, b);
+    assert_eq!(
+        release(&mut model, p(b.x, b.y + STEP.y)),
+        Some(Action::Reorder(vec![Placement {
+            id: 1,
+            cell: p(free.x - 20, free.y + STEP.y)
+        }]))
+    );
+}
+
+#[test]
+fn live_duplicate_native_anchors_are_resolved_without_moving_other_items() {
+    let mut model = replay(&[(A, false), (A, false), (C, false)], 0, 0);
+    assert_eq!(model.positions[&0], p(A.x - 20, A.y));
+    assert_ne!(model.positions[&1], model.positions[&0]);
+    assert_eq!(model.positions[&2], p(C.x - 20, C.y));
+    let c = p(C.x + 18, C.y + 40);
+    start(&mut model, c);
+    assert!(matches!(
+        release(&mut model, p(c.x + STEP.x, c.y)),
+        Some(Action::Reorder(_))
+    ));
+}
+
+#[test]
+fn live_edge_clipping_and_cross_monitor_release_are_kept_local() {
+    let offset = p(-2560, 47);
+    let left_edge = p(offset.x + 2517, offset.y + 160);
+    let right_native = p(20, 160);
+    let mut left = replay(&[(left_edge, false)], offset.x, offset.y);
+    let right = replay(&[(right_native, false)], 0, 0);
+    let initial_right = right.positions.clone();
+    let grab = p(2540, 200);
+    assert_eq!(left.input.hit(&left.hit_layout(), grab), Some(0));
+    assert_eq!(left.visuals[0].icon.left, 2517);
+    start(&mut left, grab);
+    assert_eq!(release(&mut left, p(2580, 200)), None);
+    assert_eq!(left.visuals[0].icon.left, 2517);
+    start(&mut left, grab);
+    assert!(matches!(
+        release(&mut left, p(grab.x - STEP.x, grab.y)),
+        Some(Action::Reorder(_))
+    ));
+    assert_eq!(left.visuals[0].icon.left, 2517 - STEP.x);
+    assert_eq!(right.positions, initial_right);
+}
+
+#[test]
+fn live_capacity_error_does_not_drop_or_partially_install_items() -> Result<()> {
+    let work = RECT {
+        left: 0,
+        top: 0,
+        right: STEP.x,
+        bottom: STEP.y + 2,
+    };
+    let anchor = p(20, 2);
+    let mut model = replay_in(&[(anchor, false)], work)?;
+    let grab = p(38, 42);
+    start(&mut model, grab);
+    assert_eq!(release(&mut model, grab), None);
+    let error = model
+        .reload(&ReplayHost {
+            seeds: &[(anchor, false), (anchor, false)],
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "当前工作区没有可安置全部原生项目的空位");
+    assert_eq!(model.entries.len(), 1);
+    assert_eq!(model.visuals.len(), 1);
+    assert_eq!(model.positions, BTreeMap::from([(0, p(0, 2))]));
+    assert_eq!(model.input.hit(&model.hit_layout(), grab), Some(0));
+    assert_eq!(model.input.selected(), &BTreeSet::from([0]));
+    Ok(())
 }

@@ -55,9 +55,11 @@ impl Driver {
         let make = |id, col, row, folder| {
             let (x, y) = (10 + col * 100, 20 + row * 100);
             let label = rect(x + 12, y + 55, x + 80, y + 73);
+            let image = rect(x + 25, y + 5, x + 65, y + 45);
             Item {
                 id,
-                icon: rect(x + 25, y + 5, x + 65, y + 45),
+                image,
+                icon: image,
                 label,
                 expanded_label: label,
                 cell: pt(x, y),
@@ -403,6 +405,7 @@ fn occupied_destinations_use_the_nearest_vacated_grid_cell_with_a_stable_tie() {
     };
     let item = |id, x, y| Item {
         id,
+        image: rect(x + 25, y + 5, x + 65, y + 45),
         cell: pt(x, y),
         ..d.items[0]
     };
@@ -433,18 +436,21 @@ fn occupied_destinations_use_the_nearest_vacated_grid_cell_with_a_stable_tie() {
 
     // The moving group reuses one of its old cells, so only the other is
     // truly vacant. The unrelated fourth item never appears in the edit.
-    items[1].cell = pt(110, 20);
-    items[2].cell = pt(310, 20);
+    items[1] = item(10, 110, 20);
+    items[2] = item(30, 310, 20);
     assert_eq!(
         plan(&items, 100, 0),
         Some(places(&[(20, 310, 20), (10, 210, 20), (30, 110, 20),]))
     );
 
-    // Reject a duplicate slot, an off-lattice item, or a duplicate identity.
-    for bad in [item(40, 110, 20), item(40, 10, 221), item(20, 10, 220)] {
-        items[3] = bad;
-        assert_eq!(plan(&items, 100, 0), None);
-    }
+    items[3] = item(40, 10, 221);
+    assert_eq!(
+        plan(&items, 100, 0),
+        Some(places(&[(20, 310, 20), (10, 210, 20), (30, 110, 20),]))
+    );
+    // Identities, unlike native coordinates, must be unique.
+    items[3] = item(20, 10, 220);
+    assert_eq!(plan(&items, 100, 0), None);
 }
 
 #[test]

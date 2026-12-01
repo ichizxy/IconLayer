@@ -29,7 +29,7 @@ impl Rect {
         (self.left..self.right).contains(&p.x) && (self.top..self.bottom).contains(&p.y)
     }
 
-    fn intersection(self, other: Self) -> Option<Self> {
+    pub(crate) fn intersection(self, other: Self) -> Option<Self> {
         let result = Self {
             left: self.left.max(other.left),
             top: self.top.max(other.top),
@@ -37,6 +37,15 @@ impl Rect {
             bottom: self.bottom.min(other.bottom),
         };
         (result.left < result.right && result.top < result.bottom).then_some(result)
+    }
+
+    pub(crate) fn translated(self, delta: Point) -> Self {
+        Self {
+            left: self.left + delta.x,
+            top: self.top + delta.y,
+            right: self.right + delta.x,
+            bottom: self.bottom + delta.y,
+        }
     }
 
     fn covering(a: Point, b: Point) -> Self {
@@ -52,6 +61,8 @@ impl Rect {
 #[derive(Clone, Copy, Debug)]
 pub struct Item {
     pub id: usize,
+    /// The painted image, without the extra hit padding of the list view.
+    pub image: Rect,
     pub icon: Rect,
     pub label: Rect,
     pub expanded_label: Rect,
@@ -94,10 +105,27 @@ impl Layout<'_> {
         if !self.grid.bounds.contains(p) {
             return None;
         }
-        let covers =
-            |i: &&Item| accept(i) && (i.icon.contains(p) || i.label_at(raised).contains(p));
-        let top = raised.and_then(|id| self.item(id)).filter(covers);
-        top.or_else(|| self.items.iter().rev().find(covers))
+        let top = raised.and_then(|id| self.item(id));
+        let mut padding = None;
+        for item in top.into_iter().chain(
+            self.items
+                .iter()
+                .rev()
+                .filter(|item| raised != Some(item.id)),
+        ) {
+            if !accept(item) {
+                continue;
+            }
+            if item.image.contains(p) || item.label_at(raised).contains(p) {
+                return Some(item);
+            }
+            // Native free positions can put one item's padded hit rect over
+            // another's visible pixels. Padding must not steal those clicks.
+            if padding.is_none() && item.icon.contains(p) {
+                padding = Some(item);
+            }
+        }
+        padding
     }
 
     fn item(&self, id: usize) -> Option<&Item> {
