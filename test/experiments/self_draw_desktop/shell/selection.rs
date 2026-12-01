@@ -3,7 +3,7 @@ use super::*;
 use std::{cell::RefCell, rc::Rc};
 use windows::{
     Win32::{
-        Foundation::{GlobalFree, S_OK},
+        Foundation::{E_ABORT, GlobalFree, S_OK},
         System::{
             DataExchange::RegisterClipboardFormatW,
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
@@ -28,7 +28,7 @@ pub(crate) enum DeleteOutcome {
 pub(crate) struct AcrossFolders {
     ids: Vec<Pidl>,
     items: IShellItemArray,
-    witnesses: Vec<(PathBuf, organizer::ItemId)>,
+    delete_sources: Option<Vec<FileWitness>>,
 }
 
 pub(super) fn bind(window: HWND, items: &[IShellItem]) -> Result<MenuContext> {
@@ -61,7 +61,6 @@ pub(super) fn bind(window: HWND, items: &[IShellItem]) -> Result<MenuContext> {
             parent.GetUIObjectOf(window, &children, None)?
         }));
     }
-    let witnesses = items.iter().filter_map(file_witness).collect();
     let mut unique = std::collections::BTreeSet::new();
     if !ids.iter().all(|id| unique.insert(id_bytes(id))) {
         return Err("不能向 Windows 提交重复的源项目".into());
@@ -72,7 +71,7 @@ pub(super) fn bind(window: HWND, items: &[IShellItem]) -> Result<MenuContext> {
     Ok(MenuContext::AcrossFolders(AcrossFolders {
         ids,
         items,
-        witnesses,
+        delete_sources: None,
     }))
 }
 
@@ -92,14 +91,29 @@ fn id_bytes(id: &Pidl) -> &[u8] {
     unsafe { std::slice::from_raw_parts(id.0.cast(), ILGetSize(Some(id.0)) as usize) }
 }
 
-fn file_witness(item: &IShellItem) -> Option<(PathBuf, organizer::ItemId)> {
+fn file_path(item: &IShellItem) -> Option<PathBuf> {
     let name = ShellText(unsafe { item.GetDisplayName(SIGDN_FILESYSPATH).ok()? });
     if name.0.is_null() {
         return None;
     }
-    let path = PathBuf::from(OsString::from_wide(unsafe { name.0.as_wide() }));
-    let witness = crate::host::observe_file(&path)?;
-    Some((path, witness.key))
+    Some(PathBuf::from(OsString::from_wide(unsafe {
+        name.0.as_wide()
+    })))
+}
+
+#[derive(Clone)]
+struct FileWitness {
+    path: PathBuf,
+    key: organizer::ItemId,
+}
+
+impl FileWitness {
+    fn still_matches(&self) -> bool {
+        // Reject remote drives, recall placeholders and reparse points along
+        // the path before opening the selected entry without following it.
+        local_metadata(&self.path).is_some()
+            && crate::host::observe_file(&self.path).is_some_and(|current| current.key == self.key)
+    }
 }
 
 fn verify(items: &IShellItemArray, expected: &[Pidl]) -> Result<()> {
@@ -116,35 +130,57 @@ fn verify(items: &IShellItemArray, expected: &[Pidl]) -> Result<()> {
 }
 
 impl AcrossFolders {
-    fn validate_witnesses(&self) -> Result<()> {
-        if self.witnesses.iter().any(|(path, key)| {
-            crate::host::observe_file(path).is_none_or(|witness| &witness.key != key)
-        }) {
-            return Err("所选来源已移走或更换；未执行 Windows 操作".into());
-        }
-        Ok(())
+    pub(crate) fn set_delete_sources<'a>(
+        &mut self,
+        keys: impl Iterator<Item = Option<(&'a Path, &'a organizer::ItemId)>>,
+    ) {
+        // These keys describe the already displayed rows. Sampling a new key
+        // when opening the menu can accidentally authorize a replacement.
+        let supplied = keys.collect::<Option<Vec<_>>>();
+        self.delete_sources = supplied
+            .filter(|keys| keys.len() == self.ids.len())
+            .and_then(|keys| {
+                keys.into_iter()
+                    .enumerate()
+                    .map(|(i, (path, key))| {
+                        let item = unsafe { self.items.GetItemAt(i as u32).ok()? };
+                        let exact = file_path(&item)?;
+                        (exact == path).then(|| FileWitness {
+                            path: exact,
+                            key: key.clone(),
+                        })
+                    })
+                    .collect()
+            });
     }
 
-    fn can_delete(&self) -> bool {
+    fn deletion_preflight(&self) -> Result<&[FileWitness]> {
+        verify(&self.items, &self.ids)?;
+        let sources = self
+            .delete_sources
+            .as_deref()
+            .ok_or("无法确认全部选定来源；未执行 Windows 操作")?;
+        if !sources.iter().all(FileWitness::still_matches) {
+            return Err("所选来源已移走或更换；未执行 Windows 操作".into());
+        }
         // SFGAO_VALIDATE verifies the objects at their original Shell
         // identities, not a shortcut target or an inferred filename.
         let attrs = SFGAO_CANDELETE | SFGAO_VALIDATE;
-        (0..self.ids.len() as u32).all(|i| {
+        if !(0..self.ids.len() as u32).all(|i| {
             unsafe {
                 self.items
                     .GetItemAt(i)
                     .and_then(|item| item.GetAttributes(attrs))
             }
             .is_ok_and(|flags| flags.contains(SFGAO_CANDELETE))
-        })
+        }) {
+            return Err("所选项目已变更，或并非全部可由 Windows 删除".into());
+        }
+        Ok(sources)
     }
 
     pub(crate) fn delete(&self, window: HWND) -> Result<DeleteOutcome> {
-        verify(&self.items, &self.ids)?;
-        self.validate_witnesses()?;
-        if !self.can_delete() {
-            return Err("所选项目已变更，或并非全部可由 Windows 删除".into());
-        }
+        let sources = self.deletion_preflight()?;
         let progress = Rc::new(RefCell::new(DeleteProgress {
             ids: self
                 .ids
@@ -153,6 +189,8 @@ impl AcrossFolders {
                 .collect(),
             completed: vec![false; self.ids.len()],
             failure: None,
+            unsafe_source: false,
+            sources: sources.to_vec(),
         }));
         if progress.borrow().ids.iter().any(|id| id.0.is_null()) {
             return Err("无法跟踪完整的 Windows 删除操作".into());
@@ -178,6 +216,12 @@ impl AcrossFolders {
         let progress = progress.borrow();
         let completed = progress.completed.iter().filter(|&&value| value).count();
         let total = self.ids.len();
+        if progress.unsafe_source {
+            return Err(format!(
+                "选定来源在删除过程中已变更。Windows 确认删除 {completed}/{total} 项；其余已停止"
+            )
+            .into());
+        }
         if completed == total
             && perform.is_ok()
             && matches!(aborted, Ok(false))
@@ -205,7 +249,6 @@ impl AcrossFolders {
     }
 
     fn properties_data(&self) -> Result<IDataObject> {
-        self.validate_witnesses()?;
         let attrs = SFGAO_FILESYSTEM | SFGAO_HASPROPSHEET;
         if !unsafe { self.items.GetAttributes(SIATTRIBFLAGS_AND, attrs)? }.contains(attrs) {
             return Err("所选项目没有可合并的 Windows 属性".into());
@@ -281,7 +324,7 @@ impl AcrossFolders {
         }
         unsafe {
             let menu = Menu(CreatePopupMenu()?);
-            if self.can_delete() {
+            if self.deletion_preflight().is_ok() {
                 AppendMenuW(menu.0, MF_STRING, DELETE as usize, w!("删除"))?;
             }
             if self.properties_data().is_ok() {
@@ -325,9 +368,29 @@ struct DeleteProgress {
     ids: Vec<Pidl>,
     completed: Vec<bool>,
     failure: Option<HRESULT>,
+    unsafe_source: bool,
+    sources: Vec<FileWitness>,
 }
 
 impl DeleteProgress {
+    fn will_delete(&mut self, item: Option<&IShellItem>) -> bool {
+        let still_safe = !self.unsafe_source
+            && item.is_some_and(|item| {
+                let Ok(id) = absolute(item) else {
+                    return false;
+                };
+                self.ids
+                    .iter()
+                    .position(|expected| same_id(expected, &id))
+                    .is_some_and(|i| {
+                        let source = &self.sources[i];
+                        file_path(item).is_some_and(|path| path == source.path)
+                            && source.still_matches()
+                    })
+            });
+        self.unsafe_source |= !still_safe;
+        still_safe
+    }
     fn note_failure(&mut self, status: HRESULT) {
         if status.is_err() && !operation_cancelled(&windows::core::Error::from_hresult(status)) {
             self.failure.get_or_insert(status);
@@ -338,7 +401,7 @@ impl DeleteProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, os::windows::process::CommandExt};
 
     #[test]
     fn mixed_menu_binds_exact_link_source_and_refuses_replacement_before_delete() -> Result<()> {
@@ -379,10 +442,19 @@ mod tests {
             MenuContext::Native(_)
         ));
         assert!(!single_child(absolute(&from_a)?.0));
-        let MenuContext::AcrossFolders(mixed) = bind(HWND::default(), &[from_a, from_link])? else {
+        let MenuContext::AcrossFolders(mut mixed) =
+            bind(HWND::default(), &[from_a.clone(), from_link.clone()])?
+        else {
             panic!("different real parents must not be sent to GetUIObjectOf");
         };
-        assert_eq!(mixed.witnesses.len(), 2);
+        let a_key = crate::host::observe_file(&a).unwrap().key;
+        let link_key = crate::host::observe_file(&link).unwrap().key;
+        // With no witness on one displayed row, native properties still
+        // see all objects, but no part of the selection can be deleted.
+        mixed.set_delete_sources([Some((a.as_path(), &a_key)), None].into_iter());
+        assert!(mixed.deletion_preflight().is_err());
+        assert!(mixed.delete(HWND::default()).is_err());
+        assert_eq!(fs::read_to_string(&a)?, "original");
         let data = mixed.properties_data()?;
         let roundtrip: IShellItemArray = unsafe { SHCreateShellItemArrayFromDataObject(&data)? };
         assert_eq!(unsafe { roundtrip.GetCount()? }, 2);
@@ -396,10 +468,49 @@ mod tests {
         assert_eq!(read_path(0)?, a);
         assert_eq!(read_path(1)?, link);
         assert!(!same_id(&absolute(&from_b)?, &mixed.ids[1]));
+        mixed.set_delete_sources(
+            [
+                Some((a.as_path(), &a_key)),
+                Some((link.as_path(), &link_key)),
+            ]
+            .into_iter(),
+        );
+        let sources = mixed.deletion_preflight()?.to_vec();
+        let progress = Rc::new(RefCell::new(DeleteProgress {
+            ids: vec![absolute(&from_a)?, absolute(&from_link)?],
+            completed: vec![false; 2],
+            failure: None,
+            unsafe_source: false,
+            sources,
+        }));
+        let sink: IFileOperationProgressSink = DeleteSink(progress.clone()).into();
+        // The first callback can be valid while the second source changes.
+        unsafe {
+            sink.PreDeleteItem(0, &from_link)?;
+        }
         let moved = a.with_extension("moved");
         fs::rename(&a, &moved)?;
         fs::write(&a, "replacement")?;
-        let error = mixed
+        assert!(unsafe { sink.PreDeleteItem(0, &from_a) }.is_err());
+        assert!(unsafe { sink.PreDeleteItem(0, &from_link) }.is_err());
+        assert!(progress.borrow().unsafe_source);
+
+        // Open a new menu after the replacement while the displayed row is
+        // still bound to the old identity. A fresh PIDL cannot authorize it.
+        let MenuContext::AcrossFolders(mut stale_row) =
+            bind(HWND::default(), &[item(&a)?, from_link.clone()])?
+        else {
+            unreachable!()
+        };
+        stale_row.set_delete_sources(
+            [
+                Some((a.as_path(), &a_key)),
+                Some((link.as_path(), &link_key)),
+            ]
+            .into_iter(),
+        );
+        assert!(stale_row.deletion_preflight().is_err());
+        let error = stale_row
             .delete(HWND::default())
             .err()
             .expect("no native deletion of a stale selection");
@@ -411,6 +522,44 @@ mod tests {
             fs::read_to_string(&b)?,
             "link target must not be treated as selected"
         );
+
+        // Even matching the target's file key must not authorize a source
+        // reached through a reparse parent. Use a private junction only.
+        let real = temp.join("target");
+        let junction = temp.join("junction");
+        fs::create_dir(&real)?;
+        let payload = real.join("through-junction.txt");
+        fs::write(&payload, "reparse target unchanged")?;
+        if std::os::windows::fs::symlink_dir(&real, &junction).is_err() {
+            let cmd = PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing SystemRoot")?)
+                .join("System32/cmd.exe");
+            let output = std::process::Command::new(cmd)
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&real)
+                .creation_flags(0x08000000)
+                .output()?;
+            assert!(output.status.success(), "isolated junction fixture failed");
+        }
+        let through_junction = junction.join(payload.file_name().unwrap());
+        let key = crate::host::observe_file(&payload).unwrap().key;
+        let MenuContext::AcrossFolders(mut unsafe_group) =
+            bind(HWND::default(), &[from_link, item(&through_junction)?])?
+        else {
+            unreachable!()
+        };
+        unsafe_group.set_delete_sources(
+            [
+                Some((link.as_path(), &link_key)),
+                Some((through_junction.as_path(), &key)),
+            ]
+            .into_iter(),
+        );
+        assert!(unsafe_group.deletion_preflight().is_err());
+        assert!(unsafe_group.delete(HWND::default()).is_err());
+        assert!(link.try_exists()?);
+        assert_eq!(fs::read_to_string(&payload)?, "reparse target unchanged");
+        fs::remove_dir(&junction)?; // Remove the link; never its target.
         Ok(())
     }
 }
@@ -453,8 +602,14 @@ impl IFileOperationProgressSink_Impl for DeleteSink_Impl {
         self.0.borrow_mut().note_failure(status);
         Ok(())
     }
-    fn PreDeleteItem(&self, _: u32, _: Ref<IShellItem>) -> windows::core::Result<()> {
-        Ok(())
+    fn PreDeleteItem(&self, _: u32, item: Ref<IShellItem>) -> windows::core::Result<()> {
+        if self.0.borrow_mut().will_delete(item.as_ref()) {
+            Ok(())
+        } else {
+            // A failing PreDeleteItem cancels this item and all remaining
+            // operations; the caller reports any prior success exactly once.
+            Err(windows::core::Error::from_hresult(E_ABORT))
+        }
     }
     fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
         Ok(())

@@ -168,6 +168,19 @@ pub(crate) struct Ids {
 }
 
 impl Ids {
+    pub(crate) fn displayed_file_key<'a>(
+        &'a self,
+        entry: &'a Entry,
+    ) -> Option<&'a organizer::ItemId> {
+        if let Some(external) = &entry.external {
+            return external.file_key.as_ref();
+        }
+        let (identity, key) = self.origins.get(&shell_identity(&entry.path))?;
+        (identity == &entry.identity)
+            .then_some(key.as_ref())
+            .flatten()
+    }
+
     pub(crate) fn restore_origins(&mut self, layout: &organizer::LayoutState) {
         for (id, witness) in layout.origin_witnesses() {
             if witness.retired {

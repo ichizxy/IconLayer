@@ -1191,7 +1191,16 @@ impl Window {
                     self.report();
                     return Ok(());
                 }
-                let context = self.host.menu(window, paths.as_deref())?;
+                let mut context = self.host.menu(window, paths.as_deref())?;
+                if let (shell::MenuContext::AcrossFolders(selection), Some(ids)) =
+                    (&mut context, &ids)
+                {
+                    let model = self.model.borrow();
+                    selection.set_delete_sources(ids.iter().map(|id| {
+                        let row = model.entries.iter().find(|row| row.id == *id)?;
+                        Some((row.path.as_path(), model.ids.displayed_file_key(row)?))
+                    }));
+                }
                 self.model.borrow_mut().last = json!({"kind":kind,"items":ids,"state":"shown"});
                 self.report();
                 unsafe {
