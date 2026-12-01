@@ -11,6 +11,9 @@ use windows::Win32::{
     UI::Shell::IContextMenu,
 };
 
+#[path = "drag_hwnd_check.rs"]
+mod drag_hwnd_check;
+
 const fn p(x: i32, y: i32) -> Point {
     Point { x, y }
 }
