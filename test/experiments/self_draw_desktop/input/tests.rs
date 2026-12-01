@@ -393,6 +393,59 @@ fn group_reorder_uses_release_position_keeps_offsets_and_reuses_vacated_cells() 
 }
 
 #[test]
+fn occupied_destinations_use_the_nearest_vacated_grid_cell_with_a_stable_tie() {
+    let d = Driver::new();
+    let grid = Grid {
+        bounds: rect(-20, -10, 445, 340),
+        ..GRID
+    };
+    let item = |id, x, y| Item {
+        id,
+        cell: pt(x, y),
+        ..d.items[0]
+    };
+    let plan = |items: &[Item], dx, dy| {
+        placement(
+            &Layout { items, grid },
+            &BTreeSet::from([10, 20]),
+            pt(dx, dy),
+        )
+    };
+    let places = |values: &[(usize, i32, i32)]| {
+        values
+            .iter()
+            .map(|&(id, x, y)| Placement { id, cell: pt(x, y) })
+            .collect::<Vec<_>>()
+    };
+
+    let mut items = [
+        item(20, 210, 20), // right comes first in the original layout
+        item(10, 10, 20),
+        item(30, 110, 120),
+        item(40, 10, 220),
+    ];
+    assert_eq!(
+        plan(&items, 100, 100),
+        Some(places(&[(20, 310, 120), (10, 110, 120), (30, 210, 20),]))
+    );
+
+    // The moving group reuses one of its old cells, so only the other is
+    // truly vacant. The unrelated fourth item never appears in the edit.
+    items[1].cell = pt(110, 20);
+    items[2].cell = pt(310, 20);
+    assert_eq!(
+        plan(&items, 100, 0),
+        Some(places(&[(20, 310, 20), (10, 210, 20), (30, 110, 20),]))
+    );
+
+    // Reject a duplicate slot, an off-lattice item, or a duplicate identity.
+    for bad in [item(40, 110, 20), item(40, 10, 221), item(20, 10, 220)] {
+        items[3] = bad;
+        assert_eq!(plan(&items, 100, 0), None);
+    }
+}
+
+#[test]
 fn group_edge_clamps_once_and_cancel_or_lost_capture_leaves_no_preview() {
     let edge = pt(340, 337);
     for cancel in [

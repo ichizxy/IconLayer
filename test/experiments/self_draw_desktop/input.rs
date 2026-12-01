@@ -1,10 +1,6 @@
 //! Desktop selection and pointer gestures in the host's physical coordinates.
 //! The host owns input capture and commits actions. Previews never edit layout.
-use desktop_organizer::domain::{
-    catalog::ItemTarget,
-    desktop_surface::{DesktopPosition, DesktopSurface},
-};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[cfg(test)]
 #[path = "input/tests.rs"]
@@ -74,11 +70,16 @@ pub struct Layout<'a> {
 }
 
 impl Layout<'_> {
-    fn hit(&self, p: Point, raised: Option<usize>) -> Option<&Item> {
+    fn hit(
+        &self,
+        p: Point,
+        raised: Option<usize>,
+        accept: impl Fn(&Item) -> bool,
+    ) -> Option<&Item> {
         if !self.grid.bounds.contains(p) {
             return None;
         }
-        let covers = |i: &&Item| i.icon.contains(p) || i.label.contains(p);
+        let covers = |i: &&Item| accept(i) && (i.icon.contains(p) || i.label.contains(p));
         let top = raised.and_then(|id| self.item(id)).filter(covers);
         top.or_else(|| self.items.iter().rev().find(covers))
     }
@@ -272,7 +273,7 @@ impl Input {
     }
 
     pub fn hit(&self, layout: &Layout<'_>, p: Point) -> Option<usize> {
-        layout.hit(p, self.raised()).map(|i| i.id)
+        layout.hit(p, self.raised(), |_| true).map(|i| i.id)
     }
 
     fn raised(&self) -> Option<usize> {
@@ -491,7 +492,6 @@ impl Input {
     }
 
     fn motion(&mut self, layout: &Layout<'_>, limits: Limits, p: Point, mods: Modifiers) {
-        let raised = self.raised();
         match self.gesture.as_mut() {
             Some(Gesture::Item(press))
                 if press.drag.is_some() || limits.dragged(press.click.origin, p) =>
@@ -503,7 +503,6 @@ impl Input {
                         &self.selection.ids,
                         press.click.origin,
                         p,
-                        raised,
                     ));
                 }
             }
@@ -710,7 +709,6 @@ fn drag_preview(
     selected: &BTreeSet<usize>,
     origin: Point,
     p: Point,
-    raised: Option<usize>,
 ) -> DragPreview {
     let mut preview = DragPreview {
         delta: Point {
@@ -723,9 +721,12 @@ fn drag_preview(
     if !layout.grid.bounds.contains(p) {
         return preview;
     }
-    if let Some(item) = layout.hit(p, raised) {
+    // A moving item is not a drop target. Depending on where it was grabbed,
+    // the pointer can still be over its old hit rectangle after the moving
+    // icon crosses the midpoint to a different grid slot.
+    if let Some(item) = layout.hit(p, None, |item| !selected.contains(&item.id)) {
         // A Shell target and a local grid edit are mutually exclusive.
-        if item.folder && !selected.contains(&item.id) {
+        if item.folder {
             preview.target = Some(item.id);
         }
     } else {
@@ -754,6 +755,13 @@ fn placement(
     if columns < 1 || rows < 1 {
         return None;
     }
+    // Keep the desktop grid's existing supported item and offset ranges.
+    const MAX_ITEMS: usize = 32_768;
+    const MAX_OFFSET: i32 = 65_536;
+    if layout.items.len() > MAX_ITEMS {
+        return None;
+    }
+    let mut ids = BTreeSet::new();
     let mut occupied = BTreeSet::new();
     let offsets: Option<Vec<_>> = layout
         .items
@@ -763,10 +771,13 @@ fn placement(
             let y = i.cell.y.checked_sub(origin.y)?;
             (x >= 0
                 && x < columns * step.x
+                && x <= MAX_OFFSET
                 && x % step.x == 0
                 && y >= 0
                 && y < rows * step.y
+                && y <= MAX_OFFSET
                 && y % step.y == 0
+                && ids.insert(i.id)
                 && occupied.insert((x, y)))
             .then_some((i.id, x, y))
         })
@@ -787,48 +798,44 @@ fn placement(
     if dx == 0 && dy == 0 {
         return Some(Vec::new());
     }
-    // Reuse production's grid reservation and vacated-cell collision resolver.
-    // Only the adapter sees fixture IDs; nothing reaches the actual Shell here.
-    let by_target: BTreeMap<_, _> = offsets
+    if right + dx > MAX_OFFSET || bottom + dy > MAX_OFFSET {
+        return None;
+    }
+    // All cells are already validated and snapped. Reserve the whole group
+    // first, then resolve collisions only into the group's genuinely vacant
+    // old cells. Keep layout order for both collision processing and ties.
+    let destinations: BTreeSet<_> = offsets
         .iter()
-        .map(|&(id, x, y)| (ItemTarget::Shell(id.to_string()), (id, x, y)))
+        .filter(|(id, _, _)| selected.contains(id))
+        .map(|&(_, x, y)| (x + dx, y + dy))
         .collect();
-    let initial: Vec<_> = offsets
+    let mut vacated: Vec<_> = offsets
         .iter()
-        .map(|&(id, x, y)| DesktopPosition {
-            target: ItemTarget::Shell(id.to_string()),
-            x,
-            y,
+        .filter_map(|&(id, x, y)| {
+            (selected.contains(&id) && !destinations.contains(&(x, y))).then_some((x, y))
         })
         .collect();
-    let targets: Vec<_> = initial.iter().map(|p| p.target.clone()).collect();
-    let moved = initial
-        .iter()
-        .filter(|p| selected.contains(&by_target[&p.target].0))
-        .map(|p| DesktopPosition {
-            target: p.target.clone(),
-            x: p.x + dx,
-            y: p.y + dy,
-        })
-        .collect();
-    let mut desktop = DesktopSurface { positions: initial };
-    desktop
-        .relocate(&targets, moved, columns, (step.x, step.y))
-        .ok()?;
-    Some(
-        desktop
-            .positions
-            .into_iter()
-            .filter_map(|p| {
-                let &(id, x, y) = by_target.get(&p.target)?;
-                (x != p.x || y != p.y).then_some(Placement {
-                    id,
-                    cell: Point {
-                        x: origin.x + p.x,
-                        y: origin.y + p.y,
-                    },
-                })
-            })
-            .collect(),
-    )
+    let mut result = Vec::new();
+    for (id, x, y) in offsets {
+        let (next_x, next_y) = if selected.contains(&id) {
+            (x + dx, y + dy)
+        } else if destinations.contains(&(x, y)) {
+            let (nearest, _) = vacated.iter().enumerate().min_by_key(|(_, (vx, vy))| {
+                let x_distance = i64::from(*vx) - i64::from(x);
+                let y_distance = i64::from(*vy) - i64::from(y);
+                x_distance * x_distance + y_distance * y_distance
+            })?;
+            vacated.remove(nearest)
+        } else {
+            continue;
+        };
+        result.push(Placement {
+            id,
+            cell: Point {
+                x: origin.x + next_x,
+                y: origin.y + next_y,
+            },
+        });
+    }
+    Some(result)
 }

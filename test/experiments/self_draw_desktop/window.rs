@@ -30,6 +30,9 @@ use windows_sys::Win32::UI::{
 
 #[path = "window/attached.rs"]
 mod attached;
+#[cfg(test)]
+#[path = "window/drag_replay.rs"]
+mod drag_replay;
 #[path = "window/folder_icons.rs"]
 mod folder_icons;
 #[cfg(test)]
