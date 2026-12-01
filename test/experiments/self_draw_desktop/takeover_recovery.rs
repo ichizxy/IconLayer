@@ -218,8 +218,20 @@ impl Native {
             n.pid == self.pid && n.tid == self.tid && n.parent == self.parent && n.root == self.root
         })
     }
-    fn tagged(self, marker: usize) -> bool {
-        self.same() && unsafe { GetPropW(self.window, tag_property()) } as usize == marker
+    fn same_object(self) -> bool {
+        owner(self.window) == (self.pid, self.tid)
+            && class(self.window)
+                == if self.fixture {
+                    FIXTURE_CLASS
+                } else {
+                    "SysListView32"
+                }
+    }
+    fn owns_tag(self, marker: usize) -> bool {
+        self.same_object() && unsafe { GetPropW(self.window, tag_property()) } as usize == marker
+    }
+    fn tagged_in_host(self, marker: usize) -> bool {
+        self.owns_tag(marker) && self.same()
     }
     fn mark(self, marker: usize) -> Result<()> {
         if !self.same()
@@ -233,23 +245,33 @@ impl Native {
         }
         Ok(())
     }
-    fn show(self, marker: usize, show: bool) -> Result<()> {
-        if !self.tagged(marker) {
-            return Err("原生窗口已更换；不会操作替代窗口".into());
+    fn hide(self, marker: usize) -> Result<()> {
+        if !self.tagged_in_host(marker) {
+            return Err("原生窗口或宿主已更换；不会隐藏图标".into());
+        }
+        self.set_visible(marker, false)
+    }
+    fn set_visible(self, marker: usize, visible: bool) -> Result<()> {
+        if !self.owns_tag(marker) {
+            return Err("无法验证带接管标记的原生窗口；不会操作窗口".into());
         }
         // Always queue restoration, even if the style currently equals the
         // original: an earlier asynchronous hide may not have run yet.
-        if unsafe { ShowWindowAsync(self.window, if show { SW_SHOWNOACTIVATE } else { SW_HIDE }) }
-            == 0
+        if unsafe {
+            ShowWindowAsync(
+                self.window,
+                if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+            )
+        } == 0
         {
             return Err(system_error());
         }
         let until = Instant::now() + Duration::from_millis(650);
         while Instant::now() < until {
-            if !self.tagged(marker) {
-                return Err("原生窗口在显隐期间已销毁".into());
+            if !self.owns_tag(marker) {
+                return Err("显隐期间无法验证带接管标记的原生窗口".into());
             }
-            if is_visible(self.window) == show {
+            if is_visible(self.window) == visible {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(15));
@@ -257,11 +279,16 @@ impl Native {
         Err("未观察到请求的原生窗口显隐状态".into())
     }
     fn restore(self, marker: usize) -> Result<()> {
-        if !self.tagged(marker) {
+        if !self.owns_tag(marker) {
+            if self.same_object() && is_visible(self.window) != self.original {
+                return Err("原生窗口的恢复标记已丢失，无法确认原可见状态".into());
+            }
             return Ok(());
-        } // DestroyWindow also removes the tag.
-        self.show(marker, self.original)?;
-        if self.tagged(marker) {
+        }
+        // A host change ends takeover but does not destroy the tagged ListView.
+        // Restore the exact object even if Explorer moved it to another host.
+        self.set_visible(marker, self.original)?;
+        if self.owns_tag(marker) {
             unsafe {
                 RemovePropW(self.window, tag_property());
             }
@@ -377,7 +404,7 @@ impl Recovery {
     }
     pub(crate) fn healthy(&self) -> bool {
         !self.finished
-            && self.native.tagged(self.marker)
+            && self.native.tagged_in_host(self.marker)
             && unsafe { WaitForSingleObject(self.guard.as_raw_handle(), 0) } == WAIT_TIMEOUT
     }
     pub(crate) fn restore(&mut self) -> Result<()> {
@@ -504,7 +531,7 @@ pub(crate) fn run_helper() -> Result<()> {
             let stop = events.stop.signaled()
                 || hot.requested()
                 || explorer.signaled()
-                || !native.tagged(mark)
+                || !native.tagged_in_host(mark)
                 || !controller(host, pid)
                 || (hidden && is_visible(list));
             if stop {
@@ -527,7 +554,7 @@ pub(crate) fn run_helper() -> Result<()> {
             if !hide_requested && events.hide.signaled() {
                 hide_requested = true;
                 if native.original {
-                    native.show(mark, false)?;
+                    native.hide(mark)?;
                 }
                 hidden = true;
                 events.hidden.signal()?;
@@ -576,7 +603,7 @@ pub(crate) fn run_helper() -> Result<()> {
         settled = if hide_requested {
             native.restore(mark)
         } else {
-            if native.tagged(mark) {
+            if native.owns_tag(mark) {
                 unsafe {
                     RemovePropW(list, tag_property());
                 }
@@ -655,7 +682,7 @@ pub(crate) fn request_restore() -> Result<()> {
 }
 
 fn restore_orphan(mut native: Native, tag: usize) -> Result<()> {
-    if tag & 2 == 0 || !native.tagged(tag) {
+    if tag & 2 == 0 || !native.owns_tag(tag) {
         return Err("恢复标记无效；不会操作窗口".into());
     }
     let pid = u32::try_from(tag >> 2)?;

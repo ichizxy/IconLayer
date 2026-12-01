@@ -55,6 +55,17 @@ impl TestWindow {
             }
         }
     }
+    fn reparent(&self, parent: &Self) -> Result<()> {
+        unsafe {
+            let style = GetWindowLongPtrW(self.0, GWL_STYLE) as u32;
+            SetWindowLongPtrW(self.0, GWL_STYLE, ((style & !WS_POPUP) | WS_CHILD) as isize);
+            SetParent(self.0, parent.0);
+            if GetAncestor(self.0, GA_PARENT) != parent.0 {
+                return Err("隔离夹具未能改挂父窗".into());
+            }
+        }
+        Ok(())
+    }
 }
 impl Drop for TestWindow {
     fn drop(&mut self) {
@@ -130,9 +141,24 @@ pub(crate) fn run_checks() -> Result<()> {
         ("parent_crash", true),
         ("unresponsive_parent", true),
         ("replacement_window", true),
+        ("reparent_original_visible", true),
+        ("reparent_ancestor_of_original_hidden", false),
         ("orphaned_native_tag", true),
     ] {
+        let ancestry = if scenario.starts_with("reparent_") {
+            let first_root = TestWindow::new(FIXTURE_CLASS, false, true)?;
+            let next_root = TestWindow::new(FIXTURE_CLASS, false, true)?;
+            let original_parent = TestWindow::new(FIXTURE_CLASS, false, true)?;
+            original_parent.reparent(&first_root)?;
+            Some((first_root, next_root, original_parent))
+        } else {
+            None
+        };
         let window = TestWindow::new(FIXTURE_CLASS, false, initial)?;
+        if let Some((_, _, parent)) = &ancestry {
+            window.reparent(parent)?;
+        }
+        let native_before = Native::get(window.0, true)?;
         let child = Command::new(std::env::current_exe()?)
             .arg("--internal-takeover-recovery-probe")
             .creation_flags(CREATE_NO_WINDOW)
@@ -201,6 +227,20 @@ pub(crate) fn run_checks() -> Result<()> {
             replacement = Some(TestWindow::new(FIXTURE_CLASS, false, false)?);
         } else if scenario == "parent_crash" {
             probe.0.kill()?;
+        } else if let Some((_, next_root, original_parent)) = &ancestry {
+            if scenario == "reparent_original_visible" {
+                window.reparent(next_root)?;
+            } else {
+                original_parent.reparent(next_root)?;
+            }
+            let after = Native::get(window.0, true)?;
+            if !native_before.same_object()
+                || after.root == native_before.root
+                || (after.parent != native_before.parent)
+                    != (scenario == "reparent_original_visible")
+            {
+                return Err("隔离夹具未保留原窗口身份或未正确改变宿主".into());
+            }
         } else {
             names.event("Stop", false)?.signal()?;
         }
@@ -209,6 +249,9 @@ pub(crate) fn run_checks() -> Result<()> {
                 || done.signaled() && probe.0.try_wait().is_ok_and(|v| v.is_some()),
                 Duration::from_secs(7),
             )?;
+        }
+        if ancestry.is_some() && !probe.0.wait()?.success() {
+            return Err("宿主变化后接管进程未确认恢复".into());
         }
         if let Some(new) = replacement {
             if is_visible(new.0) {
