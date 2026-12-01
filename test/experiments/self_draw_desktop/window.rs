@@ -28,6 +28,10 @@ use windows_sys::Win32::UI::{
     Controls::WM_MOUSELEAVE, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse as keys,
 };
 
+#[cfg(test)]
+#[path = "window/real_replay.rs"]
+mod real_replay;
+
 struct Window {
     host: Rc<dyn Host>,
     model: RefCell<Model>,
