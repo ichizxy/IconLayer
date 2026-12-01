@@ -91,11 +91,11 @@ workspace-check 还覆盖双表面显隐、隐藏后宿主恢复、隐藏 OLE �
 
 2026-10-30 最新续作：**103 项（21 单元 + 82 集成）** 全部通过，显式新增 `native_references` 7 项；完整 fmt/check/test/Clippy -D warnings/release/原生套件退出 0，证据 `output/native-reference-20261030/final-suite.log`。`--workspace-check` 另以模型注入缺失验证真实维护窗口、灰度原因、恢复回原生归属和解散清理，夹具原文件不变。`--native-filter-check` 已加入 `verify.ps1 -Native`：两种 Windows 原生视图验证过滤/选择/Refresh 和假 WorkerW 隔离，未替换真实桌面。
 
-额外 `--native-filter-preview --smoke-test` 退出 0，但离屏白底 `background_preserved=false`，不是透明通过；`--native-system-view-check` 的 3 个系统项目只呈现 2 个，退出 1，未加入默认套件。两项退出前均核对实际原生属性和所有位置。release 日志 `preview-release.json`、`system-release-error.log`；来源/限制/人工步骤见[原生过滤视图试验](../docs/原生过滤视图试验.md)。
+额外 `--native-filter-preview --smoke-test` 退出 0，但离屏白底 `background_preserved=false`，不是透明通过；`--native-system-view-check` 的 3 个系统项目只呈现 2 个，退出 1，未加入默认套件。两项退出前均核对实际原生属性和所有位置。release 日志 `preview-release.json`、`system-release-error.log`；来源/限制/人工步骤见[原生过滤视图试验](../archive/legacy-v1/docs/原生过滤视图试验.md)。
 
 2026-10-30 最新吸附阶段：**111 项（21 单元 + 90 集成）** 及完整 fmt/check/Clippy/release/原生套件退出 0，日志 `output/native-system-20261030/final-suite.log`。显式新增 `snapping` 8 项；工作区检查增加实际 WM_LBUTTONUP、HWND 网格/折叠边界、单步撤销及 Alt/固定分支，未注入全局输入。详见[吸附验证](manual/盒子吸附与网格验证.md)。
 
-独立 `--native-direct-view-check` 以 SHCreateShellFolderView 创建新的默认原生视图，自有只读宿主过滤当前系统三项，3→2→3、仅可见项选择、回调释放、原桌面属性/位置不变通过。release `direct-release.json` 同时明确 `background_preserved=false`；分层 WM_PRINT 仍覆盖背景，不能作为 Wallpaper Engine 或原生视觉兼容通过。新命令没有加入默认套件；旧 IExplorerBrowser 路径的缺项失败仍保留，见[试验记录](../docs/原生过滤视图试验.md)。
+独立 `--native-direct-view-check` 以 SHCreateShellFolderView 创建新的默认原生视图，自有只读宿主过滤当前系统三项，3→2→3、仅可见项选择、回调释放、原桌面属性/位置不变通过。release `direct-release.json` 同时明确 `background_preserved=false`；分层 WM_PRINT 仍覆盖背景，不能作为 Wallpaper Engine 或原生视觉兼容通过。新命令没有加入默认套件；旧 IExplorerBrowser 路径的缺项失败仍保留，见[试验记录](../archive/legacy-v1/docs/原生过滤视图试验.md)。
 
 2026-10-30 最新快捷键/设置阶段：**116 项（21 单元 + 95 集成）**、完整 fmt/check/Clippy/release/原生套件退出 0，证据 `output/shortcuts-20261030/full-suite.log`。显式新增 shortcuts 5 项。表单检查增加目录树四页、隐藏页不显示、HOTKEY 值随 DPI 保持、实际保存重复拒绝/默认恢复/取消；六轮后 GDI 4→4、USER 1→1。
 

@@ -22,7 +22,7 @@ cargo run --example self_draw_desktop -- --organizer-projection
 
 ## 开发入口
 
-- [项目文档](docs/README.md)：当前范围、架构和验证。
+- [新版交接](docs/README.md)：开工命令、源码入口与下一条验收闭环。
 - [organizer/](organizer/)：新版模型、命令、投影和安全诊断；不依赖旧版或 Win32。
 - [preview/](preview/)：独立登记现有 Windows 示例，共用原自绘源码。
-- [src/](src/)：上一版，源码和本地改动留在原处。仅在确需旧版时显式运行 `cargo run -p desktop-organizer -- <旧版参数>`。见[旧版记录](docs/legacy/README.md)。
+- [src/](src/)：上一版，源码和本地改动留在原处。仅在确需旧版时显式运行 `cargo run -p desktop-organizer -- <旧版参数>`。见[旧版记录](archive/legacy-v1/README.md)。
