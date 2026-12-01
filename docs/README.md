@@ -26,9 +26,11 @@ cargo run -p organizer -- smoke
 
 ## 已交付：正式桌面右键菜单
 
-正式接管时，空白处的菜单由 Explorer 弹出，沿用原生桌面及其菜单扩展；菜单结束后，自绘桌面重读各屏，保留未变项目的排布。图标单选、多选、菜单键和 **Shift+F10** 的项目菜单仍由自绘窗口呈现 Windows Shell 命令；重命名保留位置和选择。预览继续使用隔离的样例菜单。
+正式接管时，空白处由 Explorer 弹菜单，沿用 Explorer 已生效的扩展。图标单选、多选仍由自绘窗口呈现对应选择的 Windows Shell 菜单，预览仍用隔离样例。背景菜单收起后，自绘用完整快照重读所有屏幕，保留仍显示项目的会话位置和选区；空白右键本身仍会清除所在图层的选择。
 
-[独立 Windows Release](../target/desktop-drawing-explorer-background/release/desktop-drawing.exe) · [刷新验证方法](开发与验证.md#验证-explorer-空白菜单与刷新)
+[独立 Windows Release](../target/desktop-drawing-explorer-background-stable/release/desktop-drawing.exe) · [实机验收、证据与复测](开发与验证.md#验证-explorer-空白菜单与刷新)
+
+2026-12-02 交接时，机器上只运行上述 Release 的主进程及同版恢复守护；两屏、托盘和恢复入口可用。需要切回原生时，用托盘「恢复原生桌面并退出」或按 **Ctrl+Alt+Shift+D**。
 
 ## 按任务找源码
 
@@ -39,6 +41,7 @@ cargo run -p organizer -- smoke
 | 归属、Dock 或图标覆盖 | [organizer/src/lib.rs](../organizer/src/lib.rs)：`Command` 提交模型变更，返回带版本的 `Commit`；无变化不发增量。 |
 | 真实项目投影 | [live.rs](../test/experiments/self_draw_desktop/live.rs)：Explorer 提供清单、名称和位置；模型快照提供可显示项目及身份，绘制会话分配临时编号。 |
 | 自绘窗口 | [window.rs](../test/experiments/self_draw_desktop/window.rs)：现有 Win32 输入、绘制、命中和窗口动作。 |
+| Explorer 空白右键与同步 | [explorer.rs](../test/experiments/self_draw_desktop/shell/background/explorer.rs) 绑定真实 DefView 并等待菜单会话结束；[attached.rs](../test/experiments/self_draw_desktop/window/attached.rs) 保留旧帧直至各屏准备完毕。 |
 
 盒子只改主归属，Dock 只存引用，图标覆盖只改应用记录，不改源文件或快捷方式。窗口内的盒子、Dock 和持久保存尚未接入；见[产品与架构](产品与架构.md)。
 
