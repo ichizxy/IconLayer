@@ -1,5 +1,5 @@
-//! Only creates and extracts disposable ICO / LNK fixtures. No activation,
-//! interactive window, desktop write, elevation, or cache reset.
+//! Extracts disposable icon fixtures and three built-in Shell identities.
+//! No activation, interactive window, desktop write, elevation, or cache reset.
 use super::*;
 use serde_json::{Value, json};
 use std::{
@@ -264,6 +264,68 @@ fn badge_matrix(root: &Path, factory: &IWICImagingFactory) -> Result<Value> {
         }
         rows.push(tiles);
     }
+    let url = root.join("internet-shortcut.url");
+    fs::write(
+        &url,
+        "[InternetShortcut]\r\nURL=https://example.invalid/\r\n",
+    )?;
+    let name = wide(&url);
+    let native = ShellIcon::query(PCWSTR(name.as_ptr()), INDEXED_ICON).ok_or("URL icon missing")?;
+    let arrow_slot = unsafe { SHGetIconOverlayIndexW(PCWSTR::null(), IDO_SHGIOI_LINK as i32) };
+    let hidden = icon_with_appearance(
+        &url,
+        EDGE,
+        factory,
+        Appearances {
+            arrow: Hide,
+            shield: Hide,
+        },
+    )?;
+    let native_arrow = (1..=15).contains(&arrow_slot) && native.overlay == arrow_slot as u32;
+    let may_stamp = native_arrow || native.overlay == 0;
+    if native_arrow {
+        let expected_body = image_list_body(
+            &image_lists(EDGE),
+            native.index,
+            0,
+            SIZE { cx: EDGE, cy: EDGE },
+            factory,
+        )?;
+        assert_eq!(
+            hidden.bytes, expected_body.bytes,
+            "hide must remove the native arrow"
+        );
+    }
+    let mut internet = Vec::new();
+    for arrow in [System, Hide, Show] {
+        let drawn = icon_with_appearance(
+            &url,
+            EDGE,
+            factory,
+            Appearances {
+                arrow,
+                shield: Show,
+            },
+        )?;
+        let diff = differences(&hidden, &drawn);
+        let expected = may_stamp && (arrow == Show || arrow == System && native_arrow);
+        assert_eq!(
+            [diff[0], diff[1], diff[3]],
+            [0; 3],
+            "URL body or shield changed"
+        );
+        assert_eq!(diff[2] > 0, expected, "URL {arrow:?}: {diff:?}");
+        result.push(
+            json!({"case":"internet-shortcut.url","arrow":format!("{arrow:?}").to_lowercase(),
+            "shield":"show","native_overlay":native.overlay,"arrow_slot":arrow_slot,
+            "changed_pixels_tl_tr_bl_br":diff}),
+        );
+        internet.push(drawn);
+    }
+    bmp(
+        &root.join("internet-shortcut-system-hide-show.bmp"),
+        &[internet],
+    )?;
     bmp(&root.join("badge-matrix.bmp"), &rows)?;
     let text = root.join("ordinary-no-badge.txt");
     fs::write(&text, "Never opened by this test")?;
@@ -293,6 +355,55 @@ fn badge_matrix(root: &Path, factory: &IWICImagingFactory) -> Result<Value> {
         result.push(json!({"case":path.file_name().unwrap().to_string_lossy(),"changed_pixels_tl_tr_bl_br":diff}));
     }
     Ok(json!(result))
+}
+
+fn namespace_sources(root: &Path, wic: &IWICImagingFactory) -> Result<Value> {
+    let desired = SIZE { cx: EDGE, cy: EDGE };
+    let mut rows = Vec::new();
+    let mut metrics = Vec::new();
+    for (title, parsing_name) in [
+        ("this-pc", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
+        ("recycle-bin", "::{645FF040-5081-101B-9F08-00AA002F954E}"),
+        ("network", "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"),
+    ] {
+        let item = item(Path::new(parsing_name))?;
+        let pidl = Pidl(unsafe { SHGetIDListFromObject(&item)? });
+        let name = PCWSTR(pidl.0.cast());
+        let legacy = ShellIcon::query(name, SHGFI_PIDL | SHGFI_ICON | SHGFI_ADDOVERLAYS)
+            .ok_or("system namespace returned no default icon")?;
+        let raw = unsafe { wic.CreateBitmapFromHICON(legacy.icon.0)? };
+        let (mut old_width, mut old_height) = (0, 0);
+        unsafe { raw.GetSize(&mut old_width, &mut old_height)? };
+        let old = legacy.raster(desired, wic)?;
+        let native = ShellIcon::query(name, SHGFI_PIDL | INDEXED_ICON)
+            .ok_or("system namespace returned no indexed icon")?;
+        let sources = image_lists(EDGE);
+        let (edge, list) = sources.first().ok_or("Shell image lists missing")?;
+        let exact = list_image(list, native.index, native.overlay, wic, Some(desired))?;
+        let fixed = namespace_icon(&item, EDGE, wic)?;
+        assert!(
+            *edge >= EDGE,
+            "{title}: Shell has no sufficiently large source"
+        );
+        assert_eq!(
+            fixed.bytes, exact.bytes,
+            "{title}: did not use the higher-resolution source"
+        );
+        let diff = differences(&old, &fixed);
+        if old_width < EDGE as u32 {
+            assert_ne!(
+                diff, [0; 4],
+                "{title}: only the old upscaled pixels survived"
+            );
+        }
+        rows.push(vec![old, fixed]);
+        metrics.push(
+            json!({"case":title,"prior_source":[old_width,old_height],"chosen_source_edge":edge,
+            "changed_pixels_tl_tr_bl_br":diff}),
+        );
+    }
+    bmp(&root.join("namespace-old-new.bmp"), &rows)?;
+    Ok(json!(metrics))
 }
 
 fn bmp(path: &Path, rows: &[Vec<Raster>]) -> Result<()> {
@@ -330,7 +441,7 @@ fn bmp(path: &Path, rows: &[Vec<Raster>]) -> Result<()> {
 }
 
 #[test]
-#[ignore = "standalone shell extraction report for disposable local icon fixtures"]
+#[ignore = "standalone extraction report for disposable fixtures and built-in Shell icons"]
 fn measure_icon_sources_without_opening_any_file() -> Result<()> {
     unsafe {
         windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
@@ -426,14 +537,30 @@ fn measure_icon_sources_without_opening_any_file() -> Result<()> {
         &pictures,
     )?;
     let badges = badge_matrix(&location, &factory)?;
+    let namespace = namespace_sources(&location, &factory)?;
     fs::write(
         location.join("icon-observations.json"),
         serde_json::to_vec_pretty(&json!({
-            "scope":"Generated ICO and .lnk extraction only; no interactive view, desktop input or execution",
+            "scope":"Generated ICO/.lnk/.url and built-in Shell identities; no interactive view, desktop input or execution",
+            "system_dpi":unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() },
             "target_physical_px":EDGE,"cases":cases,"runas_vs_normal_changed_pixels":different,
-            "badge_matrix":badges
+            "badge_matrix":badges,"namespace_sources":namespace
         }))?,
     )?;
     println!("{}", location.display());
     Ok(())
+}
+
+#[test]
+fn shortcut_modes_do_not_replace_an_unknown_overlay() {
+    use BadgeMode::*;
+    for mode in [System, Hide, Show] {
+        assert_eq!(shortcut_overlay(7, 2, mode), (7, false));
+        assert_eq!(shortcut_overlay(18, 2, mode), (18, false));
+        assert_eq!(shortcut_overlay(2, -1, mode), (2, false));
+    }
+    assert_eq!(shortcut_overlay(2, 2, Hide), (0, false));
+    assert_eq!(shortcut_overlay(2, 2, System), (0, true));
+    assert_eq!(shortcut_overlay(0, 2, System), (0, false));
+    assert_eq!(shortcut_overlay(0, 2, Show), (0, true));
 }

@@ -61,8 +61,10 @@ impl Drop for Pidl {
 struct Icon(HICON);
 impl Drop for Icon {
     fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyIcon(self.0);
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DestroyIcon(self.0);
+            }
         }
     }
 }
@@ -193,6 +195,67 @@ fn stock_icon(id: SHSTOCKICONID, wic: &IWICImagingFactory) -> Result<Raster> {
     }
 }
 
+const INDEXED_ICON: SHGFI_FLAGS =
+    SHGFI_FLAGS(SHGFI_ICON.0 | SHGFI_SYSICONINDEX.0 | SHGFI_ADDOVERLAYS.0 | SHGFI_OVERLAYINDEX.0);
+
+struct ShellIcon {
+    icon: Icon,
+    index: i32,
+    overlay: u32,
+}
+
+impl ShellIcon {
+    fn query(name: PCWSTR, flags: SHGFI_FLAGS) -> Option<Self> {
+        let mut info = SHFILEINFOW::default();
+        let found = unsafe {
+            SHGetFileInfoW(
+                name,
+                Default::default(),
+                Some(&mut info),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                flags,
+            )
+        };
+        let icon = Icon(info.hIcon);
+        (found != 0).then_some(Self {
+            icon,
+            index: info.iIcon & 0x00ff_ffff,
+            overlay: info.iIcon as u32 >> 24,
+        })
+    }
+
+    fn raster(&self, desired: SIZE, wic: &IWICImagingFactory) -> Result<Raster> {
+        let bitmap = unsafe { wic.CreateBitmapFromHICON(self.icon.0)? };
+        Raster::from_wic(wic, &bitmap.cast()?, Some(desired))
+    }
+}
+
+fn image_lists(size: i32) -> Vec<(i32, IImageList)> {
+    let mut lists = Vec::new();
+    // Find the nearest native raster at or above the view's physical size;
+    // SHIL_LARGE/EXTRALARGE are DPI-sensitive, unlike the jumbo list.
+    for kind in [SHIL_SMALL, SHIL_LARGE, SHIL_EXTRALARGE, SHIL_JUMBO] {
+        unsafe {
+            if let Ok(list) = SHGetImageList::<IImageList>(kind as i32) {
+                let (mut width, mut height) = (0, 0);
+                if list.GetIconSize(&mut width, &mut height).is_ok() && width > 0 && height > 0 {
+                    lists.push((width, list));
+                }
+            }
+        }
+    }
+    lists.sort_by_key(|(width, _)| (*width < size, width.abs_diff(size)));
+    lists
+}
+
+fn shortcut_overlay(overlay: u32, standard: i32, mode: BadgeMode) -> (u32, bool) {
+    let native_arrow = (1..=15).contains(&standard) && overlay == standard as u32;
+    let keep = if native_arrow { 0 } else { overlay };
+    // A forced arrow must not replace an unidentified or third-party overlay.
+    let stamp = keep == 0 && (mode == BadgeMode::Show || mode == BadgeMode::System && native_arrow);
+    (keep, stamp)
+}
+
 fn icon_body(
     path: &Path,
     size: i32,
@@ -218,53 +281,21 @@ fn icon_body(
                 return Ok(image);
             }
         }
-        let mut info = SHFILEINFOW::default();
-        let flags = SHGFI_ICON | SHGFI_SYSICONINDEX | SHGFI_ADDOVERLAYS | SHGFI_OVERLAYINDEX;
+        let native = ShellIcon::query(PCWSTR(name.as_ptr()), INDEXED_ICON)
+            .ok_or_else(|| format!("Shell 未返回图标：{}", path.display()))?;
         let shortcut = path
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
-        let ok = SHGetFileInfoW(
-            PCWSTR(name.as_ptr()),
-            Default::default(),
-            Some(&mut info),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            flags,
-        );
-        if ok == 0 {
-            return Err(format!("Shell 未返回图标：{}", path.display()).into());
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url"));
+        let (index, overlay) = (native.index, native.overlay);
+        if overlay > 15 {
+            return native.raster(desired, wic);
         }
-        let icon = Icon(info.hIcon);
-        let index = info.iIcon & 0x00ff_ffff;
-        let overlay = (info.iIcon as u32 >> 24) & 0x0f;
-        let mut lists = Vec::new();
-        // Find the nearest native raster at or above the view's physical size;
-        // SHIL_LARGE/EXTRALARGE are DPI-sensitive, unlike the jumbo list.
-        for kind in [SHIL_SMALL, SHIL_LARGE, SHIL_EXTRALARGE, SHIL_JUMBO] {
-            if let Ok(list) = SHGetImageList::<IImageList>(kind as i32) {
-                let (mut width, mut height) = (0, 0);
-                if list.GetIconSize(&mut width, &mut height).is_ok() && width > 0 && height > 0 {
-                    lists.push((width, list));
-                }
-            }
-        }
-        lists.sort_by_key(|(width, _)| {
-            if *width >= size {
-                *width - size
-            } else {
-                1024 + size - *width
-            }
-        });
+        let lists = image_lists(size);
         if shortcut {
             let arrow_slot = SHGetIconOverlayIndexW(PCWSTR::null(), IDO_SHGIOI_LINK as i32);
-            let native_arrow = (1..=15).contains(&arrow_slot) && overlay == arrow_slot as u32;
-            let other_overlay = if native_arrow { 0 } else { overlay };
-            if let Ok(mut image) = shortcut_body(&lists, index, other_overlay, desired, wic) {
-                // Known third-party overlays stay untouched. A shortcut arrow
-                // must not replace an existing, unidentified Shell overlay.
-                if other_overlay == 0
-                    && (arrow_mode == BadgeMode::Show
-                        || arrow_mode == BadgeMode::System && native_arrow)
-                {
+            let (other_overlay, stamp) = shortcut_overlay(overlay, arrow_slot, arrow_mode);
+            if let Ok(mut image) = image_list_body(&lists, index, other_overlay, desired, wic) {
+                if stamp {
                     let badge = best_arrow(&lists, arrow_slot, size, wic)
                         .or_else(|| stock_icon(SIID_LINK, wic).ok());
                     if let Some(badge) = badge {
@@ -302,8 +333,7 @@ fn icon_body(
                 }
             }
         }
-        let bitmap = wic.CreateBitmapFromHICON(icon.0)?;
-        Raster::from_wic(wic, &bitmap.cast()?, Some(desired))
+        native.raster(desired, wic)
     }
 }
 
@@ -332,24 +362,23 @@ pub(crate) fn namespace_icon(
     edge: i32,
     wic: &IWICImagingFactory,
 ) -> Result<Raster> {
-    let size = SIZE { cx: edge, cy: edge };
-    unsafe {
-        let pidl = Pidl(SHGetIDListFromObject(item)?);
-        let mut info = SHFILEINFOW::default();
-        if SHGetFileInfoW(
-            PCWSTR(pidl.0.cast()),
-            Default::default(),
-            Some(&mut info),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_PIDL | SHGFI_ICON | SHGFI_ADDOVERLAYS,
-        ) == 0
-        {
-            return Err("Shell 未返回桌面命名空间图标".into());
-        }
-        let native = Icon(info.hIcon);
-        let bmp = wic.CreateBitmapFromHICON(native.0)?;
-        Raster::from_wic(wic, &bmp.cast()?, Some(size))
+    let desired = SIZE { cx: edge, cy: edge };
+    let pidl = Pidl(unsafe { SHGetIDListFromObject(item)? });
+    let name = PCWSTR(pidl.0.cast());
+    if let Some(native) = ShellIcon::query(name, SHGFI_PIDL | INDEXED_ICON) {
+        return image_list_body(
+            &image_lists(edge),
+            native.index,
+            native.overlay,
+            desired,
+            wic,
+        )
+        .or_else(|_| native.raster(desired, wic));
     }
+    // Some namespace providers cannot supply an image-list index.
+    ShellIcon::query(name, SHGFI_PIDL | SHGFI_ICON | SHGFI_ADDOVERLAYS)
+        .ok_or("Shell 未返回桌面命名空间图标")?
+        .raster(desired, wic)
 }
 
 fn icon_file(path: PCWSTR, desired: SIZE, wic: &IWICImagingFactory) -> Result<Raster> {
@@ -445,13 +474,16 @@ fn list_image(
     }
 }
 
-fn shortcut_body(
+fn image_list_body(
     lists: &[(i32, IImageList)],
     index: i32,
     overlay: u32,
     desired: SIZE,
     wic: &IWICImagingFactory,
 ) -> Result<Raster> {
+    if overlay > 15 {
+        return Err("系统图像列表未提供可分离的项目角标".into());
+    }
     let mut body: Option<(i32, Raster, &IImageList)> = None;
     for (source_edge, list) in lists {
         if body.as_ref().is_none_or(|(primary_edge, base, _)| {
@@ -471,7 +503,7 @@ fn shortcut_body(
             }
         }
     }
-    let (_, body, list) = body.ok_or("系统图像列表没有快捷方式图案")?;
+    let (_, body, list) = body.ok_or("系统图像列表没有项目图案")?;
     if overlay != 0 {
         list_image(list, index, overlay, wic, Some(desired))
     } else {

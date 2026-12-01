@@ -41,6 +41,24 @@ impl LiveHost {
             wic,
         })
     }
+
+    pub(crate) fn item_icon(&self, path: &Path, size: i32) -> Result<Raster> {
+        let inventory = self.inventory.borrow();
+        let row = inventory
+            .iter()
+            .find(|row| row.path == path && self.area.contains(row.position))
+            .ok_or("桌面项目已变更")?;
+        self.entry_icon(row, size)
+    }
+
+    fn entry_icon(&self, row: &NativeEntry, size: i32) -> Result<Raster> {
+        if row.filesystem {
+            shell::icon(&row.path, size, &self.wic)
+                .or_else(|_| shell::namespace_icon(&row.item, size, &self.wic))
+        } else {
+            shell::namespace_icon(&row.item, size, &self.wic)
+        }
+    }
 }
 
 fn safe_open(item: &NativeEntry) -> bool {
@@ -102,31 +120,27 @@ impl Host for LiveHost {
             .iter()
             .filter(|row| self.area.contains(row.position))
             .map(|row| {
-                let icon = if row.filesystem {
-                    shell::icon(&row.path, icons, &self.wic)
-                        .or_else(|_| shell::namespace_icon(&row.item, icons, &self.wic))
-                } else {
-                    shell::namespace_icon(&row.item, icons, &self.wic)
-                }?;
                 Ok(Entry {
                     id: ids.id(&row.path),
                     path: row.path.clone(),
                     name: row.name.clone(),
                     folder: row.folder,
-                    icon,
+                    icon: self.entry_icon(row, icons)?,
                     native_position: Some(row.position),
                 })
             })
             .collect()
     }
     fn folder_icon(&self, path: &Path, size: i32) -> Result<Raster> {
-        let inventory = self.inventory.borrow();
-        let row = inventory
+        if !self
+            .inventory
+            .borrow()
             .iter()
-            .find(|row| row.path == path && row.folder && row.filesystem && safe_open(row))
-            .ok_or("桌面目录已变更")?;
-        shell::icon(path, size, &self.wic)
-            .or_else(|_| shell::namespace_icon(&row.item, size, &self.wic))
+            .any(|row| row.path == path && row.folder && row.filesystem && safe_open(row))
+        {
+            return Err("桌面目录已变更".into());
+        }
+        self.item_icon(path, size)
     }
     fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu> {
         if let Some(paths) = paths {
