@@ -15,7 +15,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{GENERIC_READ, HWND, POINT, POINTL, SIZE},
+        Foundation::{HWND, POINT, POINTL, SIZE},
         Graphics::{
             Gdi::{DeleteObject, HPALETTE},
             Imaging::*,
@@ -36,6 +36,9 @@ use windows::{
     core::{Interface, PCSTR, PCWSTR, PSTR},
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+
+mod icon_resource;
+use icon_resource::IconScale;
 
 pub(crate) fn wide(value: &Path) -> Vec<u16> {
     // Win32 filenames can accept '/', but Shell parsing names do not always
@@ -161,9 +164,7 @@ fn load_shortcut(path: &Path) -> windows::core::Result<IShellLinkW> {
 }
 
 fn shortcut_run_as(path: &Path) -> bool {
-    if !std::fs::symlink_metadata(path)
-        .is_ok_and(|m| m.is_file() && m.file_attributes() & (0x400 | 0x1000) == 0)
-    {
+    if !local_icon_file(path) {
         return false;
     }
     let read = || -> windows::core::Result<bool> {
@@ -176,29 +177,58 @@ fn shortcut_run_as(path: &Path) -> bool {
 }
 
 fn local_icon_file(path: &Path) -> bool {
+    local_metadata(path).is_some_and(|m| m.is_file())
+}
+
+fn local_metadata(path: &Path) -> Option<std::fs::Metadata> {
     use windows_sys::Win32::{
         Storage::FileSystem::{
-            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW,
+            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW,
         },
         System::WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
     };
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
-        return false;
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
     };
     let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
-        return false;
+        return None;
     };
     let root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
-    path.is_absolute()
-        && matches!(
+    if !path.is_absolute()
+        || path.components().any(|part| part == Component::ParentDir)
+        || !matches!(
             unsafe { GetDriveTypeW(root.as_ptr()) },
             DRIVE_FIXED | DRIVE_RAMDISK | DRIVE_REMOVABLE
         )
-        && std::fs::symlink_metadata(path).is_ok_and(|m| {
-            m.is_file()
-                && m.file_attributes() & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT)
-                    == 0
-        })
+    {
+        return None;
+    }
+    const UNSAFE: u32 = FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_REPARSE_POINT
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    // Check parents in filesystem order, before crossing a junction or
+    // inspecting a cloud/remote target hidden behind a normal-looking path.
+    let parents = path.ancestors().collect::<Vec<_>>();
+    let mut result = None;
+    for absolute in parents.into_iter().rev().filter(|p| p.is_absolute()) {
+        let info = std::fs::symlink_metadata(absolute).ok()?;
+        if info.file_attributes() & UNSAFE != 0 {
+            return None;
+        }
+        result = Some(info);
+    }
+    result
+}
+
+fn absolute_path(units: &[u16]) -> Option<PathBuf> {
+    let end = units.iter().position(|&word| word == 0)?;
+    if end == 0 || end + 1 == units.len() {
+        return None;
+    }
+    let path = PathBuf::from(OsString::from_wide(&units[..end]));
+    path.is_absolute().then_some(path)
 }
 
 fn explicit_shortcut_body(path: &Path, desired: SIZE, wic: &IWICImagingFactory) -> Option<Raster> {
@@ -215,41 +245,73 @@ fn explicit_shortcut_body(path: &Path, desired: SIZE, wic: &IWICImagingFactory) 
         }
         link.GetIconLocation(&mut name, &mut index).ok()?;
     }
-    let end = name.iter().position(|&word| word == 0)?;
-    if end == 0 || end == name.len() - 1 || index != 0 {
-        return None;
-    }
-    let source = PathBuf::from(OsString::from_wide(&name[..end]));
-    if !source
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ico"))
-        || !local_icon_file(&source)
-    {
+    let source = absolute_path(&name)?;
+    let extension = source.extension()?;
+    if !local_icon_file(&source) {
         return None;
     }
     // The Shell system list can retain the previous art for a link rewritten
     // at the same path. Read its explicit ICO without resolving its target or
-    // invalidating the system cache. The existing body decoder picks the tier.
-    let raster = icon_file(PCWSTR(name.as_ptr()), desired, wic, IconScale::PixelCenters).ok()?;
-    raster.alpha_bounds()?;
-    Some(raster)
+    // invalidating the system cache.
+    if index == 0 && extension.eq_ignore_ascii_case("ico") {
+        return icon_resource::ico(&source, desired, wic, IconScale::PixelCenters).ok();
+    }
+    if !["exe", "dll", "icl", "cpl", "mun"]
+        .iter()
+        .any(|ext| extension.eq_ignore_ascii_case(ext))
+    {
+        return None;
+    }
+    // Do not ask an icon provider to look up a shortcut with a potentially
+    // remote or recall-on-open target. Inspect only the stored local path.
+    let mut target = [0u16; 1024];
+    unsafe {
+        link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .ok()?
+    };
+    let target = absolute_path(&target)?;
+    if target.extension().is_some_and(|ext| {
+        [
+            "lnk",
+            "url",
+            "website",
+            "appref-ms",
+            "library-ms",
+            "search-ms",
+            "scf",
+        ]
+        .iter()
+        .any(|unsafe_ext| ext.eq_ignore_ascii_case(unsafe_ext))
+    }) {
+        return None;
+    }
+    local_metadata(&target)?;
+    let (file, group, flags) = icon_location(path, GIL_FORSHELL)?;
+    if flags & GIL_NOTFILENAME != 0
+        || group != index
+        || !absolute_path(&file)?
+            .as_os_str()
+            .eq_ignore_ascii_case(source.as_os_str())
+    {
+        return None;
+    }
+    icon_resource::pe(&source, index, desired, wic).ok()
 }
 
 fn elevated_icon_flags(path: &Path) -> Option<u32> {
+    icon_location(path, GIL_CHECKSHIELD | GIL_FORSHELL).map(|(_, _, flags)| flags)
+}
+
+fn icon_location(path: &Path, request: u32) -> Option<([u16; 520], i32, u32)> {
     unsafe {
         let (folder, items, _keep) = siblings(&[path.to_owned()]).ok()?;
         let extract: IExtractIconW = folder.GetUIObjectOf(HWND::default(), &items, None).ok()?;
         let mut file = [0u16; 520];
         let (mut index, mut flags) = (0, 0);
         extract
-            .GetIconLocation(
-                GIL_CHECKSHIELD | GIL_FORSHELL,
-                &mut file,
-                &mut index,
-                &mut flags,
-            )
+            .GetIconLocation(request, &mut file, &mut index, &mut flags)
             .ok()?;
-        Some(flags)
+        Some((file, index, flags))
     }
 }
 
@@ -339,7 +401,8 @@ fn icon_body(
         if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ico"))
-            && let Ok(image) = icon_file(PCWSTR(name.as_ptr()), desired, wic, IconScale::Standard)
+            && local_icon_file(path)
+            && let Ok(image) = icon_resource::ico(path, desired, wic, IconScale::Standard)
         {
             return Ok(image);
         }
@@ -403,14 +466,8 @@ fn icon_body(
         {
             return Ok(image);
         }
-        if overlay != 0 {
-            for (_, list) in &lists {
-                if let Ok(image) = list.GetIcon(index, ILD_TRANSPARENT.0 | (overlay << 8)) {
-                    let icon = Icon(image);
-                    let bitmap = wic.CreateBitmapFromHICON(icon.0)?;
-                    return Raster::from_wic(wic, &bitmap.cast()?, Some(desired));
-                }
-            }
+        if !shortcut && let Ok(image) = image_list_body(&lists, index, overlay, desired, wic) {
+            return Ok(image);
         }
         native.raster(desired, wic)
     }
@@ -460,110 +517,6 @@ pub(crate) fn namespace_icon(
         .raster(desired, wic)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IconScale {
-    Standard,
-    PixelCenters,
-}
-
-fn icon_file(
-    path: PCWSTR,
-    desired: SIZE,
-    wic: &IWICImagingFactory,
-    upsample: IconScale,
-) -> Result<Raster> {
-    unsafe {
-        let decoder = wic.CreateDecoderFromFilename(
-            path,
-            None,
-            GENERIC_READ,
-            WICDecodeMetadataCacheOnDemand,
-        )?;
-        let mut best: Option<(u32, IWICBitmapFrameDecode, u32, u32)> = None;
-        for index in 0..decoder.GetFrameCount()?.min(256) {
-            let frame = decoder.GetFrame(index)?;
-            let (mut width, mut height) = (0, 0);
-            frame.GetSize(&mut width, &mut height)?;
-            if width == 0 || height == 0 {
-                continue;
-            }
-            let size = desired.cx as u32;
-            let edge = width.max(height);
-            let rank = if edge >= size {
-                edge - size
-            } else {
-                1024 + size - edge
-            };
-            if best.as_ref().is_none_or(|(prior, ..)| rank < *prior) {
-                best = Some((rank, frame, width, height));
-            }
-        }
-        let (_, frame, width, height) = best.ok_or("ICO 没有可用图像")?;
-        let source: IWICBitmapSource = frame.cast()?;
-        let (target_w, target_h) = (desired.cx as u32, desired.cy as u32);
-        let scaled =
-            if u64::from(width) * u64::from(target_h) >= u64::from(height) * u64::from(target_w) {
-                (target_w, scaled_side(height, width, target_w))
-            } else {
-                (scaled_side(width, height, target_h), target_h)
-            };
-        let image =
-            if upsample == IconScale::PixelCenters && (scaled.0 > width || scaled.1 > height) {
-                // Upsampling a low-res shortcut should retain its visible bounds
-                // and center, rather than inflate and shift transparent edges.
-                scale_icon_centers(&Raster::from_wic(wic, &source, None)?, scaled)
-            } else {
-                Raster::from_wic(
-                    wic,
-                    &source,
-                    Some(SIZE {
-                        cx: scaled.0 as i32,
-                        cy: scaled.1 as i32,
-                    }),
-                )?
-            };
-        if scaled == (target_w, target_h) {
-            return Ok(image);
-        }
-        let x = ((target_w - scaled.0) / 2) as usize;
-        let y = ((target_h - scaled.1) / 2) as usize;
-        let pitch = (target_w * 4) as usize;
-        let mut bytes = vec![0; (target_h as usize) * pitch];
-        for (row, source) in image
-            .bytes
-            .chunks_exact((scaled.0 * 4) as usize)
-            .enumerate()
-        {
-            let offset = (y + row) * pitch + x * 4;
-            bytes[offset..offset + source.len()].copy_from_slice(source);
-        }
-        Ok(Raster {
-            width: target_w,
-            height: target_h,
-            bytes,
-        })
-    }
-}
-
-fn scale_icon_centers(source: &Raster, (width, height): (u32, u32)) -> Raster {
-    let sample = |pixel: u32, from: u32, to: u32| {
-        ((u64::from(pixel) * 2 + 1) * u64::from(from) / (u64::from(to) * 2)) as usize
-    };
-    let mut bytes = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for y in 0..height {
-        let row = sample(y, source.height, height) * source.width as usize;
-        for x in 0..width {
-            let i = (row + sample(x, source.width, width)) * 4;
-            bytes.extend_from_slice(&source.bytes[i..i + 4]);
-        }
-    }
-    Raster {
-        width,
-        height,
-        bytes,
-    }
-}
-
 fn scaled_side(short: u32, long: u32, target: u32) -> u32 {
     ((u64::from(short) * u64::from(target) + u64::from(long / 2)) / u64::from(long)).max(1) as u32
 }
@@ -601,7 +554,11 @@ fn image_list_body(
         return Err("系统图像列表未提供可分离的项目角标".into());
     }
     let mut body: Option<(i32, Raster, &IImageList)> = None;
-    for (source_edge, list) in lists {
+    // These are rasters for one Shell index, not original asset metadata.
+    // Use its largest available tier, except a proven underfilled jumbo.
+    let mut highest_first: Vec<_> = lists.iter().collect();
+    highest_first.sort_by_key(|(width, _)| std::cmp::Reverse(*width));
+    for (source_edge, list) in highest_first {
         if body.as_ref().is_none_or(|(primary_edge, base, _)| {
             source_edge < primary_edge && underfilled_jumbo(*primary_edge, base)
         }) && let Ok(candidate) = list_image(list, index, 0, wic, Some(desired))

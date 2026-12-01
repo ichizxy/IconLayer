@@ -430,10 +430,7 @@ fn live_link_reads(root: &Path, program: &Path, wic: &IWICImagingFactory) -> Res
     let second = root.join("baked-corner.ico");
     let new_ink = [225, 92, 25, 255];
     let desired = SIZE { cx: EDGE, cy: EDGE };
-    let source = |path: &Path| {
-        let name = wide(path);
-        icon_file(PCWSTR(name.as_ptr()), desired, wic, IconScale::Standard)
-    };
+    let source = |path: &Path| icon_resource::ico(path, desired, wic, IconScale::Standard);
     ico(&first, &[(16, 16)], false, false)?;
     colored_ico(&replacement, &[(16, 16)], false, false, new_ink)?;
     link(&path, program, &first, true)?;
