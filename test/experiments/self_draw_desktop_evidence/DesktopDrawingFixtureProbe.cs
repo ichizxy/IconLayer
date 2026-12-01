@@ -11,7 +11,7 @@ using System.Text.Json;
 using System.Threading;
 
 namespace DesktopDrawingEvidence {
-public static class FixtureProbe {
+public static partial class FixtureProbe {
     [StructLayout(LayoutKind.Sequential)] struct Point { public int X,Y; public Point(int x,int y){X=x;Y=y;} }
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int L,T,R,B; public int[] Array(){return new[]{L,T,R,B};} }
     [StructLayout(LayoutKind.Sequential)] struct Gui {
