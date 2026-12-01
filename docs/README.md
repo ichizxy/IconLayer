@@ -2,15 +2,15 @@
 
 正式程序在 `app/`。它与原型共用 `desktop_surface` 和同一份 Win32 窗口源码；`organizer/` 提供独立模型。根目录的 `src/` 是上一版产品，不参与新版构建和运行。
 
-## 从仓库根目录开工
+## 从这里开始
+
+[正式 Release：desktop-drawing.exe](../target/desktop-drawing-organizer/release/desktop-drawing.exe) 是本次唯一候选，包含散放、盒、图标外观、外部拖放、Dock 和桌面显隐。从仓库根目录打开安全预览：
 
 ```powershell
-cargo run -- --preview
-cargo test -p organizer
-cargo run -p organizer -- smoke
+& .\target\desktop-drawing-organizer\release\desktop-drawing.exe --preview
 ```
 
-第一条打开可丢弃的样例窗口，后两条不打开窗口。**裸 `cargo run` 会尝试接管真实桌面**，不要当作例行测试。托盘选「恢复原生桌面并退出」或按 **Ctrl+Alt+Shift+D** 回退。
+预览用可丢弃样例，不读取个人布局或接管桌面。直接双击 EXE 或裸 `cargo run` 会尝试接管真实桌面。现驻会话的位置无法导出，尚未换版；获准舍弃这份会话位置后，先用现驻版托盘「恢复原生桌面并退出」、**Ctrl+Alt+Shift+D** 或其 `--restore-desktop` 恢复原生，再启动候选。回退时用实际启动会话的程序，勿覆盖在用 EXE。
 
 ## 桌面收纳与 Dock
 
@@ -18,33 +18,31 @@ cargo run -p organizer -- smoke
 
 盒菜单 **⋯ → 转为 Dock**；Dock 菜单 **⋯ → 转为盒子**。两个形态共用顺序、分隔线和图标，回到盒子时恢复原矩形。**Ctrl+Shift+D** 可新建 Dock 或固定所选项目，也可以从桌面或 Explorer 拖入。Dock 只固定引用：文件留在原处，另一盒对该项目的归属不变。点文件夹浏览内容；右键可取消固定、更换图标或选择 Windows 项目操作。
 
-[独立 M3 Release](../target/desktop-drawing-organizer-m3/release/desktop-drawing.exe) 含 Dock 和文件操作修正。安全预览请加 `--preview`；裸启动会接管真实桌面。正式预览与主屏共用命令、投影和保存。用 `--organizer-help` 查看 Agent 命令；见 [Dock 操作与隔离复测](开发与验证.md#验证正式-dock)。历史 M1/M2 构建只用于复现，不替换现驻版。
+在任一屏双击真正空白的壁纸，可临时隐藏所有自绘内容；再双击恢复布局、选区和 Dock 展开状态。盒内空处、图标和 Dock 唤起边都不算空白；任务栏、托盘和其他窗口不受影响。用 `--organizer-help` 查看 Agent 命令；见 [显隐与隔离复测](开发与验证.md#验证桌面显隐)和 [Dock 操作](开发与验证.md#验证正式-dock)。
 
 ## 外来引用、实际拖放和图标外观 · M2
 
 主屏可从 Explorer 将项目拖入散放区或盒子；添加的是引用，不会把源复制到桌面。拖到真正的文件夹图标则交给 Windows 文件操作。项目右键提供「更换图标…」「恢复默认图标」「打开所在位置」，与系统「删除」「重命名」分开。
 
-[外观和真实 OLE 复测](开发与验证.md#外来引用与实际文件拖放)使用上面的 M3 候选。M2 EXE 保留作历史复现，不包含后续文件安全修正。
+[外观和真实 OLE 复测](开发与验证.md#外来引用与实际文件拖放)使用本页的正式候选，早期阶段的 EXE 仅用于历史复现。
 
-## 已交付：正式桌面双击打开
+## 正式桌面双击打开
 
 正式接管下，双击所选图标（或按 Enter）由 Windows Shell 执行该项目的默认操作，不再按扩展名拒绝快捷方式或文件。普通预览仍只打开受限的夹具目标。
 
-[独立 Windows Release](../target/desktop-drawing-open-fix/release/desktop-drawing.exe)；[复现与验证](开发与验证.md#在自建样例中验证正式双击)。
+[复现与验证](开发与验证.md#在自建样例中验证正式双击)。
 
 ## 桌面图标设置
 
 正式桌面的通知区域图标菜单提供「设置」。左栏进入「桌面图标」，可以一起或分别调整快捷方式箭头和管理员盾牌。更改立即应用并按用户保存；关闭设置窗口不会退出桌面绘制。要退出仍选「恢复原生桌面并退出」。
 
-[独立 Windows Release](../target/desktop-drawing-badge-settings/release/desktop-drawing.exe)；[隔离验证](开发与验证.md#在隔离桌面验证图标角标设置)。
+[隔离验证](开发与验证.md#在隔离桌面验证图标角标设置)。
 
-## 已交付：正式桌面右键菜单
+## 正式桌面右键菜单
 
 正式接管时，空白处由 Explorer 弹菜单，沿用 Explorer 已生效的扩展。图标单选、多选仍由自绘窗口呈现对应选择的 Windows Shell 菜单，预览仍用隔离样例。背景菜单收起后，自绘用完整快照重读所有屏幕，保留仍显示项目的会话位置和选区；空白右键本身仍会清除所在图层的选择。
 
-[独立 Windows Release](../target/desktop-drawing-explorer-background-stable/release/desktop-drawing.exe) · [实机验收、证据与复测](开发与验证.md#验证-explorer-空白菜单与刷新)
-
-2026-12-02 上次实桌交接时，机器上运行上述 Release 的主进程及同版恢复守护；两屏、托盘和恢复入口可用。M1 的隔离验收未替换它。需要切回原生时，用托盘「恢复原生桌面并退出」或按 **Ctrl+Alt+Shift+D**。
+[现驻旧版的实机证据与复测](开发与验证.md#验证-explorer-空白菜单与刷新)。
 
 ## 按任务找源码
 
@@ -56,6 +54,7 @@ cargo run -p organizer -- smoke
 | Dock 的顺序、边缘、动效和菜单 | [模型](../organizer/src/dock.rs)、[窗口与布局](../test/experiments/self_draw_desktop/window/dock.rs)、[绘制](../test/experiments/self_draw_desktop/render/dock.rs)。 |
 | 真实项目投影 | [live.rs](../test/experiments/self_draw_desktop/live.rs)：Explorer 提供清单、名称和位置；模型快照提供可显示项目及身份，绘制会话分配临时编号。 |
 | 自绘窗口 | [window.rs](../test/experiments/self_draw_desktop/window.rs)：现有 Win32 输入、绘制、命中和窗口动作。 |
+| 整桌临时显隐 | [visibility.rs](../test/experiments/self_draw_desktop/window/visibility.rs)：真正空白的双击、会话共享显隐和各图层的同步重绘。 |
 | Explorer 空白右键与同步 | [explorer.rs](../test/experiments/self_draw_desktop/shell/background/explorer.rs) 绑定真实 DefView 并等待菜单会话结束；[attached.rs](../test/experiments/self_draw_desktop/window/attached.rs) 保留旧帧直至各屏准备完毕。 |
 
 盒、Dock、散放和图标覆盖在同一主屏窗口中绘制和持久保存。副屏仍按原桌面方式处理。见[产品与架构](产品与架构.md)。
