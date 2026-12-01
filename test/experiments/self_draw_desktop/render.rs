@@ -543,6 +543,7 @@ impl Render {
 }
 
 pub(crate) struct Scene<'a> {
+    pub content_visible: bool,
     pub profile: &'a Profile,
     pub background: &'a Background,
     pub visuals: &'a [Visual],
@@ -711,6 +712,9 @@ impl Device {
             self.target.BeginDraw();
         }
         self.background(scene.background);
+        if !scene.content_visible {
+            return unsafe { self.target.EndDraw(None, None) };
+        }
         self.organizer(scene);
         self.draw_box_decorations(scene);
         let drag = scene.drag;

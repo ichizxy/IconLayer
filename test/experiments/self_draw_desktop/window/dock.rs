@@ -490,6 +490,14 @@ impl Motion {
         })
     }
 
+    pub(super) fn painted_at(&self, layout: &Layout, at: Point) -> bool {
+        layout.docks.iter().any(|dock| {
+            between(dock.bounds, dock.trigger).contains(at) && {
+                let frame = dock.frame(self.states.get(&dock.id));
+                frame.opacity > 0.0 && frame.plate.contains(at)
+            }
+        })
+    }
     pub(super) fn page(&mut self, id: BoxId, advance: bool, layout: &Layout) -> bool {
         let Some((state, dock)) = self
             .states

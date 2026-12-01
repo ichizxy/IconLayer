@@ -19,6 +19,9 @@ use desktop_changes::{Changes, FileChanges, ShellChanges};
 #[cfg(test)]
 #[path = "settings_check.rs"]
 mod settings_check;
+#[cfg(test)]
+#[path = "visibility_check.rs"]
+mod visibility_check;
 
 const CONTROL: PCWSTR = w!("DesktopOrganizer.SelfDrawDesktop.Control.v1");
 const LAYER: PCWSTR = w!("DesktopOrganizer.SelfDrawDesktop.Layer.v1");
@@ -609,6 +612,7 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                 Ok::<_, Box<dyn std::error::Error>>((index, file))
             })
             .transpose()?;
+        let visibility = (product && !preflight).then(|| Rc::new(visibility::Session::default()));
         let mut layers = Vec::new();
         for (index, &(area, dpi)) in areas.iter().enumerate() {
             let layout_state = primary_organizer
@@ -620,14 +624,13 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                 .with_controller(controller.0)
                 .with_explorer_background(explorer_background.clone());
             host.set_badges(appearance);
-            layers.push(DesktopLayer::create(
-                &layer_class,
-                parent,
-                host,
-                area,
-                dpi,
-                layout_state,
-            )?);
+            let layer = DesktopLayer::create(&layer_class, parent, host, area, dpi, layout_state)?;
+            if let Some(visibility) = &visibility {
+                layer
+                    .state
+                    .enable_visibility(layer.window.0, visibility.clone());
+            }
+            layers.push(layer);
         }
         let item_count: usize = layers
             .iter()

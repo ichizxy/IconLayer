@@ -166,11 +166,14 @@ impl Limits {
             || axis_distance(a.y, b.y) >= i64::from(self.drag_height.max(1))
     }
 
+    pub(crate) fn clicks_pair(self, a: Point, time_a: u32, b: Point, time_b: u32) -> bool {
+        time_b.wrapping_sub(time_a) <= self.double_ms
+            && axis_distance(a.x, b.x) <= i64::from(self.double_width.max(0)) / 2
+            && axis_distance(a.y, b.y) <= i64::from(self.double_height.max(0)) / 2
+    }
+
     fn paired(self, a: Click, b: Click) -> bool {
-        a.id == b.id
-            && b.time.wrapping_sub(a.time) <= self.double_ms
-            && axis_distance(a.origin.x, b.origin.x) <= i64::from(self.double_width.max(0)) / 2
-            && axis_distance(a.origin.y, b.origin.y) <= i64::from(self.double_height.max(0)) / 2
+        a.id == b.id && self.clicks_pair(a.origin, a.time, b.origin, b.time)
     }
 }
 
@@ -186,7 +189,7 @@ pub struct Modifiers {
 }
 
 impl Modifiers {
-    fn plain(self) -> bool {
+    pub(crate) fn plain(self) -> bool {
         !self.ctrl && !self.shift && !self.alt
     }
 }
@@ -249,7 +252,7 @@ pub struct DragPreview {
 }
 
 #[derive(Clone, Default)]
-struct Selection {
+pub(crate) struct Selection {
     ids: BTreeSet<usize>,
     anchor: Option<usize>,
     focus: Option<usize>,
@@ -349,6 +352,16 @@ impl Input {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn selection_checkpoint(&self) -> Selection {
+        self.selection.clone()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn restore_selection(&mut self, selection: Selection) {
+        self.cancel();
+        self.selection = selection;
+    }
     #[cfg(windows)]
     pub fn reset_click_pair(&mut self) {
         self.last_click = None;

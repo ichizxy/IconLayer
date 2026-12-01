@@ -43,6 +43,8 @@ pub(crate) mod organization;
 pub(crate) mod organizer_ipc;
 #[path = "window/transfer.rs"]
 mod transfer;
+#[path = "window/visibility.rs"]
+mod visibility;
 use organization::{Geometry, Workspace};
 use organizer::{Home, Organizer};
 #[path = "window/attached.rs"]
@@ -77,6 +79,8 @@ struct Window {
 }
 struct Model {
     live: bool,
+    visibility: Option<Rc<visibility::Session>>,
+    blank: visibility::Clicks,
     organizer: Option<Workspace>,
     artwork: appearance::Cache,
     external_cache: BTreeMap<organizer::ItemId, Entry>,
@@ -166,6 +170,8 @@ impl Model {
         }
         let mut state = Self {
             organizer,
+            visibility: None,
+            blank: visibility::Clicks::default(),
             artwork: appearance::Cache::default(),
             external_cache,
             ole_feedback: None,
@@ -198,7 +204,10 @@ impl Model {
         Ok(state)
     }
     fn tracking(&self) -> bool {
-        self.input.tracking() || self.organizer_press.is_some() || self.dock.tracking()
+        self.input.tracking()
+            || self.organizer_press.is_some()
+            || self.dock.tracking()
+            || self.blank.tracking()
     }
 
     fn layout(&mut self) -> Result<()> {
@@ -720,6 +729,7 @@ impl Model {
                 &mut self.render,
             )?;
         }
+        let content_visible = self.content_visible();
         let placement_preview = self.organizer_placement_preview();
         let ole_point = self
             .ole_feedback
@@ -767,6 +777,7 @@ impl Model {
         render.draw(
             window,
             &Scene {
+                content_visible,
                 profile,
                 background,
                 visuals,
@@ -864,6 +875,7 @@ impl Model {
         let expanded = self.input.raised();
         json!({
             "version": 1, "dpi": self.profile.dpi,
+            "content_visible":self.content_visible(), "visibility_layers":self.visibility_layers(),
             "organizer": self.organizer.as_ref().map(|workspace| workspace.model.snapshot()),
             "organizer_ui": self.organizer.as_ref().map(|_| self.organizer_ui()),
             "open_dispatches": self.open_dispatches,
@@ -879,7 +891,7 @@ impl Model {
                 "delta": pt(drag.delta), "target": drag.target, "effect": effect_name(self.effect),
                 "placements": drag.placements.iter().map(|p| json!({"id":p.id, "cell":pt(p.cell)})).collect::<Vec<_>>()
             })),
-            "items": self.visuals.iter().filter_map(|v| {
+            "items": self.visuals.iter().filter(|_| self.content_visible()).filter_map(|v| {
                 let hit = v.item;
                 let entry = self.entries.iter().find(|entry| entry.id == hit.id)?;
                 Some(json!({
@@ -1017,12 +1029,26 @@ impl Window {
         if self.busy.get() && !matches!(event, Event::Focus(_) | Event::Cancel) {
             return;
         }
-        let Some((action, intent, native_drag, capture, repaint)) = (|| {
+        let Some((action, intent, native_drag, capture, repaint, toggle)) = (|| {
             let mut state = self.model.try_borrow_mut().ok()?;
             let old_hot = state.hover;
             let furniture_hot = state.geometry.furniture_hot(state.pointer);
             if let Some(pointer) = pointer {
                 state.pointer = pointer;
+            }
+            if state.visibility_click(event) {
+                return Some((
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    Some(!state.content_visible()),
+                ));
+            }
+            if !state.content_visible() {
+                let action = state.wallpaper_input(event);
+                return Some((action, None, None, state.tracking(), false, None));
             }
             let owned = state
                 .dock_input(event)
@@ -1046,7 +1072,7 @@ impl Window {
                 || tracking
                 || old_hot != state.hover
                 || furniture_hot != state.geometry.furniture_hot(state.pointer);
-            Some((action, intent, native_drag, tracking, repaint))
+            Some((action, intent, native_drag, tracking, repaint, None))
         })() else {
             return;
         };
@@ -1062,6 +1088,13 @@ impl Window {
             if repaint {
                 let _ = InvalidateRect(Some(window), None, false);
             }
+        }
+        if let Some(visible) = toggle {
+            if let Err(error) = self.set_content_visible(visible) {
+                self.model.borrow_mut().last = json!({"kind":"error","message":error.to_string()});
+                self.report();
+            }
+            return;
         }
         if let Some(items) = native_drag {
             self.start_transfer(window, items);
@@ -1108,7 +1141,8 @@ impl Window {
                 self.model.borrow_mut().last = json!({"kind":"open", "items":ids, "paths":paths});
             }
             Action::Context { target, point } => {
-                if matches!(target, ContextTarget::Background) {
+                let content_visible = self.model.borrow().content_visible();
+                if matches!(target, ContextTarget::Background) && content_visible {
                     let intent = {
                         let geometry = &self.model.borrow().geometry;
                         geometry
@@ -1462,6 +1496,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             }
             WM_SETCURSOR if l.0 & 0xffff == HTCLIENT as isize => {
                 let cursor = state.model.try_borrow().ok().and_then(|model| {
+                    if !model.content_visible() {
+                        return None;
+                    }
                     let point = model.pointer?;
                     if model.dock_furniture_at(point) {
                         return Some(IDC_HAND);
@@ -1515,6 +1552,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
+                if !state.model.borrow().content_visible() {
+                    return DefWindowProcW(window, message, w, l);
+                }
                 let mut point = client(l);
                 let mut native = POINT {
                     x: point.x,
@@ -1549,6 +1589,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             WM_CAPTURECHANGED | WM_CANCELMODE => {
                 if let Ok(mut model) = state.model.try_borrow_mut() {
                     let tracking = model.tracking();
+                    if tracking || message == WM_CANCELMODE {
+                        model.blank.cancel();
+                    }
                     model.dock_input(Event::Cancel);
                     model.organize_input(Event::Cancel);
                     model.send(Event::Cancel);
@@ -1566,8 +1609,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
                 let current_mods = modifiers();
+                let content_visible = state.model.borrow().content_visible();
                 if message == WM_KEYDOWN
                     && l.0 & (1 << 30) == 0
+                    && content_visible
                     && state.organizer_key(window, w.0 as u16, current_mods)
                 {
                     return LRESULT(0);
@@ -1748,7 +1793,7 @@ pub(crate) fn run_preview(
             }
             let dpi = GetDpiForWindow(window.0).max(96);
             let model = Model::with_organizer(&host, area, dpi, product.then_some(layout_state))?;
-            let state = Box::new(Window {
+            let state = Rc::new(Window {
                 folder_icons: Window::watch_folders(window, &model),
                 model: RefCell::new(model),
                 host: Rc::new(host),
@@ -1756,7 +1801,10 @@ pub(crate) fn run_preview(
                 inspect,
                 transfer: RefCell::new(None),
             });
-            SetWindowLongPtrW(window, GWLP_USERDATA, &*state as *const Window as isize);
+            SetWindowLongPtrW(window, GWLP_USERDATA, Rc::as_ptr(&state) as isize);
+            if product {
+                state.enable_visibility(window, Rc::new(visibility::Session::default()));
+            }
             let result = (|| -> Result<()> {
                 let _ = ShowWindow(window, if product { SW_SHOWDEFAULT } else { SW_SHOW });
                 if !product && !IsWindowVisible(window).as_bool() {

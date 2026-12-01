@@ -27,13 +27,13 @@ use windows_sys::Win32::System::{StationsAndDesktops::*, Threading::GetCurrentTh
 #[path = "dock/live_check.rs"]
 mod dock_m3;
 
-struct IsolatedDesktop {
+pub(super) struct IsolatedDesktop {
     owned: HDESK,
     previous: HDESK,
     input: HDESK,
 }
 impl IsolatedDesktop {
-    fn enter() -> Result<Self> {
+    pub(super) fn enter() -> Result<Self> {
         let name: Vec<_> = format!("DesktopOrganizer.OpenCheck.{}", std::process::id())
             .encode_utf16()
             .chain([0])
@@ -242,7 +242,7 @@ impl Drop for Probe {
     }
 }
 
-fn pump() {
+pub(super) fn pump() {
     unsafe {
         let mut msg = MSG::default();
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -275,7 +275,7 @@ impl FixtureDir {
     }
 }
 
-fn shortcut(path: &Path, target: &Path, arguments: Option<&Path>) -> Result<()> {
+pub(super) fn shortcut(path: &Path, target: &Path, arguments: Option<&Path>) -> Result<()> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(PCWSTR(shell::wide(target).as_ptr()))?;
@@ -666,7 +666,7 @@ fn check_organizer_frame() -> Result<()> {
     Ok(())
 }
 
-fn write_bitmap(path: &Path, frame: Rect, pixels: &[u32]) -> Result<()> {
+pub(super) fn write_bitmap(path: &Path, frame: Rect, pixels: &[u32]) -> Result<()> {
     use std::io::{BufWriter, Write};
     let width = frame.right - frame.left;
     let height = frame.bottom - frame.top;

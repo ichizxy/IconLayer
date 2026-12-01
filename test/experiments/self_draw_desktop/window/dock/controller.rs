@@ -63,6 +63,9 @@ fn rect(rect: Rect) -> [i32; 4] {
 
 impl Model {
     pub(in crate::window) fn organizer_ui(&self) -> Value {
+        if !self.content_visible() {
+            return json!({"create":null,"boxes":[],"docks":[],"pending_boxes":[],"overflow":[],"unplaced_docks":[],"animation_timer_active":false});
+        }
         let mut ordinary = self.geometry.inspect();
         let docks = self.inspect_docks();
         for (key, value) in docks.as_object().unwrap() {
@@ -73,17 +76,27 @@ impl Model {
 
     pub(in crate::window) fn dock_furniture_at(&self, point: Point) -> bool {
         self.dock_target(point).is_some()
+            || self.dock.motion.painted_at(&self.geometry.docks, point)
     }
     pub(in crate::window) fn sync_dock(&mut self, window: HWND) -> bool {
+        if !self.content_visible() {
+            if self.dock.timer.take().is_some() {
+                unsafe {
+                    let _ = KillTimer(Some(window), TIMER);
+                }
+            }
+            return false;
+        }
         let at = self.ole_feedback.map(|(point, _)| point).or(self.pointer);
         let holding = self
             .dock
             .held
             .or_else(|| self.dock.press.as_ref().map(|press| press.target.id()));
-        let (changed, timer) =
-            self.dock
-                .motion
-                .update(&self.geometry.docks, at, holding, Instant::now());
+        let now = self.animation_time();
+        let (changed, timer) = self
+            .dock
+            .motion
+            .update(&self.geometry.docks, at, holding, now);
         if self.dock.timer != timer {
             unsafe {
                 if let Some(period) = timer {
@@ -136,6 +149,9 @@ impl Model {
         &self,
         point: Point,
     ) -> Option<(BoxId, Option<TileKey>)> {
+        if !self.content_visible() {
+            return None;
+        }
         let hit = self.dock.motion.hit(&self.geometry.docks, point)?;
         let source = self
             .dock

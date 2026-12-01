@@ -23,6 +23,10 @@ enum Request {
     Snapshot {
         version: u32,
     },
+    SetVisibility {
+        version: u32,
+        visible: bool,
+    },
     LinkPaths {
         version: u32,
         paths: Vec<PathBuf>,
@@ -47,6 +51,7 @@ impl Request {
     fn version(&self) -> u32 {
         match self {
             Self::Snapshot { version }
+            | Self::SetVisibility { version, .. }
             | Self::Commit { version, .. }
             | Self::LinkPaths { version, .. }
             | Self::PinPaths { version, .. } => *version,
@@ -145,6 +150,10 @@ impl Window {
             return Err("不支持此收纳协议版本；请用 --organizer-help".into());
         }
         let request = match request {
+            Request::SetVisibility { visible, .. } => {
+                self.set_content_visible(visible)?;
+                return self.read_session(None);
+            }
             Request::LinkPaths {
                 paths,
                 home,
@@ -152,7 +161,7 @@ impl Window {
                 ..
             } => {
                 let commit = self.link_paths(window, paths, home, if_revision)?;
-                return self.read_organizer_references(commit);
+                return self.read_session(Some(commit));
             }
             Request::PinPaths {
                 paths,
@@ -162,7 +171,7 @@ impl Window {
                 ..
             } => {
                 let commit = self.pin_paths(window, paths, id, before, if_revision)?;
-                return self.read_organizer_references(commit);
+                return self.read_session(Some(commit));
             }
             request => request,
         };
@@ -176,7 +185,9 @@ impl Window {
             .ok_or("收纳只在正式桌面的主显示器或正式预览中可用")?;
         let commit = match request {
             Request::Snapshot { .. } => None,
-            Request::LinkPaths { .. } | Request::PinPaths { .. } => unreachable!(),
+            Request::SetVisibility { .. }
+            | Request::LinkPaths { .. }
+            | Request::PinPaths { .. } => unreachable!(),
             Request::Commit {
                 command,
                 if_revision,
@@ -213,7 +224,7 @@ impl Window {
         };
         let workspace = state.organizer.as_ref().unwrap();
         let response = json!({"version":1,"ok":true,"snapshot":workspace.model.snapshot(),
-            "ui":state.organizer_ui(),"can_undo":workspace.model.can_undo(),"commit":commit,"last_action":state.last});
+            "ui":state.organizer_ui(),"can_undo":workspace.model.can_undo(),"commit":commit,"last_action":state.last,"content_visible":state.content_visible(),"visibility_layers":state.visibility_layers()});
         drop(state);
         if commit.is_some() {
             self.host.install_external(&self.model.borrow().entries);
@@ -222,12 +233,12 @@ impl Window {
         Ok(response)
     }
 
-    fn read_organizer_references(&self, commit: organizer::Commit) -> Result<Value> {
+    fn read_session(&self, commit: Option<organizer::Commit>) -> Result<Value> {
         let model = self.model.borrow();
         let workspace = model.organizer.as_ref().ok_or("当前没有收纳图层")?;
         Ok(
             json!({"version":1,"ok":true,"snapshot":workspace.model.snapshot(),
-                "ui":model.organizer_ui(),"can_undo":workspace.model.can_undo(),"commit":commit, "last_action":model.last}),
+                "ui":model.organizer_ui(),"can_undo":workspace.model.can_undo(),"commit":commit, "last_action":model.last,"content_visible":model.content_visible(),"visibility_layers":model.visibility_layers()}),
         )
     }
 }
@@ -236,6 +247,7 @@ pub(crate) fn help() {
     const HELP: &str = r#"desktop-drawing --organizer JSON|- [--preview-pid PID]
   不启动新桌面。默认连接当前 Windows 桌面的正式会话；预览必须显式指定 PID。
   读取: {"version":1,"op":"snapshot"}
+  会话显隐: {"version":1,"op":"set_visibility","visible":false}；true 恢复，不保存到布局。
   写入: {"version":1,"op":"commit","if_revision":7,"command":{"kind":"undo"}}
   command: add_box(title,bounds), rename_box(id,title), set_box_bounds(id,bounds), dissolve_box(id),
            place_items(items,home,before?), set_icon(item,icon), forget_external(item), undo

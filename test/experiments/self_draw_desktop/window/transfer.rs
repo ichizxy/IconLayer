@@ -68,6 +68,9 @@ enum ReferenceDestination {
 impl Model {
     fn managed_location(&self, point: Point) -> Option<Home> {
         self.organizer.as_ref()?;
+        if !self.content_visible() {
+            return None;
+        }
         if !self.profile.grid.bounds.contains(point)
             || self
                 .geometry
@@ -137,6 +140,9 @@ impl Window {
         }
         let point = to_client(window, at)?;
         let model = self.model.try_borrow().ok()?;
+        if !model.content_visible() {
+            return None;
+        }
         if model.dock_destination(point).is_some() {
             return Some(Destination::Reference);
         }

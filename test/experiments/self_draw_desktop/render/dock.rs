@@ -87,17 +87,23 @@ impl Device {
                     );
                 } else {
                     let q = decoration.cell;
-                    let x = (q.left + q.right) / 2;
-                    let y = (q.top + q.bottom) / 2;
-                    self.fill(
+                    let stroke = p.px(1).max(1);
+                    let line = if q.right - q.left >= q.bottom - q.top {
+                        let y = (q.top + q.bottom - stroke) / 2;
+                        Rect {
+                            top: y,
+                            bottom: y + stroke,
+                            ..q
+                        }
+                    } else {
+                        let x = (q.left + q.right - stroke) / 2;
                         Rect {
                             left: x,
-                            right: x + p.px(1).max(1),
-                            top: y - p.px(14),
-                            bottom: y + p.px(14),
-                        },
-                        color(211, 225, 241, 128),
-                    );
+                            right: x + stroke,
+                            ..q
+                        }
+                    };
+                    self.fill(line, color(211, 225, 241, 128));
                 }
             }
         }

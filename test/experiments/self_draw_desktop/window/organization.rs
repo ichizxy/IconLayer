@@ -136,6 +136,8 @@ pub(crate) struct Panel {
     pub(crate) pages: Option<(Rect, Rect)>,
     pub(crate) page: usize,
     pub(crate) last_page: usize,
+    pub(crate) item_count: usize,
+    pub(crate) page_capacity: usize,
     pub(crate) decorations: Vec<Decoration>,
     pub(super) logical: Bounds,
 }
@@ -247,6 +249,51 @@ fn applied_bounds(p: &Profile, rect: Rect) -> Bounds {
         height: dip(height(rect), p.dpi),
     }
 }
+/// Each separator is a narrow boundary hit target, never a tile slot.
+/// A run of separators uses segments of the same boundary.
+fn separator_band(p: &Profile, body: Rect, origin: Point, columns: usize, boundary: usize) -> Rect {
+    let row = (boundary / columns) as i32;
+    let column = (boundary % columns) as i32;
+    let thickness = p.px(6).max(2);
+    if column == 0 {
+        let y = origin.y + row * p.grid.step.y;
+        rect(
+            origin.x,
+            y - thickness / 2,
+            columns as i32 * p.grid.step.x,
+            thickness,
+        )
+        .intersection(body)
+        .unwrap_or(body)
+    } else {
+        let x = origin.x + column * p.grid.step.x;
+        let center = origin.y + row * p.grid.step.y + p.inset.y + p.icon / 2;
+        let span = p.px(28).max(4);
+        rect(x - thickness / 2, center - span / 2, thickness, span)
+            .intersection(body)
+            .unwrap_or(body)
+    }
+}
+
+fn separator_segments(band: Rect, count: usize) -> impl Iterator<Item = Rect> {
+    let horizontal = width(band) >= height(band);
+    let len = if horizontal {
+        width(band)
+    } else {
+        height(band)
+    };
+    (0..count).map(move |i| {
+        let start = (len as usize * i / count) as i32;
+        let end = (len as usize * (i + 1) / count) as i32;
+        let gap = i32::from(count > 1 && end - start > 4);
+        let n = (end - start - gap).max(1);
+        if horizontal {
+            rect(band.left + start, band.top, n, height(band))
+        } else {
+            rect(band.left, band.top + start, width(band), n)
+        }
+    })
+}
 impl Geometry {
     pub(super) fn arrange(
         profile: &Profile,
@@ -329,7 +376,8 @@ impl Geometry {
                 .visible_tiles()
                 .filter(|tile| tile.item().is_none_or(|id| by_item.contains_key(id)))
                 .collect();
-            let last_page = visible.len().saturating_sub(1) / page_capacity;
+            let item_count = visible.iter().filter(|tile| tile.item().is_some()).count();
+            let last_page = item_count.saturating_sub(1) / page_capacity;
             let page = pages.get(&view.id).copied().unwrap_or(0).min(last_page);
             let arrow = p.px(22);
             let page_controls = (last_page > 0).then(|| {
@@ -338,35 +386,65 @@ impl Geometry {
                     rect(menu.left - arrow, frame.top, arrow, head),
                 )
             });
+            let origin = Point {
+                x: frame.left + pad,
+                y: body.top + pad,
+            };
+            let start = page * page_capacity;
+            let end = start + page_capacity;
             let mut decorations = Vec::new();
-            for (i, tile) in visible
-                .into_iter()
-                .skip(page * page_capacity)
-                .take(page_capacity)
-                .enumerate()
-            {
-                let cell = Point {
-                    x: frame.left + pad + (i % columns) as i32 * p.grid.step.x,
-                    y: header.bottom + pad + (i / columns) as i32 * p.grid.step.y,
-                };
-                let visual = if let Some(item) = tile.item() {
-                    let entry = by_item[item];
-                    if view.members.contains(item) {
-                        positions.insert(entry.id, cell);
-                        continue;
+            let mut separators: BTreeMap<usize, Vec<TileKey>> = BTreeMap::new();
+            let mut next_item = 0;
+            for tile in visible {
+                let Some(item) = tile.item() else {
+                    // A page boundary belongs to the page containing the
+                    // following item; a trailing separator stays on the last.
+                    if next_item >= start
+                        && (next_item < end || (page == last_page && next_item == end))
+                    {
+                        separators
+                            .entry(next_item - start)
+                            .or_default()
+                            .push(tile.key());
                     }
+                    continue;
+                };
+                let index = next_item;
+                next_item += 1;
+                if !(start..end).contains(&index) {
+                    continue;
+                }
+                let i = index - start;
+                let cell = Point {
+                    x: origin.x + (i % columns) as i32 * p.grid.step.x,
+                    y: origin.y + (i / columns) as i32 * p.grid.step.y,
+                };
+                let entry = by_item[item];
+                if view.members.contains(item) {
+                    positions.insert(entry.id, cell);
+                } else {
                     let mut visual =
                         Visual::new(entry.id, &entry.name, entry.folder, cell, p, text)?;
                     visual.constrain_label();
-                    Some(visual)
-                } else {
-                    None
-                };
-                decorations.push(Decoration {
-                    key: tile.key(),
-                    cell: loose_footprint(p, cell),
-                    visual,
-                });
+                    decorations.push(Decoration {
+                        key: tile.key(),
+                        cell: loose_footprint(p, cell),
+                        visual: Some(visual),
+                    });
+                }
+            }
+            for (boundary, keys) in separators {
+                let band = separator_band(p, body, origin, columns, boundary);
+                let segments = separator_segments(band, keys.len());
+                decorations.extend(
+                    keys.into_iter()
+                        .zip(segments)
+                        .map(|(key, cell)| Decoration {
+                            key,
+                            cell,
+                            visual: None,
+                        }),
+                );
             }
             let normalized = logical(
                 p,
@@ -391,6 +469,8 @@ impl Geometry {
                 pages: page_controls,
                 page,
                 last_page,
+                item_count,
+                page_capacity,
                 decorations,
                 logical: Bounds {
                     x: normalized.x,
@@ -692,7 +772,7 @@ impl Geometry {
         json!({"snap_dip": SNAP, "create": self.create.map(r), "pending_boxes": self.pending_boxes, "overflow": self.overflow.iter().filter_map(|id| self.homes.get(id).map(|(key, _)| key)).collect::<Vec<_>>(), "boxes": self.panels.iter().map(|panel| json!({
             "id": panel.id,"rect":r(panel.rect), "header":r(panel.header),"body":r(panel.body),
             "menu":r(panel.menu),"resize":r(panel.resize), "page":panel.page,
-            "last_page":panel.last_page, "pages":panel.pages.map(|(back, next)| json!({"back":r(back),"next":r(next)})),
+            "last_page":panel.last_page, "item_count":panel.item_count, "page_capacity":panel.page_capacity, "pages":panel.pages.map(|(back, next)| json!({"back":r(back),"next":r(next)})),
             "decorations": panel.decorations.iter().map(|tile| json!({"key":tile.key,"cell":r(tile.cell),"icon":tile.visual.as_ref().map(|v|r(v.icon)),"hit_icon":tile.visual.as_ref().map(|v|r(v.item.icon)),"hit_label":tile.visual.as_ref().map(|v|r(v.item.label))})).collect::<Vec<_>>()
         })).collect::<Vec<_>>()})
     }
