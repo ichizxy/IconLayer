@@ -192,16 +192,17 @@ impl Model {
             .map(|entry| (entry.id, entry.native_position))
             .collect();
         let bounds = self.profile.grid.bounds;
-        let icon_rect = |cell| Visual::icon_rect(cell, &self.profile);
-        let usable = |image: Rect, used: &[Rect]| {
-            let center = Point {
-                x: image.left + self.profile.icon / 2,
-                y: image.top + self.profile.icon / 2,
-            };
-            bounds.contains(center)
-                && used
-                    .iter()
-                    .all(|other| image.intersection(*other).is_none())
+        let visible = |cell| Visual::icon_rect(cell, &self.profile).intersection(bounds);
+        let overlaps = |image: Rect, used: &[Rect]| {
+            used.iter()
+                .any(|other| image.intersection(*other).is_some())
+        };
+        let obscures = |image: Rect, used: &[Rect]| {
+            used.iter().any(|&other| {
+                image
+                    .intersection(other)
+                    .is_some_and(|common| common == image || common == other)
+            })
         };
         let native_cell = |entry: &Entry| {
             entry.native_position.map(|p| Point {
@@ -211,6 +212,7 @@ impl Model {
         };
         let mut positions = BTreeMap::new();
         let mut used = Vec::with_capacity(entries.len());
+        let mut local = Vec::new();
         let mut ids = BTreeSet::new();
         // Keep session edits and stable projections before looking at arrivals.
         for entry in entries {
@@ -221,10 +223,12 @@ impl Model {
                 self.reordered.contains(&entry.id)
                     || old_native.get(&entry.id) == Some(&entry.native_position)
             }) {
-                let image = icon_rect(cell);
-                if usable(image, &used) {
+                if let Some(image) = visible(cell) {
                     used.push(image);
                     positions.insert(entry.id, cell);
+                    if self.reordered.contains(&entry.id) || Some(cell) != native_cell(entry) {
+                        local.push(image);
+                    }
                 }
             }
         }
@@ -234,8 +238,13 @@ impl Model {
                 continue;
             }
             let preferred = native_cell(entry).unwrap_or(self.profile.grid.origin);
-            let image = icon_rect(preferred);
-            if usable(image, &used) {
+            let arrival = !old_native.contains_key(&entry.id);
+            // Explorer's own partially overlapping free positions are still
+            // valid. Do not let a new item cover a displayed item, or any
+            // native position overlap a placement owned by this session.
+            if let Some(image) = visible(preferred).filter(|&image| {
+                !overlaps(image, if arrival { &used } else { &local }) && !obscures(image, &used)
+            }) {
                 used.push(image);
                 positions.insert(entry.id, preferred);
             } else {
@@ -245,17 +254,21 @@ impl Model {
         // Only relocate actual conflicts, after all usable native anchors have
         // been claimed. If we cannot show every item, leave Explorer in charge.
         for (id, preferred) in conflicts {
-            let cell = slots
+            let (cell, image) = slots
                 .iter()
                 .copied()
-                .filter(|&cell| usable(icon_rect(cell), &used))
-                .min_by_key(|cell| {
+                .filter_map(|cell| {
+                    visible(cell)
+                        .filter(|&image| !overlaps(image, &used))
+                        .map(|image| (cell, image))
+                })
+                .min_by_key(|(cell, _)| {
                     let dx = i128::from(cell.x) - i128::from(preferred.x);
                     let dy = i128::from(cell.y) - i128::from(preferred.y);
                     (dx * dx + dy * dy, cell.y, cell.x)
                 })
                 .ok_or("当前工作区没有可安置全部原生项目的空位")?;
-            used.push(icon_rect(cell));
+            used.push(image);
             positions.insert(id, cell);
         }
         Ok(positions)
@@ -279,6 +292,7 @@ impl Model {
         Layout {
             items: &self.hits,
             grid: self.profile.grid,
+            padded_drop_targets: !self.live,
         }
     }
     fn reorder(&mut self, placements: &[Placement]) -> Result<()> {
@@ -372,6 +386,7 @@ impl Model {
         let layout = Layout {
             items: &self.hits,
             grid: self.profile.grid,
+            padded_drop_targets: !self.live,
         };
         let event = match event {
             Event::LeftDown(point, mut mods, time)

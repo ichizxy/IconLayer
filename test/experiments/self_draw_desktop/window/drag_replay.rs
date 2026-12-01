@@ -456,25 +456,78 @@ fn live_duplicate_native_anchors_are_resolved_without_moving_other_items() {
 }
 
 #[test]
+fn live_native_free_images_keep_partial_overlap_on_start_and_reload() -> Result<()> {
+    let free = p(A.x + 72, A.y);
+    let seeds = [(A, false), (free, false), (C, false)];
+    let mut model = replay(&seeds, 0, 0);
+    let expected = BTreeMap::from([
+        (0, p(A.x - 20, A.y)),
+        (1, p(free.x - 20, free.y)),
+        (2, p(C.x - 20, C.y)),
+    ]);
+    assert_eq!(model.positions, expected);
+    model.reload(&ReplayHost { seeds: &seeds })?;
+    assert_eq!(model.positions, expected);
+    assert_eq!(
+        model.input.hit(&model.hit_layout(), p(A.x + 40, A.y + 40)),
+        Some(0)
+    );
+    assert_eq!(
+        model
+            .input
+            .hit(&model.hit_layout(), p(free.x + 40, free.y + 40)),
+        Some(1)
+    );
+    Ok(())
+}
+
+#[test]
+fn live_drag_ignores_free_hit_padding_but_not_painted_images() {
+    let free = p(1245, A.y);
+    for grab in [8, 70] {
+        let mut model = replay(&[(A, false), (free, false)], 0, 0);
+        let from = p(A.x + grab, A.y + 40);
+        let to = p(from.x + STEP.x, from.y);
+        assert_eq!(
+            model.input.hit(&model.hit_layout(), to),
+            (grab == 70).then_some(1)
+        );
+        start(&mut model, from);
+        assert_eq!(
+            release(&mut model, to),
+            Some(Action::Reorder(vec![Placement {
+                id: 0,
+                cell: p(B.x - 20, B.y)
+            }]))
+        );
+        let from = to;
+        let on_painted_free_item = p(free.x + 18, free.y + 40);
+        start(&mut model, from);
+        assert_eq!(release(&mut model, on_painted_free_item), None);
+        assert_eq!(model.positions[&1], p(free.x - 20, free.y));
+    }
+}
+
+#[test]
 fn live_edge_clipping_and_cross_monitor_release_are_kept_local() {
     let offset = p(-2560, 47);
-    let left_edge = p(offset.x + 2517, offset.y + 160);
+    let left_edge = p(-20, offset.y + 160);
     let right_native = p(20, 160);
     let mut left = replay(&[(left_edge, false)], offset.x, offset.y);
     let right = replay(&[(right_native, false)], 0, 0);
     let initial_right = right.positions.clone();
-    let grab = p(2540, 200);
+    let grab = p(2548, 204);
     assert_eq!(left.input.hit(&left.hit_layout(), grab), Some(0));
-    assert_eq!(left.visuals[0].icon.left, 2517);
+    assert_eq!(left.visuals[0].icon.left, 2540);
     start(&mut left, grab);
     assert_eq!(release(&mut left, p(2580, 200)), None);
-    assert_eq!(left.visuals[0].icon.left, 2517);
+    assert_eq!(left.visuals[0].icon.left, 2540);
     start(&mut left, grab);
     assert!(matches!(
         release(&mut left, p(grab.x - STEP.x, grab.y)),
         Some(Action::Reorder(_))
     ));
-    assert_eq!(left.visuals[0].icon.left, 2517 - STEP.x);
+    assert_eq!(left.visuals[0].icon.left, 2540 - STEP.x);
     assert_eq!(right.positions, initial_right);
 }
 

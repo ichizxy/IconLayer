@@ -44,7 +44,7 @@ impl Moving {
             Landing::Blocked
         // The source must not block its own landing even when the pointer
         // crosses the midpoint from a grab near its trailing edge.
-        } else if let Some(item) = layout.hit(pointer, None, |i| !selected.contains(&i.id)) {
+        } else if let Some(item) = layout.drop_hit(pointer, |i| !selected.contains(&i.id)) {
             if item.folder {
                 Landing::Folder(item.id)
             } else {

@@ -93,6 +93,7 @@ impl Driver {
             &Layout {
                 items: &self.items,
                 grid: GRID,
+                padded_drop_targets: true,
             },
             self.limits,
             event,
@@ -410,7 +411,14 @@ fn occupied_destinations_use_the_nearest_vacated_grid_cell_with_a_stable_tie() {
         ..d.items[0]
     };
     let plan = |items: &[Item], dx, dy| {
-        let mut grid = drag::DragGrid::new(&Layout { items, grid }, &BTreeSet::from([10, 20]))?;
+        let mut grid = drag::DragGrid::new(
+            &Layout {
+                items,
+                grid,
+                padded_drop_targets: true,
+            },
+            &BTreeSet::from([10, 20]),
+        )?;
         let delta = grid.snap(pt(dx, dy))?;
         let mut cells = Vec::new();
         grid.fill(delta, &mut cells);
@@ -501,7 +509,8 @@ fn new_projection_prunes_disappeared_items_and_resets_pending_gestures() {
         d.state.handle(
             &Layout {
                 items: &without_c,
-                grid: GRID
+                grid: GRID,
+                padded_drop_targets: true,
             },
             d.limits,
             Event::LayoutChanged
@@ -547,6 +556,22 @@ fn shell_target_drop_never_reorders_and_invalid_destinations_cancel() {
     d.selection(&[10, 30]);
     d.original_cells();
     d.idle();
+}
+
+#[test]
+fn fixture_shell_drop_keeps_the_existing_folder_hit_padding() {
+    let mut d = Driver::new();
+    d.items[3].icon.left = 115;
+    let padding = pt(120, FOLDER.y);
+    assert!(!d.items[3].image.contains(padding));
+    d.quiet(Event::LeftDown(A, PLAIN, 100));
+    assert_eq!(
+        d.fire(Event::LeftUp(padding, PLAIN, 150)),
+        Some(Action::Drop {
+            items: vec![10],
+            target: 40
+        })
+    );
 }
 
 #[test]

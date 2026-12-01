@@ -93,6 +93,8 @@ pub struct Layout<'a> {
     /// Stable IDs in paint order. Shift ranges follow the visible rows.
     pub items: &'a [Item],
     pub grid: Grid,
+    /// A fixture Shell drop can use the list's padded hit area.
+    pub padded_drop_targets: bool,
 }
 
 impl Layout<'_> {
@@ -100,6 +102,7 @@ impl Layout<'_> {
         &self,
         p: Point,
         raised: Option<usize>,
+        include_padding: bool,
         accept: impl Fn(&Item) -> bool,
     ) -> Option<&Item> {
         if !self.grid.bounds.contains(p) {
@@ -121,11 +124,15 @@ impl Layout<'_> {
             }
             // Native free positions can put one item's padded hit rect over
             // another's visible pixels. Padding must not steal those clicks.
-            if padding.is_none() && item.icon.contains(p) {
+            if include_padding && padding.is_none() && item.icon.contains(p) {
                 padding = Some(item);
             }
         }
         padding
+    }
+
+    fn drop_hit(&self, p: Point, accept: impl Fn(&Item) -> bool) -> Option<&Item> {
+        self.hit(p, None, self.padded_drop_targets, accept)
     }
 
     fn item(&self, id: usize) -> Option<&Item> {
@@ -321,7 +328,7 @@ impl Input {
     }
 
     pub fn hit(&self, layout: &Layout<'_>, p: Point) -> Option<usize> {
-        layout.hit(p, self.raised(), |_| true).map(|i| i.id)
+        layout.hit(p, self.raised(), true, |_| true).map(|i| i.id)
     }
 
     pub fn raised(&self) -> Option<usize> {
