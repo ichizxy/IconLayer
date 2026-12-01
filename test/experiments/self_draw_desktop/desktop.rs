@@ -35,6 +35,130 @@ pub(crate) struct NativeView {
     folder: IFolderView2,
 }
 
+/// Report only the API, row ordinal and HRESULT: never a desktop name/path.
+#[derive(Debug)]
+pub(crate) struct CatalogueError {
+    stage: &'static str,
+    row: Option<i32>,
+    hr: Option<windows::core::HRESULT>,
+    temporary: bool,
+}
+
+impl CatalogueError {
+    pub(crate) fn windows(
+        stage: &'static str,
+        row: Option<i32>,
+        error: windows::core::Error,
+    ) -> Self {
+        let hr = error.code();
+        // Only absence, concurrent changes and explicitly retryable Shell
+        // results. A dead COM server or invalid host/view must still recover.
+        let temporary = matches!(
+            hr.0 as u32,
+            0x8000000b
+                | 0x8000000a
+                | 0x800703e5
+                | 0x800700aa
+                | 0x800704d5
+                | 0x80070490
+                | 0x80070002
+                | 0x80070003
+        );
+        Self {
+            stage,
+            row,
+            hr: Some(hr),
+            temporary,
+        }
+    }
+
+    pub(crate) fn invariant(stage: &'static str, row: Option<i32>, temporary: bool) -> Self {
+        Self {
+            stage,
+            row,
+            hr: None,
+            temporary,
+        }
+    }
+
+    pub(crate) fn temporary(&self) -> bool {
+        self.temporary
+    }
+}
+
+impl std::fmt::Display for CatalogueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Explorer 目录 stage={}", self.stage)?;
+        if let Some(row) = self.row {
+            write!(f, " row={row}")?;
+        }
+        if let Some(hr) = self.hr {
+            write!(f, " HRESULT=0x{:08X}", hr.0 as u32)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CatalogueError {}
+
+fn catalogue_call<T>(
+    result: windows::core::Result<T>,
+    stage: &'static str,
+    row: Option<i32>,
+) -> std::result::Result<T, CatalogueError> {
+    result.map_err(|error| CatalogueError::windows(stage, row, error))
+}
+
+fn catalogue_sample<T>(
+    mut count: impl FnMut(&'static str) -> std::result::Result<usize, CatalogueError>,
+    mut row: impl FnMut(i32) -> std::result::Result<T, CatalogueError>,
+) -> std::result::Result<Vec<T>, CatalogueError> {
+    let initial = count("ItemCount/start")?;
+    let entries = (0..initial as i32)
+        .map(&mut row)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if count("ItemCount/end")? != initial {
+        return Err(CatalogueError::invariant("ItemCount/changed", None, true));
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod catalogue_tests {
+    use super::*;
+
+    #[test]
+    fn count_and_row_races_never_return_a_partial_sample() {
+        let changed = {
+            let mut counts = [2, 3].into_iter();
+            catalogue_sample(|_| Ok(counts.next().unwrap()), Ok).unwrap_err()
+        };
+        assert!(changed.temporary());
+        assert!(changed.to_string().contains("stage=ItemCount/changed"));
+        let position = catalogue_sample(
+            |_| Ok(3),
+            |row| {
+                if row == 1 {
+                    let native = windows::core::Error::from_hresult(windows::core::HRESULT(
+                        0x8000000bu32 as i32,
+                    ));
+                    catalogue_call(Err(native), "GetItemPosition", Some(row))
+                } else {
+                    Ok(row)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(position.temporary());
+        assert!(
+            position
+                .to_string()
+                .contains("stage=GetItemPosition row=1 HRESULT=0x8000000B")
+        );
+        assert_eq!(catalogue_sample(|_| Ok(3), Ok).unwrap(), [0, 1, 2]);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct NativeEntry {
     pub path: PathBuf,
@@ -88,54 +212,106 @@ impl NativeView {
         Ok((parent, self.list))
     }
 
-    pub fn catalogue(&self) -> Result<Vec<NativeEntry>> {
+    pub fn catalogue(&self) -> std::result::Result<Vec<NativeEntry>, CatalogueError> {
         let mut origin = POINT::default();
         unsafe {
             if !ClientToScreen(self.list, &mut origin).as_bool() {
-                return Err(windows::core::Error::from_thread().into());
+                return Err(CatalogueError::windows(
+                    "ClientToScreen",
+                    None,
+                    windows::core::Error::from_thread(),
+                ));
             }
-            let desktop: IShellFolder = self.folder.GetFolder()?;
-            let count = self.folder.ItemCount(SVGIO_ALLVIEW)?;
-            if !(0..=4096).contains(&count) {
-                return Err("原生桌面项目数量不适合本次接管".into());
-            }
-            let mut output = Vec::with_capacity(count as usize);
-            for index in 0..count {
-                let pidl = Pidl(self.folder.Item(index)?);
-                let p = self.folder.GetItemPosition(pidl.0)?;
-                let item: IShellItem = SHCreateItemWithParent(None, &desktop, pidl.0)?;
-                let attributes = item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER)?;
-                let filesystem = attributes.contains(SFGAO_FILESYSTEM);
-                let folder = attributes.contains(SFGAO_FOLDER);
-                let name = ShellText(item.GetDisplayName(SIGDN_NORMALDISPLAY)?)
-                    .0
-                    .to_string()?;
-                let identity = ShellText(item.GetDisplayName(if filesystem {
-                    SIGDN_FILESYSPATH
-                } else {
-                    SIGDN_DESKTOPABSOLUTEPARSING
-                })?);
-                let path = PathBuf::from(std::ffi::OsString::from_wide(identity.0.as_wide()));
-                output.push(NativeEntry {
-                    path,
-                    name,
-                    item,
-                    desktop_pidl: Rc::new(pidl),
-                    folder,
-                    filesystem,
-                    renamed: None,
-                    position: Point {
-                        x: p.x + origin.x,
-                        y: p.y + origin.y,
-                    },
-                });
-            }
-            Ok(output)
+            let desktop: IShellFolder = catalogue_call(self.folder.GetFolder(), "GetFolder", None)?;
+            catalogue_sample(
+                |stage| self.count(stage),
+                |index| {
+                    let row = Some(index);
+                    let pidl = Pidl(catalogue_call(self.folder.Item(index), "Item", row)?);
+                    if pidl.0.is_null() {
+                        return Err(CatalogueError::invariant("Item/null", row, true));
+                    }
+                    let p = catalogue_call(
+                        self.folder.GetItemPosition(pidl.0),
+                        "GetItemPosition",
+                        row,
+                    )?;
+                    let item: IShellItem = catalogue_call(
+                        SHCreateItemWithParent(None, &desktop, pidl.0),
+                        "SHCreateItemWithParent",
+                        row,
+                    )?;
+                    let attributes = catalogue_call(
+                        item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER),
+                        "GetAttributes",
+                        row,
+                    )?;
+                    let filesystem = attributes.contains(SFGAO_FILESYSTEM);
+                    let folder = attributes.contains(SFGAO_FOLDER);
+                    let name = ShellText(catalogue_call(
+                        item.GetDisplayName(SIGDN_NORMALDISPLAY),
+                        "GetDisplayName/display",
+                        row,
+                    )?);
+                    if name.0.is_null() {
+                        return Err(CatalogueError::invariant(
+                            "GetDisplayName/display/null",
+                            row,
+                            true,
+                        ));
+                    }
+                    let name = name.0.to_string().map_err(|_| {
+                        CatalogueError::invariant("GetDisplayName/display/UTF16", row, false)
+                    })?;
+                    let identity = ShellText(catalogue_call(
+                        item.GetDisplayName(if filesystem {
+                            SIGDN_FILESYSPATH
+                        } else {
+                            SIGDN_DESKTOPABSOLUTEPARSING
+                        }),
+                        "GetDisplayName/parsing",
+                        row,
+                    )?);
+                    if identity.0.is_null() || identity.0.as_wide().is_empty() {
+                        return Err(CatalogueError::invariant(
+                            "GetDisplayName/parsing/empty",
+                            row,
+                            true,
+                        ));
+                    }
+                    let path = PathBuf::from(std::ffi::OsString::from_wide(identity.0.as_wide()));
+                    Ok(NativeEntry {
+                        path,
+                        name,
+                        item,
+                        desktop_pidl: Rc::new(pidl),
+                        folder,
+                        filesystem,
+                        renamed: None,
+                        position: Point {
+                            x: p.x + origin.x,
+                            y: p.y + origin.y,
+                        },
+                    })
+                },
+            )
         }
     }
 
-    pub fn item_count(&self) -> Result<usize> {
-        Ok(unsafe { self.folder.ItemCount(SVGIO_ALLVIEW)? }.try_into()?)
+    fn count(&self, stage: &'static str) -> std::result::Result<usize, CatalogueError> {
+        let count = catalogue_call(unsafe { self.folder.ItemCount(SVGIO_ALLVIEW) }, stage, None)?;
+        if !(0..=4096).contains(&count) {
+            return Err(CatalogueError::invariant(
+                "ItemCount/unsupported",
+                None,
+                false,
+            ));
+        }
+        Ok(count as usize)
+    }
+
+    pub fn item_count(&self) -> std::result::Result<usize, CatalogueError> {
+        self.count("ItemCount/health")
     }
 
     pub fn profile(&self, area: Area, dpi: u32) -> Result<Profile> {

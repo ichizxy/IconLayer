@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     badge_settings::{Appearances, Choices, Control, Overrides, Store},
-    desktop::NativeView,
+    desktop::{CatalogueError, NativeView},
     live::{Inventory, LiveHost, preserve_confirmed_renames},
     shell::background::{REFRESH_MESSAGE, explorer},
     takeover_recovery::{self, Recovery},
@@ -299,19 +299,69 @@ fn raw_visible(window: HWND) -> bool {
     unsafe { GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 }
 }
 
-struct BackgroundSync {
-    earliest: Instant,
-    deadline: Instant,
+#[derive(Default)]
+struct CatalogueSync {
+    after_background: Option<Instant>,
     tentative_virtual: Option<(Vec<PathBuf>, Instant)>,
+    retry: Option<CatalogueRetry>,
 }
 
-impl BackgroundSync {
-    fn new(now: Instant) -> Self {
-        Self {
-            earliest: now + Duration::from_millis(240),
-            deadline: now + Duration::from_secs(6),
-            tentative_virtual: None,
+struct CatalogueRetry {
+    started: Instant,
+    next: Instant,
+    reason: String,
+    prolonged: bool,
+}
+
+impl CatalogueSync {
+    fn after_background(&mut self, now: Instant) {
+        self.after_background = Some(now + Duration::from_millis(240));
+        self.tentative_virtual = None;
+    }
+
+    fn ready_to_read(&self, now: Instant) -> bool {
+        self.after_background.is_none_or(|earliest| now >= earliest)
+            && self.retry.as_ref().is_none_or(|retry| now >= retry.next)
+    }
+
+    fn defer(&mut self, now: Instant, reason: String, retained: usize) {
+        let retry = self.retry.get_or_insert_with(|| {
+            eprintln!("desktop_catalogue_pending retained={retained} {reason}");
+            CatalogueRetry {
+                started: now,
+                next: now,
+                reason: reason.clone(),
+                prolonged: false,
+            }
+        });
+        if retry.reason != reason {
+            eprintln!("desktop_catalogue_pending retained={retained} {reason}");
+            retry.reason = reason;
         }
+        if !retry.prolonged && now.duration_since(retry.started) >= Duration::from_secs(6) {
+            retry.prolonged = true;
+            eprintln!(
+                "desktop_catalogue_last_good retained={retained} {}",
+                retry.reason
+            );
+        }
+        retry.next = now
+            + if retry.prolonged {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_millis(300)
+            };
+    }
+
+    fn finish(&mut self, now: Instant, count: usize) -> bool {
+        if let Some(retry) = self.retry.take() {
+            println!(
+                "{}",
+                json!({"event":"desktop_catalogue_recovered", "items":count, "wait_ms":now.duration_since(retry.started).as_millis()})
+            );
+        }
+        self.tentative_virtual = None;
+        self.after_background.take().is_some()
     }
 
     fn catalogue_ready(
@@ -351,7 +401,7 @@ mod background_sync_tests {
         let now = Instant::now();
         let a = Path::new("a.lnk");
         let b = Path::new("b.lnk");
-        let mut sync = BackgroundSync::new(now);
+        let mut sync = CatalogueSync::default();
         assert!(!sync.catalogue_ready(&[a, b], vec![], now, |_| true));
         assert!(!sync.catalogue_ready(&[b], vec![], now, |_| true));
         assert!(sync.catalogue_ready(&[], vec![], now, |_| true));
@@ -363,20 +413,55 @@ mod background_sync_tests {
         let now = Instant::now();
         let later = now + Duration::from_millis(750);
         let virtuals = vec![PathBuf::from("shell namespace A")];
-        let mut sync = BackgroundSync::new(now);
+        let mut sync = CatalogueSync::default();
         assert!(!sync.catalogue_ready(&[], virtuals.clone(), now, |_| true));
         assert!(!sync.catalogue_ready(&[Path::new("b.lnk")], virtuals.clone(), later, |_| true));
         assert!(!sync.catalogue_ready(&[], virtuals.clone(), later, |_| true));
         assert!(sync.catalogue_ready(&[], virtuals, later + Duration::from_secs(1), |_| true));
     }
+
+    #[test]
+    fn ordinary_refresh_cools_down_without_losing_the_last_good_state() -> Result<()> {
+        let start = Instant::now();
+        let mut sync = CatalogueSync::default();
+        let reason = |hr| {
+            CatalogueError::windows(
+                "Item",
+                Some(1),
+                windows::core::Error::from_hresult(windows::core::HRESULT(hr as i32)),
+            )
+        };
+        let Reconcile::Unsettled(first) = catalogue_failure(reason(0x8000000bu32), &mut sync)?
+        else {
+            panic!("a short view race is retryable outside the background menu");
+        };
+        sync.defer(start, first.clone(), 84);
+        assert!(!sync.ready_to_read(start + Duration::from_millis(299)));
+        assert!(sync.ready_to_read(start + Duration::from_millis(300)));
+        let prolonged = start + Duration::from_secs(6);
+        sync.defer(prolonged, first, 84);
+        assert!(!sync.ready_to_read(prolonged + Duration::from_secs(2)));
+        assert!(sync.ready_to_read(prolonged + Duration::from_secs(3)));
+        assert!(!sync.finish(prolonged + Duration::from_secs(3), 86));
+        assert!(sync.retry.is_none());
+        assert!(catalogue_failure(reason(0x80010108u32), &mut sync).is_err()); // RPC_E_DISCONNECTED
+        Ok(())
+    }
 }
 
 #[derive(PartialEq, Eq)]
 enum Reconcile {
-    Ambiguous,
     Same,
     Reloaded,
-    Unsettled,
+    Unsettled(String),
+}
+
+fn catalogue_failure(error: CatalogueError, sync: &mut CatalogueSync) -> Result<Reconcile> {
+    if error.temporary() {
+        sync.tentative_virtual = None;
+        return Ok(Reconcile::Unsettled(error.to_string()));
+    }
+    Err(error.into())
 }
 
 fn reconcile(
@@ -384,27 +469,27 @@ fn reconcile(
     inventory: &Inventory,
     layers: &[DesktopLayer],
     force_reload: bool,
-    mut background: Option<&mut BackgroundSync>,
+    sync: &mut CatalogueSync,
 ) -> Result<Reconcile> {
     let mut new = match native.catalogue() {
         Ok(items) => items,
-        Err(_)
-            if background
-                .as_ref()
-                .is_some_and(|sync| Instant::now() < sync.deadline) =>
-        {
-            return Ok(Reconcile::Unsettled);
-        }
-        Err(error) => return Err(error),
+        Err(error) => return catalogue_failure(error, sync),
     };
     let different = {
         let current = inventory.borrow();
         preserve_confirmed_renames(&current, &mut new, std::time::Instant::now());
-        // Explorer rebuilds the DefView item list asynchronously on Refresh.
+        // DefView rebuilds asynchronously on both explicit Refresh and
+        // ordinary Shell/file events. Apply the same continuity rule to both.
         // A snapshot missing files which still exist is not ready to replace
         // any layer: a transient disappearance would retire layout and selection.
-        if let Some(sync) = background.as_mut() {
+        {
             let incoming: BTreeSet<_> = new.iter().map(|r| r.path.as_path()).collect();
+            if incoming.len() != new.len() {
+                sync.tentative_virtual = None;
+                return Ok(Reconcile::Unsettled(
+                    "stage=catalogue-identity/duplicate-path".into(),
+                ));
+            }
             let (files, virtual_rows): (Vec<_>, Vec<_>) = current
                 .iter()
                 .filter(|row| !incoming.contains(row.path.as_path()))
@@ -415,14 +500,16 @@ fn reconcile(
                 .map(|row| row.path.clone())
                 .collect();
             virtual_paths.sort_unstable();
+            let missing_virtual = virtual_paths.len();
             let now = Instant::now();
             if !sync.catalogue_ready(&files, virtual_paths, now, |path| {
                 path.try_exists().unwrap_or(true)
             }) {
-                if now < sync.deadline {
-                    return Ok(Reconcile::Unsettled);
-                }
-                return Err("Explorer 刷新后未能返回完整桌面；已恢复原生桌面".into());
+                return Ok(Reconcile::Unsettled(format!(
+                    "stage=continuity missing_files={} missing_virtual={}",
+                    files.len(),
+                    missing_virtual
+                )));
             }
         }
         force_reload
@@ -462,14 +549,29 @@ fn reconcile(
                     .downcast_ref::<organizer::ModelError>()
                     .is_some_and(|e| matches!(e, organizer::ModelError::DuplicateItem(_))) =>
             {
-                return Ok(Reconcile::Ambiguous);
+                return Ok(Reconcile::Unsettled(
+                    "stage=catalogue-identity/duplicate".into(),
+                ));
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                if let Some(catalogue) = error.downcast_ref::<CatalogueError>()
+                    && catalogue.temporary()
+                {
+                    return Ok(Reconcile::Unsettled(catalogue.to_string()));
+                }
+                if let Some(win) = error.downcast_ref::<windows::core::Error>() {
+                    return Err(format!(
+                        "桌面布局投影 stage=prepare-layers HRESULT=0x{:08X}",
+                        win.code().0 as u32
+                    )
+                    .into());
+                }
+                return Err(error);
+            }
         };
         for (layer, update) in layers.iter().zip(&prepared) {
-            if let Err(error) = layer.state.model.borrow().persist_reload(update) {
-                eprintln!("保留上次桌面清单，身份保存未成功：{error}");
-                return Ok(Reconcile::Unsettled);
+            if layer.state.model.borrow().persist_reload(update).is_err() {
+                return Ok(Reconcile::Unsettled("stage=persist-identity".into()));
             }
         }
         *inventory.borrow_mut() = new;
@@ -747,8 +849,7 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
             let mut message = MSG::default();
             let mut changes = Changes::default();
             let mut refresh_requested = false;
-            let mut background_sync = None;
-            let mut duplicate_roster_logged = false;
+            let mut catalogue_sync = CatalogueSync::default();
             loop {
                 match GetMessageW(&mut message, None, 0, 0).0 {
                     -1 => return Err(windows::core::Error::from_thread().into()),
@@ -828,7 +929,7 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                                 .as_ref()
                                 .is_some_and(|menu| menu.take_refresh());
                         if background_returned {
-                            background_sync = Some(BackgroundSync::new(Instant::now()));
+                            catalogue_sync.after_background(Instant::now());
                         }
                         let refresh = product
                             && controller_message
@@ -840,7 +941,12 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                             }
                             if !recovery.healthy()
                                 || raw_visible(icons)
-                                || Area::all()? != areas
+                                || Area::all().map_err(|error| {
+                                    error.downcast_ref::<windows::core::Error>().map_or_else(
+                                        || "无法检查显示器工作区 stage=health-monitor-areas".to_owned(),
+                                        |win| format!("无法检查显示器工作区 stage=health-monitor-areas HRESULT=0x{:08X}", win.code().0 as u32),
+                                    )
+                                })? != areas
                                 || layers.iter().any(|layer| {
                                     let mut rect = RECT::default();
                                     GetParent(layer.window.0).ok() != Some(parent)
@@ -858,9 +964,7 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                                 if explorer_background
                                     .as_ref()
                                     .is_some_and(|menu| menu.holding_catalogue())
-                                    || background_sync
-                                        .as_ref()
-                                        .is_some_and(|sync| Instant::now() < sync.earliest)
+                                    || !catalogue_sync.ready_to_read(Instant::now())
                                 {
                                     continue;
                                 }
@@ -873,39 +977,56 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                                             .borrow()
                                             .iter()
                                             .any(|row| row.renamed.is_some())
-                                        || native.item_count()? != inventory.borrow().len()
                                     {
                                         outcome = reconcile(
                                             &native,
                                             &inventory,
                                             &layers,
                                             force_reload,
-                                            background_sync.as_mut(),
+                                            &mut catalogue_sync,
                                         )?;
+                                    } else {
+                                        match native.item_count() {
+                                            Ok(count) if count != inventory.borrow().len() => {
+                                                outcome = reconcile(
+                                                    &native,
+                                                    &inventory,
+                                                    &layers,
+                                                    false,
+                                                    &mut catalogue_sync,
+                                                )?;
+                                            }
+                                            Ok(_) => {}
+                                            Err(error) => {
+                                                outcome =
+                                                    catalogue_failure(error, &mut catalogue_sync)?
+                                            }
+                                        }
                                     }
-                                    Ok(match outcome {
-                                        Reconcile::Unsettled | Reconcile::Ambiguous => None,
+                                    Ok(match &outcome {
+                                        Reconcile::Unsettled(_) => None,
                                         _ => Some(outcome == Reconcile::Reloaded),
                                     })
                                 })?;
-                                if outcome == Reconcile::Ambiguous && !duplicate_roster_logged {
-                                    eprintln!(
-                                        "Explorer 清单暂含同一对象的多个名称；保留上一帧，等待清单收敛"
-                                    );
-                                    duplicate_roster_logged = true;
-                                } else if outcome == Reconcile::Reloaded {
-                                    duplicate_roster_logged = false;
-                                }
                                 let Some(batch) = batch else {
+                                    if let Reconcile::Unsettled(reason) = outcome {
+                                        catalogue_sync.defer(
+                                            Instant::now(),
+                                            reason,
+                                            inventory.borrow().len(),
+                                        );
+                                    }
                                     // The eventual forced reload needs to reread
                                     // every icon, even if the watcher batch is empty.
                                     refresh_requested = true;
                                     continue;
                                 };
+                                let background_refreshed =
+                                    catalogue_sync.finish(Instant::now(), inventory.borrow().len());
                                 if batch.reloaded {
                                     report_count(inventory.borrow().len());
                                     files.sync(&inventory.borrow());
-                                    if background_sync.take().is_some() {
+                                    if background_refreshed {
                                         let (selected, rearranged) = layers.iter().fold(
                                             (0, 0),
                                             |(selected, rearranged), layer| {

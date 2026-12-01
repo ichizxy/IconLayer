@@ -3,7 +3,10 @@
 use crate::{
     Result,
     badge_settings::Appearances,
-    desktop::{Area, Background, ConfirmedRename, NativeEntry, NativeView, Pidl, Profile, Raster},
+    desktop::{
+        Area, Background, CatalogueError, ConfirmedRename, NativeEntry, NativeView, Pidl, Profile,
+        Raster,
+    },
     host::{Entry, ExternalBinding, Host, Ids, observe_file, shell_identity},
     shell::{
         self, FolderDrag, MenuAccess, MenuContext, MenuPolicy, PropertiesCommand, Rename,
@@ -271,14 +274,15 @@ impl<'a> LiveItems<'a> {
 
     pub(crate) fn entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>> {
         self.visible()
-            .map(|row| {
+            .enumerate()
+            .map(|(index, row)| {
                 Ok(Entry {
                     id: ids.id(&row.path),
                     identity: shell_identity(&row.path),
                     path: row.path.clone(),
                     name: row.name.clone(),
                     folder: row.folder,
-                    icon: self.entry_icon(row, icons)?,
+                    icon: self.catalogue_icon(row, icons, index)?,
                     native_position: Some(row.position),
                     external: None,
                 })
@@ -295,7 +299,8 @@ impl<'a> LiveItems<'a> {
         // Render IDs are still the existing per-session Shell binding. The
         // layout may retain the underlying local object across a rename.
         self.visible()
-            .map(|row| {
+            .enumerate()
+            .map(|(index, row)| {
                 Ok(Entry {
                     id: ids.projected(&shell_identity(&row.path)),
                     identity: if stable_identity && row.filesystem {
@@ -306,12 +311,21 @@ impl<'a> LiveItems<'a> {
                     path: row.path.clone(),
                     name: row.name.clone(),
                     folder: row.folder,
-                    icon: self.entry_icon(row, icons)?,
+                    icon: self.catalogue_icon(row, icons, index)?,
                     native_position: Some(row.position),
                     external: None,
                 })
             })
             .collect()
+    }
+    fn catalogue_icon(&self, row: &NativeEntry, size: i32, index: usize) -> Result<Raster> {
+        self.entry_icon(row, size).map_err(|error| {
+            if let Some(error) = error.downcast_ref::<windows::core::Error>() {
+                CatalogueError::windows("icon-raster", Some(index as i32), error.clone()).into()
+            } else {
+                CatalogueError::invariant("icon-raster", Some(index as i32), false).into()
+            }
+        })
     }
     fn entry_icon(&self, row: &NativeEntry, size: i32) -> Result<Raster> {
         if row.filesystem {
