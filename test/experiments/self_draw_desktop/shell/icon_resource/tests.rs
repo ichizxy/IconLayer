@@ -41,17 +41,29 @@ impl Drop for Fixture {
     }
 }
 
-struct Apartment;
+struct Apartment(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
 impl Apartment {
     fn new() -> Result<Self> {
-        unsafe { OleInitialize(None)? };
-        Ok(Self)
+        use windows_sys::Win32::UI::HiDpi::*;
+        let prior =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if prior.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if let Err(error) = unsafe { OleInitialize(None) } {
+            unsafe {
+                SetThreadDpiAwarenessContext(prior);
+            }
+            return Err(error.into());
+        }
+        Ok(Self(prior))
     }
 }
 impl Drop for Apartment {
     fn drop(&mut self) {
         unsafe {
             OleUninitialize();
+            windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(self.0);
         }
     }
 }
@@ -295,6 +307,19 @@ fn pe_uses_highest_valid_frame_and_preserves_explicit_group_indices() -> Result<
     }
     assert!(pe(&stem, 2, desired(74), &wic).is_err());
     assert!(pe(&stem, -404, desired(74), &wic).is_err());
+    let unavailable = fixture.0.join("missing-resource.lnk");
+    link(&unavailable, &fixture.0.join("missing.exe"), 0)?;
+    assert!(crate::shell::explicit_shortcut_body(&unavailable, desired(74), &wic).is_none());
+    let fallback = icon_with_appearance(
+        &unavailable,
+        74,
+        &wic,
+        Appearances {
+            arrow: BadgeMode::Hide,
+            shield: BadgeMode::Hide,
+        },
+    )?;
+    assert!(fallback.alpha_bounds().is_some());
     Ok(())
 }
 

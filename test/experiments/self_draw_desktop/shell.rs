@@ -109,6 +109,16 @@ pub(crate) struct Appearances {
 }
 static APPEARANCE: OnceLock<Appearances> = OnceLock::new();
 
+#[cfg(test)]
+fn icon_test_lane() -> std::sync::MutexGuard<'static, ()> {
+    // The product extracts icons on its single UI STA. An unconstrained
+    // parallel harness makes concurrent calls into Explorer's image lists
+    // and can get a transient empty SHGetFileInfoW reply for a saved fixture.
+    static LANE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LANE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub(crate) fn configure_badges(appearance: Appearances) {
     // A single immutable configuration, set before either host starts to
     // resolve icons. It is not read from or written to system preferences.
@@ -130,6 +140,8 @@ fn icon_with_appearance(
     wic: &IWICImagingFactory,
     appearance: Appearances,
 ) -> Result<Raster> {
+    #[cfg(test)]
+    let _lane = icon_test_lane();
     let mut body = icon_body(path, size, wic, appearance.arrow)?;
     let extension = path
         .extension()
@@ -287,7 +299,9 @@ fn explicit_shortcut_body(path: &Path, desired: SIZE, wic: &IWICImagingFactory) 
     }
     local_metadata(&target)?;
     let (file, group, flags) = icon_location(path, GIL_FORSHELL)?;
-    if flags & GIL_NOTFILENAME != 0
+    // A provider may return the underlying glyph but still require the
+    // Shell to compose a document icon around it.
+    if flags & (GIL_NOTFILENAME | GIL_SIMULATEDOC) != 0
         || group != index
         || !absolute_path(&file)?
             .as_os_str()
@@ -498,6 +512,8 @@ pub(crate) fn namespace_icon(
     edge: i32,
     wic: &IWICImagingFactory,
 ) -> Result<Raster> {
+    #[cfg(test)]
+    let _lane = icon_test_lane();
     let desired = SIZE { cx: edge, cy: edge };
     let pidl = Pidl(unsafe { SHGetIDListFromObject(item)? });
     let name = PCWSTR(pidl.0.cast());
