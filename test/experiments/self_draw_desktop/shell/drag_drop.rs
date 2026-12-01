@@ -11,6 +11,8 @@ pub(crate) use data::ShellItem;
 pub(crate) use folder::FolderDrag;
 pub(crate) use source::start_drag;
 pub(crate) use source::MoveIncomplete;
+#[cfg(test)]
+pub(crate) use source::with_local_payload_for_test;
 
 use crate::Result;
 use std::{
@@ -24,7 +26,9 @@ use windows::{
         System::{
             Com::IDataObject,
             Ole::*,
-            SystemServices::{MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS},
+            SystemServices::{
+                MK_CONTROL, MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
+            },
         },
         UI::{Shell::IShellItem, WindowsAndMessaging::*},
     },
@@ -175,6 +179,20 @@ impl Incoming {
         }
     }
 
+    fn folder_allowance(&self, keys: MODIFIERKEYS_FLAGS) -> DROPEFFECT {
+        if !self.local {
+            // Explorer and other sources retain Shell defaults and the
+            // full list of native choices, including a right-button drop.
+            return self.offered;
+        }
+        let explicit = match (keys.contains(MK_CONTROL), keys.contains(MK_SHIFT)) {
+            (true, true) => DROPEFFECT_LINK,
+            (true, false) => DROPEFFECT_COPY,
+            (false, true) => DROPEFFECT_MOVE,
+            (false, false) => DROPEFFECT_NONE,
+        };
+        self.offered & explicit
+    }
     fn folder(&mut self, lease: &Lease, item: IShellItem) -> Result<&mut folder::NativeFolder> {
         if self
             .folder
@@ -228,7 +246,12 @@ impl Target {
     ) -> Result<DROPEFFECT> {
         match (self.locate)(screen(point), incoming.local) {
             Some(Destination::Folder(item)) if self.lease.valid() => {
-                let (data, allowed) = (incoming.data.clone(), incoming.offered);
+                let allowed = incoming.folder_allowance(keys);
+                if allowed == DROPEFFECT_NONE {
+                    incoming.folder = None;
+                    return Ok(DROPEFFECT_NONE);
+                }
+                let data = incoming.data.clone();
                 incoming
                     .folder(&self.lease, item)?
                     .update(&data, point, keys, allowed)
@@ -275,11 +298,14 @@ impl Target {
         let position = screen(point);
         match (self.locate)(position, incoming.local) {
             Some(Destination::Folder(item)) if self.lease.valid() => {
-                let (data, allowed, pressed) = (
-                    incoming.data.clone(),
-                    incoming.offered,
-                    keys | incoming.buttons,
-                );
+                // Recheck the final key state even if no DragOver was
+                // delivered after Ctrl or Shift was released.
+                let allowed = incoming.folder_allowance(keys);
+                if allowed == DROPEFFECT_NONE {
+                    return Ok(DROPEFFECT_NONE);
+                }
+                let data = incoming.data.clone();
+                let pressed = keys | incoming.buttons;
                 let folder = incoming.folder(&self.lease, item)?;
                 // DragOver previews the final modifiers while the gesture is
                 // still down. Shell may otherwise treat the synthetic hover

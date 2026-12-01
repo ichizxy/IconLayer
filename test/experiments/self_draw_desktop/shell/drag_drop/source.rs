@@ -388,3 +388,22 @@ impl IDataObject_Impl for ReceiptGuard_Impl {
         unsafe { self.inner.EnumDAdvise() }
     }
 }
+
+/// Exercise the actual registered target and the outgoing Shell data object
+/// without starting a physical drag on the input desktop.
+#[cfg(test)]
+pub(crate) fn with_local_payload_for_test<T>(
+    lease: &Lease,
+    items: &[IShellItem],
+    drive_target: impl FnOnce(&IDataObject, DROPEFFECT) -> Result<T>,
+) -> Result<T> {
+    assert!(lease.valid() && ACTIVE_SOURCE.get().is_none());
+    let (data, allowed) = payload(items)?;
+    let identity = data.cast::<IUnknown>()?;
+    ACTIVE_SOURCE.set(Some(ActiveSource {
+        token: lease.cookie().0,
+        data_identity: identity.as_raw(),
+    }));
+    let _active = Active;
+    drive_target(&data, allowed)
+}

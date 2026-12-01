@@ -1319,3 +1319,252 @@ fn check_organizer_transfer() -> Result<()> {
     println!("{}", result.display());
     Ok(())
 }
+
+#[test]
+#[ignore = "uses the real registered target and only new folders on a private non-input Win32 desktop"]
+fn local_registered_drop_requires_current_physical_intent() {
+    std::thread::spawn(|| check_local_physical_intent().map_err(|error| error.to_string()))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+fn check_local_physical_intent() -> Result<()> {
+    use organizer::{Bounds, BoxId, Command, Home};
+    use windows::Win32::{
+        Foundation::POINTL,
+        System::SystemServices::{MK_CONTROL, MK_LBUTTON, MODIFIERKEYS_FLAGS},
+    };
+    let isolated = IsolatedDesktop::enter()?;
+    assert_ne!(isolated.owned, isolated.input);
+    unsafe {
+        OleInitialize(None)?;
+    }
+    struct Ole;
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() };
+        }
+    }
+    let _ole = Ole;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let out = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+        .join("test/output/self-draw-desktop")
+        .join(format!(
+            "local-directory-intent-{}-{stamp}",
+            std::process::id()
+        ));
+    let source_dir = out.join("source");
+    let destination = out.join("target");
+    fs::create_dir_all(&source_dir)?;
+    fs::create_dir(&destination)?;
+    let source = source_dir.join("A.txt");
+    let copied = destination.join("A.txt");
+    let bytes = b"this file belongs only to the isolated fixture";
+    fs::write(&source, bytes)?;
+    let original_modified = fs::metadata(&source)?.modified()?;
+    let store = out.join("layout.json");
+    let probe = Probe::new_in(
+        &[source.as_path(), destination.as_path()],
+        true,
+        Some(store.clone()),
+    )?;
+    probe.state.bind_transfer(probe.hwnd)?;
+    let (lease, registered) = {
+        let transfer = probe.state.transfer.borrow();
+        let value = transfer.as_ref().unwrap();
+        (value.lease(), value.registered_target_for_test())
+    };
+    {
+        let mut model = probe.state.model.borrow_mut();
+        model.commit_organizer(Command::AddBox {
+            title: "逻辑盒".into(),
+            bounds: Bounds {
+                x: 320,
+                y: 72,
+                width: 252,
+                height: 232,
+            },
+        })?;
+        model.paint(probe.hwnd, &*probe.host)?;
+    }
+    let original_snapshot = probe
+        .state
+        .model
+        .borrow()
+        .organizer
+        .as_ref()
+        .unwrap()
+        .model
+        .snapshot();
+    let original_journal = fs::read(&store)?;
+    let folder = {
+        let model = probe.state.model.borrow();
+        let icon = model.visuals.iter().find(|v| v.item.folder).unwrap().icon;
+        Point {
+            x: (icon.left + icon.right) / 2,
+            y: (icon.top + icon.bottom) / 2,
+        }
+    };
+    let physical = |client: Point| -> POINTL {
+        let screen = screen(probe.hwnd, client);
+        POINTL {
+            x: screen.x,
+            y: screen.y,
+        }
+    };
+    let native = physical(folder);
+    let external = physical(Point { x: -200, y: -200 });
+    let boxed = physical(Point { x: 500, y: 235 });
+    let no_keys = MODIFIERKEYS_FLAGS(0);
+    let items = [probe.host.transfer_item(&source)?];
+    let intact = || -> Result<()> {
+        assert_eq!(fs::read(&source)?, bytes);
+        assert_eq!(fs::metadata(&source)?.modified()?, original_modified);
+        assert!(!copied.exists());
+        assert_eq!(
+            probe
+                .state
+                .model
+                .borrow()
+                .organizer
+                .as_ref()
+                .unwrap()
+                .model
+                .snapshot(),
+            original_snapshot
+        );
+        assert_eq!(fs::read(&store)?, original_journal);
+        Ok(())
+    };
+
+    // Drop may be delivered immediately after the key transition, without
+    // a matching DragOver. The last COPY hover must not authorize a MOVE.
+    for report_release_hover in [false, true] {
+        shell::drag_drop::with_local_payload_for_test(&lease, &items, |data, allowed| {
+            let mut effect = allowed;
+            unsafe {
+                registered.DragEnter(data, MK_LBUTTON | MK_CONTROL, native, &mut effect)?;
+            }
+            assert_eq!(effect, DROPEFFECT_COPY);
+            if report_release_hover {
+                effect = allowed;
+                unsafe {
+                    registered.DragOver(MK_LBUTTON, native, &mut effect)?;
+                }
+                assert_eq!(effect, DROPEFFECT_NONE);
+            }
+            effect = allowed;
+            unsafe {
+                registered.Drop(data, no_keys, native, &mut effect)?;
+            }
+            assert_eq!(effect, DROPEFFECT_NONE);
+            Ok(())
+        })?;
+        intact()?;
+    }
+
+    // The real outgoing data object retains its local lease on DragLeave and
+    // later DragEnter, just as when the OLE cursor goes to an external HWND.
+    shell::drag_drop::with_local_payload_for_test(&lease, &items, |data, allowed| {
+        let mut effect = allowed;
+        unsafe {
+            registered.DragEnter(data, MK_LBUTTON, external, &mut effect)?;
+        }
+        assert_eq!(effect, DROPEFFECT_NONE);
+        unsafe {
+            registered.DragLeave()?;
+        }
+        effect = allowed;
+        unsafe {
+            registered.DragEnter(data, MK_LBUTTON, native, &mut effect)?;
+        }
+        assert_eq!(effect, DROPEFFECT_NONE);
+        effect = allowed;
+        unsafe {
+            registered.Drop(data, no_keys, native, &mut effect)?;
+        }
+        assert_eq!(effect, DROPEFFECT_NONE);
+        Ok(())
+    })?;
+    intact()?;
+
+    shell::drag_drop::with_local_payload_for_test(&lease, &items, |data, allowed| {
+        let mut effect = allowed;
+        unsafe {
+            registered.DragEnter(data, MK_LBUTTON, boxed, &mut effect)?;
+        }
+        assert_eq!(effect, DROPEFFECT_LINK);
+        effect = allowed;
+        unsafe {
+            registered.Drop(data, no_keys, boxed, &mut effect)?;
+        }
+        assert_eq!(effect, DROPEFFECT_LINK);
+        Ok(())
+    })?;
+    let organized = probe
+        .state
+        .model
+        .borrow()
+        .organizer
+        .as_ref()
+        .unwrap()
+        .model
+        .snapshot();
+    let row = organized
+        .items
+        .iter()
+        .find(|row| row.item.source == source)
+        .unwrap();
+    assert_eq!(row.home, Home::Box(BoxId(1)));
+    assert!(!row.external_reference);
+    assert_eq!(fs::read(&source)?, bytes);
+    assert!(!copied.exists());
+
+    shell::drag_drop::with_local_payload_for_test(&lease, &items, |data, allowed| {
+        let mut effect = allowed;
+        unsafe {
+            registered.DragEnter(data, MK_LBUTTON | MK_CONTROL, native, &mut effect)?;
+        }
+        assert_eq!(effect, DROPEFFECT_COPY);
+        effect = allowed;
+        unsafe {
+            registered.Drop(data, MK_CONTROL, native, &mut effect)?;
+        }
+        assert_eq!(effect, DROPEFFECT_COPY);
+        Ok(())
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !copied.is_file() && Instant::now() < deadline {
+        pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fs::read(&source)?, bytes);
+    assert_eq!(fs::read(&copied)?, bytes);
+    assert_eq!(
+        probe
+            .state
+            .model
+            .borrow()
+            .organizer
+            .as_ref()
+            .unwrap()
+            .model
+            .snapshot(),
+        organized
+    );
+    let report = out.join("result.json");
+    fs::write(
+        &report,
+        serde_json::to_vec_pretty(&json!({
+            "same_registered_native_target":true, "same_outgoing_shell_data_identity":true,
+            "physical_mouse_delivery":false, "source":source, "copied":copied,
+            "release_ctrl_with_or_without_final_hover_disk_and_layout_unchanged":true,
+            "reenter_after_external_leave_without_modifier_disk_and_layout_unchanged":true,
+            "reenter_box_only_modified_home":true,
+            "hold_ctrl_explicit_copy_preserved_source_and_layout":true,
+        }))?,
+    )?;
+    println!("{}", report.display());
+    Ok(())
+}
