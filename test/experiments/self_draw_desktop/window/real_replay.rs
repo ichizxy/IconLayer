@@ -6,7 +6,7 @@ use crate::fixture::{Fixture, PreviewHost};
 #[test]
 #[ignore = "requires the disposable paired fixture written by the opted-in real desktop test"]
 fn replay_real_desktop_fixture_without_window() -> Result<()> {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/output/self-draw-desktop");
+    let base = Path::new(env!("DESKTOP_EXPERIMENT_ROOT")).join("test/output/self-draw-desktop");
     let capture = base.join("real-desktop-test");
     let output = capture.join("model-replay");
     let trace: Value = serde_json::from_slice(&fs::read(capture.join("real-live.json"))?)?;

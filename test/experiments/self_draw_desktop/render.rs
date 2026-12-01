@@ -805,10 +805,11 @@ impl Device {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
         }
-        if (style.selected || style.hot) && style.opacity == 1. {
-            if let Some(check) = visual.checkbox {
-                self.checkbox(check, style.selected);
-            }
+        if (style.selected || style.hot)
+            && style.opacity == 1.
+            && let Some(check) = visual.checkbox
+        {
+            self.checkbox(check, style.selected);
         }
     }
     fn focus_rect(&self, r: Rect) {

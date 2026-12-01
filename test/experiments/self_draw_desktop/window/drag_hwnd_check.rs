@@ -235,7 +235,7 @@ fn check() -> Result<()> {
     }
     let current_input = Desktop(unsafe { OpenInputDesktop(0, 0, 1) });
     assert_eq!(desktop_name(current_input.0)?, name_input);
-    let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let out = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
         .join("test/output/self-draw-desktop/cursor-drag-check");
     fs::create_dir_all(&out)?;
     fs::write(

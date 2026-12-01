@@ -10,6 +10,8 @@ mod input;
 #[cfg(windows)]
 mod live;
 #[cfg(windows)]
+mod organizer_projection;
+#[cfg(windows)]
 mod render;
 #[cfg(windows)]
 mod shell;
@@ -51,6 +53,7 @@ fn run() -> Result<()> {
     let mut arrow = None;
     let mut shield = None;
     let (mut fixture_path, mut inspect, mut matte) = (None, None, false);
+    let mut projection = false;
     while let Some(arg) = args.next() {
         let path = |value: Option<OsString>| -> Result<PathBuf> {
             Ok(PathBuf::from(value.ok_or("选项缺少路径")?))
@@ -65,6 +68,7 @@ fn run() -> Result<()> {
             Some("--fixture") if fixture_path.is_none() => fixture_path = Some(path(args.next())?),
             Some("--inspect") if inspect.is_none() => inspect = Some(path(args.next())?),
             Some("--matte") if !matte => matte = true,
+            Some("--organizer-projection") if !projection => projection = true,
             Some("--takeover-desktop") if live.is_none() => live = Some("takeover"),
             Some("--takeover-preflight") if live.is_none() => live = Some("preflight"),
             Some("--status-desktop") if live.is_none() => live = Some("status"),
@@ -78,10 +82,17 @@ fn run() -> Result<()> {
                     "  --takeover-desktop | --takeover-preflight | --status-desktop | --restore-desktop"
                 );
                 println!("  --shortcut-arrow system|hide|show    --admin-shield system|hide|show");
+                println!("  --organizer-projection [--fixture 路径]  输出新版整理模型的夹具投影");
                 return Ok(());
             }
             _ => return Err(format!("未知或重复的选项：{}", arg.to_string_lossy()).into()),
         }
+    }
+    if projection {
+        if live.is_some() || inspect.is_some() || matte || arrow.is_some() || shield.is_some() {
+            return Err("整理投影只接受夹具，不能与桌面或绘制选项混用".into());
+        }
+        return organizer_projection::run(fixture::Fixture::prepare(fixture_path)?);
     }
     unsafe {
         windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(

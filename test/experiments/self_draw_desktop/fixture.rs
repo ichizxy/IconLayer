@@ -22,7 +22,8 @@ use windows::{
         Foundation::{HANDLE, HWND, POINT},
         Graphics::Imaging::*,
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
             GetFileInformationByHandle,
         },
         System::Com::*,
@@ -36,7 +37,7 @@ const REPARSE_POINT: u32 = 0x400;
 const OFFLINE: u32 = 0x1000;
 
 fn output() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
         .join("test")
         .join("output")
         .join("self-draw-desktop")
@@ -98,7 +99,7 @@ impl Fixture {
         } else {
             let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
             let name = format!("run-{}-{nonce}", std::process::id());
-            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            let source = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
                 .join("test/fixtures/self-draw-desktop/New-Fixture.ps1");
             // Use inbox Windows PowerShell, not PATH-resolved pwsh. The
             // helper runs only on startup; it never grabs foreground input.
@@ -152,6 +153,39 @@ impl Fixture {
             reject_reparse(&part)?;
         }
         reject_reparse(&part)
+    }
+
+    pub(crate) fn item_paths(&self) -> Result<Vec<PathBuf>> {
+        let mut paths = fs::read_dir(&self.root)?
+            .map(|entry| entry.map(|p| p.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        paths.sort();
+        paths.retain(|path| {
+            !path
+                .file_name()
+                .is_some_and(|v| v == MARKER || v.eq_ignore_ascii_case("desktop.ini"))
+        });
+        Ok(paths)
+    }
+
+    /// Diagnostic identity for owned, local fixtures only. Neither a path nor
+    /// the prototype's usize render ID is stable under a rename.
+    pub(crate) fn file_identity(&self, path: &Path) -> Result<organizer::ItemId> {
+        self.validate(path)?;
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)? };
+        if info.dwFileAttributes & (REPARSE_POINT | OFFLINE) != 0 {
+            return Err("夹具项目不可读取身份".into());
+        }
+        Ok(organizer::ItemId::new(format!(
+            "fixture:{:08x}:{:08x}{:08x}",
+            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+        )))
     }
     fn validate_tree(&self, path: &Path) -> Result<()> {
         let mut pending = vec![path.to_owned()];
@@ -262,16 +296,7 @@ impl Host for PreviewHost {
         }
     }
     fn item_paths(&self) -> Result<Vec<PathBuf>> {
-        let mut paths = fs::read_dir(&self.fixture.root)?
-            .map(|entry| entry.map(|p| p.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        paths.sort();
-        paths.retain(|path| {
-            !path
-                .file_name()
-                .is_some_and(|v| v == MARKER || v.eq_ignore_ascii_case("desktop.ini"))
-        });
-        Ok(paths)
+        self.fixture.item_paths()
     }
     fn entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>> {
         self.item_paths()?

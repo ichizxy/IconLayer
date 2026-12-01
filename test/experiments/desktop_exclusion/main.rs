@@ -1,17 +1,27 @@
 //! Disposable native Shell experiments. Explicit --live-desktop modes position
 //! only their newly created shortcuts in Explorer; other modes use owned views.
+#[cfg(windows)]
 mod capture;
+#[cfg(windows)]
 mod cases;
+#[cfg(windows)]
 mod host;
+#[cfg(windows)]
 mod live;
+#[cfg(windows)]
 mod preview;
+#[cfg(windows)]
 mod suppression;
 
+#[cfg(windows)]
 use std::{path::PathBuf, time::SystemTime};
+#[cfg(windows)]
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 
+#[cfg(windows)]
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[cfg(windows)]
 fn main() {
     if let Err(error) = run() {
         eprintln!("{error}");
@@ -19,6 +29,12 @@ fn main() {
     }
 }
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("桌面排除实验需要 Windows。");
+}
+
+#[cfg(windows)]
 fn run() -> Result<()> {
     unsafe { OleInitialize(None)? };
     struct Ole;
@@ -56,7 +72,7 @@ fn run() -> Result<()> {
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_millis();
-    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+    let output = PathBuf::from(env!("DESKTOP_EXPERIMENT_ROOT")).join(format!(
         "test/output/desktop-exclusion-{stamp}-{}",
         std::process::id()
     ));

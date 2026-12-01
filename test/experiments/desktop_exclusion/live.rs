@@ -224,7 +224,7 @@ pub fn run(check: bool) -> Result<()> {
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_millis();
-    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+    let output = PathBuf::from(env!("DESKTOP_EXPERIMENT_ROOT")).join(format!(
         "test/output/live-native-fence-{stamp}-{}",
         std::process::id()
     ));

@@ -13,7 +13,7 @@ const BG: [u8; 3] = [64, 48, 32];
 const INK: [u8; 4] = [24, 40, 231, 255];
 
 fn report_root() -> Result<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let root = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
         .join("test")
         .join("output")
         .join("self-draw-desktop")

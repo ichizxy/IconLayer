@@ -339,10 +339,9 @@ fn icon_body(
         if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ico"))
+            && let Ok(image) = icon_file(PCWSTR(name.as_ptr()), desired, wic, IconScale::Standard)
         {
-            if let Ok(image) = icon_file(PCWSTR(name.as_ptr()), desired, wic, IconScale::Standard) {
-                return Ok(image);
-            }
+            return Ok(image);
         }
         if path.is_dir() {
             // The Shell's desktop folder artwork can include a contents flap.
@@ -397,12 +396,12 @@ fn icon_body(
         // ImageFactory picks the closest available resource instead of painting
         // a 32 px Shell raster into a much larger viewport. Link overlays are
         // explicitly composed by the system image list or HICON path below.
-        if !shortcut && overlay == 0 {
-            if let Ok(image) =
+        if !shortcut
+            && overlay == 0
+            && let Ok(image) =
                 factory_icon(path, desired, wic, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
-            {
-                return Ok(image);
-            }
+        {
+            return Ok(image);
         }
         if overlay != 0 {
             for (_, list) in &lists {
@@ -861,12 +860,11 @@ fn classify(context: &IContextMenu, id: u32, access: MenuAccess) -> MenuChoice {
                 ansi.len() as u32,
             )
             .is_ok()
-        {
-            if let Ok(text) = std::str::from_utf8(
+            && let Ok(text) = std::str::from_utf8(
                 &ansi[..ansi.iter().position(|v| *v == 0).unwrap_or(ansi.len())],
-            ) {
-                return verb(text);
-            }
+            )
+        {
+            return verb(text);
         }
     }
     MenuChoice::Blocked

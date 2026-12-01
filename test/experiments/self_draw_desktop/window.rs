@@ -222,13 +222,12 @@ impl Model {
             if let Some(&cell) = self.positions.get(&entry.id).filter(|_| {
                 self.reordered.contains(&entry.id)
                     || old_native.get(&entry.id) == Some(&entry.native_position)
-            }) {
-                if let Some(image) = visible(cell) {
-                    used.push(image);
-                    positions.insert(entry.id, cell);
-                    if self.reordered.contains(&entry.id) || Some(cell) != native_cell(entry) {
-                        local.push(image);
-                    }
+            }) && let Some(image) = visible(cell)
+            {
+                used.push(image);
+                positions.insert(entry.id, cell);
+                if self.reordered.contains(&entry.id) || Some(cell) != native_cell(entry) {
+                    local.push(image);
                 }
             }
         }
@@ -880,12 +879,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 let mut ps = PAINTSTRUCT::default();
                 BeginPaint(window, &mut ps);
                 let _ = EndPaint(window, &ps);
-                if let Ok(mut model) = state.model.try_borrow_mut() {
-                    if let Err(error) = model.paint(window) {
-                        eprintln!("绘制：{error}");
-                        if model.live {
-                            PostQuitMessage(1);
-                        }
+                if let Ok(mut model) = state.model.try_borrow_mut()
+                    && let Err(error) = model.paint(window)
+                {
+                    eprintln!("绘制：{error}");
+                    if model.live {
+                        PostQuitMessage(1);
                     }
                 }
                 LRESULT(0)
@@ -1019,18 +1018,18 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             }
             WM_TIMER if (1..=8).contains(&w.0) => {
                 KillTimer(Some(window), w.0).ok();
-                if let Ok(mut model) = state.model.try_borrow_mut() {
-                    if !model.input.tracking() {
-                        match model.reconcile(&*state.host) {
-                            Ok(true) => {
-                                if let Some(images) = state.folder_icons.borrow_mut().as_mut() {
-                                    images.sync(model.folder_paths());
-                                }
-                                let _ = InvalidateRect(Some(window), None, false);
+                if let Ok(mut model) = state.model.try_borrow_mut()
+                    && !model.input.tracking()
+                {
+                    match model.reconcile(&*state.host) {
+                        Ok(true) => {
+                            if let Some(images) = state.folder_icons.borrow_mut().as_mut() {
+                                images.sync(model.folder_paths());
                             }
-                            Ok(false) => {}
-                            Err(error) => eprintln!("夹具刷新：{error}"),
+                            let _ = InvalidateRect(Some(window), None, false);
                         }
+                        Ok(false) => {}
+                        Err(error) => eprintln!("夹具刷新：{error}"),
                     }
                 }
                 if w.0 < 8 {

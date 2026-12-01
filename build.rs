@@ -8,13 +8,5 @@ fn main() {
             "cargo:rustc-link-arg-bin=desktop-organizer=/MANIFESTINPUT:{}",
             manifest.display()
         );
-        // The real-desktop experiment uses layered child windows, which require
-        // an OS compatibility manifest too. Keep its DPI behavior aligned with
-        // the application rather than silently using the example's defaults.
-        println!("cargo:rustc-link-arg-examples=/MANIFEST:EMBED");
-        println!(
-            "cargo:rustc-link-arg-examples=/MANIFESTINPUT:{}",
-            manifest.display()
-        );
     }
 }

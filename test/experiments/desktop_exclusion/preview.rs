@@ -19,7 +19,7 @@ pub fn run(check: bool) -> Result<()> {
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_millis();
-    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let output = PathBuf::from(env!("DESKTOP_EXPERIMENT_ROOT"))
         .join(format!("test/output/native-fence-preview-{stamp}"));
     let fixture = output.join("fixture");
     std::fs::create_dir_all(&fixture)?;

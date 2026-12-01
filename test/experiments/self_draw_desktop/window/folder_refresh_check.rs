@@ -385,7 +385,7 @@ fn folder_content_and_desktop_icon_refresh() -> Result<()> {
         OleInitialize(None)?;
     }
     let _ole = Ole;
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/output/self-draw-desktop");
+    let base = Path::new(env!("DESKTOP_EXPERIMENT_ROOT")).join("test/output/self-draw-desktop");
     fs::create_dir_all(&base)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let root = base.join(format!(

@@ -147,10 +147,10 @@ impl Host {
             let until = Instant::now() + Duration::from_secs(5);
             let view = loop {
                 pump(20);
-                if let Ok(view) = browser.GetCurrentView::<IFolderView2>() {
-                    if view.ItemCount(SVGIO_ALLVIEW)? == 3 {
-                        break view;
-                    }
+                if let Ok(view) = browser.GetCurrentView::<IFolderView2>()
+                    && view.ItemCount(SVGIO_ALLVIEW)? == 3
+                {
+                    break view;
                 }
                 if Instant::now() > until {
                     return Err("Shell enumeration timed out".into());
