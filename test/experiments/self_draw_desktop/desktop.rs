@@ -1,14 +1,18 @@
-//! The native desktop is queried, never parented, modified, or painted into.
+//! Read-only view of the active Explorer namespace and physical workspace.
 use crate::{
     Result,
     input::{Grid, Limits, Point, Rect},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, os::windows::ffi::OsStringExt, path::PathBuf};
 use windows::{
     Win32::{
         Foundation::{COLORREF, GENERIC_READ, HWND, LPARAM, POINT, RECT, SIZE, WPARAM},
         Graphics::{Gdi::*, Imaging::*},
-        System::{Com::*, Variant::VARIANT},
+        System::{
+            Com::*,
+            SystemServices::{SFGAO_FILESYSTEM, SFGAO_FOLDER},
+            Variant::VARIANT,
+        },
         UI::{
             Controls::{
                 LVM_GETEXTENDEDLISTVIEWSTYLE, LVM_GETITEMSPACING, LVM_GETTEXTCOLOR,
@@ -27,6 +31,15 @@ use windows_sys::Win32::UI::HiDpi::{
 pub(crate) struct NativeView {
     list: HWND,
     folder: IFolderView2,
+}
+
+pub(crate) struct NativeEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub item: IShellItem,
+    pub position: Point,
+    pub folder: bool,
+    pub filesystem: bool,
 }
 
 impl NativeView {
@@ -52,6 +65,64 @@ impl NativeView {
             let folder = view.cast()?;
             Ok(Self { list, folder })
         }
+    }
+
+    pub fn handles(&self) -> Result<(HWND, HWND)> {
+        let parent = unsafe { GetParent(self.list)? };
+        let mut code = [0u16; 32];
+        let length = unsafe { GetClassNameW(parent, &mut code) }.max(0) as usize;
+        if String::from_utf16_lossy(&code[..length]) != "SHELLDLL_DefView" {
+            return Err("未找到 Explorer 的实际桌面父窗口".into());
+        }
+        Ok((parent, self.list))
+    }
+
+    pub fn catalogue(&self) -> Result<Vec<NativeEntry>> {
+        let mut origin = POINT::default();
+        unsafe {
+            if !ClientToScreen(self.list, &mut origin).as_bool() {
+                return Err(windows::core::Error::from_thread().into());
+            }
+            let desktop: IShellFolder = self.folder.GetFolder()?;
+            let count = self.folder.ItemCount(SVGIO_ALLVIEW)?;
+            if !(0..=4096).contains(&count) {
+                return Err("原生桌面项目数量不适合本次接管".into());
+            }
+            let mut output = Vec::with_capacity(count as usize);
+            for index in 0..count {
+                let pidl = Pidl(self.folder.Item(index)?);
+                let p = self.folder.GetItemPosition(pidl.0)?;
+                let item: IShellItem = SHCreateItemWithParent(None, &desktop, pidl.0)?;
+                let attributes = item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER)?;
+                let filesystem = attributes.contains(SFGAO_FILESYSTEM);
+                let folder = attributes.contains(SFGAO_FOLDER);
+                let name = ShellText(item.GetDisplayName(SIGDN_NORMALDISPLAY)?)
+                    .0
+                    .to_string()?;
+                let identity = ShellText(item.GetDisplayName(if filesystem {
+                    SIGDN_FILESYSPATH
+                } else {
+                    SIGDN_DESKTOPABSOLUTEPARSING
+                })?);
+                let path = PathBuf::from(std::ffi::OsString::from_wide(identity.0.as_wide()));
+                output.push(NativeEntry {
+                    path,
+                    name,
+                    item,
+                    folder,
+                    filesystem,
+                    position: Point {
+                        x: p.x + origin.x,
+                        y: p.y + origin.y,
+                    },
+                });
+            }
+            Ok(output)
+        }
+    }
+
+    pub fn item_count(&self) -> Result<usize> {
+        Ok(unsafe { self.folder.ItemCount(SVGIO_ALLVIEW)? }.try_into()?)
     }
 
     pub fn profile(&self, area: Area, dpi: u32) -> Result<Profile> {
@@ -230,12 +301,72 @@ impl Drop for ShellText {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Area {
     pub monitor: RECT,
     pub work: RECT,
 }
 impl Area {
+    pub fn all() -> Result<Vec<(Self, u32)>> {
+        use windows_sys::Win32::{
+            Foundation::{LPARAM, RECT},
+            Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
+            UI::Shell::GetScaleFactorForMonitor,
+        };
+        unsafe extern "system" fn add(
+            monitor: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            value: LPARAM,
+        ) -> i32 {
+            unsafe {
+                let areas = &mut *(value as *mut Vec<(Area, u32)>);
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let mut scale = 100;
+                if GetMonitorInfoW(monitor, &mut info) == 0
+                    || GetScaleFactorForMonitor(monitor, &mut scale) < 0
+                {
+                    return 0;
+                }
+                let rect = |r: RECT| windows::Win32::Foundation::RECT {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                };
+                areas.push((
+                    Area {
+                        monitor: rect(info.rcMonitor),
+                        work: rect(info.rcWork),
+                    },
+                    scale as u32 * 96 / 100,
+                ));
+            }
+            1
+        }
+        let mut areas = Vec::new();
+        if unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                Some(add),
+                (&mut areas as *mut _) as isize,
+            )
+        } == 0
+            || areas.is_empty()
+        {
+            return Err("无法读取全部显示器的物理工作区与 DPI".into());
+        }
+        Ok(areas)
+    }
+
+    pub fn contains(&self, p: Point) -> bool {
+        (self.monitor.left..self.monitor.right).contains(&p.x)
+            && (self.monitor.top..self.monitor.bottom).contains(&p.y)
+    }
     pub fn current(window: HWND) -> Result<Self> {
         unsafe {
             let monitor = if window.is_invalid() {
@@ -354,6 +485,14 @@ pub(crate) struct Background {
     pub style: DESKTOP_WALLPAPER_POSITION,
 }
 impl Background {
+    pub fn transparent() -> Self {
+        Self {
+            color: COLORREF(0),
+            image: None,
+            image_area: RECT::default(),
+            style: DWPOS_CENTER,
+        }
+    }
     pub fn matte() -> Self {
         Self {
             color: COLORREF(0x0040_3020),

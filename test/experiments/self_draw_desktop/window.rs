@@ -28,9 +28,12 @@ use windows_sys::Win32::UI::{
     Controls::WM_MOUSELEAVE, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse as keys,
 };
 
+#[path = "window/attached.rs"]
+mod attached;
 #[cfg(test)]
 #[path = "window/real_replay.rs"]
 mod real_replay;
+pub(crate) use attached::{run_live, status};
 
 struct Window {
     host: Rc<dyn Host>,
@@ -39,6 +42,7 @@ struct Window {
     inspect: Option<PathBuf>,
 }
 struct Model {
+    live: bool,
     area: Area,
     profile: Profile,
     background: Background,
@@ -65,12 +69,13 @@ impl Model {
         let mut ids = Ids::default();
         let entries = host
             .entries(profile.icon, &mut ids)
-            .map_err(|error| format!("读取夹具项目：{error}"))?;
+            .map_err(|error| format!("读取桌面项目：{error}"))?;
         let background = host
             .background(area)
             .map_err(|error| format!("读取桌面背景：{error}"))?;
         let text = Text::new(&profile).map_err(|error| format!("读取图标字体：{error}"))?;
         let mut state = Self {
+            live: host.is_live(),
             area,
             profile,
             background,
@@ -109,9 +114,17 @@ impl Model {
         let mut occupied = std::collections::BTreeSet::new();
         self.positions.retain(|id, p| {
             self.entries.iter().any(|entry| entry.id == *id)
-                && slots.contains(p)
-                && occupied.insert(*p)
+                && (self.live || slots.contains(p))
+                && (self.live || occupied.insert(*p))
         });
+        for entry in &self.entries {
+            if let Some(native) = entry.native_position {
+                self.positions.entry(entry.id).or_insert(Point {
+                    x: native.x - self.area.work.left - self.profile.inset.x,
+                    y: native.y - self.area.work.top,
+                });
+            }
+        }
         self.visuals.clear();
         let mut free = slots.iter().filter(|slot| !occupied.contains(slot));
         for entry in &self.entries {
@@ -123,10 +136,12 @@ impl Model {
             } else {
                 break;
             };
-            self.visuals.push(
-                Visual::new(entry, cell, &self.profile, &self.text)
-                    .map_err(|error| format!("排布 {}：{error}", entry.name))?,
-            );
+            let result = Visual::new(entry, cell, &self.profile, &self.text);
+            self.visuals.push(if self.live {
+                result?
+            } else {
+                result.map_err(|error| format!("排布 {}：{error}", entry.name))?
+            });
         }
         // Directional/Shift order is the visual order after a rearrangement.
         self.visuals
@@ -217,6 +232,7 @@ impl Model {
             active,
             effect,
             render,
+            live,
             ..
         } = self;
         render.draw(
@@ -231,6 +247,7 @@ impl Model {
                 active: *active,
                 effect: *effect,
             },
+            *live,
         )
     }
     fn paths(&self, ids: &[usize]) -> Result<Vec<PathBuf>> {
@@ -245,6 +262,9 @@ impl Model {
             .collect()
     }
     fn set_drag(&mut self, window: HWND, host: &dyn Host) {
+        if self.live {
+            return;
+        }
         let target = self.input.drag().and_then(|d| d.target);
         let Some((id, point)) = target.zip(self.pointer) else {
             self.drag = None;
@@ -359,8 +379,9 @@ impl Window {
         if self.busy.get() && !matches!(event, Event::Focus(_) | Event::Cancel) {
             return;
         }
-        let Some((action, capture)) = (|| {
+        let Some((action, capture, repaint)) = (|| {
             let mut state = self.model.try_borrow_mut().ok()?;
+            let old_hot = state.scene().hot();
             if let Event::Focus(active) = event {
                 state.active = active;
             }
@@ -371,7 +392,10 @@ impl Window {
             if !matches!(action, Some(Action::Drop { .. })) {
                 state.set_drag(window, &*self.host);
             }
-            Some((action, state.input.tracking()))
+            let tracking = state.input.tracking();
+            let repaint =
+                !matches!(event, Event::Move(..)) || tracking || old_hot != state.scene().hot();
+            Some((action, tracking, repaint))
         })() else {
             return;
         };
@@ -384,7 +408,9 @@ impl Window {
             } else if !capture && keys::GetCapture() == window.0 {
                 keys::ReleaseCapture();
             }
-            let _ = InvalidateRect(Some(window), None, false);
+            if repaint {
+                let _ = InvalidateRect(Some(window), None, false);
+            }
         }
         if let Some(action) = action {
             self.act(window, action);
@@ -468,6 +494,9 @@ impl Window {
                 model.last = json!({"kind":"reorder","items":placements.iter().map(|p| p.id).collect::<Vec<_>>()});
             }
             Action::Drop { items, target } => {
+                if self.host.is_live() {
+                    return Ok(());
+                }
                 let (drag, point, paths, folder, modifiers) = {
                     let mut model = self.model.borrow_mut();
                     model.effect = DROPEFFECT_NONE;
@@ -597,6 +626,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 if let Ok(mut model) = state.model.try_borrow_mut() {
                     if let Err(error) = model.paint(window) {
                         eprintln!("绘制：{error}");
+                        if model.live {
+                            PostQuitMessage(1);
+                        }
                     }
                 }
                 LRESULT(0)
@@ -706,7 +738,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 }
             }
             WM_DPICHANGED | WM_DISPLAYCHANGE => {
-                if let Err(error) = state.reconfigure(window) {
+                if state.host.is_live() {
+                    PostQuitMessage(0);
+                } else if let Err(error) = state.reconfigure(window) {
                     eprintln!("工作区变更：{error}");
                 }
                 LRESULT(0)

@@ -240,11 +240,15 @@ pub(crate) struct Entry {
     pub name: String,
     pub folder: bool,
     pub icon: Raster,
+    pub native_position: Option<crate::input::Point>,
 }
 
 /// The preview implements the same boundary a desktop-layer host would:
 /// client/screen work area and DPI, assets and labels, and Shell identities.
 pub(crate) trait Host {
+    fn is_live(&self) -> bool {
+        false
+    }
     fn profile(&self, area: Area, dpi: u32) -> Result<Profile>;
     fn background(&self, area: Area) -> Result<Background>;
     fn item_paths(&self) -> Result<Vec<PathBuf>>;
@@ -269,7 +273,7 @@ pub(crate) struct Ids {
     next: usize,
 }
 impl Ids {
-    fn id(&mut self, path: &Path) -> usize {
+    pub fn id(&mut self, path: &Path) -> usize {
         *self.seen.entry(path.to_owned()).or_insert_with(|| {
             let id = self.next;
             self.next += 1;
@@ -326,6 +330,7 @@ impl Host for PreviewHost {
                     folder: self.fixture.validate(&path)?.is_dir(),
                     name: shell::display_name(&path)?,
                     icon: shell::icon(&path, icons, &self.wic)?,
+                    native_position: None,
                     path,
                 })
             })

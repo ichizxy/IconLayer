@@ -1,0 +1,199 @@
+//! Explorer remains the source of the exact visible namespace and positions.
+//! This host neither inherits the fixture mutation permissions nor writes the view.
+use crate::{
+    Result,
+    desktop::{Area, Background, NativeEntry, NativeView, Profile},
+    fixture::{Entry, Host, Ids},
+    shell::{self, FolderDrag, MenuAccess, PropertiesCommand},
+};
+use std::{
+    cell::RefCell,
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+use windows::{
+    Win32::{
+        Foundation::{HWND, POINT},
+        Graphics::Imaging::*,
+        System::Com::*,
+        UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
+    },
+    core::{PCWSTR, w},
+};
+
+pub(crate) type Inventory = Rc<RefCell<Vec<NativeEntry>>>;
+
+pub(crate) struct LiveHost {
+    native: Rc<NativeView>,
+    inventory: Inventory,
+    area: Area,
+    wic: IWICImagingFactory,
+}
+impl LiveHost {
+    pub fn new(native: Rc<NativeView>, inventory: Inventory, area: Area) -> Result<Self> {
+        let wic =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+        Ok(Self {
+            native,
+            inventory,
+            area,
+            wic,
+        })
+    }
+}
+
+fn safe_open(item: &NativeEntry) -> bool {
+    if !item.filesystem {
+        // Only built-in navigable namespace folders, never arbitrary verbs
+        // exported by Control Panel, third-party extensions, or protocol links.
+        let id = item.path.to_string_lossy();
+        return item.folder
+            && [
+                "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", // This PC
+                "::{645FF040-5081-101B-9F08-00AA002F954E}", // Recycle Bin
+                "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", // Network
+            ]
+            .iter()
+            .any(|known| id.eq_ignore_ascii_case(known));
+    }
+    if !item.path.is_absolute() {
+        return false;
+    }
+    let Ok(m) = std::fs::symlink_metadata(&item.path) else {
+        return false;
+    };
+    if m.file_attributes() & (0x400 | 0x1000) != 0 {
+        return false;
+    } // reparse / offline
+    item.folder && m.is_dir()
+        || m.is_file()
+            && item.path.extension().is_some_and(|ext| {
+                [
+                    "txt", "pdf", "png", "jpg", "jpeg", "bmp", "gif", "webp", "ico",
+                ]
+                .iter()
+                .any(|v| ext.eq_ignore_ascii_case(v))
+            })
+}
+
+impl Host for LiveHost {
+    fn is_live(&self) -> bool {
+        true
+    }
+    fn profile(&self, area: Area, dpi: u32) -> Result<Profile> {
+        self.native.profile(area, dpi)
+    }
+    fn background(&self, _: Area) -> Result<Background> {
+        Ok(Background::transparent())
+    }
+    fn item_paths(&self) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .inventory
+            .borrow()
+            .iter()
+            .filter(|row| self.area.contains(row.position))
+            .map(|row| row.path.clone())
+            .collect())
+    }
+    fn entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>> {
+        self.inventory
+            .borrow()
+            .iter()
+            .filter(|row| self.area.contains(row.position))
+            .map(|row| {
+                let icon = if row.filesystem {
+                    shell::icon(&row.path, icons, &self.wic)
+                        .or_else(|_| shell::namespace_icon(&row.item, icons, &self.wic))
+                } else {
+                    shell::namespace_icon(&row.item, icons, &self.wic)
+                }?;
+                Ok(Entry {
+                    id: ids.id(&row.path),
+                    path: row.path.clone(),
+                    name: row.name.clone(),
+                    folder: row.folder,
+                    icon,
+                    native_position: Some(row.position),
+                })
+            })
+            .collect()
+    }
+    fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu> {
+        if let Some(paths) = paths {
+            if paths
+                .iter()
+                .all(|path| self.inventory.borrow().iter().any(|row| row.path == *path))
+            {
+                let items: Vec<_> = self
+                    .inventory
+                    .borrow()
+                    .iter()
+                    .filter(|row| paths.contains(&row.path))
+                    .map(|row| row.item.clone())
+                    .collect();
+                return shell::desktop_item_menu(window, &items);
+            }
+            Err("桌面项目已变更".into())
+        } else {
+            shell::background_menu(window)
+        }
+    }
+    fn menu_access(&self, paths: Option<&[PathBuf]>) -> MenuAccess {
+        MenuAccess {
+            open: paths.is_some_and(|paths| {
+                paths.len() == 1
+                    && self
+                        .inventory
+                        .borrow()
+                        .iter()
+                        .any(|row| row.path == paths[0] && safe_open(row))
+            }),
+            properties: false,
+        }
+    }
+    fn open(&self, window: HWND, paths: &[PathBuf]) -> Result<()> {
+        let [path] = paths else {
+            return Err("真实桌面一次只打开一个项目".into());
+        };
+        let inventory = self.inventory.borrow();
+        let row = inventory
+            .iter()
+            .find(|row| row.path == *path && safe_open(row))
+            .ok_or("此项目未纳入真实桌面接管的安全打开范围")?;
+        if !row.filesystem {
+            let item = row.item.clone();
+            drop(inventory);
+            return shell::open_namespace(window, &item);
+        }
+        let name = shell::wide(&row.path);
+        drop(inventory);
+        let result = unsafe {
+            ShellExecuteW(
+                Some(window),
+                w!("open"),
+                PCWSTR(name.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if result.0 as isize <= 32 {
+            return Err("Windows Shell 无法打开此项目".into());
+        }
+        Ok(())
+    }
+    fn properties(
+        &self,
+        _: HWND,
+        _: &[PathBuf],
+        _: &IContextMenu,
+        _: PropertiesCommand,
+        _: POINT,
+    ) -> Result<()> {
+        Err("真实桌面接管不打开可修改用户文件的属性页".into())
+    }
+    fn drag(&self, _: HWND, _: &[PathBuf], _: &Path) -> Result<FolderDrag> {
+        Err("真实桌面接管仅允许在会话内重新排布".into())
+    }
+}

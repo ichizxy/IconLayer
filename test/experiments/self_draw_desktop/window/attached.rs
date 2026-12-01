@@ -1,0 +1,500 @@
+//! Explicit live session: own children of DefView; a separate watchdog owns
+//! the exact Explorer list visibility. Neither process changes Shell settings.
+use super::*;
+use crate::{
+    desktop::NativeView,
+    live::{Inventory, LiveHost},
+    takeover_recovery::{self, Recovery},
+};
+use windows::{
+    Win32::{
+        Foundation::{HANDLE, RECT},
+        System::Com::CoTaskMemFree,
+        UI::Shell::*,
+    },
+    core::PCWSTR,
+};
+use windows_sys::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext};
+
+const CONTROL: PCWSTR = w!("DesktopOrganizer.SelfDrawDesktop.Control.v1");
+const LAYER: PCWSTR = w!("DesktopOrganizer.SelfDrawDesktop.Layer.v1");
+const STATUS: u32 = WM_APP + 71;
+const INVENTORY: u32 = WM_APP + 72;
+const CHECK: usize = 25;
+
+struct Class(PCWSTR, HINSTANCE);
+impl Class {
+    unsafe fn register(name: PCWSTR, procedure: WNDPROC) -> Result<Self> {
+        unsafe {
+            let instance = HINSTANCE(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
+                std::ptr::null(),
+            ));
+            if RegisterClassW(&WNDCLASSW {
+                hInstance: instance,
+                lpfnWndProc: procedure,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                lpszClassName: name,
+                ..Default::default()
+            }) == 0
+            {
+                return Err(windows::core::Error::from_thread().into());
+            }
+            Ok(Self(name, instance))
+        }
+    }
+}
+impl Drop for Class {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnregisterClassW(self.0, Some(self.1));
+        }
+    }
+}
+struct WindowHandle(HWND);
+impl Drop for WindowHandle {
+    fn drop(&mut self) {
+        unsafe {
+            if IsWindow(Some(self.0)).as_bool() {
+                SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+                let _ = ShowWindow(self.0, SW_HIDE);
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+}
+struct DesktopLayer {
+    // Windows callbacks are detached before dropping their Model.
+    window: WindowHandle,
+    state: Box<Window>,
+    area: Area,
+}
+impl DesktopLayer {
+    fn create(class: &Class, parent: HWND, host: LiveHost, area: Area, dpi: u32) -> Result<Self> {
+        unsafe {
+            // Cross-process child creation must match the actual parent's
+            // awareness; restore our physical-coordinate context immediately.
+            let parent_dpi = GetWindowDpiAwarenessContext(parent.0);
+            let original_dpi = SetThreadDpiAwarenessContext(parent_dpi);
+            if original_dpi.is_null() {
+                return Err("不能按 Explorer 父窗口 DPI 创建桌面层".into());
+            }
+            let layer = (|| -> Result<WindowHandle> {
+                let mut corners = [
+                    POINT {
+                        x: area.work.left,
+                        y: area.work.top,
+                    },
+                    POINT {
+                        x: area.work.right,
+                        y: area.work.bottom,
+                    },
+                ];
+                MapWindowPoints(None, Some(parent), &mut corners);
+                Ok(WindowHandle(CreateWindowExW(
+                    WS_EX_LAYERED,
+                    class.0,
+                    w!(""),
+                    WS_CHILD | WS_CLIPSIBLINGS,
+                    corners[0].x,
+                    corners[0].y,
+                    corners[1].x - corners[0].x,
+                    corners[1].y - corners[0].y,
+                    Some(parent),
+                    None,
+                    Some(class.1),
+                    None,
+                )?))
+            })();
+            SetThreadDpiAwarenessContext(original_dpi);
+            let window = layer?;
+            let mut bounds = RECT::default();
+            GetWindowRect(window.0, &mut bounds)?;
+            if bounds != area.work || GetParent(window.0)? != parent {
+                return Err(format!("桌面子层物理工作区不符：{bounds:?} / {:?}", area.work).into());
+            }
+            let mut model = Model::new(&host, area, dpi)?;
+            // Publish a complete alpha frame while hidden, before acquiring
+            // permission to touch the Explorer list's visibility.
+            model.paint(window.0)?;
+            let state = Box::new(Window {
+                host: Rc::new(host),
+                model: RefCell::new(model),
+                busy: Cell::new(false),
+                inspect: None,
+            });
+            SetWindowLongPtrW(window.0, GWLP_USERDATA, &*state as *const Window as isize);
+            Ok(Self {
+                window,
+                state,
+                area,
+            })
+        }
+    }
+    fn show(&self) -> Result<()> {
+        unsafe {
+            SetWindowPos(
+                self.window.0,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )?;
+        }
+        Ok(())
+    }
+    fn hit_client(&self, p: POINT) -> bool {
+        let mut result = 0;
+        let coordinates = LPARAM(((p.x as u32 & 0xffff) | ((p.y as u32) << 16)) as isize);
+        unsafe {
+            SendMessageTimeoutW(
+                self.window.0,
+                WM_NCHITTEST,
+                WPARAM(0),
+                coordinates,
+                SMTO_ABORTIFHUNG,
+                100,
+                Some(&mut result),
+            )
+            .0 != 0
+                && result == HTCLIENT as usize
+        }
+    }
+    fn hit_candidates(&self) -> Vec<(POINT, bool)> {
+        let model = self.state.model.borrow();
+        let to_screen = |p: Point| POINT {
+            x: p.x + self.area.work.left,
+            y: p.y + self.area.work.top,
+        };
+        let mut points: Vec<_> = model
+            .visuals
+            .iter()
+            .map(|v| {
+                let r = v.icon;
+                (
+                    to_screen(Point {
+                        x: (r.left + r.right) / 2,
+                        y: (r.top + r.bottom) / 2,
+                    }),
+                    true,
+                )
+            })
+            .filter(|(p, _)| point_in(self.area.work, *p))
+            .collect();
+        let bound = model.profile.grid.bounds;
+        for y in (12..bound.bottom).step_by(91) {
+            for x in (12..bound.right).step_by(81) {
+                let p = Point { x, y };
+                if !model.visuals.iter().any(|v| {
+                    let hit = v.hit(&model.input);
+                    hit.icon.contains(p) || hit.label.contains(p)
+                }) {
+                    points.push((to_screen(p), false));
+                }
+            }
+        }
+        points
+    }
+}
+fn point_in(r: RECT, p: POINT) -> bool {
+    (r.left..r.right).contains(&p.x) && (r.top..r.bottom).contains(&p.y)
+}
+
+// No foreign process is sent a pointer. Status replies are a packed scalar.
+unsafe extern "system" fn control(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match message {
+            WM_CLOSE => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            STATUS => LRESULT(GetWindowLongPtrW(window, GWLP_USERDATA)),
+            _ => DefWindowProcW(window, message, w, l),
+        }
+    }
+}
+
+pub(crate) fn status() -> Result<()> {
+    let window = unsafe { FindWindowExW(Some(HWND_MESSAGE), None, CONTROL, None) }.ok();
+    let mut state = 0usize;
+    let armed = takeover_recovery::is_armed();
+    let responding = window.is_some_and(|window| unsafe {
+        SendMessageTimeoutW(
+            window,
+            STATUS,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            800,
+            Some(&mut state),
+        )
+        .0 != 0
+    });
+    let visible = NativeView::connect()
+        .and_then(|v| v.handles())
+        .ok()
+        .map(|(_, icons)| raw_visible(icons));
+    println!(
+        "{}",
+        json!({"active": armed && responding && state != 0 && visible == Some(false),
+        "native_icons_visible":visible,"watchdog_armed":armed,"responding":responding,
+        "monitors":state & 31, "items": (state >> 5) & 8191,
+        "all_children_accept_client_hit":state & (1 << 28) != 0,
+        "monitors_with_exposed_blank_hit":(state >> 18) & 31, "monitors_with_exposed_icon_hit":(state >> 23) & 31})
+    );
+    Ok(())
+}
+fn raw_visible(window: HWND) -> bool {
+    unsafe { GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 }
+}
+
+struct ShellChanges(u32);
+impl ShellChanges {
+    fn register(window: HWND) -> Result<Self> {
+        unsafe {
+            let desktop = SHGetSpecialFolderLocation(None, CSIDL_DESKTOP as i32)?;
+            let entry = SHChangeNotifyEntry {
+                pidl: desktop,
+                fRecursive: false.into(),
+            };
+            let kinds = SHCNE_CREATE
+                | SHCNE_DELETE
+                | SHCNE_MKDIR
+                | SHCNE_RMDIR
+                | SHCNE_RENAMEITEM
+                | SHCNE_RENAMEFOLDER
+                | SHCNE_UPDATEDIR
+                | SHCNE_UPDATEITEM;
+            let id = SHChangeNotifyRegister(
+                window,
+                SHCNRF_ShellLevel | SHCNRF_NewDelivery,
+                kinds.0 as i32,
+                INVENTORY,
+                1,
+                &entry,
+            );
+            CoTaskMemFree(Some(desktop.cast()));
+            if id == 0 {
+                return Err("无法监听桌面项目变化，未接管".into());
+            }
+            Ok(Self(id))
+        }
+    }
+    fn acknowledge(w: WPARAM, l: LPARAM) {
+        unsafe {
+            let lock = SHChangeNotification_Lock(HANDLE(w.0 as _), l.0 as u32, None, None);
+            if !lock.is_invalid() {
+                let _ = SHChangeNotification_Unlock(lock);
+            }
+        }
+    }
+}
+impl Drop for ShellChanges {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SHChangeNotifyDeregister(self.0);
+        }
+    }
+}
+
+fn reconcile(native: &NativeView, inventory: &Inventory, layers: &[DesktopLayer]) -> Result<usize> {
+    let new = native.catalogue()?;
+    let different = new.len() != inventory.borrow().len()
+        || new
+            .iter()
+            .zip(inventory.borrow().iter())
+            .any(|(a, b)| a.path != b.path || a.name != b.name || a.position != b.position);
+    if different {
+        if new
+            .iter()
+            .any(|row| !layers.iter().any(|layer| layer.area.contains(row.position)))
+        {
+            return Err("桌面加入工作区外项目；恢复原生桌面".into());
+        }
+        *inventory.borrow_mut() = new;
+        for layer in layers {
+            layer.state.model.borrow_mut().reload(&*layer.state.host)?;
+            unsafe {
+                let _ = InvalidateRect(Some(layer.window.0), None, false);
+            }
+        }
+    }
+    Ok(inventory.borrow().len())
+}
+
+pub(crate) fn run_live(preflight: bool) -> Result<()> {
+    let native = Rc::new(NativeView::connect()?);
+    let (parent, icons) = native.handles()?;
+    if !raw_visible(icons) {
+        return Err("原生桌面图标原本不可见；保留原状，不接管".into());
+    }
+    let areas = Area::all()?;
+    if areas.len() > 31 {
+        return Err("显示器数量超过本次接管限制".into());
+    }
+    let inventory: Inventory = Rc::new(RefCell::new(native.catalogue()?));
+    if inventory
+        .borrow()
+        .iter()
+        .any(|row| !areas.iter().any(|(area, _)| area.contains(row.position)))
+    {
+        return Err("存在不属于当前显示器的原生项目，不隐藏原图标".into());
+    }
+    unsafe {
+        let control_class = Class::register(CONTROL, Some(control))?;
+        let layer_class = Class::register(LAYER, Some(procedure))?;
+        let controller = WindowHandle(CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            CONTROL,
+            w!(""),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(control_class.1),
+            None,
+        )?);
+        let mut layers = Vec::new();
+        for &(area, dpi) in &areas {
+            let host = LiveHost::new(native.clone(), inventory.clone(), area)?;
+            layers.push(DesktopLayer::create(&layer_class, parent, host, area, dpi)?);
+        }
+        let item_count: usize = layers
+            .iter()
+            .map(|layer| layer.state.model.borrow().visuals.len())
+            .sum();
+        if item_count != inventory.borrow().len() {
+            return Err("自绘项目数与真实桌面不一致，未接管".into());
+        }
+        let candidates: Vec<Vec<(POINT, bool)>> = layers
+            .iter()
+            .map(|layer| {
+                layer
+                    .hit_candidates()
+                    .into_iter()
+                    .filter(|(p, _)| WindowFromPoint(*p) == icons)
+                    .collect()
+            })
+            .collect();
+        if preflight {
+            println!(
+                "{}",
+                json!({"ready":true,"native_icons_visible":true,"monitors":areas.len(),"items":item_count,
+                "work_areas":areas.iter().map(|(area,dpi)| json!({"bounds":[area.work.left,area.work.top,area.work.right,area.work.bottom],"dpi":dpi})).collect::<Vec<_>>(),
+                "exposed_samples":candidates.iter().map(Vec::len).collect::<Vec<_>>()})
+            );
+            return Ok(());
+        }
+        if takeover_recovery::is_armed() {
+            return Err("已有接管会话；使用 --status-desktop 或 --restore-desktop".into());
+        }
+        let _changes = ShellChanges::register(controller.0)?;
+        let mut recovery = Recovery::arm(icons, controller.0)?;
+        let live = (|| -> Result<()> {
+            recovery.hide()?;
+            for layer in &layers {
+                layer.show()?;
+            }
+            let mut blanks = 0;
+            let mut item_hits = 0;
+            for (layer, points) in layers.iter().zip(&candidates) {
+                // Ordinary apps may cover a whole monitor. Verify our own
+                // child hit-test there without activating or moving the apps.
+                let work = layer.area.work;
+                let local_probe = POINT {
+                    x: work.left + (work.right - work.left) / 2,
+                    y: work.top + (work.bottom - work.top) / 2,
+                };
+                if !layer.hit_client(local_probe) {
+                    return Err("桌面子层未接收工作区内的客户区命中；恢复原生图标".into());
+                }
+                let mut blank = false;
+                let mut item = false;
+                for &(p, is_item) in points {
+                    if WindowFromPoint(p) != layer.window.0 || !layer.hit_client(p) {
+                        return Err("桌面自绘层未收到原生露出点的物理命中；恢复原生图标".into());
+                    }
+                    if is_item {
+                        item = true;
+                    } else {
+                        blank = true;
+                    }
+                }
+                blanks += usize::from(blank);
+                item_hits += usize::from(item);
+            }
+            let report_count = |items| {
+                let encoded = layers.len() | (items << 5) | (blanks << 18) | (item_hits << 23);
+                SetWindowLongPtrW(controller.0, GWLP_USERDATA, (encoded | (1usize << 28)) as isize);
+            };
+            report_count(item_count);
+            if SetTimer(Some(controller.0), CHECK, 750, None) == 0 {
+                return Err("接管健康检查未能启动".into());
+            }
+            println!(
+                "{}",
+                json!({"active":true,"monitors":areas.len(),"items":item_count,"all_children_accept_client_hit":true,
+                "monitors_with_exposed_blank_hit":blanks,"monitors_with_exposed_icon_hit":item_hits,"native_icons_visible":false})
+            );
+            let mut message = MSG::default();
+            let mut inventory_dirty = false;
+            loop {
+                match GetMessageW(&mut message, None, 0, 0).0 {
+                    -1 => return Err(windows::core::Error::from_thread().into()),
+                    0 => {
+                        return if message.wParam.0 == 0 {
+                            Ok(())
+                        } else {
+                            Err("接管绘制已停止".into())
+                        };
+                    }
+                    _ => {
+                        if message.hwnd == controller.0 && message.message == INVENTORY {
+                            ShellChanges::acknowledge(message.wParam, message.lParam);
+                            inventory_dirty = true;
+                            continue;
+                        }
+                        if message.hwnd == controller.0
+                            && message.message == WM_TIMER
+                            && message.wParam.0 == CHECK
+                        {
+                            if !recovery.healthy()
+                                || raw_visible(icons)
+                                || Area::all()? != areas
+                                || layers.iter().any(|layer| {
+                                    let mut rect = RECT::default();
+                                    GetParent(layer.window.0).ok() != Some(parent)
+                                        || !raw_visible(layer.window.0)
+                                        || GetWindowRect(layer.window.0, &mut rect).is_err()
+                                        || rect != layer.area.work
+                                })
+                            {
+                                return Err("桌面宿主、工作区或守护发生变化；恢复原生桌面".into());
+                            }
+                            if !layers
+                                .iter()
+                                .any(|layer| layer.state.model.borrow().input.tracking())
+                                && (inventory_dirty
+                                    || native.item_count()? != inventory.borrow().len())
+                            {
+                                report_count(reconcile(&native, &inventory, &layers)?);
+                                inventory_dirty = false;
+                            }
+                            continue;
+                        }
+                        let _ = TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+            }
+        })();
+        SetWindowLongPtrW(controller.0, GWLP_USERDATA, 0);
+        drop(layers);
+        recovery.restore()?;
+        live
+    }
+}

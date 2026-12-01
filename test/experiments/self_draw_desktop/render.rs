@@ -17,9 +17,12 @@ use windows::{
         System::Ole::*,
         UI::Shell::{DWPOS_CENTER, DWPOS_FILL, DWPOS_FIT, DWPOS_SPAN, DWPOS_TILE},
     },
-    core::{PCWSTR, w},
+    core::{Interface, PCWSTR, w},
 };
 use windows_numerics::Vector2;
+
+#[path = "render/layered.rs"]
+mod layered;
 
 fn rect(r: Rect) -> D2D_RECT_F {
     D2D_RECT_F {
@@ -341,9 +344,11 @@ impl Visual {
 pub(crate) struct Render {
     factory: ID2D1Factory,
     device: Option<Device>,
+    layered: Option<layered::Layer>,
 }
 struct Device {
-    target: ID2D1HwndRenderTarget,
+    target: ID2D1RenderTarget,
+    opaque: bool,
     ink: ID2D1SolidColorBrush,
     wallpaper: Option<ID2D1Bitmap>,
     icons: BTreeMap<usize, ID2D1Bitmap>,
@@ -353,43 +358,59 @@ impl Render {
         Ok(Self {
             factory: unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? },
             device: None,
+            layered: None,
         })
     }
     pub fn reset(&mut self) {
         self.device = None;
+        self.layered = None;
     }
-    pub fn draw(&mut self, window: HWND, scene: &Scene<'_>) -> Result<()> {
+    pub fn draw(&mut self, window: HWND, scene: &Scene<'_>, live: bool) -> Result<()> {
         let w = scene.profile.grid.bounds.right as u32;
         let h = scene.profile.grid.bounds.bottom as u32;
         if w == 0 || h == 0 {
             return Ok(());
         }
         if self.device.is_none() {
-            let target = unsafe {
-                self.factory.CreateHwndRenderTarget(
-                    &D2D1_RENDER_TARGET_PROPERTIES {
-                        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                        },
-                        dpiX: 96.,
-                        dpiY: 96.,
-                        ..Default::default()
-                    },
-                    &D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                        hwnd: window,
-                        pixelSize: D2D_SIZE_U {
-                            width: w,
-                            height: h,
-                        },
-                        presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-                    },
-                )?
+            let target: ID2D1RenderTarget = if live {
+                let layer = layered::Layer::new(&self.factory, w, h)?;
+                let target = layer.target.cast()?;
+                self.layered = Some(layer);
+                target
+            } else {
+                unsafe {
+                    self.factory
+                        .CreateHwndRenderTarget(
+                            &D2D1_RENDER_TARGET_PROPERTIES {
+                                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                                pixelFormat: D2D1_PIXEL_FORMAT {
+                                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                                },
+                                dpiX: 96.,
+                                dpiY: 96.,
+                                ..Default::default()
+                            },
+                            &D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                                hwnd: window,
+                                pixelSize: D2D_SIZE_U {
+                                    width: w,
+                                    height: h,
+                                },
+                                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                            },
+                        )?
+                        .cast()?
+                }
             };
-            self.device = Some(Device::new(target, scene)?);
+            self.device = Some(Device::new(target, scene, !live)?);
         }
         let device = self.device.as_ref().unwrap();
+        if let Some(layered) = &self.layered {
+            layered.bind()?;
+            device.draw(scene)?;
+            return layered.publish(window);
+        }
         match device.draw(scene) {
             Err(error) if error.code() == D2DERR_RECREATE_TARGET => {
                 self.reset();
@@ -432,7 +453,7 @@ impl Scene<'_> {
 }
 
 impl Device {
-    fn new(target: ID2D1HwndRenderTarget, scene: &Scene<'_>) -> Result<Self> {
+    fn new(target: ID2D1RenderTarget, scene: &Scene<'_>, opaque: bool) -> Result<Self> {
         unsafe {
             target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -450,6 +471,7 @@ impl Device {
                 .collect::<Result<_>>()?;
             Ok(Self {
                 target,
+                opaque,
                 ink,
                 wallpaper,
                 icons,
@@ -457,7 +479,7 @@ impl Device {
         }
     }
 
-    fn upload(target: &ID2D1HwndRenderTarget, image: &Raster) -> Result<ID2D1Bitmap> {
+    fn upload(target: &ID2D1RenderTarget, image: &Raster) -> Result<ID2D1Bitmap> {
         Ok(unsafe {
             target.CreateBitmap(
                 D2D_SIZE_U {
@@ -495,6 +517,15 @@ impl Device {
         }
     }
     fn background(&self, background: &Background) {
+        if !self.opaque {
+            // A fully transparent layered HWND is omitted from hit-testing.
+            // One alpha quantum retains the native wallpaper while keeping
+            // blank-space marquee and context clicks inside this same layer.
+            unsafe {
+                self.target.Clear(Some(&color(0, 0, 0, 1)));
+            }
+            return;
+        }
         let value = background.color.0;
         unsafe {
             self.target.Clear(Some(&color(
@@ -695,7 +726,7 @@ impl Device {
             let text = scene.profile.text_color.0;
             // GDI on the native opaque desktop uses RGB subpixel coverage.
             // Keep grayscale when the entire ghost is drawn translucently.
-            if alpha == 255 {
+            if self.opaque && alpha == 255 {
                 self.target
                     .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
             }

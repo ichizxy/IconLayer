@@ -1,5 +1,26 @@
 # 自绘桌面预览
 
+## 接管当前 Windows 桌面
+
+从仓库根目录运行（此命令会保持运行）：
+
+```powershell
+cargo run --example self_draw_desktop -- --takeover-desktop
+```
+
+按 **Ctrl+Alt+Shift+D** 恢复 Explorer。也可以在另一个 PowerShell 中查看状态或恢复：
+
+```powershell
+& .\target\debug\examples\self_draw_desktop.exe --status-desktop
+& .\target\debug\examples\self_draw_desktop.exe --restore-desktop
+```
+
+接管使用真实 Explorer 工作区中的每屏子层，由同一绘制和输入模型显示实际桌面项目与原位置，包括 Explorer 已合并的公共项目和系统项目；底层仍是系统壁纸。临时隐藏 Explorer 的图标窗口前会先完成绘制并等待独立守护就绪。关闭或崩溃会恢复原图标窗口；如果原窗口已隐藏，就保留原状并拒绝接管。显示器配置、Explorer 宿主或守护失效会结束本次接管。不开机自启，不写实际桌面排列或系统设置。
+
+真实模式的整理只在当前会话有效，框选和重排不跨屏。可以明确打开单个本地普通目录、文本文档、PDF、常见图片，以及「此电脑」「回收站」「网络」系统项；离线文件、重解析点、快捷方式、脚本和可执行文件不启动。不会执行真实桌面文件的拖放、属性页或背景菜单命令。恢复后原生 Explorer 操作照常。
+
+## 夹具预览
+
 在 Windows 上，从仓库根目录运行：
 
 ```powershell
@@ -21,6 +42,8 @@ cargo test --example self_draw_desktop
 ```
 
 `--matte` 使用固定的 RGB(32,48,64)，供原生对照；不改变系统壁纸。`--inspect` 记录物理像素坐标、选择、捕获和拖放结果。检查输出只写入该实验的输出目录。已有夹具不会被重建或覆盖。
+
+`--takeover-preflight` 验证真实工作区和隐藏子层的首帧，但不隐藏原生图标。`--takeover-recovery-check` 只用自建窗口检查恢复和异常退出。
 
 保留了真实桌面采集与配对夹具时，可运行 `cargo test --locked --offline --example self_draw_desktop replay_real_desktop_fixture_without_window -- --ignored`，在不开窗、不发送输入的情况下复放同一格点的事件。新结果写到 `test/output/self-draw-desktop/real-desktop-test/model-replay/`，不覆盖原生采集或修复前的对照。框选缩回只留 A 时，选区和范围锚点应是 A，原有键盘焦点仍是 B；复放中的键盘接续只检验自绘模型。
 

@@ -196,6 +196,31 @@ fn factory_icon(
     }
 }
 
+pub(crate) fn namespace_icon(
+    item: &IShellItem,
+    edge: i32,
+    wic: &IWICImagingFactory,
+) -> Result<Raster> {
+    let size = SIZE { cx: edge, cy: edge };
+    unsafe {
+        let pidl = Pidl(SHGetIDListFromObject(item)?);
+        let mut info = SHFILEINFOW::default();
+        if SHGetFileInfoW(
+            PCWSTR(pidl.0.cast()),
+            Default::default(),
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_PIDL | SHGFI_ICON | SHGFI_ADDOVERLAYS,
+        ) == 0
+        {
+            return Err("Shell 未返回桌面命名空间图标".into());
+        }
+        let native = Icon(info.hIcon);
+        let bmp = wic.CreateBitmapFromHICON(native.0)?;
+        Raster::from_wic(wic, &bmp.cast()?, Some(size))
+    }
+}
+
 fn icon_file(path: PCWSTR, desired: SIZE, wic: &IWICImagingFactory) -> Result<Raster> {
     unsafe {
         let decoder = wic.CreateDecoderFromFilename(
@@ -317,6 +342,39 @@ pub(crate) fn background_menu(window: HWND) -> Result<IContextMenu> {
 pub(crate) fn item_menu(window: HWND, paths: &[PathBuf]) -> Result<IContextMenu> {
     let (folder, children, _owners) = siblings(paths)?;
     Ok(unsafe { folder.GetUIObjectOf(window, &children, None)? })
+}
+
+pub(crate) fn desktop_item_menu(window: HWND, items: &[IShellItem]) -> Result<IContextMenu> {
+    let pidls = items
+        .iter()
+        .map(|item| Ok(Pidl(unsafe { SHGetIDListFromObject(item)? })))
+        .collect::<Result<Vec<_>>>()?;
+    if let [one] = &pidls[..] {
+        let mut child = std::ptr::null_mut();
+        let parent: IShellFolder = unsafe { SHBindToParent(one.0, Some(&mut child))? };
+        return Ok(unsafe { parent.GetUIObjectOf(window, &[child.cast_const()], None)? });
+    }
+    let ids: Vec<_> = pidls.iter().map(|pidl| pidl.0.cast_const()).collect();
+    let items = unsafe { SHCreateShellItemArrayFromIDLists(&ids)? };
+    Ok(unsafe { items.BindToHandler(None, &BHID_SFUIObject)? })
+}
+
+pub(crate) fn open_namespace(window: HWND, item: &IShellItem) -> Result<()> {
+    use windows_sys::Win32::UI::Shell as sys;
+    let pidl = Pidl(unsafe { SHGetIDListFromObject(item)? });
+    let mut request = sys::SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<sys::SHELLEXECUTEINFOW>() as u32,
+        hwnd: window.0,
+        fMask: sys::SEE_MASK_IDLIST | sys::SEE_MASK_NOASYNC | sys::SEE_MASK_FLAG_NO_UI,
+        lpVerb: windows::core::w!("open").as_ptr(),
+        lpIDList: pidl.0.cast(),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    if unsafe { sys::ShellExecuteExW(&mut request) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 fn siblings(paths: &[PathBuf]) -> Result<(IShellFolder, Vec<*const ITEMIDLIST>, Vec<Pidl>)> {
