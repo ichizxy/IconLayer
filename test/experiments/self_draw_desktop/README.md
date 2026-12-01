@@ -22,4 +22,6 @@ cargo test --example self_draw_desktop
 
 `--matte` 使用固定的 RGB(32,48,64)，供原生对照；不改变系统壁纸。`--inspect` 记录物理像素坐标、选择、捕获和拖放结果。检查输出只写入该实验的输出目录。已有夹具不会被重建或覆盖。
 
+保留了真实桌面采集与配对夹具时，可运行 `cargo test --locked --offline --example self_draw_desktop replay_real_desktop_fixture_without_window -- --ignored`，在不开窗、不发送输入的情况下复放同一格点的事件。新结果写到 `test/output/self-draw-desktop/real-desktop-test/model-replay/`，不覆盖原生采集或修复前的对照。框选缩回只留 A 时，选区和范围锚点应是 A，原有键盘焦点仍是 B；复放中的键盘接续只检验自绘模型。
+
 `fixture::Host` 提供工作区配置、数据、背景、打开入口、菜单和拖放目标。绘制器与输入状态机使用同一个物理像素布局；将来接入另一个桌面宿主时，替换 Host 和窗口接线即可保留这部分逻辑。

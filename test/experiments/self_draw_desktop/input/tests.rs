@@ -281,6 +281,37 @@ fn marquee_is_bidirectional_on_both_axes_and_shrinks_from_the_original_selection
 }
 
 #[test]
+fn shrinking_marquee_keeps_the_prior_keyboard_focus() {
+    let mut d = Driver::new();
+    let blank = pt(15, 105);
+    let wide = pt(205, 23);
+    let narrow = pt(95, 23);
+    assert_eq!(d.click(B, PLAIN, 100), None);
+    d.quiet(Event::LeftDown(blank, PLAIN, 200));
+    d.quiet(Event::Move(wide, PLAIN));
+    d.selection(&[10, 20]);
+    assert_eq!((d.state.focus(), d.state.anchor()), (Some(20), Some(20)));
+    for event in [
+        Event::Move(narrow, PLAIN),
+        Event::LeftUp(narrow, PLAIN, 250),
+    ] {
+        d.quiet(event);
+        d.selection(&[10]);
+        assert_eq!((d.state.focus(), d.state.anchor()), (Some(20), Some(10)));
+    }
+    d.idle();
+    // Ctrl+Right continues from B, reaching the next item to its right,
+    // without changing A's selection or range anchor.
+    d.quiet(Event::Key(Key::Right, CTRL));
+    d.selection(&[10]);
+    assert_eq!((d.state.focus(), d.state.anchor()), (Some(50), Some(10)));
+    assert_eq!(
+        d.fire(Event::Key(Key::Enter, PLAIN)),
+        Some(Action::Open(vec![10]))
+    );
+}
+
+#[test]
 fn expanded_labels_do_not_make_a_shrinking_marquee_stick() {
     let mut d = Driver::new();
     d.quiet(Event::LeftDown(pt(15, 115), PLAIN, 1_000));
@@ -303,8 +334,10 @@ fn marquee_modifiers_are_live_and_cancel_restores_selection_focus_and_anchor() {
     d.selection(&[10, 50]);
     d.quiet(Event::Move(pt(205, 105), CTRL));
     d.selection(&[20, 50]);
+    assert_eq!((d.state.focus(), d.state.anchor()), (Some(20), Some(20)));
     d.quiet(Event::Modifiers(SHIFT));
     d.selection(&[10, 20, 50]);
+    assert_eq!((d.state.focus(), d.state.anchor()), (Some(10), Some(10)));
     d.quiet(Event::Modifiers(PLAIN));
     d.selection(&[10, 20]);
     d.quiet(Event::Key(Key::Escape, PLAIN));

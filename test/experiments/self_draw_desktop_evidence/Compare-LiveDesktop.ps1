@@ -4,9 +4,10 @@ param()
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../..')).Path
 $out = Join-Path $project 'test/output/self-draw-desktop/real-desktop-test'
+$model = Join-Path $out 'model-replay'
 $native = Get-Content -LiteralPath (Join-Path $out 'real-live.json') -Raw | ConvertFrom-Json
 $probe = Get-Content -LiteralPath (Join-Path $out 'real-preflight.json') -Raw | ConvertFrom-Json
-$replay = Get-Content -LiteralPath (Join-Path $out 'paired-preview-replay.json') -Raw | ConvertFrom-Json
+$replay = Get-Content -LiteralPath (Join-Path $model 'paired-preview-replay.json') -Raw | ConvertFrom-Json
 if ($probe.dpi -ne $replay.projection.dpi -or $native.preview_fixture_child -cne $replay.retained_fixture) { throw 'Different capture/fixture/profile generation' }
 Add-Type -AssemblyName System.Drawing
 $iconSize = [int]$replay.projection.grid.icon_size
@@ -17,7 +18,7 @@ $geometry = for($i=0;$i -lt 3;$i++) {
     $label = $sample.item
     $img=[Drawing.Bitmap]::new((Join-Path $out "real-$($label.ToLowerInvariant())-normal.bmp"))
     try {
-        $source = [IO.File]::ReadAllBytes((Join-Path $out "preview-$label-icon.bgra"))
+        $source = [IO.File]::ReadAllBytes((Join-Path $model "preview-$label-icon.bgra"))
         if ($source.Length -ne $iconSize*$iconSize*4) { throw 'Invalid preview source tile dimensions' }
         $left = [int]$preview.icon[0]-[int]$sample.cell[0]; $top=[int]$preview.icon[1]-[int]$sample.cell[1]
         if ($left -lt 0 -or $top -lt 0 -or $left+$iconSize -gt $img.Width -or $top+$iconSize -gt $img.Height) { throw 'Tile does not fit the saved live crop' }
@@ -49,5 +50,5 @@ $events = foreach($stage in @('plain_click_A','ctrl_click_B','ctrl_click_selecte
     [ordered]@{stage=$stage;nativeSelection=$n.fixture_selection;previewSelection=$p.fixture_selection;nativeFocus=$n.focus;previewFocus=$p.focus;nativeAnchor=$n.anchor;previewAnchor=$p.anchor;nativeCapture=$n.capture;previewTracking=$p.tracking;previewAction=$p.action}
 }
 $report=[ordered]@{dpi=$probe.dpi;scope='Screen RGB of actual Explorer versus opaque pixels of exact fixture assets loaded by preview model; no transparent or wallpaper comparison, no window opened by replay';geometry=$geometry;events=$events}
-$report|ConvertTo-Json -Depth 9|Set-Content -LiteralPath (Join-Path $out 'paired-comparison.json') -Encoding utf8
+$report|ConvertTo-Json -Depth 9|Set-Content -LiteralPath (Join-Path $model 'paired-comparison.json') -Encoding utf8
 $report.geometry|ForEach-Object{[pscustomobject]$_}

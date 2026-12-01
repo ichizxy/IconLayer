@@ -657,7 +657,7 @@ fn update_marquee(marquee: &Marquee, selected: &mut Selection, mods: Modifiers) 
             selected.ids.insert(id);
         }
     }
-    let focus = baseline
+    let selected_focus = baseline
         .focus
         .filter(|id| selected.ids.contains(id))
         .or_else(|| {
@@ -667,11 +667,17 @@ fn update_marquee(marquee: &Marquee, selected: &mut Selection, mods: Modifiers) 
                 .find(|item| selected.ids.contains(&item.id))
                 .map(|item| item.id)
         });
-    selected.focus = focus;
+    // A plain rubber band changes the selection and range anchor without
+    // moving an existing keyboard focus, even when that item leaves the band.
+    selected.focus = if mods.plain() {
+        baseline.focus.or(selected_focus)
+    } else {
+        selected_focus
+    };
     selected.anchor = baseline
         .anchor
         .filter(|id| selected.ids.contains(id))
-        .or(focus);
+        .or(selected_focus);
 }
 
 fn next_focus(layout: &Layout<'_>, current: Option<usize>, key: Key) -> Option<usize> {
