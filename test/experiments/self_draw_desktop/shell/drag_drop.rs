@@ -10,6 +10,7 @@ mod tests;
 pub(crate) use data::ShellItem;
 pub(crate) use folder::FolderDrag;
 pub(crate) use source::start_drag;
+pub(crate) use source::MoveIncomplete;
 
 use crate::Result;
 use std::{

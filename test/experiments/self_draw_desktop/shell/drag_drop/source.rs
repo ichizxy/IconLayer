@@ -1,8 +1,8 @@
-//! Shell produces the outgoing data object. A completion receipt is advisory
-//! to this app; it must never cause another delete from the source side.
+//! Shell produces the outgoing data object and performs native optimized moves.
+//! The callback's receipts alone cannot authorize deleting a source.
 use super::{Lease, Result, TRANSFER, data};
-use crate::desktop::Pidl;
-use std::{cell::Cell, ffi::c_void};
+use crate::{desktop::Pidl, host::observe_file};
+use std::{cell::Cell, ffi::c_void, fmt, fs, io::ErrorKind, path::PathBuf};
 use windows::{
     Win32::{
         Foundation::{
@@ -13,6 +13,10 @@ use windows::{
     },
     core::{BOOL, HRESULT, IUnknown, Interface, Ref, implement},
 };
+
+#[cfg(test)]
+#[path = "source_completion_tests.rs"]
+mod source_completion_tests;
 
 pub(super) fn payload(items: &[IShellItem]) -> Result<(IDataObject, DROPEFFECT)> {
     if items.is_empty() || items.len() > 8192 {
@@ -89,7 +93,20 @@ pub(crate) fn start_drag(lease: &Lease, items: &[IShellItem]) -> Result<DROPEFFE
     if !lease.valid() || ACTIVE_SOURCE.get().is_some() {
         return Ok(DROPEFFECT_NONE);
     }
-    let (data, allowed) = payload(items)?;
+    let (data, mut allowed) = payload(items)?;
+    let sources = if allowed.contains(DROPEFFECT_MOVE) {
+        match MoveSources::capture(items) {
+            Ok(sources) => Some(sources),
+            Err(_) => {
+                // Keep copy and links available when a provider doesn't
+                // expose source names we can verify around a move.
+                allowed &= DROPEFFECT_COPY | DROPEFFECT_LINK;
+                None
+            }
+        }
+    } else {
+        None
+    };
     if !lease.valid() || ACTIVE_SOURCE.get().is_some() {
         return Ok(DROPEFFECT_NONE);
     }
@@ -102,15 +119,176 @@ pub(crate) fn start_drag(lease: &Lease, items: &[IShellItem]) -> Result<DROPEFFE
     let source: IDropSource = Source(lease.clone()).into();
     let mut immediate = DROPEFFECT_NONE;
     let status = unsafe { DoDragDrop(&data, &source, allowed, &mut immediate) };
+    finish_drag(status, immediate, &data, allowed, sources)
+}
+
+/// OLE's successful HRESULT plus the Shell's completed-transfer receipts.
+/// CFSTR_PASTESUCCEEDED is for paste, not a drag completion receipt.
+fn finish_drag(
+    status: HRESULT,
+    immediate: DROPEFFECT,
+    data: &IDataObject,
+    allowed: DROPEFFECT,
+    sources: Option<MoveSources>,
+) -> Result<DROPEFFECT> {
     status.ok()?;
     if status != DRAGDROP_S_DROP {
         return Ok(DROPEFFECT_NONE);
     }
-    Ok(data::effect(&data, CFSTR_LOGICALPERFORMEDDROPEFFECT)
-        .or_else(|| data::effect(&data, CFSTR_PERFORMEDDROPEFFECT))
-        .unwrap_or(immediate)
-        & allowed)
+    let logical = data::raw_effect(data, CFSTR_LOGICALPERFORMEDDROPEFFECT);
+    let performed = data::raw_effect(data, CFSTR_PERFORMEDDROPEFFECT);
+    if let Some(sources) = sources
+        && [Some(immediate), performed, logical]
+            .into_iter()
+            .flatten()
+            .any(|effect| effect.contains(DROPEFFECT_MOVE))
+    {
+        // Microsoft Shell Data Transfer Scenarios distinguishes an
+        // unoptimized move (immediate MOVE + performed MOVE) from an
+        // optimized operation (immediate NONE/COPY + performed NONE).
+        // An IDataObject receipt does not identify a verifiable destination;
+        // an unoptimized target cannot authorize source-side deletion.
+        if immediate == DROPEFFECT_MOVE && performed == Some(DROPEFFECT_MOVE) {
+            return Err(sources.incomplete(
+                "目标要求应用删除源文件，但应用未执行删除。请确认目标副本后再处理源文件。",
+            ));
+        }
+        // A native filesystem target on current Windows also emits
+        // performed MOVE with an immediate NONE on a target-handled move.
+        // Both forms still require the logical receipt and vacant sources.
+        let target_handled = matches!(
+            (immediate, performed),
+            (DROPEFFECT_NONE | DROPEFFECT_COPY, Some(DROPEFFECT_NONE))
+                | (DROPEFFECT_NONE, Some(DROPEFFECT_MOVE))
+        );
+        if !target_handled || logical != Some(DROPEFFECT_MOVE) {
+            return Err(sources.incomplete("目标回执不完整或相互冲突。请检查源和目标。"));
+        }
+        return sources.confirm_vacated();
+    }
+    // Do not report a target's MOVE or mixed-bit reply for a source that did
+    // not offer MOVE. A LINK response can still acknowledge a local reference.
+    Ok([logical, performed, Some(immediate)]
+        .into_iter()
+        .flatten()
+        .find(|effect| {
+            allowed.contains(*effect) && matches!(*effect, DROPEFFECT_COPY | DROPEFFECT_LINK)
+        })
+        .unwrap_or(DROPEFFECT_NONE))
 }
+
+struct MoveSources(Vec<SourceEntry>);
+
+struct SourceEntry {
+    path: PathBuf,
+    key: Option<organizer::ItemId>,
+}
+
+#[derive(PartialEq, Eq)]
+enum SourceState {
+    Original,
+    Vacated,
+    Unverified,
+}
+
+impl SourceEntry {
+    fn state(&self) -> SourceState {
+        match fs::symlink_metadata(&self.path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => SourceState::Vacated,
+            Ok(_)
+                if self.key.as_ref().is_some_and(|key| {
+                    observe_file(&self.path).is_some_and(|current| current.key == *key)
+                }) =>
+            {
+                SourceState::Original
+            }
+            _ => SourceState::Unverified,
+        }
+    }
+}
+
+impl MoveSources {
+    fn capture(items: &[IShellItem]) -> Result<Self> {
+        let paths = items
+            .iter()
+            .map(|item| -> Result<SourceEntry> {
+                let source = data::ShellItem::new(item.clone())?;
+                if !source.filesystem {
+                    return Err("无法验证拖放源路径".into());
+                }
+                // Check the selected directory entry, not a shortcut or
+                // reparse point's target. No source handles lock a native move.
+                fs::symlink_metadata(&source.path)?;
+                Ok(SourceEntry {
+                    key: observe_file(&source.path).map(|observation| observation.key),
+                    path: source.path,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self(paths))
+    }
+
+    fn incomplete(self, reason: &'static str) -> Box<dyn std::error::Error> {
+        let all_originals_present = self
+            .0
+            .iter()
+            .all(|entry| entry.state() == SourceState::Original);
+        self.error(reason, all_originals_present)
+    }
+
+    fn confirm_vacated(self) -> Result<DROPEFFECT> {
+        let states: Vec<_> = self.0.iter().map(SourceEntry::state).collect();
+        if states.iter().all(|state| *state == SourceState::Vacated) {
+            Ok(DROPEFFECT_MOVE)
+        } else {
+            Err(self.error(
+                "无法核实所有源项目已迁出原位置。请检查源和目标。",
+                states.iter().all(|state| *state == SourceState::Original),
+            ))
+        }
+    }
+
+    fn error(
+        self,
+        reason: &'static str,
+        all_originals_present: bool,
+    ) -> Box<dyn std::error::Error> {
+        MoveIncomplete {
+            reason,
+            all_originals_present,
+            sources: self.0.into_iter().map(|entry| entry.path).collect(),
+        }
+        .into()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct MoveIncomplete {
+    reason: &'static str,
+    pub(crate) all_originals_present: bool,
+    sources: Vec<PathBuf>,
+}
+
+impl fmt::Display for MoveIncomplete {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(output, "未确认移动：{}", self.reason)?;
+        let presence = if self.all_originals_present {
+            "原件仍在源位置。"
+        } else {
+            "源位置有变化或无法核实原件。"
+        };
+        write!(output, "\n{presence}")?;
+        for source in self.sources.iter().take(3) {
+            write!(output, "\n源：{}", source.display())?;
+        }
+        if self.sources.len() > 3 {
+            write!(output, "\n另有 {} 个源项目", self.sources.len() - 3)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for MoveIncomplete {}
 
 #[implement(IDropSource)]
 struct Source(Lease);

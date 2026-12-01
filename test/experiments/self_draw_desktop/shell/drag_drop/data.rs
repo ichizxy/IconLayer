@@ -159,11 +159,14 @@ fn read_global<T>(
 }
 
 pub(super) fn effect(data: &IDataObject, key: PCWSTR) -> Option<DROPEFFECT> {
-    let effect = read_global(data, clipboard_format(key)?, |bytes, _| {
+    raw_effect(data, key).filter(|effect| *effect != DROPEFFECT(0))
+}
+
+pub(super) fn raw_effect(data: &IDataObject, key: PCWSTR) -> Option<DROPEFFECT> {
+    read_global(data, clipboard_format(key)?, |bytes, _| {
         Ok(DROPEFFECT(word(bytes, 0).ok_or("Shell 效果回执不完整")?))
     })
-    .ok()?;
-    (effect != DROPEFFECT(0)).then_some(effect)
+    .ok()
 }
 
 fn read_id_list(data: &IDataObject, id: u16) -> Result<Vec<IShellItem>> {
