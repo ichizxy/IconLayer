@@ -20,15 +20,19 @@ Push-Location -LiteralPath $projectPath
 try {
     $cargoArguments = @('--locked')
     if ($Offline) { $cargoArguments += '--offline' }
-    cargo fmt --check
+    # This compatibility script still verifies and builds the legacy GUI.
+    # The workspace's safe default now selects the new organizer instead.
+    $legacyPackage = 'desktop-organizer'
+    $prototypePackage = 'desktop-prototypes'
+    cargo fmt -p $legacyPackage -p $prototypePackage --check
     if ($LASTEXITCODE -ne 0) { throw 'cargo fmt failed' }
-    cargo check @cargoArguments
+    cargo check @cargoArguments -p $legacyPackage
     if ($LASTEXITCODE -ne 0) { throw 'cargo check failed' }
-    cargo test @cargoArguments
+    cargo test @cargoArguments -p $legacyPackage -p $prototypePackage
     if ($LASTEXITCODE -ne 0) { throw 'cargo test failed' }
-    cargo clippy @cargoArguments --all-targets -- -D warnings
+    cargo clippy @cargoArguments -p $legacyPackage -p $prototypePackage --all-targets -- -D warnings
     if ($LASTEXITCODE -ne 0) { throw 'cargo clippy failed' }
-    cargo build @cargoArguments --release --target-dir $releaseTargetPath
+    cargo build @cargoArguments -p $legacyPackage --bin desktop-organizer --release --target-dir $releaseTargetPath
     if ($LASTEXITCODE -ne 0) { throw 'release build failed' }
     if ($Native) {
         # Reproduce a launcher hiding the console; explicit dialogs must still show.
