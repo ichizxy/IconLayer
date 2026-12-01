@@ -6,20 +6,16 @@ use crate::{
     live::{Inventory, LiveHost},
     takeover_recovery::{self, Recovery},
 };
-use windows::{
-    Win32::{
-        Foundation::{HANDLE, RECT},
-        System::Com::CoTaskMemFree,
-        UI::Shell::*,
-    },
-    core::PCWSTR,
-};
+use windows::{Win32::Foundation::RECT, core::PCWSTR};
 use windows_sys::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext};
+
+#[path = "desktop_changes.rs"]
+mod desktop_changes;
+use desktop_changes::{Changes, FileChanges, ShellChanges};
 
 const CONTROL: PCWSTR = w!("DesktopOrganizer.SelfDrawDesktop.Control.v1");
 const LAYER: PCWSTR = w!("DesktopOrganizer.SelfDrawDesktop.Layer.v1");
 const STATUS: u32 = WM_APP + 71;
-const INVENTORY: u32 = WM_APP + 72;
 const CHECK: usize = 25;
 
 struct Class(PCWSTR, HINSTANCE);
@@ -68,6 +64,7 @@ struct DesktopLayer {
     // Windows callbacks are detached before dropping their Model.
     window: WindowHandle,
     state: Box<Window>,
+    host: Rc<LiveHost>,
     area: Area,
 }
 impl DesktopLayer {
@@ -118,8 +115,9 @@ impl DesktopLayer {
             // Publish a complete alpha frame while hidden, before acquiring
             // permission to touch the Explorer list's visibility.
             model.paint(window.0)?;
+            let host = Rc::new(host);
             let state = Box::new(Window {
-                host: Rc::new(host),
+                host: host.clone(),
                 model: RefCell::new(model),
                 busy: Cell::new(false),
                 inspect: None,
@@ -129,6 +127,7 @@ impl DesktopLayer {
             Ok(Self {
                 window,
                 state,
+                host,
                 area,
             })
         }
@@ -250,62 +249,16 @@ fn raw_visible(window: HWND) -> bool {
     unsafe { GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 }
 }
 
-struct ShellChanges(u32);
-impl ShellChanges {
-    fn register(window: HWND) -> Result<Self> {
-        unsafe {
-            let desktop = SHGetSpecialFolderLocation(None, CSIDL_DESKTOP as i32)?;
-            let entry = SHChangeNotifyEntry {
-                pidl: desktop,
-                fRecursive: false.into(),
-            };
-            let kinds = SHCNE_CREATE
-                | SHCNE_DELETE
-                | SHCNE_MKDIR
-                | SHCNE_RMDIR
-                | SHCNE_RENAMEITEM
-                | SHCNE_RENAMEFOLDER
-                | SHCNE_UPDATEDIR
-                | SHCNE_UPDATEITEM;
-            let id = SHChangeNotifyRegister(
-                window,
-                SHCNRF_ShellLevel | SHCNRF_NewDelivery,
-                kinds.0 as i32,
-                INVENTORY,
-                1,
-                &entry,
-            );
-            CoTaskMemFree(Some(desktop.cast()));
-            if id == 0 {
-                return Err("无法监听桌面项目变化，未接管".into());
-            }
-            Ok(Self(id))
-        }
-    }
-    fn acknowledge(w: WPARAM, l: LPARAM) {
-        unsafe {
-            let lock = SHChangeNotification_Lock(HANDLE(w.0 as _), l.0 as u32, None, None);
-            if !lock.is_invalid() {
-                let _ = SHChangeNotification_Unlock(lock);
-            }
-        }
-    }
-}
-impl Drop for ShellChanges {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = SHChangeNotifyDeregister(self.0);
-        }
-    }
-}
-
-fn reconcile(native: &NativeView, inventory: &Inventory, layers: &[DesktopLayer]) -> Result<usize> {
+fn reconcile(native: &NativeView, inventory: &Inventory, layers: &[DesktopLayer]) -> Result<bool> {
     let new = native.catalogue()?;
     let different = new.len() != inventory.borrow().len()
-        || new
-            .iter()
-            .zip(inventory.borrow().iter())
-            .any(|(a, b)| a.path != b.path || a.name != b.name || a.position != b.position);
+        || new.iter().zip(inventory.borrow().iter()).any(|(a, b)| {
+            a.path != b.path
+                || a.name != b.name
+                || a.position != b.position
+                || a.folder != b.folder
+                || a.filesystem != b.filesystem
+        });
     if different {
         if new
             .iter()
@@ -321,7 +274,7 @@ fn reconcile(native: &NativeView, inventory: &Inventory, layers: &[DesktopLayer]
             }
         }
     }
-    Ok(inventory.borrow().len())
+    Ok(different)
 }
 
 pub(crate) fn run_live(preflight: bool) -> Result<()> {
@@ -393,7 +346,9 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
         if takeover_recovery::is_armed() {
             return Err("已有接管会话；使用 --status-desktop 或 --restore-desktop".into());
         }
-        let _changes = ShellChanges::register(controller.0)?;
+        let _shell = ShellChanges::desktop(controller.0)?;
+        let mut files = FileChanges::new(controller.0)?;
+        files.sync(&inventory.borrow());
         let mut recovery = Recovery::arm(icons, controller.0)?;
         let folder_paths = || {
             layers
@@ -454,7 +409,7 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
                 "monitors_with_exposed_blank_hit":blanks,"monitors_with_exposed_icon_hit":item_hits,"native_icons_visible":false})
             );
             let mut message = MSG::default();
-            let mut inventory_dirty = false;
+            let mut changes = Changes::default();
             loop {
                 match GetMessageW(&mut message, None, 0, 0).0 {
                     -1 => return Err(windows::core::Error::from_thread().into()),
@@ -466,9 +421,14 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
                         };
                     }
                     _ => {
-                        if message.hwnd == controller.0 && message.message == INVENTORY {
-                            ShellChanges::acknowledge(message.wParam, message.lParam);
-                            inventory_dirty = true;
+                        if message.hwnd == controller.0 && message.message == desktop_changes::SHELL
+                        {
+                            changes.read_shell(message.wParam, message.lParam);
+                            continue;
+                        }
+                        if message.hwnd == controller.0 && message.message == desktop_changes::FILES
+                        {
+                            files.read(&mut changes);
                             continue;
                         }
                         if message.hwnd == controller.0 && message.message == folder_icons::CHANGED
@@ -506,12 +466,28 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
                             if !layers
                                 .iter()
                                 .any(|layer| layer.state.model.borrow().input.tracking())
-                                && (inventory_dirty
-                                    || native.item_count()? != inventory.borrow().len())
                             {
-                                report_count(reconcile(&native, &inventory, &layers)?);
-                                folders.sync(folder_paths());
-                                inventory_dirty = false;
+                                let reconciled = (changes.catalogue
+                                    || native.item_count()? != inventory.borrow().len())
+                                    && reconcile(&native, &inventory, &layers)?;
+                                if reconciled {
+                                    report_count(inventory.borrow().len());
+                                    files.sync(&inventory.borrow());
+                                }
+                                if reconciled || !changes.rebind.is_empty() {
+                                    folders.sync_rebinding(folder_paths(), &changes.rebind);
+                                }
+                                let pending = std::mem::take(&mut changes);
+                                if !reconciled && !pending.icons.is_empty() {
+                                    let paths: Vec<_> = pending.icons.into_iter().collect();
+                                    for layer in &layers {
+                                        layer.state.refresh_item_paths(
+                                            layer.window.0,
+                                            &paths,
+                                            |path, size| layer.host.item_icon(path, size),
+                                        );
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -522,6 +498,7 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
             }
         })();
         SetWindowLongPtrW(controller.0, GWLP_USERDATA, 0);
+        drop(files);
         drop(folders);
         drop(layers);
         recovery.restore()?;
