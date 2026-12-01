@@ -2,6 +2,12 @@
 use super::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetThreadDesktop(thread: u32) -> HANDLE;
+    fn SetThreadDesktop(desktop: HANDLE) -> i32;
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_CLOSE {
@@ -144,8 +150,10 @@ pub(crate) fn run_checks() -> Result<()> {
         ("reparent_original_visible", true),
         ("reparent_ancestor_of_original_hidden", false),
         ("orphaned_native_tag", true),
+        ("orphaned_reparented_native_tag", true),
     ] {
-        let ancestry = if scenario.starts_with("reparent_") {
+        let orphaned = scenario.starts_with("orphaned_");
+        let ancestry = if scenario.contains("reparent") {
             let first_root = TestWindow::new(FIXTURE_CLASS, false, true)?;
             let next_root = TestWindow::new(FIXTURE_CLASS, false, true)?;
             let original_parent = TestWindow::new(FIXTURE_CLASS, false, true)?;
@@ -194,8 +202,9 @@ pub(crate) fn run_checks() -> Result<()> {
         }
         let done = names.event("Done", false)?;
         let mut replacement = None;
+        let mut _orphan_bridge = None;
         let initial_handle = window.0;
-        if scenario == "orphaned_native_tag" {
+        if orphaned {
             let helper = process(started, PROCESS_TERMINATE)?;
             own_image(&helper)?;
             if unsafe { TerminateProcess(helper.0, 1) } == 0 || !helper.wait(TIMEOUT) {
@@ -203,14 +212,33 @@ pub(crate) fn run_checks() -> Result<()> {
             }
             probe.0.kill()?;
             let _ = probe.0.wait()?;
-            let _orphan_lock = names.lock()?;
-            let target = window.0 as usize;
-            let tag = marker(probe.0.id(), initial);
+            let unrelated = TestWindow::new(FIXTURE_CLASS, false, false)?;
+            if let Some((_, _, original_parent)) = &ancestry {
+                // The original root remains, but an intermediate HWND now
+                // separates the same tagged ListView from its original parent.
+                let bridge = TestWindow::new(FIXTURE_CLASS, false, true)?;
+                bridge.reparent(original_parent)?;
+                window.reparent(&bridge)?;
+                let after = Native::get(window.0, true)?;
+                if unsafe { GetPropW(window.0, tag_property()) } as usize
+                    != marker(probe.0.id(), initial)
+                    || after.root != native_before.root
+                    || after.parent == native_before.parent
+                {
+                    return Err("孤儿夹具未正确保留改挂窗口的接管标记".into());
+                }
+                _orphan_bridge = Some(bridge);
+            }
+            let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) } as usize;
             let (completed, reply) = mpsc::sync_channel(1);
             std::thread::spawn(move || {
-                let result = Native::get(target as HWND, true)
-                    .and_then(|native| restore_orphan(native, tag))
-                    .map_err(|error| error.to_string());
+                let result = (|| -> Result<_> {
+                    if unsafe { SetThreadDesktop(desktop as HANDLE) } == 0 {
+                        return Err(system_error());
+                    }
+                    request_restore_for(true)
+                })()
+                .map_err(|error| error.to_string());
                 let _ = completed.send(result);
             });
             let mut result = None;
@@ -221,7 +249,12 @@ pub(crate) fn run_checks() -> Result<()> {
                 },
                 Duration::from_secs(4),
             )?;
-            result.expect("restoration result received")?;
+            if !result.expect("restoration result received")?
+                || is_visible(unrelated.0)
+                || request_restore_for(true)?
+            {
+                return Err("孤儿恢复未识别原窗口，修改了替代窗口，或误报仍有会话".into());
+            }
         } else if scenario == "replacement_window" {
             drop(window);
             replacement = Some(TestWindow::new(FIXTURE_CLASS, false, false)?);
@@ -244,13 +277,13 @@ pub(crate) fn run_checks() -> Result<()> {
         } else {
             names.event("Stop", false)?.signal()?;
         }
-        if scenario != "orphaned_native_tag" {
+        if !orphaned {
             pump_until(
                 || done.signaled() && probe.0.try_wait().is_ok_and(|v| v.is_some()),
                 Duration::from_secs(7),
             )?;
         }
-        if ancestry.is_some() && !probe.0.wait()?.success() {
+        if !orphaned && ancestry.is_some() && !probe.0.wait()?.success() {
             return Err("宿主变化后接管进程未确认恢复".into());
         }
         if let Some(new) = replacement {
@@ -272,10 +305,20 @@ pub(crate) fn run_checks() -> Result<()> {
             serde_json::json!({"scenario":scenario,"initial_visible":initial,"confirmed":true}),
         );
     }
+    let a = TestWindow::new(FIXTURE_CLASS, false, false)?;
+    let b = TestWindow::new(FIXTURE_CLASS, false, false)?;
+    for (window, pid) in [(a.0, 1), (b.0, 2)] {
+        if unsafe { SetPropW(window, tag_property(), marker(pid, true) as HANDLE) } == 0 {
+            return Err(system_error());
+        }
+    }
+    if request_restore_for(true).is_ok() || is_visible(a.0) || is_visible(b.0) {
+        return Err("恢复命令未安全拒绝不唯一的残留标记".into());
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(
-            &serde_json::json!({"scope":"offscreen fixture windows only", "cases":cases, "duplicate_rejected":true})
+            &serde_json::json!({"scope":"offscreen fixture windows only", "cases":cases, "duplicate_rejected":true, "ambiguous_orphan_rejected":true})
         )?
     );
     Ok(())

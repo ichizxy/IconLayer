@@ -187,18 +187,25 @@ struct Native {
 }
 impl Native {
     fn get(window: HWND, fixture: bool) -> Result<Self> {
+        let native = Self::candidate(window, fixture)?;
+        if !fixture
+            && (class(native.parent) != "SHELLDLL_DefView"
+                || !matches!(class(native.root).as_str(), "Progman" | "WorkerW")
+                || owner(native.parent).0 != native.pid
+                || owner(native.root).0 != native.pid)
+        {
+            return Err("找不到属于当前 Explorer 的确切原生桌面列表".into());
+        }
+        Ok(native)
+    }
+    fn candidate(window: HWND, fixture: bool) -> Result<Self> {
         let parent = unsafe { GetAncestor(window, GA_PARENT) };
         let root = unsafe { GetAncestor(window, GA_ROOT) };
         let (pid, tid) = owner(window);
         let allowed = if fixture {
             class(window) == FIXTURE_CLASS
         } else {
-            class(window) == "SysListView32"
-                && class(parent) == "SHELLDLL_DefView"
-                && matches!(class(root).as_str(), "Progman" | "WorkerW")
-                && owner(unsafe { GetShellWindow() }).0 == pid
-                && owner(parent).0 == pid
-                && owner(root).0 == pid
+            class(window) == "SysListView32" && owner(unsafe { GetShellWindow() }).0 == pid
         };
         if pid == 0 || tid == 0 || !allowed {
             return Err("找不到属于当前 Explorer 的确切原生桌面列表".into());
@@ -628,57 +635,74 @@ pub(crate) fn is_armed() -> bool {
     names.locked() && names.event("Stop", false).is_ok()
 }
 pub(crate) fn request_restore() -> Result<()> {
-    let names = Names {
-        fixture: false,
-        pid: 0,
-    };
-    if is_armed() {
-        let stop = request_stop(false);
+    if !request_restore_for(false)? {
+        println!("没有需要恢复的桌面接管会话。");
+    }
+    Ok(())
+}
+
+fn request_restore_for(fixture: bool) -> Result<bool> {
+    let names = Names { fixture, pid: 0 };
+    if names.locked() && names.event("Stop", false).is_ok() {
+        let stop = request_stop(fixture);
         if stop.is_ok() || names.locked() {
-            return stop;
+            return stop.map(|()| true);
         }
     }
     let _lock = names.lock()?;
-    unsafe extern "system" fn visit(root: HWND, data: LPARAM) -> i32 {
-        if !matches!(class(root).as_str(), "Progman" | "WorkerW") {
-            return 1;
-        }
-        let view = unsafe {
-            FindWindowExW(
-                root,
-                null_mut(),
-                windows_sys::w!("SHELLDLL_DefView"),
-                null(),
-            )
-        };
-        if view.is_null() {
-            return 1;
-        }
-        let list =
-            unsafe { FindWindowExW(view, null_mut(), windows_sys::w!("SysListView32"), null()) };
-        if !list.is_null()
-            && let Ok(native) = Native::get(list, false)
-        {
-            let mark = unsafe { GetPropW(list, tag_property()) } as usize;
-            if mark != 0 {
-                unsafe {
-                    (&mut *(data as *mut Vec<(Native, usize)>)).push((native, mark));
+    if let Some((native, tag)) = find_orphan(fixture)? {
+        restore_orphan(native, tag)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn find_orphan(fixture: bool) -> Result<Option<(Native, usize)>> {
+    struct Found {
+        fixture: bool,
+        candidates: Vec<(Native, usize)>,
+        unverified: bool,
+    }
+    // EnumWindows starts on this thread's desktop; never switch or open
+    // another desktop. Enumeration reads properties only. A new same-class
+    // object is not a candidate unless it has the original session's marker.
+    unsafe extern "system" fn inspect(window: HWND, data: LPARAM) -> i32 {
+        let found = unsafe { &mut *(data as *mut Found) };
+        let tag = unsafe { GetPropW(window, tag_property()) } as usize;
+        if tag != 0 {
+            match Native::candidate(window, found.fixture) {
+                Ok(native)
+                    if tag & 2 != 0 && (!found.fixture || native.pid == std::process::id()) =>
+                {
+                    found.candidates.push((native, tag))
                 }
+                _ => found.unverified = true,
             }
         }
         1
     }
-    let mut targets = Vec::new();
-    unsafe {
-        EnumWindows(
-            Some(visit),
-            (&mut targets as *mut Vec<(Native, usize)>) as LPARAM,
-        );
+    unsafe extern "system" fn visit(root: HWND, data: LPARAM) -> i32 {
+        unsafe {
+            inspect(root, data);
+            EnumChildWindows(root, Some(inspect), data);
+        }
+        1
     }
-    let [(native, tag)] = targets.as_slice() else {
-        return Err("没有正在运行的接管守护，也没有唯一可验证的残留恢复标记".into());
+    if !fixture && owner(unsafe { GetShellWindow() }).0 == 0 {
+        return Err("无法验证当前桌面的 Explorer；未恢复原生图标".into());
+    }
+    let mut found = Found {
+        fixture,
+        candidates: Vec::new(),
+        unverified: false,
     };
-    restore_orphan(*native, *tag)
+    if unsafe { EnumWindows(Some(visit), (&mut found as *mut Found) as LPARAM) } == 0 {
+        return Err(system_error());
+    }
+    if found.unverified || found.candidates.len() > 1 {
+        return Err("存在残留恢复标记，但无法唯一验证原生桌面窗口；未修改窗口".into());
+    }
+    Ok(found.candidates.pop())
 }
 
 fn restore_orphan(mut native: Native, tag: usize) -> Result<()> {
