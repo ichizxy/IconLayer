@@ -34,6 +34,11 @@ pub(crate) trait Host {
     fn folder_icon(&self, path: &Path, size: i32) -> Result<Raster>;
     fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu>;
     fn menu_access(&self, paths: Option<&[PathBuf]>) -> MenuAccess;
+    /// True means the background action is handled by its external owner,
+    /// including when a second request is suppressed during an open menu.
+    fn delegate_background_menu(&self, _: POINT) -> Result<bool> {
+        Ok(false)
+    }
     fn menu_policy(&self, paths: Option<&[PathBuf]>) -> MenuPolicy {
         MenuPolicy::Restricted(self.menu_access(paths))
     }

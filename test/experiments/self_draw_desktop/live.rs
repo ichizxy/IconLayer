@@ -5,7 +5,10 @@ use crate::{
     badge_settings::Appearances,
     desktop::{Area, Background, ConfirmedRename, NativeEntry, NativeView, Pidl, Profile, Raster},
     host::{Entry, Host, Ids},
-    shell::{self, FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename},
+    shell::{
+        self, FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename,
+        background::explorer::ExplorerBackground,
+    },
 };
 use organizer::{CatalogItem, Home, ItemId, Organizer};
 use std::{
@@ -70,6 +73,7 @@ pub(crate) struct LiveHost {
     product: bool,
     badges: Cell<Appearances>,
     controller: Option<HWND>,
+    explorer_background: Option<Rc<ExplorerBackground>>,
     #[cfg(test)]
     pub(crate) open_calls: std::cell::Cell<usize>,
 }
@@ -111,6 +115,7 @@ impl LiveHost {
             product,
             badges: Cell::default(),
             controller: None,
+            explorer_background: None,
             #[cfg(test)]
             open_calls: std::cell::Cell::new(0),
         })
@@ -118,6 +123,14 @@ impl LiveHost {
 
     pub(crate) fn with_controller(mut self, controller: HWND) -> Self {
         self.controller = Some(controller);
+        self
+    }
+
+    pub(crate) fn with_explorer_background(
+        mut self,
+        background: Option<Rc<ExplorerBackground>>,
+    ) -> Self {
+        self.explorer_background = background;
         self
     }
 
@@ -393,6 +406,19 @@ impl Host for LiveHost {
             (true, None) => MenuPolicy::NativeBackground,
             _ => MenuPolicy::Restricted(self.menu_access(paths)),
         }
+    }
+    fn delegate_background_menu(&self, point: POINT) -> Result<bool> {
+        let Some(background) = &self.explorer_background else {
+            return Ok(false);
+        };
+        let work = self.area.work;
+        if !(work.left..work.right).contains(&point.x)
+            || !(work.top..work.bottom).contains(&point.y)
+        {
+            return Err("背景菜单位置已不在当前工作区".into());
+        }
+        background.show(point)?;
+        Ok(true)
     }
     fn rename_item(&self, window: HWND, path: &Path) -> Result<Option<Rename>> {
         if !self.product {

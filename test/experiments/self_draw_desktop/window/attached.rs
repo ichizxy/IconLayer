@@ -5,7 +5,7 @@ use crate::{
     badge_settings::{Appearances, Choices, Control, Overrides, Store},
     desktop::NativeView,
     live::{Inventory, LiveHost, preserve_confirmed_renames},
-    shell::background::REFRESH_MESSAGE,
+    shell::background::{REFRESH_MESSAGE, explorer},
     takeover_recovery::{self, Recovery},
 };
 use windows::{Win32::Foundation::RECT, core::PCWSTR};
@@ -376,10 +376,18 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
             Some(control_class.1),
             None,
         )?);
+        let explorer_background = (product && !preflight).then(|| {
+            Rc::new(explorer::ExplorerBackground::new(
+                controller.0,
+                parent,
+                icons,
+            ))
+        });
         let mut layers = Vec::new();
         for &(area, dpi) in &areas {
             let host = LiveHost::new(native.clone(), inventory.clone(), area, product)?
-                .with_controller(controller.0);
+                .with_controller(controller.0)
+                .with_explorer_background(explorer_background.clone());
             host.set_badges(appearance);
             layers.push(DesktopLayer::create(&layer_class, parent, host, area, dpi)?);
         }
@@ -488,6 +496,7 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
             let mut message = MSG::default();
             let mut changes = Changes::default();
             let mut refresh_requested = false;
+            let mut background_sync = false;
             loop {
                 match GetMessageW(&mut message, None, 0, 0).0 {
                     -1 => return Err(windows::core::Error::from_thread().into()),
@@ -556,15 +565,22 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                             }
                             continue;
                         }
+                        let controller_message = message.hwnd == controller.0;
+                        let health = controller_message
+                            && message.message == WM_TIMER
+                            && message.wParam.0 == CHECK;
+                        let completed =
+                            controller_message && message.message == explorer::COMPLETED;
+                        let background_returned = (completed || health)
+                            && explorer_background
+                                .as_ref()
+                                .is_some_and(|menu| menu.take_refresh());
+                        background_sync |= background_returned;
                         let refresh = product
-                            && message.hwnd == controller.0
-                            && message.message == REFRESH_MESSAGE;
+                            && controller_message
+                            && (message.message == REFRESH_MESSAGE || background_returned);
                         refresh_requested |= refresh;
-                        if refresh
-                            || message.hwnd == controller.0
-                                && message.message == WM_TIMER
-                                && message.wParam.0 == CHECK
-                        {
+                        if refresh || health {
                             if tray.as_ref().is_some_and(|tray| !tray.ready()) {
                                 return Err("通知区图标不可用，已恢复原生桌面".into());
                             }
@@ -599,6 +615,12 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                                 if batch.reloaded {
                                     report_count(inventory.borrow().len());
                                     files.sync(&inventory.borrow());
+                                    if std::mem::take(&mut background_sync) {
+                                        println!(
+                                            "{}",
+                                            json!({"event":"explorer_background_sync","monitors":layers.len(),"items":inventory.borrow().len()})
+                                        );
+                                    }
                                 }
                                 if batch.reloaded || !batch.rebind.is_empty() {
                                     folders.sync_rebinding(folder_paths(), &batch.rebind);
@@ -616,6 +638,9 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                             }
                             continue;
                         }
+                        if completed {
+                            continue;
+                        }
                         if !settings_window.route_keys(&message) {
                             let _ = TranslateMessage(&message);
                             DispatchMessageW(&message);
@@ -628,6 +653,7 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
         drop(files);
         drop(folders);
         drop(layers);
+        drop(explorer_background);
         recovery.restore()?;
         live
     }

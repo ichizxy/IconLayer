@@ -790,13 +790,19 @@ impl Window {
                         json!({"kind":kind,"items":ids,"state":"blocked"});
                     return Ok(());
                 }
+                let anchor = screen(window, point);
+                if paths.is_none() && self.host.delegate_background_menu(anchor)? {
+                    self.model.borrow_mut().last =
+                        json!({"kind":kind,"items":ids,"state":"delegated"});
+                    self.report();
+                    return Ok(());
+                }
                 let context = self.host.menu(window, paths.as_deref())?;
                 self.model.borrow_mut().last = json!({"kind":kind,"items":ids,"state":"shown"});
                 self.report();
                 unsafe {
                     let _ = UpdateWindow(window);
                 }
-                let anchor = screen(window, point);
                 let choice = shell::show_menu(window, &context, anchor, modifiers().shift, policy)?;
                 let native_result = |result: Result<(&'static str, Option<String>)>| match result {
                     Ok(state) => state,

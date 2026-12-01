@@ -26,7 +26,9 @@ cargo run -p organizer -- smoke
 
 ## 已交付：正式桌面右键菜单
 
-图标和多选的右键、菜单键、**Shift+F10** 共用 Windows Shell 菜单；重命名保留位置和选择，空白「刷新」重读各屏。本机 Windows 10 的背景菜单没有 Explorer 视图的「查看／排序」。见 [`5ec7c60` 构建和验证记录](../test/output/desktop-drawing/context-menu-check/release-5ec7c60/README.md)。
+正式接管时，空白处的菜单由 Explorer 弹出，沿用原生桌面及其菜单扩展；菜单结束后，自绘桌面重读各屏，保留未变项目的排布。图标单选、多选、菜单键和 **Shift+F10** 的项目菜单仍由自绘窗口呈现 Windows Shell 命令；重命名保留位置和选择。预览继续使用隔离的样例菜单。
+
+[独立 Windows Release](../target/desktop-drawing-explorer-background/release/desktop-drawing.exe) · [刷新验证方法](开发与验证.md#验证-explorer-空白菜单与刷新)
 
 ## 按任务找源码
 

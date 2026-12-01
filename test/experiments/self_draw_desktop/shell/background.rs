@@ -15,6 +15,8 @@ use windows::{
     core::{PSTR, w},
 };
 
+pub(crate) mod explorer;
+
 pub(crate) const REFRESH_MESSAGE: u32 = WM_APP + 75;
 
 pub(crate) fn menu_allowed() -> bool {
