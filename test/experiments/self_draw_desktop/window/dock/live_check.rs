@@ -468,8 +468,22 @@ fn select_menu_rows(
                             })
                             .collect();
                         if let Some(label) = &label {
-                            if let Some(i) = rows.iter().position(|value| value == label) {
-                                choice = Some((popup, bar.hMenu, i as u32, count));
+                            let mut candidates =
+                                rows.iter().enumerate().filter_map(|(i, value)| {
+                                    if value != label {
+                                        return None;
+                                    }
+                                    let position = i as u32;
+                                    let flags =
+                                        unsafe { GetMenuState(bar.hMenu, position, MF_BYPOSITION) };
+                                    (flags != u32::MAX
+                                        && flags & (MF_DISABLED | MF_GRAYED | MF_POPUP).0 == 0)
+                                        .then_some(position)
+                                });
+                            if let Some(i) =
+                                candidates.next().filter(|_| candidates.next().is_none())
+                            {
+                                choice = Some((popup, bar.hMenu, i, count));
                                 return true;
                             }
                         } else if rows
