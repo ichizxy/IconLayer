@@ -121,33 +121,13 @@ pub(crate) fn icon(path: &Path, size: i32, wic: &IWICImagingFactory) -> Result<R
     )
 }
 
-pub(crate) fn refreshed_icon(path: &Path, size: i32, wic: &IWICImagingFactory) -> Result<Raster> {
-    read_icon(
-        path,
-        size,
-        wic,
-        APPEARANCE.get().copied().unwrap_or_default(),
-        true,
-    )
-}
-
 fn icon_with_appearance(
     path: &Path,
     size: i32,
     wic: &IWICImagingFactory,
     appearance: Appearances,
 ) -> Result<Raster> {
-    read_icon(path, size, wic, appearance, false)
-}
-
-fn read_icon(
-    path: &Path,
-    size: i32,
-    wic: &IWICImagingFactory,
-    appearance: Appearances,
-    refresh: bool,
-) -> Result<Raster> {
-    let mut body = icon_body(path, size, wic, appearance.arrow, refresh)?;
+    let mut body = icon_body(path, size, wic, appearance.arrow)?;
     let extension = path
         .extension()
         .and_then(|v| v.to_str())
@@ -221,7 +201,7 @@ fn local_icon_file(path: &Path) -> bool {
         })
 }
 
-fn fresh_shortcut_body(path: &Path, desired: SIZE, wic: &IWICImagingFactory) -> Option<Raster> {
+fn explicit_shortcut_body(path: &Path, desired: SIZE, wic: &IWICImagingFactory) -> Option<Raster> {
     if !local_icon_file(path) {
         return None;
     }
@@ -250,7 +230,7 @@ fn fresh_shortcut_body(path: &Path, desired: SIZE, wic: &IWICImagingFactory) -> 
     // The Shell system list can retain the previous art for a link rewritten
     // at the same path. Read its explicit ICO without resolving its target or
     // invalidating the system cache. The existing body decoder picks the tier.
-    let raster = icon_file(PCWSTR(name.as_ptr()), desired, wic).ok()?;
+    let raster = icon_file(PCWSTR(name.as_ptr()), desired, wic, IconScale::PixelCenters).ok()?;
     raster.alpha_bounds()?;
     Some(raster)
 }
@@ -352,7 +332,6 @@ fn icon_body(
     size: i32,
     wic: &IWICImagingFactory,
     arrow_mode: BadgeMode,
-    refresh: bool,
 ) -> Result<Raster> {
     unsafe {
         let name = wide(path);
@@ -361,7 +340,7 @@ fn icon_body(
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ico"))
         {
-            if let Ok(image) = icon_file(PCWSTR(name.as_ptr()), desired, wic) {
+            if let Ok(image) = icon_file(PCWSTR(name.as_ptr()), desired, wic, IconScale::Standard) {
                 return Ok(image);
             }
         }
@@ -386,12 +365,12 @@ fn icon_body(
         if shortcut {
             let arrow_slot = SHGetIconOverlayIndexW(PCWSTR::null(), IDO_SHGIOI_LINK as i32);
             let (other_overlay, stamp) = shortcut_overlay(overlay, arrow_slot, arrow_mode);
-            let fresh = if refresh && lnk && other_overlay == 0 {
-                fresh_shortcut_body(path, desired, wic)
+            let explicit = if lnk && other_overlay == 0 {
+                explicit_shortcut_body(path, desired, wic)
             } else {
                 None
             };
-            let body = fresh.map_or_else(
+            let body = explicit.map_or_else(
                 || image_list_body(&lists, index, other_overlay, desired, wic),
                 Ok,
             );
@@ -482,7 +461,18 @@ pub(crate) fn namespace_icon(
         .raster(desired, wic)
 }
 
-fn icon_file(path: PCWSTR, desired: SIZE, wic: &IWICImagingFactory) -> Result<Raster> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IconScale {
+    Standard,
+    PixelCenters,
+}
+
+fn icon_file(
+    path: PCWSTR,
+    desired: SIZE,
+    wic: &IWICImagingFactory,
+    upsample: IconScale,
+) -> Result<Raster> {
     unsafe {
         let decoder = wic.CreateDecoderFromFilename(
             path,
@@ -518,14 +508,21 @@ fn icon_file(path: PCWSTR, desired: SIZE, wic: &IWICImagingFactory) -> Result<Ra
             } else {
                 (scaled_side(width, height, target_h), target_h)
             };
-        let image = Raster::from_wic(
-            wic,
-            &source,
-            Some(SIZE {
-                cx: scaled.0 as i32,
-                cy: scaled.1 as i32,
-            }),
-        )?;
+        let image =
+            if upsample == IconScale::PixelCenters && (scaled.0 > width || scaled.1 > height) {
+                // Upsampling a low-res shortcut should retain its visible bounds
+                // and center, rather than inflate and shift transparent edges.
+                scale_icon_centers(&Raster::from_wic(wic, &source, None)?, scaled)
+            } else {
+                Raster::from_wic(
+                    wic,
+                    &source,
+                    Some(SIZE {
+                        cx: scaled.0 as i32,
+                        cy: scaled.1 as i32,
+                    }),
+                )?
+            };
         if scaled == (target_w, target_h) {
             return Ok(image);
         }
@@ -546,6 +543,25 @@ fn icon_file(path: PCWSTR, desired: SIZE, wic: &IWICImagingFactory) -> Result<Ra
             height: target_h,
             bytes,
         })
+    }
+}
+
+fn scale_icon_centers(source: &Raster, (width, height): (u32, u32)) -> Raster {
+    let sample = |pixel: u32, from: u32, to: u32| {
+        ((u64::from(pixel) * 2 + 1) * u64::from(from) / (u64::from(to) * 2)) as usize
+    };
+    let mut bytes = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for y in 0..height {
+        let row = sample(y, source.height, height) * source.width as usize;
+        for x in 0..width {
+            let i = (row + sample(x, source.width, width)) * 4;
+            bytes.extend_from_slice(&source.bytes[i..i + 4]);
+        }
+    }
+    Raster {
+        width,
+        height,
+        bytes,
     }
 }
 

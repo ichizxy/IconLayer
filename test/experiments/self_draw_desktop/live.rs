@@ -43,25 +43,66 @@ impl LiveHost {
     }
 
     pub(crate) fn item_icon(&self, path: &Path, size: i32) -> Result<Raster> {
-        let inventory = self.inventory.borrow();
-        let row = inventory
-            .iter()
-            .find(|row| row.path == path && self.area.contains(row.position))
-            .ok_or("桌面项目已变更")?;
-        self.entry_icon(row, size, shell::refreshed_icon)
+        LiveItems::new(&self.inventory.borrow(), self.area, &self.wic).item_icon(path, size)
+    }
+}
+
+/// The per-monitor inventory and raster policy. A full read and a targeted
+/// read differ only in which entries they visit, not in how each is rendered.
+pub(crate) struct LiveItems<'a> {
+    inventory: &'a [NativeEntry],
+    area: Area,
+    wic: &'a IWICImagingFactory,
+}
+
+impl<'a> LiveItems<'a> {
+    pub(crate) fn new(
+        inventory: &'a [NativeEntry],
+        area: Area,
+        wic: &'a IWICImagingFactory,
+    ) -> Self {
+        Self {
+            inventory,
+            area,
+            wic,
+        }
     }
 
-    fn entry_icon(
-        &self,
-        row: &NativeEntry,
-        size: i32,
-        file_icon: fn(&Path, i32, &IWICImagingFactory) -> Result<Raster>,
-    ) -> Result<Raster> {
+    fn visible(&self) -> impl Iterator<Item = &NativeEntry> {
+        self.inventory
+            .iter()
+            .filter(|row| self.area.contains(row.position))
+    }
+
+    pub(crate) fn item_icon(&self, path: &Path, size: i32) -> Result<Raster> {
+        let row = self
+            .visible()
+            .find(|row| row.path == path)
+            .ok_or("桌面项目已变更")?;
+        self.entry_icon(row, size)
+    }
+
+    pub(crate) fn entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>> {
+        self.visible()
+            .map(|row| {
+                Ok(Entry {
+                    id: ids.id(&row.path),
+                    path: row.path.clone(),
+                    name: row.name.clone(),
+                    folder: row.folder,
+                    icon: self.entry_icon(row, icons)?,
+                    native_position: Some(row.position),
+                })
+            })
+            .collect()
+    }
+
+    fn entry_icon(&self, row: &NativeEntry, size: i32) -> Result<Raster> {
         if row.filesystem {
-            file_icon(&row.path, size, &self.wic)
-                .or_else(|_| shell::namespace_icon(&row.item, size, &self.wic))
+            shell::icon(&row.path, size, self.wic)
+                .or_else(|_| shell::namespace_icon(&row.item, size, self.wic))
         } else {
-            shell::namespace_icon(&row.item, size, &self.wic)
+            shell::namespace_icon(&row.item, size, self.wic)
         }
     }
 }
@@ -120,21 +161,7 @@ impl Host for LiveHost {
             .collect())
     }
     fn entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>> {
-        self.inventory
-            .borrow()
-            .iter()
-            .filter(|row| self.area.contains(row.position))
-            .map(|row| {
-                Ok(Entry {
-                    id: ids.id(&row.path),
-                    path: row.path.clone(),
-                    name: row.name.clone(),
-                    folder: row.folder,
-                    icon: self.entry_icon(row, icons, shell::icon)?,
-                    native_position: Some(row.position),
-                })
-            })
-            .collect()
+        LiveItems::new(&self.inventory.borrow(), self.area, &self.wic).entries(icons, ids)
     }
     fn folder_icon(&self, path: &Path, size: i32) -> Result<Raster> {
         if !self

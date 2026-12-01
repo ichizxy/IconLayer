@@ -38,6 +38,16 @@ fn report_root() -> Result<PathBuf> {
 
 /// Writes DIB-backed ICO frames with independent alpha and AND masks.
 fn ico(path: &Path, shapes: &[(u16, u16)], sparse: bool, baked: bool) -> Result<()> {
+    colored_ico(path, shapes, sparse, baked, INK)
+}
+
+fn colored_ico(
+    path: &Path,
+    shapes: &[(u16, u16)],
+    sparse: bool,
+    baked: bool,
+    ink: [u8; 4],
+) -> Result<()> {
     let mut output = fs::File::create_new(path)?;
     output.write_all(&[0, 0, 1, 0])?;
     output.write_all(&(shapes.len() as u16).to_le_bytes())?;
@@ -67,7 +77,7 @@ fn ico(path: &Path, shapes: &[(u16, u16)], sparse: bool, baked: bool) -> Result<
                         [25, 190, 250, 255]
                     }
                 } else if colored {
-                    INK
+                    ink
                 } else {
                     [0; 4]
                 });
@@ -406,37 +416,108 @@ fn namespace_sources(root: &Path, wic: &IWICImagingFactory) -> Result<Value> {
     Ok(json!(metrics))
 }
 
-fn refreshed_link(root: &Path, program: &Path, wic: &IWICImagingFactory) -> Result<Value> {
+fn live_link_reads(root: &Path, program: &Path, wic: &IWICImagingFactory) -> Result<Value> {
+    use crate::{
+        desktop::{Area, NativeEntry},
+        host::Ids,
+        input::Point,
+        live::LiveItems,
+    };
+    use windows::Win32::Foundation::RECT;
     let path = root.join("same-name-runas.lnk");
-    let first = root.join("only-16.ico");
+    let first = root.join("same-16px-asset.ico");
+    let replacement = root.join("replacement-16px-asset.ico");
     let second = root.join("baked-corner.ico");
+    let new_ink = [225, 92, 25, 255];
     let desired = SIZE { cx: EDGE, cy: EDGE };
     let source = |path: &Path| {
         let name = wide(path);
-        icon_file(PCWSTR(name.as_ptr()), desired, wic)
+        icon_file(PCWSTR(name.as_ptr()), desired, wic, IconScale::Standard)
     };
+    ico(&first, &[(16, 16)], false, false)?;
+    colored_ico(&replacement, &[(16, 16)], false, false, new_ink)?;
     link(&path, program, &first, true)?;
-    let previous = icon(&path, EDGE, wic)?;
+    let inventory = [NativeEntry {
+        path: path.clone(),
+        name: "same-name-runas".into(),
+        item: item(&path)?,
+        position: Point { x: 80, y: 80 },
+        folder: false,
+        filesystem: true,
+    }];
+    let area = RECT {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+    };
+    let source_view = LiveItems::new(
+        &inventory,
+        Area {
+            monitor: area,
+            work: area,
+        },
+        wic,
+    );
+    let mut ids = Ids::default();
+    let initial = source_view.entries(EDGE, &mut ids)?.remove(0);
+    let targeted = source_view.item_icon(&path, EDGE)?;
+    assert_eq!(
+        initial.icon.bytes, targeted.bytes,
+        "unchanged targeted refresh must not flash"
+    );
+    let bounds = art(&initial.icon);
+    let art_bounds = bounds["art_bounds"]
+        .as_array()
+        .expect("visible colored source");
+    let span = |i: usize| art_bounds[i + 2].as_u64().unwrap() - art_bounds[i].as_u64().unwrap();
+    assert_eq!(
+        [span(0), span(1)],
+        [56, 56],
+        "16px source must fill its expected area"
+    );
+    let center = |raster: &Raster| -> [u8; 4] {
+        let offset = ((EDGE / 2) * (EDGE + 1) * 4) as usize;
+        raster.bytes[offset..offset + 4].try_into().unwrap()
+    };
+    assert_eq!(center(&initial.icon), INK);
+    // Edit only the referenced ICO; the link path and IconLocation are unchanged.
+    fs::copy(&replacement, &first)?;
+    let targeted = source_view.item_icon(&path, EDGE)?;
+    assert_eq!(
+        center(&targeted),
+        new_ink,
+        "targeted read must bypass the stale Shell raster"
+    );
+    let reload = source_view.entries(EDGE, &mut ids)?.remove(0);
+    assert_eq!(reload.id, initial.id);
+    assert_eq!(
+        reload.icon.bytes, targeted.bytes,
+        "full reload must not restore stale artwork"
+    );
     let hide = Appearances {
         arrow: BadgeMode::Hide,
         shield: BadgeMode::Hide,
     };
-    let before = read_icon(&path, EDGE, wic, hide, true)?;
+    let before = icon_with_appearance(&path, EDGE, wic, hide)?;
+    assert_eq!(center(&before), new_ink);
+    let bounds = before
+        .alpha_bounds()
+        .expect("16px icon should remain visible");
     assert_eq!(
-        before.bytes,
-        source(&first)?.bytes,
-        "16px custom ICO is scaled without a padded jumbo"
+        [bounds.left, bounds.top, bounds.right, bounds.bottom],
+        [9, 9, 65, 65],
+        "the low-resolution body's visible bounds and center must be preserved"
     );
     link(&path, program, &second, true)?;
-    let system_list_unchanged = previous.bytes == icon(&path, EDGE, wic)?.bytes;
-    let after = read_icon(&path, EDGE, wic, hide, true)?;
+    let after = icon_with_appearance(&path, EDGE, wic, hide)?;
     assert_eq!(
         after.bytes,
         source(&second)?.bytes,
         "fresh artwork and baked corner survive"
     );
     assert_ne!(before.bytes, after.bytes);
-    let shown = read_icon(
+    let shown = icon_with_appearance(
         &path,
         EDGE,
         wic,
@@ -444,7 +525,6 @@ fn refreshed_link(root: &Path, program: &Path, wic: &IWICImagingFactory) -> Resu
             arrow: BadgeMode::Show,
             shield: BadgeMode::Show,
         },
-        true,
     )?;
     let diff = differences(&after, &shown);
     assert_eq!(diff[..2], [0, 0]);
@@ -463,19 +543,22 @@ fn refreshed_link(root: &Path, program: &Path, wic: &IWICImagingFactory) -> Resu
             .cast::<IPersistFile>()?
             .Save(PCWSTR(name.as_ptr()), true)?;
     }
-    assert!(fresh_shortcut_body(&default, desired, wic).is_none());
-    assert_eq!(
-        refreshed_icon(&default, EDGE, wic)?.bytes,
-        icon(&default, EDGE, wic)?.bytes,
-        "default shortcut must stay on the Shell icon path",
+    assert!(explicit_shortcut_body(&default, desired, wic).is_none());
+    assert!(
+        icon(&default, EDGE, wic)?.alpha_bounds().is_some(),
+        "default Shell glyph must survive"
     );
     bmp(
-        &root.join("same-shortcut-old-hidden-shown.bmp"),
-        &[vec![previous, after, shown]],
+        &root.join("same-shortcut-initial-targeted-reload.bmp"),
+        &[
+            vec![initial.icon, targeted, reload.icon],
+            vec![before, after, shown],
+        ],
     )?;
     Ok(
-        json!({"same_link_path":true,"first_source":16,"second_source":256,
-        "system_list_unchanged_after_edit":system_list_unchanged,
+        json!({"same_link_path":true,"first_source":16,"first_source_art_wh":[span(0),span(1)],"second_source":256,
+        "initial_targeted_changed_pixels":0,"ico_only_edit_center_before":INK,"ico_only_edit_center_after":new_ink,
+        "targeted_reload_changed_pixels":0,
         "separable_badges_changed_pixels_tl_tr_bl_br":diff,"default_unchanged":true}),
     )
 }
@@ -612,7 +695,7 @@ fn measure_icon_sources_without_opening_any_file() -> Result<()> {
     )?;
     let badges = badge_matrix(&location, &factory)?;
     let namespace = namespace_sources(&location, &factory)?;
-    let refreshed = refreshed_link(&location, &fixture_exe, &factory)?;
+    let refreshed = live_link_reads(&location, &fixture_exe, &factory)?;
     fs::write(
         location.join("icon-observations.json"),
         serde_json::to_vec_pretty(&json!({
