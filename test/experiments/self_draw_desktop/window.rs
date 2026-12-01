@@ -419,6 +419,10 @@ impl Model {
             geometry,
         }: Projection,
     ) {
+        let at = self.ole_feedback.map(|(point, _)| point).or(self.pointer);
+        self.dock
+            .motion
+            .reproject(&self.geometry.docks, &geometry.docks, at);
         self.geometry = geometry;
         self.artwork.dirty();
         self.organizer_press = None;

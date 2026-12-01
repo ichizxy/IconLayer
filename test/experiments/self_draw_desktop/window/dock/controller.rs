@@ -113,7 +113,7 @@ impl Model {
     pub(in crate::window) fn inspect_docks(&self) -> Value {
         let docks = self.dock.motion.frames(&self.geometry.docks).map(|frame| {
             let hot = match frame.hot {
-                Some(Part::Tile(index)) => Some(&frame.dock.tiles[index].key),
+                Some(Part::Tile(index)) => frame.dock.tiles.get(index).map(|tile| &tile.key),
                 _ => None,
             };
             let interactable = frame.opacity >= 0.8;
@@ -183,7 +183,7 @@ impl Model {
                         .docks
                         .iter()
                         .find(|dock| dock.id == hit.id)?;
-                    Target::Tile(hit.id, dock.tiles[index].key.clone())
+                    Target::Tile(hit.id, dock.tiles.get(index)?.key.clone())
                 }
             });
         }
@@ -213,6 +213,12 @@ impl Model {
             Event::LeftDown(at, _, _) | Event::RightDown(at)
                 if !self.input.tracking() && self.organizer_press.is_none() =>
             {
+                // An Agent edit can put a different file under a stationary
+                // pointer before Windows has published the new frame.
+                if self.dock.motion.take_invalidated_hover(at) {
+                    self.input.reset_click_pair();
+                    return Some(None);
+                }
                 let target = self.dock_target(at)?;
                 self.input.reset_click_pair();
                 self.dock.press = Some(Press {

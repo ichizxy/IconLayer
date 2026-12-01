@@ -37,6 +37,7 @@ pub(crate) struct Layout {
     pub(crate) unplaced: Vec<BoxId>,
 }
 
+#[derive(Eq, PartialEq)]
 pub(crate) struct Dock {
     pub(crate) id: BoxId,
     pub(crate) settings: DockSettings,
@@ -52,6 +53,7 @@ pub(crate) struct Dock {
     hide_offset: Point,
 }
 
+#[derive(Eq, PartialEq)]
 pub(crate) struct Tile {
     pub(crate) key: TileKey,
     pub(crate) entry: Option<usize>,
@@ -333,6 +335,7 @@ struct DockMotion {
 #[derive(Default)]
 pub(super) struct Motion {
     states: BTreeMap<BoxId, DockMotion>,
+    invalidated_hover_at: Option<Point>,
 }
 
 impl Dock {
@@ -353,7 +356,13 @@ impl Dock {
             x: (self.hide_offset.x as f32 * (1.0 - opacity)).round() as i32,
             y: (self.hide_offset.y as f32 * (1.0 - opacity)).round() as i32,
         };
-        let hot = state.and_then(|s| s.hot);
+        let hot = state.and_then(|s| s.hot).filter(|part| match part {
+            Part::Tile(index) => {
+                self.tiles.get(*index).is_some()
+                    && (page * self.slots.len()..(page + 1) * self.slots.len()).contains(index)
+            }
+            _ => true,
+        });
         let tiles = self
             .slots
             .iter()
@@ -471,6 +480,34 @@ impl Frame<'_> {
 }
 
 impl Motion {
+    pub(super) fn reproject(&mut self, previous: &Layout, next: &Layout, at: Option<Point>) {
+        // A Part::Tile and its zoom tween belong to one ordered projection,
+        // not to the next file that happens to occupy the same slot.
+        let mut lost_hover = false;
+        self.states.retain(|id, state| {
+            let dock = next.docks.iter().find(|dock| dock.id == *id);
+            if !dock.is_some_and(|dock| previous.docks.iter().any(|before| before == dock)) {
+                lost_hover |= matches!(state.hot.take(), Some(Part::Tile(_)));
+                state.zoom.clear();
+                if let Some(dock) = dock {
+                    state.page = state.page.min(dock.last_page());
+                }
+            }
+            dock.is_some()
+        });
+        if lost_hover {
+            self.invalidated_hover_at = at;
+        }
+    }
+
+    pub(super) fn take_invalidated_hover(&mut self, at: Point) -> bool {
+        if self.invalidated_hover_at == Some(at) {
+            self.invalidated_hover_at = None;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn frames<'a>(&self, layout: &'a Layout) -> impl Iterator<Item = Frame<'a>> {
         layout
             .docks
@@ -529,6 +566,10 @@ impl Motion {
         held: Option<BoxId>,
         now: Instant,
     ) -> (bool, Option<u32>) {
+        if at != self.invalidated_hover_at {
+            self.invalidated_hover_at = None;
+        }
+        let hover_at = at.filter(|&point| Some(point) != self.invalidated_hover_at);
         self.states
             .retain(|id, _| layout.docks.iter().any(|dock| dock.id == *id));
         let mut changed = false;
@@ -577,7 +618,7 @@ impl Motion {
             if state.reveal.value != state.reveal.target {
                 sooner(15);
             }
-            let hot = at
+            let hot = hover_at
                 .filter(|point| between(dock.bounds, dock.trigger).contains(*point))
                 .and_then(|point| dock.frame(Some(state)).part_at(point));
             changed |= std::mem::replace(&mut state.hot, hot) != hot;
@@ -586,7 +627,10 @@ impl Motion {
             let horizontal = matches!(dock.settings.edge, DockEdge::Top | DockEdge::Bottom);
             let anchor = match (hot, at) {
                 (Some(Part::Tile(index)), Some(point))
-                    if matches!(dock.tiles[index].key, TileKey::Item { .. }) =>
+                    if dock
+                        .tiles
+                        .get(index)
+                        .is_some_and(|tile| matches!(tile.key, TileKey::Item { .. })) =>
                 {
                     Some(if horizontal { point.x } else { point.y })
                 }

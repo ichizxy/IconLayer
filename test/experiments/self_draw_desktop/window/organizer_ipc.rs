@@ -330,7 +330,21 @@ pub(crate) fn run(arguments: &[std::ffi::OsString]) -> Result<()> {
         None => attached::organizer_control().ok_or("没有正在运行的正式桌面")?,
         Some(pid) => preview_window(pid).ok_or("当前 Windows 桌面没有此 PID 的正式预览")?,
     };
-    let response = unsafe {
+    let response = exchange(target, &bytes)?;
+    println!("{}", serde_json::to_string(&response)?);
+    if response["ok"] == true {
+        Ok(())
+    } else {
+        Err(response["error"]
+            .as_str()
+            .unwrap_or("收纳请求失败")
+            .to_owned()
+            .into())
+    }
+}
+
+fn exchange(target: HWND, bytes: &[u8]) -> Result<Value> {
+    unsafe {
         let mut expected_process = 0;
         GetWindowThreadProcessId(target, Some(&mut expected_process));
         let instance = HINSTANCE(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
@@ -367,7 +381,7 @@ pub(crate) fn run(arguments: &[std::ffi::OsString]) -> Result<()> {
             SetWindowLongPtrW(window, GWLP_USERDATA, (&mut client as *mut Client) as isize);
             // Do not use SMTO_BLOCK; the server replies to this window during
             // the call, including across two independently launched processes.
-            let success = send_to(target, window, REQUEST, &bytes, 2500);
+            let success = send_to(target, window, REQUEST, bytes, 2500);
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             let _ = DestroyWindow(window);
             if success {
@@ -377,18 +391,13 @@ pub(crate) fn run(arguments: &[std::ffi::OsString]) -> Result<()> {
             }
         })();
         let _ = UnregisterClassW(CLIENT_CLASS, Some(instance));
-        run?
-    };
-    println!("{}", serde_json::to_string(&response)?);
-    if response["ok"] == true {
-        Ok(())
-    } else {
-        Err(response["error"]
-            .as_str()
-            .unwrap_or("收纳请求失败")
-            .to_owned()
-            .into())
+        run
     }
+}
+
+#[cfg(test)]
+pub(super) fn exchange_for_test(target: HWND, request: &Value) -> Result<Value> {
+    exchange(target, &serde_json::to_vec(request)?)
 }
 
 fn preview_window(pid: u32) -> Option<HWND> {

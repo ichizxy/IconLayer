@@ -22,6 +22,132 @@ fn organizer_m3_dock_presents_and_launches_on_private_desktop() {
         .unwrap();
 }
 
+#[test]
+#[ignore = "exercises the real private HWND and WM_COPYDATA Agent response before the next paint"]
+fn organizer_dock_agent_removal_invalidates_stationary_hover() {
+    std::thread::spawn(|| check_agent_hover().map_err(|error| error.to_string()))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+fn check_agent_hover() -> Result<()> {
+    let isolated = IsolatedDesktop::enter()?;
+    assert_ne!(isolated.owned, isolated.input);
+    unsafe {
+        OleInitialize(None)?;
+    }
+    struct Ole;
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() };
+        }
+    }
+    let _ole = Ole;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let out = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+        .join("test/output/self-draw-desktop")
+        .join(format!("dock-agent-hover-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&out)?;
+    let (executable, marker, token) = canary(&out, stamp)?;
+    let a = out.join("A.lnk");
+    let b = out.join("B.lnk");
+    for source in [&a, &b] {
+        shortcut(source, &executable, Some(Path::new(&token)))?;
+    }
+    let state_path = out.join("layout.json");
+    let probe = Probe::new_in(&[&a, &b], true, Some(state_path))?;
+    let aid = id(&probe, &a);
+    let bid = id(&probe, &b);
+    let request = |body: Value| organizer_ipc::exchange_for_test(probe.hwnd, &body);
+    let snapshot = || request(json!({"version":1,"op":"snapshot"}));
+    let dock_ui = |value: &Value| -> Value { value["ui"]["docks"][0].clone() };
+    let mut revision = 0;
+    let mut agent = |command: Value| -> Result<Value> {
+        let value =
+            request(json!({"version":1,"op":"commit","if_revision":revision,"command":command}))?;
+        assert_eq!(value["ok"], true, "{value}");
+        revision += 1;
+        assert_eq!(value["commit"]["revision"], revision);
+        Ok(value)
+    };
+    let no_hover = |reply: &Value, count: usize| {
+        let dock = dock_ui(reply);
+        let tiles = dock["tiles"].as_array().unwrap();
+        assert_eq!(tiles.len(), count);
+        assert!(dock["hovered"].is_null());
+        assert!(tiles.iter().all(|tile| tile["hot"] == false));
+    };
+    agent(json!({"kind":"add_dock","title":"专项验证","bounds":Bounds::default()}))?;
+    let both = agent(json!({"kind":"pin_items","id":1,"items":[aid,bid]}))?;
+    // In the old, wider Dock this is the last tile, B. After the Dock
+    // shrinks the same physical point belongs to A, not merely blank space.
+    let mut stale_b = center(rect_from(&tile(&dock_ui(&both), &bid)["hit"]));
+    stale_b.x -= 10;
+    let hover_b = || -> Result<()> {
+        move_mouse(&probe, Point { x: 100, y: 210 });
+        move_mouse(&probe, stale_b);
+        assert_eq!(dock_ui(&snapshot()?)["hovered"]["item"], bid.as_str());
+        Ok(())
+    };
+    hover_b()?;
+    let removed = agent(json!({"kind":"unpin_item","id":1,"item":bid}))?;
+    no_hover(&removed, 1);
+    let a_now = rect_from(&tile(&dock_ui(&removed), &aid)["hit"]);
+    assert!(a_now.contains(stale_b));
+    click(&probe, stale_b);
+    assert_eq!(probe.state.model.borrow().open_dispatches, 0);
+    assert!(!marker.exists());
+
+    // Undo of adding B also shortens the live projection. This time leave
+    // the pointer stationary through the next timer and actual layered paint.
+    let readded = agent(json!({"kind":"pin_items","id":1,"items":[bid]}))?;
+    assert_eq!(dock_ui(&readded)["tiles"].as_array().unwrap().len(), 2);
+    hover_b()?;
+    let undone = agent(json!({"kind":"undo"}))?;
+    no_hover(&undone, 1);
+    pulse(&probe);
+    probe
+        .state
+        .model
+        .borrow_mut()
+        .paint(probe.hwnd, &*probe.host)?;
+    let later = snapshot()?;
+    no_hover(&later, 1);
+
+    let a_at = center(a_now);
+    move_mouse(&probe, a_at);
+    assert_eq!(dock_ui(&snapshot()?)["hovered"]["item"], aid.as_str());
+    click(&probe, a_at);
+    assert_eq!(probe.state.model.borrow().open_dispatches, 1);
+    let chosen = probe.state.model.borrow().last["paths"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(Path::new(&chosen).canonicalize()?, a.canonicalize()?);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !marker.exists() && Instant::now() < deadline {
+        pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fs::read_to_string(&marker)?.lines().count(), 1);
+    move_mouse(&probe, a_at);
+    assert_eq!(dock_ui(&snapshot()?)["hovered"]["item"], aid.as_str());
+    let empty = agent(json!({"kind":"unpin_item","id":1,"item":aid}))?;
+    no_hover(&empty, 0);
+    let result = out.join("result.json");
+    fs::write(
+        &result,
+        serde_json::to_vec_pretty(&json!({
+            "private_hwnd_and_real_wm_copydata":true,
+            "unpin_same_reply":removed,"undo_same_reply":undone,"after_paint":later,"last_item_same_reply":empty,
+            "old_hit_would_cover_surviving_item":true,"stale_click_did_not_open":true,"fresh_click_opened_only":chosen,
+        }))?,
+    )?;
+    println!("{}", result.display());
+    Ok(())
+}
+
 fn center(r: Rect) -> Point {
     Point {
         x: (r.left + r.right) / 2,
@@ -315,23 +441,7 @@ fn check() -> Result<()> {
     for f in [&a, &b, &x] {
         fs::write(f, format!("owned fixture {}", f.display()))?;
     }
-    let token = format!("{stamp:032x}");
-    let canary = out.join(format!("m1-shell-canary-{token}"));
-    fs::create_dir(&canary)?;
-    let executable = canary.join("OpenProof.exe");
-    let compile =
-        std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-            .args(["--edition=2024", "--crate-name", "organizer_open_canary"])
-            .arg(
-                Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
-                    .join("test/fixtures/self-draw-desktop/organizer-open-canary.rs"),
-            )
-            .arg("-o")
-            .arg(&executable)
-            .output()?;
-    if !compile.status.success() {
-        return Err(String::from_utf8_lossy(&compile.stderr).into_owned().into());
-    }
+    let (executable, marker, token) = canary(&out, stamp)?;
     let link = sub.join("M3 exact open witness.lnk");
     shortcut(&link, &executable, Some(Path::new(&token)))?;
     let direct_link = incoming.join("Direct launch.lnk");
@@ -597,7 +707,6 @@ fn check() -> Result<()> {
     );
     click(&probe, folder_at);
     driver.join().unwrap()?;
-    let marker = canary.join("open.jsonl");
     let deadline = Instant::now() + Duration::from_secs(4);
     while !marker.exists() && Instant::now() < deadline {
         pump();
@@ -737,6 +846,27 @@ fn check() -> Result<()> {
     )?;
     println!("{}", result.display());
     Ok(())
+}
+
+fn canary(out: &Path, stamp: u128) -> Result<(PathBuf, PathBuf, String)> {
+    let token = format!("{stamp:032x}");
+    let dir = out.join(format!("m1-shell-canary-{token}"));
+    fs::create_dir(&dir)?;
+    let executable = dir.join("OpenProof.exe");
+    let compile =
+        std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--edition=2024", "--crate-name", "organizer_open_canary"])
+            .arg(
+                Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+                    .join("test/fixtures/self-draw-desktop/organizer-open-canary.rs"),
+            )
+            .arg("-o")
+            .arg(&executable)
+            .output()?;
+    if !compile.status.success() {
+        return Err(String::from_utf8_lossy(&compile.stderr).into_owned().into());
+    }
+    Ok((executable, dir.join("open.jsonl"), token))
 }
 
 fn id_to_entry(probe: &Probe, key: usize) -> organizer::ItemId {
