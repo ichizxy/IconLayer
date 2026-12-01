@@ -3,7 +3,7 @@ use crate::{
     Result,
     desktop::{Area, Background, NativeView, Profile, Raster},
     host::{Entry, Host, Ids},
-    shell::{self, FolderDrag, MenuAccess, PropertiesCommand},
+    shell::{self, FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename},
 };
 use std::{
     fs,
@@ -296,6 +296,7 @@ pub(crate) struct PreviewHost {
     native: Option<NativeView>,
     wic: IWICImagingFactory,
     matte: bool,
+    native_fixture_menu: bool,
 }
 impl PreviewHost {
     pub fn new(fixture: Fixture, matte: bool) -> Result<Self> {
@@ -304,6 +305,7 @@ impl PreviewHost {
             native: Some(NativeView::connect()?),
             wic: unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? },
             matte,
+            native_fixture_menu: false,
         })
     }
 
@@ -313,7 +315,12 @@ impl PreviewHost {
             native: None,
             wic: unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? },
             matte: true,
+            native_fixture_menu: false,
         })
+    }
+    pub(crate) fn with_native_fixture_menu(mut self, enabled: bool) -> Self {
+        self.native_fixture_menu = enabled;
+        self
     }
 }
 impl Host for PreviewHost {
@@ -372,6 +379,24 @@ impl Host for PreviewHost {
                     .all(|path| self.fixture.open_target(path).is_ok()),
             properties: self.fixture.property_file(paths).is_ok(),
         })
+    }
+    fn menu_policy(&self, paths: Option<&[PathBuf]>) -> MenuPolicy {
+        if self.native_fixture_menu
+            && let Some(paths) = paths
+        {
+            MenuPolicy::NativeItems {
+                can_rename: matches!(paths, [path] if self.fixture.validate(path).is_ok() && shell::can_rename_fixture(path)),
+            }
+        } else {
+            MenuPolicy::Restricted(self.menu_access(paths))
+        }
+    }
+    fn rename_item(&self, window: HWND, path: &Path) -> Result<Option<Rename>> {
+        if !self.native_fixture_menu {
+            return Err("预览不允许重命名".into());
+        }
+        self.fixture.validate(path)?;
+        shell::rename_fixture(window, path)
     }
     fn properties(
         &self,

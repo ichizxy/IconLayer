@@ -57,6 +57,7 @@ fn run(product: bool) -> Result<()> {
     let (mut fixture_path, mut inspect, mut matte) = (None, None, false);
     let mut projection = false;
     let mut preview = false;
+    let mut native_fixture_menu = false;
     while let Some(arg) = args.next() {
         let path = |value: Option<OsString>| -> Result<PathBuf> {
             Ok(PathBuf::from(value.ok_or("选项缺少路径")?))
@@ -73,6 +74,11 @@ fn run(product: bool) -> Result<()> {
             Some("--matte") if !matte => matte = true,
             Some("--organizer-projection") if !projection => projection = true,
             Some("--preview") if product && !preview => preview = true,
+            Some("--native-fixture-menu")
+                if product && cfg!(debug_assertions) && !native_fixture_menu =>
+            {
+                native_fixture_menu = true;
+            }
             Some("--takeover-desktop") if live.is_none() => live = Some("takeover"),
             Some("--takeover-preflight") if live.is_none() => live = Some("preflight"),
             Some("--status-desktop") if live.is_none() => live = Some("status"),
@@ -81,6 +87,11 @@ fn run(product: bool) -> Result<()> {
             Some("--help" | "-h") => {
                 if product {
                     println!("desktop-drawing 默认接管 Windows 桌面；--preview 打开独立样例");
+                    if cfg!(debug_assertions) {
+                        println!(
+                            "  --preview --native-fixture-menu  仅在新建样例中验证正式项目菜单"
+                        );
+                    }
                 } else {
                     println!(
                         "cargo run --example self_draw_desktop -- [--fixture 路径] [--inspect 路径] [--matte]"
@@ -98,6 +109,9 @@ fn run(product: bool) -> Result<()> {
     }
     if preview && live.is_some() {
         return Err("样例预览不能与真实桌面选项混用".into());
+    }
+    if native_fixture_menu && (!preview || fixture_path.is_some()) {
+        return Err("原生菜单验证只能在独立预览的新建样例中运行".into());
     }
     if projection {
         if live.is_some()
@@ -158,7 +172,9 @@ fn run(product: bool) -> Result<()> {
         .map(|path| fixture::report_path(&path))
         .transpose()?;
     if product {
-        window::run_preview(fixture::PreviewHost::standalone(fixture)?, inspect, true)
+        let host = fixture::PreviewHost::standalone(fixture)?
+            .with_native_fixture_menu(native_fixture_menu);
+        window::run_preview(host, inspect, true)
     } else {
         window::run(fixture::PreviewHost::new(fixture, matte)?, inspect)
     }

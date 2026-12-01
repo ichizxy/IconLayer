@@ -3,7 +3,7 @@ use crate::{
     Result,
     desktop::{Area, Background, Profile, Raster},
     input::Point,
-    shell::{FolderDrag, MenuAccess, PropertiesCommand},
+    shell::{FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename},
 };
 use std::{
     collections::BTreeMap,
@@ -34,6 +34,24 @@ pub(crate) trait Host {
     fn folder_icon(&self, path: &Path, size: i32) -> Result<Raster>;
     fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu>;
     fn menu_access(&self, paths: Option<&[PathBuf]>) -> MenuAccess;
+    fn menu_policy(&self, paths: Option<&[PathBuf]>) -> MenuPolicy {
+        MenuPolicy::Restricted(self.menu_access(paths))
+    }
+    fn rename_item(&self, _: HWND, _: &Path) -> Result<Option<Rename>> {
+        Err("当前视图不提供重命名".into())
+    }
+    fn retain_renamed_id(
+        &self,
+        ids: &mut Ids,
+        before: &Path,
+        after: &Path,
+        id: usize,
+    ) -> Result<()> {
+        Ids::rekey(&mut ids.seen, before, after.to_owned(), id)
+    }
+    fn refresh_background(&self) -> Result<()> {
+        Err("当前视图不提供桌面刷新".into())
+    }
     fn properties(
         &self,
         window: HWND,
@@ -54,6 +72,32 @@ pub(crate) struct Ids {
 }
 
 impl Ids {
+    pub(crate) fn rekey<K, Q>(
+        keys: &mut BTreeMap<K, usize>,
+        before: &Q,
+        after: K,
+        id: usize,
+    ) -> Result<()>
+    where
+        K: Ord + std::borrow::Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        if keys.get(before) != Some(&id) {
+            return Err("重命名结果不对应原选定项目".into());
+        }
+        keys.remove(before);
+        keys.insert(after, id);
+        Ok(())
+    }
+
+    pub(crate) fn rekey_projected(
+        &mut self,
+        before: &organizer::ItemId,
+        after: organizer::ItemId,
+        id: usize,
+    ) -> Result<()> {
+        Self::rekey(&mut self.projected, before, after, id)
+    }
     pub fn id(&mut self, path: &Path) -> usize {
         if let Some(&id) = self.seen.get(path) {
             return id;

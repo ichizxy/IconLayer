@@ -438,6 +438,7 @@ fn live_link_reads(root: &Path, program: &Path, wic: &IWICImagingFactory) -> Res
         path: path.clone(),
         name: "same-name-runas".into(),
         item: item(&path)?,
+        desktop_pidl: crate::desktop::Pidl(std::ptr::null_mut()),
         position: Point { x: 80, y: 80 },
         folder: false,
         filesystem: true,

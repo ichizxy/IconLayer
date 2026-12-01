@@ -37,7 +37,9 @@ use windows::{
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 
+pub(crate) mod background;
 mod icon_resource;
+mod rename_item;
 use icon_resource::IconScale;
 
 pub(crate) fn wide(value: &Path) -> Vec<u16> {
@@ -706,19 +708,34 @@ pub(crate) fn item_menu(window: HWND, paths: &[PathBuf]) -> Result<IContextMenu>
     Ok(unsafe { folder.GetUIObjectOf(window, &children, None)? })
 }
 
-pub(crate) fn desktop_item_menu(window: HWND, items: &[IShellItem]) -> Result<IContextMenu> {
-    let pidls = items
-        .iter()
-        .map(|item| Ok(Pidl(unsafe { SHGetIDListFromObject(item)? })))
-        .collect::<Result<Vec<_>>>()?;
-    if let [one] = &pidls[..] {
-        let mut child = std::ptr::null_mut();
-        let parent: IShellFolder = unsafe { SHBindToParent(one.0, Some(&mut child))? };
-        return Ok(unsafe { parent.GetUIObjectOf(window, &[child.cast_const()], None)? });
+pub(crate) fn desktop_item_menu(window: HWND, item: &IShellItem) -> Result<IContextMenu> {
+    let pidl = Pidl(unsafe { SHGetIDListFromObject(item)? });
+    let mut child = std::ptr::null_mut();
+    let parent: IShellFolder = unsafe { SHBindToParent(pidl.0, Some(&mut child))? };
+    Ok(unsafe { parent.GetUIObjectOf(window, &[child], None)? })
+}
+
+pub(crate) fn desktop_selection_menu(
+    window: HWND,
+    selected: &[*const ITEMIDLIST],
+) -> Result<IContextMenu> {
+    if selected.len() < 2 {
+        return Err("桌面多选菜单需要全部选定项目".into());
     }
-    let ids: Vec<_> = pidls.iter().map(|pidl| pidl.0.cast_const()).collect();
-    let items = unsafe { SHCreateShellItemArrayFromIDLists(&ids)? };
-    Ok(unsafe { items.BindToHandler(None, &BHID_SFUIObject)? })
+    // The Desktop is a merged namespace (the user and common physical
+    // folders plus virtual children). Its view supplies child PIDLs from
+    // that namespace; piecing together absolute file paths loses this parent.
+    Ok(unsafe { SHGetDesktopFolder()?.GetUIObjectOf(window, selected, None)? })
+}
+
+pub(crate) use rename_item::{Rename, can_rename, rename};
+
+pub(crate) fn rename_fixture(window: HWND, path: &Path) -> Result<Option<Rename>> {
+    rename(window, &item(path)?)
+}
+
+pub(crate) fn can_rename_fixture(path: &Path) -> bool {
+    item(path).is_ok_and(|item| can_rename(&item))
 }
 
 pub(crate) fn open_namespace(window: HWND, item: &IShellItem) -> Result<()> {
@@ -777,11 +794,20 @@ pub(crate) struct MenuAccess {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum MenuPolicy {
+    Restricted(MenuAccess),
+    NativeItems { can_rename: bool },
+    NativeBackground,
+}
+
 pub(crate) enum MenuChoice {
     Dismissed,
     Blocked,
     Open,
     Properties(PropertiesCommand),
+    Native(NativeCommand),
+    Rename,
+    Refresh,
 }
 
 #[derive(Clone, Copy)]
@@ -792,15 +818,16 @@ fn classify(context: &IContextMenu, id: u32, access: MenuAccess) -> MenuChoice {
         return MenuChoice::Blocked;
     }
     let offset = (id - FIRST_COMMAND) as usize;
-    let verb = |value: &str| {
-        if access.open && value.eq_ignore_ascii_case("open") {
-            MenuChoice::Open
-        } else if access.properties && value.eq_ignore_ascii_case("properties") {
+    match canonical_verb(context, offset).as_deref() {
+        Some("open") if access.open => MenuChoice::Open,
+        Some("properties") if access.properties => {
             MenuChoice::Properties(PropertiesCommand(offset))
-        } else {
-            MenuChoice::Blocked
         }
-    };
+        _ => MenuChoice::Blocked,
+    }
+}
+
+fn canonical_verb(context: &IContextMenu, offset: usize) -> Option<String> {
     unsafe {
         let mut wide = [0u16; 128];
         if context
@@ -817,7 +844,7 @@ fn classify(context: &IContextMenu, id: u32, access: MenuAccess) -> MenuChoice {
                 &wide[..wide.iter().position(|v| *v == 0).unwrap_or(wide.len())],
             );
             if !text.is_empty() {
-                return verb(&text);
+                return Some(text.to_ascii_lowercase());
             }
         }
         // Some installed handlers only advertise an ANSI canonical verb.
@@ -837,13 +864,13 @@ fn classify(context: &IContextMenu, id: u32, access: MenuAccess) -> MenuChoice {
                 &ansi[..ansi.iter().position(|v| *v == 0).unwrap_or(ansi.len())],
             )
         {
-            return verb(text);
+            return (!text.is_empty()).then(|| text.to_ascii_lowercase());
         }
     }
-    MenuChoice::Blocked
+    None
 }
 
-fn restrict(menu: HMENU, describe: &impl Fn(u32) -> MenuChoice, depth: u8) {
+fn restrict(menu: HMENU, blocked: &impl Fn(u32) -> bool, depth: u8) {
     if depth == 32 {
         return;
     }
@@ -860,8 +887,8 @@ fn restrict(menu: HMENU, describe: &impl Fn(u32) -> MenuChoice, depth: u8) {
                 continue;
             }
             if !item.hSubMenu.is_invalid() {
-                restrict(item.hSubMenu, describe, depth + 1);
-            } else if matches!(describe(item.wID), MenuChoice::Blocked) {
+                restrict(item.hSubMenu, blocked, depth + 1);
+            } else if blocked(item.wID) {
                 // Preserve the provider's label, icons, and owner-drawn
                 // payload. Windows passes the disabled state to its draw code.
                 let _ = EnableMenuItem(menu, pos, MF_BYPOSITION | MF_GRAYED);
@@ -893,10 +920,11 @@ fn enabled_leaf(menu: HMENU, wanted: u32, depth: u8) -> bool {
         (0..GetMenuItemCount(Some(menu)).max(0) as u32).any(|pos| {
             let mut item = MENUITEMINFOW {
                 cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_ID | MIIM_STATE | MIIM_SUBMENU,
+                fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_SUBMENU,
                 ..Default::default()
             };
             GetMenuItemInfoW(menu, pos, true, &mut item).is_ok()
+                && !item.fType.contains(MFT_SEPARATOR)
                 && item.fState.0 & MFS_DISABLED.0 == 0
                 && if item.hSubMenu.is_invalid() {
                     item.wID == wanted
@@ -912,17 +940,17 @@ struct Forwarder {
     menu3: Option<IContextMenu3>,
     menu2: Option<IContextMenu2>,
     root: HMENU,
-    access: MenuAccess,
+    policy: MenuPolicy,
 }
 struct Subclass(HWND, Box<Forwarder>);
 impl Subclass {
-    fn new(window: HWND, context: &IContextMenu, root: HMENU, access: MenuAccess) -> Result<Self> {
+    fn new(window: HWND, context: &IContextMenu, root: HMENU, policy: MenuPolicy) -> Result<Self> {
         let forward = Box::new(Forwarder {
             context: context.clone(),
             menu3: context.cast().ok(),
             menu2: context.cast().ok(),
             root,
-            access,
+            policy,
         });
         let cookie = &*forward as *const Forwarder as usize;
         if unsafe { SetWindowSubclass(window.0, Some(on_menu), cookie, cookie) } == 0 {
@@ -990,11 +1018,7 @@ unsafe extern "system" fn on_menu(
                 if contains_popup(forward.root, popup, 0) {
                     // Dynamic submenu entries exist only after the Shell
                     // provider handles WM_INITMENUPOPUP.
-                    restrict(
-                        popup,
-                        &|id| classify(&forward.context, id, forward.access),
-                        0,
-                    );
+                    apply_policy(popup, &forward.context, forward.policy);
                 }
             }
             if let Some(result) = handled {
@@ -1010,25 +1034,34 @@ pub(crate) fn show_menu(
     context: &IContextMenu,
     point: POINT,
     extended: bool,
-    access: MenuAccess,
+    policy: MenuPolicy,
 ) -> Result<MenuChoice> {
     unsafe {
         let menu = Menu(CreatePopupMenu()?);
-        context
-            .QueryContextMenu(
+        let flags = if extended {
+            CMF_EXTENDEDVERBS
+        } else {
+            CMF_NORMAL
+        } | if matches!(policy, MenuPolicy::NativeItems { can_rename: true }) {
+            CMF_CANRENAME
+        } else {
+            0
+        };
+        let range = context.QueryContextMenu(menu.0, 0, FIRST_COMMAND, LAST_COMMAND, flags);
+        range.ok()?;
+        let command_count = range.0 as u32 & 0xffff;
+        let refresh = if matches!(policy, MenuPolicy::NativeBackground) {
+            Some(background::install_refresh(
                 menu.0,
-                0,
+                context,
                 FIRST_COMMAND,
-                LAST_COMMAND,
-                if extended {
-                    CMF_EXTENDEDVERBS
-                } else {
-                    CMF_NORMAL
-                },
-            )
-            .ok()?;
-        restrict(menu.0, &|id| classify(context, id, access), 0);
-        let _subclass = Subclass::new(window, context, menu.0, access)?;
+                command_count,
+            )?)
+        } else {
+            None
+        };
+        apply_policy(menu.0, context, policy);
+        let _subclass = Subclass::new(window, context, menu.0, policy)?;
         let _ = SetForegroundWindow(window);
         let choice = TrackPopupMenu(
             menu.0,
@@ -1043,33 +1076,113 @@ pub(crate) fn show_menu(
         // Recheck even for a command returned by owner-drawn WM_MENUCHAR.
         Ok(if choice == 0 {
             MenuChoice::Dismissed
-        } else if enabled_leaf(menu.0, choice, 0) {
-            classify(context, choice, access)
+        } else if IsWindow(Some(window)).as_bool() && enabled_leaf(menu.0, choice, 0) {
+            if refresh == Some(choice) {
+                MenuChoice::Refresh
+            } else {
+                select_command(context, policy, command_count, choice)
+            }
         } else {
             MenuChoice::Blocked
         })
     }
 }
 
+fn apply_policy(menu: HMENU, context: &IContextMenu, policy: MenuPolicy) {
+    match policy {
+        MenuPolicy::Restricted(access) => restrict(
+            menu,
+            &|id| matches!(classify(context, id, access), MenuChoice::Blocked),
+            0,
+        ),
+        MenuPolicy::NativeItems { can_rename: false } => restrict(
+            menu,
+            &|id| {
+                (FIRST_COMMAND..=LAST_COMMAND).contains(&id)
+                    && canonical_verb(context, (id - FIRST_COMMAND) as usize).as_deref()
+                        == Some("rename")
+            },
+            0,
+        ),
+        _ => {}
+    }
+}
+
+fn select_command(
+    context: &IContextMenu,
+    policy: MenuPolicy,
+    command_count: u32,
+    choice: u32,
+) -> MenuChoice {
+    if !(FIRST_COMMAND..=LAST_COMMAND).contains(&choice) || choice - FIRST_COMMAND >= command_count
+    {
+        return MenuChoice::Blocked;
+    }
+    if let MenuPolicy::Restricted(access) = policy {
+        return classify(context, choice, access);
+    }
+    let offset = (choice - FIRST_COMMAND) as usize;
+    let verb = canonical_verb(context, offset);
+    if verb.as_deref() == Some("rename") {
+        return if matches!(policy, MenuPolicy::NativeItems { can_rename: true }) {
+            MenuChoice::Rename
+        } else {
+            MenuChoice::Blocked
+        };
+    }
+    MenuChoice::Native(NativeCommand {
+        context: context.clone(),
+        offset,
+        verb,
+    })
+}
+
+pub(crate) struct NativeCommand {
+    context: IContextMenu,
+    offset: usize,
+    verb: Option<String>,
+}
+
+impl NativeCommand {
+    pub fn invoke(self, window: HWND, point: POINT) -> Result<Option<String>> {
+        invoke_offset(&self.context, self.offset, window, point)?;
+        Ok(self.verb)
+    }
+}
+
 impl PropertiesCommand {
     pub fn invoke(self, window: HWND, context: &IContextMenu, point: POINT) -> Result<()> {
-        let command = CMINVOKECOMMANDINFOEX {
-            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-            // The canonical "properties" was verified in this menu. Invoke
-            // that exact offset on the same context, not a guessed menu label.
-            fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
-            hwnd: window,
-            lpVerb: PCSTR(self.0 as *const u8),
-            lpVerbW: PCWSTR(self.0 as *const u16),
-            nShow: SW_SHOWNORMAL.0,
-            ptInvoke: point,
-            ..Default::default()
-        };
-        unsafe {
-            context.InvokeCommand((&command as *const CMINVOKECOMMANDINFOEX).cast())?;
-        }
-        Ok(())
+        invoke_offset(context, self.0, window, point)
     }
+}
+
+fn invoke_offset(context: &IContextMenu, offset: usize, window: HWND, point: POINT) -> Result<()> {
+    let command = CMINVOKECOMMANDINFOEX {
+        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+        // Invoke this context's selected ordinal. Do not bypass Shell UI,
+        // replace its target, or derive a command from the displayed text.
+        fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+        hwnd: window,
+        lpVerb: PCSTR(offset as *const u8),
+        lpVerbW: PCWSTR(offset as *const u16),
+        nShow: SW_SHOWNORMAL.0,
+        ptInvoke: point,
+        ..Default::default()
+    };
+    unsafe {
+        context.InvokeCommand((&command as *const CMINVOKECOMMANDINFOEX).cast())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn operation_cancelled(error: &(dyn std::error::Error + 'static)) -> bool {
+    use windows::Win32::Foundation::{E_ABORT, ERROR_CANCELLED};
+    error
+        .downcast_ref::<windows::core::Error>()
+        .is_some_and(|error| {
+            error.code() == E_ABORT
+                || error.code() == windows::core::HRESULT::from_win32(ERROR_CANCELLED.0)
+        })
 }
 
 pub(crate) struct FolderDrag {
@@ -1197,6 +1310,109 @@ fn mouse_keys(mods: Modifiers, pressed: bool) -> MODIFIERKEYS_FLAGS {
 mod tests {
     use super::*;
 
+    fn popup(context: IContextMenu, can_rename: bool) -> (IContextMenu, Menu, u32) {
+        let menu = Menu(unsafe { CreatePopupMenu().unwrap() });
+        let flags = if can_rename {
+            CMF_CANRENAME
+        } else {
+            CMF_NORMAL
+        };
+        let range =
+            unsafe { context.QueryContextMenu(menu.0, 0, FIRST_COMMAND, LAST_COMMAND, flags) };
+        range.ok().unwrap();
+        (context, menu, range.0 as u32 & 0xffff)
+    }
+
+    fn menu_ids_for(context: &IContextMenu, menu: HMENU, verb: &str) -> Vec<u32> {
+        unsafe {
+            (0..GetMenuItemCount(Some(menu)))
+                .map(|pos| GetMenuItemID(menu, pos))
+                .filter(|id| (FIRST_COMMAND..=LAST_COMMAND).contains(id))
+                .filter(|id| {
+                    canonical_verb(context, (id - FIRST_COMMAND) as usize).as_deref() == Some(verb)
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn native_menus_keep_commands_for_real_shell_selections() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+        let root = crate::fixture::Fixture::standalone().unwrap().root;
+        let originals = [root.join("01 计划.txt"), root.join("03 备忘.txt")];
+        unsafe { OleInitialize(None).unwrap() };
+        let single = desktop_item_menu(HWND::default(), &item(&originals[0]).unwrap()).unwrap();
+        let (context, menu, count) = popup(single, true);
+        let rename = menu_ids_for(&context, menu.0, "rename");
+        assert_eq!(rename.len(), 1);
+        assert!(matches!(
+            select_command(
+                &context,
+                MenuPolicy::NativeItems { can_rename: true },
+                count,
+                rename[0]
+            ),
+            MenuChoice::Rename
+        ));
+        assert!(matches!(
+            select_command(
+                &context,
+                MenuPolicy::NativeItems { can_rename: false },
+                count,
+                rename[0]
+            ),
+            MenuChoice::Blocked
+        ));
+        assert!(matches!(
+            select_command(
+                &context,
+                MenuPolicy::NativeItems { can_rename: true },
+                count,
+                FIRST_COMMAND + count
+            ),
+            MenuChoice::Blocked
+        ));
+        drop((context, menu));
+        {
+            let (context, menu, count) =
+                popup(item_menu(HWND::default(), &originals).unwrap(), false);
+            for verb in ["copy", "cut", "delete", "properties"] {
+                let ids = menu_ids_for(&context, menu.0, verb);
+                assert_eq!(ids.len(), 1, "{verb}");
+                assert!(enabled_leaf(menu.0, ids[0], 0), "{verb}");
+                assert!(matches!(
+                    select_command(
+                        &context,
+                        MenuPolicy::NativeItems { can_rename: false },
+                        count,
+                        ids[0]
+                    ),
+                    MenuChoice::Native(_)
+                ));
+            }
+        }
+        unsafe { OleUninitialize() };
+    }
+
+    #[test]
+    fn desktop_namespace_combines_builtin_virtual_selections() {
+        unsafe { OleInitialize(None).unwrap() };
+        {
+            let virtual_items = [
+                "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", // This PC
+                "::{645FF040-5081-101B-9F08-00AA002F954E}", // Recycle Bin
+            ];
+            let pidls = virtual_items.map(|id| unsafe {
+                Pidl(SHGetIDListFromObject(&item(Path::new(id)).unwrap()).unwrap())
+            });
+            let selection = pidls.each_ref().map(|id| id.0.cast_const());
+            let context = desktop_selection_menu(HWND::default(), &selection).unwrap();
+            let (_, _, count) = popup(context, false);
+            assert!(count > 0);
+        }
+        unsafe { OleUninitialize() };
+    }
+
     #[test]
     fn desktop_namespace_exposes_nonempty_background_commands() {
         unsafe {
@@ -1230,13 +1446,7 @@ mod tests {
             AppendMenuW(root.0, MF_STRING, 1, w!("Open")).unwrap();
             AppendMenuW(root.0, MF_OWNERDRAW, 2, PCWSTR::null()).unwrap();
             AppendMenuW(root.0, MF_POPUP, submenu.0 as usize, w!("More")).unwrap();
-            let command = |id| {
-                if id == 1 {
-                    MenuChoice::Open
-                } else {
-                    MenuChoice::Blocked
-                }
-            };
+            let command = |id| id != 1;
             restrict(root.0, &command, 0);
             assert!(contains_popup(root.0, submenu, 0));
 

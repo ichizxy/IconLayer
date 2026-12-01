@@ -4,7 +4,7 @@ use crate::{
     Result,
     desktop::{Area, Background, NativeEntry, NativeView, Profile, Raster},
     host::{Entry, Host, Ids},
-    shell::{self, FolderDrag, MenuAccess, PropertiesCommand},
+    shell::{self, FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename},
 };
 use organizer::{CatalogItem, Home, ItemId, Organizer};
 use std::{
@@ -33,6 +33,7 @@ pub(crate) struct LiveHost {
     area: Area,
     wic: IWICImagingFactory,
     product: bool,
+    controller: Option<HWND>,
 }
 impl LiveHost {
     pub fn new(
@@ -49,7 +50,22 @@ impl LiveHost {
             area,
             wic,
             product,
+            controller: None,
         })
+    }
+
+    pub(crate) fn with_controller(mut self, controller: HWND) -> Self {
+        self.controller = Some(controller);
+        self
+    }
+
+    fn menu_item(&self, path: &Path) -> Result<IShellItem> {
+        self.inventory
+            .borrow()
+            .iter()
+            .find(|row| row.path == path && self.area.contains(row.position))
+            .map(|row| row.item.clone())
+            .ok_or_else(|| "桌面项目已变更".into())
     }
 
     pub(crate) fn item_icon(&self, path: &Path, size: i32) -> Result<Raster> {
@@ -109,8 +125,8 @@ impl<'a> LiveItems<'a> {
 
     fn product_entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>> {
         // Explorer's parsing identity is losslessly encoded and is separate
-        // from the transient render number. A rename is still a new item in
-        // this stage: there is no persisted namespace reconciliation.
+        // from the transient render number. A confirmed in-app rename keeps
+        // that number for this session; there is no persisted reconciliation.
         let model = Organizer::from_catalog(self.visible().map(|row| CatalogItem {
             id: catalog_id(&row.path),
             label: row.name.clone(),
@@ -236,23 +252,51 @@ impl Host for LiveHost {
     }
     fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu> {
         if let Some(paths) = paths {
-            if paths
-                .iter()
-                .all(|path| self.inventory.borrow().iter().any(|row| row.path == *path))
-            {
-                let items: Vec<_> = self
-                    .inventory
-                    .borrow()
-                    .iter()
-                    .filter(|row| paths.contains(&row.path))
-                    .map(|row| row.item.clone())
-                    .collect();
-                return shell::desktop_item_menu(window, &items);
+            if let [path] = paths {
+                return shell::desktop_item_menu(window, &self.menu_item(path)?);
             }
-            Err("桌面项目已变更".into())
+            let inventory = self.inventory.borrow();
+            let selection = paths
+                .iter()
+                .map(|path| {
+                    inventory
+                        .iter()
+                        .find(|row| &row.path == path && self.area.contains(row.position))
+                        .map(|row| row.desktop_pidl.0.cast_const())
+                        .ok_or("桌面选择已变更")
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            shell::desktop_selection_menu(window, &selection)
         } else {
             shell::background_menu(window)
         }
+    }
+    fn menu_policy(&self, paths: Option<&[PathBuf]>) -> MenuPolicy {
+        match (self.product, paths) {
+            (true, Some(paths)) => MenuPolicy::NativeItems {
+                can_rename: matches!(paths, [path] if self.menu_item(path).is_ok_and(|item| shell::can_rename(&item))),
+            },
+            (true, None) => MenuPolicy::NativeBackground,
+            _ => MenuPolicy::Restricted(self.menu_access(paths)),
+        }
+    }
+    fn rename_item(&self, window: HWND, path: &Path) -> Result<Option<Rename>> {
+        if !self.product {
+            return Err("仅正式桌面支持重命名".into());
+        }
+        shell::rename(window, &self.menu_item(path)?)
+    }
+    fn retain_renamed_id(
+        &self,
+        ids: &mut Ids,
+        before: &Path,
+        after: &Path,
+        id: usize,
+    ) -> Result<()> {
+        ids.rekey_projected(&catalog_id(before), catalog_id(after), id)
+    }
+    fn refresh_background(&self) -> Result<()> {
+        shell::background::request_refresh(self.controller.ok_or("当前桌面无法刷新")?)
     }
     fn menu_access(&self, paths: Option<&[PathBuf]>) -> MenuAccess {
         MenuAccess {

@@ -335,6 +335,52 @@ impl Model {
         self.install(projection);
         Ok(())
     }
+    fn install_rename(
+        &mut self,
+        host: &dyn Host,
+        id: usize,
+        before: &Path,
+        result: shell::Rename,
+    ) -> Result<()> {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.id != id && entry.path == result.path)
+        {
+            return Err("改名后的项目已由另一个项目占用；请刷新桌面".into());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == id && entry.path == before)
+            .ok_or("原选定项目已经改变；请刷新桌面")?;
+        let index = self
+            .visuals
+            .iter()
+            .position(|visual| visual.item.id == id)
+            .ok_or("原选定项目已离开工作区；请刷新桌面")?;
+        let visual = self.visuals[index].relocated(
+            self.visuals[index].item.cell,
+            &result.name,
+            &self.profile,
+            &self.text,
+        )?;
+        // Move only the exact selected binding returned from SetNameOf. The
+        // old path no longer aliases this ID if a new item arrives there.
+        host.retain_renamed_id(&mut self.ids, before, &result.path, id)?;
+        entry.path = result.path;
+        entry.name = result.name;
+        self.visuals[index] = visual;
+        if self.live {
+            // Native re-sorting/refresh may move the Explorer slot. Our
+            // successfully renamed item stays where the user was editing it.
+            self.reordered.insert(id);
+            self.sync_hit_layout();
+        } else {
+            self.reload(host)?;
+        }
+        Ok(())
+    }
     fn reconcile(&mut self, host: &dyn Host) -> Result<bool> {
         let paths = host.item_paths()?;
         if paths
@@ -710,22 +756,49 @@ impl Window {
                 } else {
                     "desktop-background-menu"
                 };
+                let policy = self.host.menu_policy(paths.as_deref());
+                if !matches!(policy, shell::MenuPolicy::Restricted(_))
+                    && !shell::background::menu_allowed()
+                {
+                    self.model.borrow_mut().last =
+                        json!({"kind":kind,"items":ids,"state":"blocked"});
+                    return Ok(());
+                }
                 let context = self.host.menu(window, paths.as_deref())?;
-                let access = self.host.menu_access(paths.as_deref());
                 self.model.borrow_mut().last = json!({"kind":kind,"items":ids,"state":"shown"});
                 self.report();
                 unsafe {
                     let _ = UpdateWindow(window);
                 }
                 let anchor = screen(window, point);
-                let choice = shell::show_menu(window, &context, anchor, modifiers().shift, access)?;
+                let choice = shell::show_menu(window, &context, anchor, modifiers().shift, policy)?;
+                let native_result = |result: Result<(&'static str, Option<String>)>| match result {
+                    Ok(state) => state,
+                    Err(error) if shell::operation_cancelled(&*error) => ("dismissed", None),
+                    Err(error) => {
+                        let message: Vec<_> = format!("无法执行此命令：{error}")
+                            .encode_utf16()
+                            .chain(Some(0))
+                            .collect();
+                        unsafe {
+                            MessageBoxW(
+                                Some(window),
+                                windows::core::PCWSTR(message.as_ptr()),
+                                w!("桌面"),
+                                MB_OK | MB_ICONERROR,
+                            );
+                        }
+                        eprintln!("{error}");
+                        ("failed", None)
+                    }
+                };
                 let (state, verb) = match choice {
                     shell::MenuChoice::Dismissed => ("dismissed", None),
                     shell::MenuChoice::Blocked => ("blocked", None),
                     shell::MenuChoice::Open => {
                         self.host
                             .open(window, paths.as_deref().ok_or("背景菜单没有项目")?)?;
-                        ("invoked", Some("open"))
+                        ("invoked", Some("open".into()))
                     }
                     shell::MenuChoice::Properties(command) => {
                         self.host.properties(
@@ -735,11 +808,43 @@ impl Window {
                             command,
                             anchor,
                         )?;
-                        ("invoked", Some("properties"))
+                        ("invoked", Some("properties".into()))
                     }
+                    shell::MenuChoice::Native(command) => native_result(
+                        command
+                            .invoke(window, anchor)
+                            .map(|verb| ("submitted", verb)),
+                    ),
+                    shell::MenuChoice::Rename => {
+                        let (Some([id]), Some([path])) = (ids.as_deref(), paths.as_deref()) else {
+                            return Err("重命名需要选择一个项目".into());
+                        };
+                        native_result(self.host.rename_item(window, path).and_then(|renamed| {
+                            let Some(renamed) = renamed else {
+                                return Ok(("dismissed", None));
+                            };
+                            self.model.borrow_mut().install_rename(
+                                &*self.host,
+                                *id,
+                                path,
+                                renamed,
+                            )?;
+                            Ok(("renamed", Some("rename".into())))
+                        }))
+                    }
+                    shell::MenuChoice::Refresh => native_result(
+                        self.host
+                            .refresh_background()
+                            .map(|()| ("submitted", Some("refresh".into()))),
+                    ),
                 };
                 self.model.borrow_mut().last = json!({"kind":kind,"items":ids,
                     "state":state,"verb":verb});
+                if !self.host.is_live() && state == "submitted" {
+                    // Owned debug fixture only; the real desktop gets its
+                    // roster updates from Explorer Shell notifications.
+                    unsafe { SetTimer(Some(window), 1, 150, None) };
+                }
             }
             Action::Reorder(placements) => {
                 let mut model = self.model.borrow_mut();

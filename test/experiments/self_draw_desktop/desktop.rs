@@ -37,6 +37,7 @@ pub(crate) struct NativeEntry {
     pub path: PathBuf,
     pub name: String,
     pub item: IShellItem,
+    pub desktop_pidl: Pidl,
     pub position: Point,
     pub folder: bool,
     pub filesystem: bool,
@@ -109,6 +110,7 @@ impl NativeView {
                     path,
                     name,
                     item,
+                    desktop_pidl: pidl,
                     folder,
                     filesystem,
                     position: Point {
@@ -287,7 +289,7 @@ impl NativeView {
     }
 }
 
-struct Pidl(*mut ITEMIDLIST);
+pub(crate) struct Pidl(pub(crate) *mut ITEMIDLIST);
 impl Drop for Pidl {
     fn drop(&mut self) {
         unsafe { CoTaskMemFree(Some(self.0.cast())) };
