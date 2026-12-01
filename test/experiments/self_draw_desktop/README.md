@@ -74,6 +74,14 @@ cargo test --example self_draw_desktop
 ## 接入与维护
 
 - `host.rs` 是夹具和 Explorer 的共同入口：提供工作区、项目、图标和允许的 Shell 操作。新宿主实现这份接口，不需要重写选择或绘制。
-- `window.rs` 把 Win32 消息转换为输入事件，维护当前物理像素布局，并执行返回的动作。只有项目、DPI 或位置变化才更新命中快照；移动图标只更新受影响的排版，靠近底边时才重新测量其展开文字。
-- `input.rs` 不访问窗口、文件或 Shell。单次拖动验证一次网格；光标同格移动只更新跟手偏移。 `render.rs` 只读取已解析的绘制状态，不重新命中，也不提取 Shell 图标。
+- `window.rs` 把 Win32 消息转换为输入事件，维护当前物理像素布局，并执行返回的动作。项目、位置、DPI 或工作区变化时才更新命中快照；移动图标只更新受影响的排版，靠近底边时才重新测量其展开文字。
+- `input.rs` 不访问窗口、文件或 Shell。单次拖动验证一次网格；光标同格移动只更新跟手偏移。`render.rs` 只读取已解析的绘制状态，不重新命中，也不提取 Shell 图标。
 - `window/folder_icons.rs` 合并目录通知；宿主只重取被标记的文件夹图标，像素有变化时替换对应 D2D 位图。重排、选择和悬停不会重取图标。
+
+复跑两版的 Release 对照（84/168 项、隔离 Win32 桌面，不切换当前桌面）：
+
+```powershell
+& test/experiments/self_draw_desktop_evidence/Measure-DesktopHotPath.ps1 -Baseline 827216c -Candidate 84d6b89
+```
+
+结果写入 `test/output/self-draw-desktop/perf-refactor-check/`。消息处理和整帧绘制分开计时；绘制耗时不是显示刷新率。
