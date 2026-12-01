@@ -265,8 +265,12 @@ fn full_message_queue_does_not_lose_a_real_file_notice() -> Result<()> {
     fixture.wait(|msg| {
         assert_ne!(msg.message, FILES);
         if msg.message == WM_TIMER && msg.wParam.0 == check {
-            applied = Some(files.on_health_check(&mut Changes::default(), |catalogue| {
-                assert!(!catalogue, "in-place write does not change the catalogue");
+            applied = Some(files.on_health_check(&mut Changes::default(), |pending| {
+                assert!(
+                    !pending.catalogue,
+                    "in-place write does not change the catalogue"
+                );
+                assert!(pending.possible_filter_change.contains(&path));
                 Ok(Some(false))
             }));
         }
@@ -318,8 +322,8 @@ fn mixed_file_and_directory_notifications_rebuild_with_fresh_art_once() -> Resul
 
     assert!(
         files
-            .on_health_check(&mut pending, |dirty| {
-                assert!(dirty);
+            .on_health_check(&mut pending, |changes| {
+                assert!(changes.catalogue);
                 Ok(None)
             })?
             .is_none()
@@ -328,10 +332,13 @@ fn mixed_file_and_directory_notifications_rebuild_with_fresh_art_once() -> Resul
     assert!(pending.rebind.contains(&removed) && pending.rebind.contains(&added));
     let mut image_reads = 0;
     let batch = files
-        .on_health_check(&mut pending, |dirty| {
+        .on_health_check(&mut pending, |changes| {
             let next = catalogue()?;
             assert_eq!(entries.len(), next.len());
-            assert!(dirty, "file notices detect equal-count directory churn");
+            assert!(
+                changes.catalogue,
+                "file notices detect equal-count directory churn"
+            );
             if entries == next {
                 return Ok(Some(false));
             }

@@ -383,7 +383,7 @@ impl CatalogueSync {
             match classify(path) {
                 MissingFile::Removed => {}
                 MissingFile::Filtered => omissions.push(path.to_owned()),
-                MissingFile::Unconfirmed => {
+                MissingFile::NotFiltered | MissingFile::Unconfirmed => {
                     self.tentative_absence = None;
                     return false;
                 }
@@ -405,6 +405,27 @@ impl CatalogueSync {
         };
         now.duration_since(*since) >= Duration::from_millis(600)
     }
+}
+
+fn filter_change_needs_scan(paths: &BTreeSet<PathBuf>, inventory: &Inventory) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let filters = ViewVisibility::current();
+    let inventory = inventory.borrow();
+    paths.iter().any(|path| {
+        let in_view = inventory
+            .iter()
+            .any(|row| row.filesystem && &row.path == path);
+        filter_membership_disagrees(in_view, filters.missing_file(path))
+    })
+}
+
+fn filter_membership_disagrees(in_view: bool, file: MissingFile) -> bool {
+    matches!(
+        (in_view, file),
+        (true, MissingFile::Removed | MissingFile::Filtered) | (false, MissingFile::NotFiltered)
+    )
 }
 
 #[cfg(test)]
@@ -501,12 +522,15 @@ mod background_sync_tests {
         let after_tick = now + Duration::from_millis(750);
         let hidden = after_tick + Duration::from_millis(750);
         let mut sync = CatalogueSync::default();
+        assert!(!filter_membership_disagrees(true, classify(&a))); // an ordinary in-place write
         assert!(!sync.catalogue_ready(&[&a, &original], vec![], now, classify));
         unsafe {
             SetFileAttributesW(PCWSTR(shell::wide(&a).as_ptr()), FILE_ATTRIBUTE_HIDDEN)?;
         }
         assert_eq!(files.missing_file(&a), MissingFile::Filtered);
-        assert_eq!(show_hidden.missing_file(&a), MissingFile::Unconfirmed);
+        assert!(filter_membership_disagrees(true, classify(&a)));
+        assert!(!filter_membership_disagrees(false, classify(&a)));
+        assert_eq!(show_hidden.missing_file(&a), MissingFile::NotFiltered);
         assert!(!sync.catalogue_ready(&[&a], vec![], after_tick, classify));
         // A genuinely filtered source must not excuse an extra omission.
         assert!(!sync.catalogue_ready(&[&a, &original], vec![], hidden, classify));
@@ -527,12 +551,13 @@ mod background_sync_tests {
         assert_eq!(show_hidden.missing_file(&a), MissingFile::Filtered);
         assert_eq!(
             ViewVisibility::from_shell_bits(1 | (1 << 15)).missing_file(&a),
-            MissingFile::Unconfirmed
+            MissingFile::NotFiltered
         );
         unsafe {
             SetFileAttributesW(PCWSTR(shell::wide(&a).as_ptr()), FILE_ATTRIBUTE_NORMAL)?;
         }
-        assert_eq!(files.missing_file(&a), MissingFile::Unconfirmed);
+        assert_eq!(files.missing_file(&a), MissingFile::NotFiltered);
+        assert!(filter_membership_disagrees(false, classify(&a)));
         assert!(sync.catalogue_ready(&[], vec![], accept, classify)); // view can include A again
         assert_eq!(fs::read(&a)?, b"a");
         fs::remove_file(&a)?;
@@ -1063,9 +1088,13 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                                 }
                                 let force_reload = std::mem::take(&mut refresh_requested);
                                 let mut outcome = Reconcile::Same;
-                                let batch = files.on_health_check(&mut changes, |catalogue| {
+                                let batch = files.on_health_check(&mut changes, |pending| {
                                     if force_reload
-                                        || catalogue
+                                        || pending.catalogue
+                                        || filter_change_needs_scan(
+                                            &pending.possible_filter_change,
+                                            &inventory,
+                                        )
                                         || inventory
                                             .borrow()
                                             .iter()

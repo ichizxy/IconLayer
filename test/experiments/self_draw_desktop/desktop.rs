@@ -46,6 +46,7 @@ pub(crate) struct ViewVisibility {
 pub(crate) enum MissingFile {
     Removed,
     Filtered,
+    NotFiltered,
     Unconfirmed,
 }
 
@@ -83,7 +84,7 @@ impl ViewVisibility {
                 {
                     MissingFile::Filtered
                 } else {
-                    MissingFile::Unconfirmed
+                    MissingFile::NotFiltered
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => MissingFile::Removed,

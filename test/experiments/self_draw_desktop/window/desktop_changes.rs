@@ -31,6 +31,7 @@ pub(super) struct Changes {
     pub catalogue: bool,
     pub icons: BTreeSet<PathBuf>,
     pub rebind: BTreeSet<PathBuf>,
+    pub possible_filter_change: BTreeSet<PathBuf>,
 }
 
 pub(super) struct RefreshBatch {
@@ -80,15 +81,17 @@ impl Changes {
             event.kind,
             EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
         );
-        // ReadDirectoryChangesW reports attributes (including Hidden) as
-        // Modify(Any) on Windows. Membership can change even if ItemCount
-        // stays the same, e.g. a hide and a creation in the same batch.
-        self.catalogue |= structural
-            || matches!(
-                event.kind,
-                EventKind::Modify(ModifyKind::Any | ModifyKind::Metadata(_))
-            );
+        // ReadDirectoryChangesW conflates data and attributes in Modify(Any).
+        // Membership needs a separate proof, not an unconditional scan.
+        let maybe_attributes = matches!(
+            event.kind,
+            EventKind::Modify(ModifyKind::Any | ModifyKind::Metadata(_))
+        );
+        self.catalogue |= structural;
         for path in event.paths {
+            if maybe_attributes {
+                self.possible_filter_change.insert(path.clone());
+            }
             if structural {
                 self.rebind.insert(path.clone());
                 self.icons.insert(path);
@@ -101,7 +104,10 @@ impl Changes {
     }
 
     fn is_empty(&self) -> bool {
-        !self.catalogue && self.icons.is_empty() && self.rebind.is_empty()
+        !self.catalogue
+            && self.icons.is_empty()
+            && self.rebind.is_empty()
+            && self.possible_filter_change.is_empty()
     }
 }
 
@@ -250,16 +256,18 @@ impl FileChanges {
             into.catalogue |= changes.catalogue;
             into.icons.extend(changes.icons);
             into.rebind.extend(changes.rebind);
+            into.possible_filter_change
+                .extend(changes.possible_filter_change);
         }
     }
 
     pub fn on_health_check(
         &self,
         pending: &mut Changes,
-        reconcile: impl FnOnce(bool) -> Result<Option<bool>>,
+        reconcile: impl FnOnce(&Changes) -> Result<Option<bool>>,
     ) -> Result<Option<RefreshBatch>> {
         self.read(pending);
-        let Some(reloaded) = reconcile(pending.catalogue)? else {
+        let Some(reloaded) = reconcile(pending)? else {
             return Ok(None);
         };
         let Changes { icons, rebind, .. } = std::mem::take(pending);
