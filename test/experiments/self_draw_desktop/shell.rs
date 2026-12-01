@@ -5,8 +5,12 @@ use crate::{
     input::Modifiers,
 };
 use std::{
-    os::windows::{ffi::OsStrExt, fs::MetadataExt},
-    path::{Path, PathBuf},
+    ffi::OsString,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+    },
+    path::{Component, Path, PathBuf, Prefix},
     sync::OnceLock,
 };
 use windows::{
@@ -117,13 +121,33 @@ pub(crate) fn icon(path: &Path, size: i32, wic: &IWICImagingFactory) -> Result<R
     )
 }
 
+pub(crate) fn refreshed_icon(path: &Path, size: i32, wic: &IWICImagingFactory) -> Result<Raster> {
+    read_icon(
+        path,
+        size,
+        wic,
+        APPEARANCE.get().copied().unwrap_or_default(),
+        true,
+    )
+}
+
 fn icon_with_appearance(
     path: &Path,
     size: i32,
     wic: &IWICImagingFactory,
     appearance: Appearances,
 ) -> Result<Raster> {
-    let mut body = icon_body(path, size, wic, appearance.arrow)?;
+    read_icon(path, size, wic, appearance, false)
+}
+
+fn read_icon(
+    path: &Path,
+    size: i32,
+    wic: &IWICImagingFactory,
+    appearance: Appearances,
+    refresh: bool,
+) -> Result<Raster> {
+    let mut body = icon_body(path, size, wic, appearance.arrow, refresh)?;
     let extension = path
         .extension()
         .and_then(|v| v.to_str())
@@ -146,6 +170,16 @@ fn icon_with_appearance(
     Ok(body)
 }
 
+fn load_shortcut(path: &Path) -> windows::core::Result<IShellLinkW> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let persist: IPersistFile = link.cast()?;
+        let path = wide(path);
+        persist.Load(PCWSTR(path.as_ptr()), STGM_READ)?;
+        Ok(link)
+    }
+}
+
 fn shortcut_run_as(path: &Path) -> bool {
     if !std::fs::symlink_metadata(path)
         .is_ok_and(|m| m.is_file() && m.file_attributes() & (0x400 | 0x1000) == 0)
@@ -154,14 +188,71 @@ fn shortcut_run_as(path: &Path) -> bool {
     }
     let read = || -> windows::core::Result<bool> {
         unsafe {
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            let persist: IPersistFile = link.cast()?;
-            let path = wide(path);
-            persist.Load(PCWSTR(path.as_ptr()), STGM_READ)?;
+            let link = load_shortcut(path)?;
             Ok(link.cast::<IShellLinkDataList>()?.GetFlags()? & SLDF_RUNAS_USER.0 as u32 != 0)
         }
     };
     read().unwrap_or(false)
+}
+
+fn local_icon_file(path: &Path) -> bool {
+    use windows_sys::Win32::{
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW,
+        },
+        System::WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
+    };
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+        return false;
+    };
+    let root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
+    path.is_absolute()
+        && matches!(
+            unsafe { GetDriveTypeW(root.as_ptr()) },
+            DRIVE_FIXED | DRIVE_RAMDISK | DRIVE_REMOVABLE
+        )
+        && std::fs::symlink_metadata(path).is_ok_and(|m| {
+            m.is_file()
+                && m.file_attributes() & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT)
+                    == 0
+        })
+}
+
+fn fresh_shortcut_body(path: &Path, desired: SIZE, wic: &IWICImagingFactory) -> Option<Raster> {
+    if !local_icon_file(path) {
+        return None;
+    }
+    let link = load_shortcut(path).ok()?;
+    let mut name = [0; 520];
+    let mut index = 0;
+    unsafe {
+        let flags = link.cast::<IShellLinkDataList>().ok()?.GetFlags().ok()?;
+        if flags & SLDF_HAS_ICONLOCATION.0 as u32 == 0 {
+            return None;
+        }
+        link.GetIconLocation(&mut name, &mut index).ok()?;
+    }
+    let end = name.iter().position(|&word| word == 0)?;
+    if end == 0 || end == name.len() - 1 || index != 0 {
+        return None;
+    }
+    let source = PathBuf::from(OsString::from_wide(&name[..end]));
+    if !source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ico"))
+        || !local_icon_file(&source)
+    {
+        return None;
+    }
+    // The Shell system list can retain the previous art for a link rewritten
+    // at the same path. Read its explicit ICO without resolving its target or
+    // invalidating the system cache. The existing body decoder picks the tier.
+    let raster = icon_file(PCWSTR(name.as_ptr()), desired, wic).ok()?;
+    raster.alpha_bounds()?;
+    Some(raster)
 }
 
 fn elevated_icon_flags(path: &Path) -> Option<u32> {
@@ -261,6 +352,7 @@ fn icon_body(
     size: i32,
     wic: &IWICImagingFactory,
     arrow_mode: BadgeMode,
+    refresh: bool,
 ) -> Result<Raster> {
     unsafe {
         let name = wide(path);
@@ -283,9 +375,9 @@ fn icon_body(
         }
         let native = ShellIcon::query(PCWSTR(name.as_ptr()), INDEXED_ICON)
             .ok_or_else(|| format!("Shell 未返回图标：{}", path.display()))?;
-        let shortcut = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url"));
+        let extension = path.extension();
+        let lnk = extension.is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
+        let shortcut = lnk || extension.is_some_and(|ext| ext.eq_ignore_ascii_case("url"));
         let (index, overlay) = (native.index, native.overlay);
         if overlay > 15 {
             return native.raster(desired, wic);
@@ -294,7 +386,16 @@ fn icon_body(
         if shortcut {
             let arrow_slot = SHGetIconOverlayIndexW(PCWSTR::null(), IDO_SHGIOI_LINK as i32);
             let (other_overlay, stamp) = shortcut_overlay(overlay, arrow_slot, arrow_mode);
-            if let Ok(mut image) = image_list_body(&lists, index, other_overlay, desired, wic) {
+            let fresh = if refresh && lnk && other_overlay == 0 {
+                fresh_shortcut_body(path, desired, wic)
+            } else {
+                None
+            };
+            let body = fresh.map_or_else(
+                || image_list_body(&lists, index, other_overlay, desired, wic),
+                Ok,
+            );
+            if let Ok(mut image) = body {
                 if stamp {
                     let badge = best_arrow(&lists, arrow_slot, size, wic)
                         .or_else(|| stock_icon(SIID_LINK, wic).ok());

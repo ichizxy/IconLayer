@@ -48,12 +48,17 @@ impl LiveHost {
             .iter()
             .find(|row| row.path == path && self.area.contains(row.position))
             .ok_or("桌面项目已变更")?;
-        self.entry_icon(row, size)
+        self.entry_icon(row, size, shell::refreshed_icon)
     }
 
-    fn entry_icon(&self, row: &NativeEntry, size: i32) -> Result<Raster> {
+    fn entry_icon(
+        &self,
+        row: &NativeEntry,
+        size: i32,
+        file_icon: fn(&Path, i32, &IWICImagingFactory) -> Result<Raster>,
+    ) -> Result<Raster> {
         if row.filesystem {
-            shell::icon(&row.path, size, &self.wic)
+            file_icon(&row.path, size, &self.wic)
                 .or_else(|_| shell::namespace_icon(&row.item, size, &self.wic))
         } else {
             shell::namespace_icon(&row.item, size, &self.wic)
@@ -125,7 +130,7 @@ impl Host for LiveHost {
                     path: row.path.clone(),
                     name: row.name.clone(),
                     folder: row.folder,
-                    icon: self.entry_icon(row, icons)?,
+                    icon: self.entry_icon(row, icons, shell::icon)?,
                     native_position: Some(row.position),
                 })
             })

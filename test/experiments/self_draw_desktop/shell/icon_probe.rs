@@ -406,6 +406,80 @@ fn namespace_sources(root: &Path, wic: &IWICImagingFactory) -> Result<Value> {
     Ok(json!(metrics))
 }
 
+fn refreshed_link(root: &Path, program: &Path, wic: &IWICImagingFactory) -> Result<Value> {
+    let path = root.join("same-name-runas.lnk");
+    let first = root.join("only-16.ico");
+    let second = root.join("baked-corner.ico");
+    let desired = SIZE { cx: EDGE, cy: EDGE };
+    let source = |path: &Path| {
+        let name = wide(path);
+        icon_file(PCWSTR(name.as_ptr()), desired, wic)
+    };
+    link(&path, program, &first, true)?;
+    let previous = icon(&path, EDGE, wic)?;
+    let hide = Appearances {
+        arrow: BadgeMode::Hide,
+        shield: BadgeMode::Hide,
+    };
+    let before = read_icon(&path, EDGE, wic, hide, true)?;
+    assert_eq!(
+        before.bytes,
+        source(&first)?.bytes,
+        "16px custom ICO is scaled without a padded jumbo"
+    );
+    link(&path, program, &second, true)?;
+    let system_list_unchanged = previous.bytes == icon(&path, EDGE, wic)?.bytes;
+    let after = read_icon(&path, EDGE, wic, hide, true)?;
+    assert_eq!(
+        after.bytes,
+        source(&second)?.bytes,
+        "fresh artwork and baked corner survive"
+    );
+    assert_ne!(before.bytes, after.bytes);
+    let shown = read_icon(
+        &path,
+        EDGE,
+        wic,
+        Appearances {
+            arrow: BadgeMode::Show,
+            shield: BadgeMode::Show,
+        },
+        true,
+    )?;
+    let diff = differences(&after, &shown);
+    assert_eq!(diff[..2], [0, 0]);
+    assert!(
+        diff[2] > 0 && diff[3] > 0,
+        "both separable marks stay independent: {diff:?}"
+    );
+
+    let default = root.join("default-artwork.lnk");
+    unsafe {
+        let value: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let target = wide(program);
+        value.SetPath(PCWSTR(target.as_ptr()))?;
+        let name = wide(&default);
+        value
+            .cast::<IPersistFile>()?
+            .Save(PCWSTR(name.as_ptr()), true)?;
+    }
+    assert!(fresh_shortcut_body(&default, desired, wic).is_none());
+    assert_eq!(
+        refreshed_icon(&default, EDGE, wic)?.bytes,
+        icon(&default, EDGE, wic)?.bytes,
+        "default shortcut must stay on the Shell icon path",
+    );
+    bmp(
+        &root.join("same-shortcut-old-hidden-shown.bmp"),
+        &[vec![previous, after, shown]],
+    )?;
+    Ok(
+        json!({"same_link_path":true,"first_source":16,"second_source":256,
+        "system_list_unchanged_after_edit":system_list_unchanged,
+        "separable_badges_changed_pixels_tl_tr_bl_br":diff,"default_unchanged":true}),
+    )
+}
+
 fn bmp(path: &Path, rows: &[Vec<Raster>]) -> Result<()> {
     let width = EDGE as usize * rows.iter().map(Vec::len).max().unwrap();
     let height = EDGE as usize * rows.len();
@@ -538,13 +612,14 @@ fn measure_icon_sources_without_opening_any_file() -> Result<()> {
     )?;
     let badges = badge_matrix(&location, &factory)?;
     let namespace = namespace_sources(&location, &factory)?;
+    let refreshed = refreshed_link(&location, &fixture_exe, &factory)?;
     fs::write(
         location.join("icon-observations.json"),
         serde_json::to_vec_pretty(&json!({
             "scope":"Generated ICO/.lnk/.url and built-in Shell identities; no interactive view, desktop input or execution",
             "system_dpi":unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() },
             "target_physical_px":EDGE,"cases":cases,"runas_vs_normal_changed_pixels":different,
-            "badge_matrix":badges,"namespace_sources":namespace
+            "badge_matrix":badges,"namespace_sources":namespace,"refreshed_same_link":refreshed
         }))?,
     )?;
     println!("{}", location.display());
