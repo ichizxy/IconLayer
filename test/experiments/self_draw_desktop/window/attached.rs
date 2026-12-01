@@ -76,7 +76,14 @@ struct DesktopLayer {
     area: Area,
 }
 impl DesktopLayer {
-    fn create(class: &Class, parent: HWND, host: LiveHost, area: Area, dpi: u32) -> Result<Self> {
+    fn create(
+        class: &Class,
+        parent: HWND,
+        host: LiveHost,
+        area: Area,
+        dpi: u32,
+        layout_state: Option<PathBuf>,
+    ) -> Result<Self> {
         unsafe {
             // Cross-process child creation must match the actual parent's
             // awareness; restore our physical-coordinate context immediately.
@@ -119,7 +126,7 @@ impl DesktopLayer {
             if bounds != area.work || GetParent(window.0)? != parent {
                 return Err(format!("桌面子层物理工作区不符：{bounds:?} / {:?}", area.work).into());
             }
-            let mut model = Model::new(&host, area, dpi)?;
+            let mut model = Model::with_organizer(&host, area, dpi, layout_state.map(Some))?;
             // Publish a complete alpha frame while hidden, before acquiring
             // permission to touch the Explorer list's visibility.
             model.paint(window.0)?;
@@ -208,7 +215,13 @@ impl DesktopLayer {
         for y in (12..bound.bottom).step_by(91) {
             for x in (12..bound.right).step_by(81) {
                 let p = Point { x, y };
-                if model.input.hit(&layout, p).is_none() {
+                if model.input.hit(&layout, p).is_none()
+                    && model.geometry.panel_at(p).is_none()
+                    && model
+                        .geometry
+                        .create
+                        .is_none_or(|button| !button.contains(p))
+                {
                     points.push((to_screen(p), false));
                 }
             }
@@ -228,10 +241,15 @@ unsafe extern "system" fn control(window: HWND, message: u32, w: WPARAM, l: LPAR
                 PostQuitMessage(0);
                 LRESULT(0)
             }
+            WM_COPYDATA => organizer_ipc::route(window, w, l),
             STATUS => LRESULT(GetWindowLongPtrW(window, GWLP_USERDATA)),
             _ => DefWindowProcW(window, message, w, l),
         }
     }
+}
+
+pub(super) fn organizer_control() -> Option<HWND> {
+    unsafe { FindWindowExW(Some(HWND_MESSAGE), None, CONTROL, None) }.ok()
 }
 
 pub(crate) fn status() -> Result<()> {
@@ -461,6 +479,41 @@ fn choose_badge(
     Ok(after)
 }
 
+#[test]
+fn organizer_follows_primary_monitor_regardless_of_enumeration_order() {
+    let monitor = |left, top, right, bottom, dpi| {
+        let rect = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        (
+            Area {
+                work: rect,
+                monitor: rect,
+            },
+            dpi,
+        )
+    };
+    let main = monitor(0, 0, 2560, 1440, 144);
+    let left = monitor(-1920, -201, 0, 879, 96);
+    let above = monitor(0, -1080, 1920, 0, 120);
+    assert_eq!(
+        primary_layer_index(&[left, main, above], main.0.monitor).unwrap(),
+        1
+    );
+    assert_eq!(primary_layer_index(&[main], main.0.monitor).unwrap(), 0);
+    assert!(primary_layer_index(&[left, above], main.0.monitor).is_err());
+}
+
+fn primary_layer_index(areas: &[(Area, u32)], primary: RECT) -> Result<usize> {
+    areas
+        .iter()
+        .position(|(area, _)| area.monitor == primary)
+        .ok_or_else(|| "无法在桌面图层中找到主显示器".into())
+}
+
 pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> Result<()> {
     if product && !preflight && takeover_recovery::is_armed() {
         return Err("已有接管会话。请先按 Ctrl+Alt+Shift+D 恢复原生桌面，再启动桌面绘制。".into());
@@ -517,13 +570,33 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                 icons,
             ))
         });
+        let primary_organizer = (product && !preflight)
+            .then(|| {
+                let primary = Area::current(HWND::default())?.monitor;
+                let index = primary_layer_index(&areas, primary)?;
+                let file = crate::badge_settings::user_directory()?.join("organizer-layout.json");
+                Ok::<_, Box<dyn std::error::Error>>((index, file))
+            })
+            .transpose()?;
         let mut layers = Vec::new();
-        for &(area, dpi) in &areas {
+        for (index, &(area, dpi)) in areas.iter().enumerate() {
+            let layout_state = primary_organizer
+                .as_ref()
+                .filter(|(owner, _)| *owner == index)
+                .map(|(_, file)| file.clone());
             let host = LiveHost::new(native.clone(), inventory.clone(), area, product)?
+                .with_organizer_identity(layout_state.is_some())
                 .with_controller(controller.0)
                 .with_explorer_background(explorer_background.clone());
             host.set_badges(appearance);
-            layers.push(DesktopLayer::create(&layer_class, parent, host, area, dpi)?);
+            layers.push(DesktopLayer::create(
+                &layer_class,
+                parent,
+                host,
+                area,
+                dpi,
+                layout_state,
+            )?);
         }
         let item_count: usize = layers
             .iter()
@@ -618,6 +691,9 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                         as isize,
                 );
             };
+            if let Some((index, _)) = primary_organizer {
+                organizer_ipc::set_route(controller.0, layers[index].window.0)?;
+            }
             report_count(item_count);
             if SetTimer(Some(controller.0), CHECK, 750, None) == 0 {
                 return Err("接管健康检查未能启动".into());

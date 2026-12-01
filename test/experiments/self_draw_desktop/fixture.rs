@@ -3,7 +3,7 @@ use crate::{
     Result,
     badge_settings::Appearances,
     desktop::{Area, Background, NativeView, Profile, Raster},
-    host::{Entry, Host, Ids},
+    host::{Entry, Host, Ids, file_identity, shell_identity},
     shell::{self, FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename},
 };
 use std::{
@@ -333,6 +333,13 @@ impl PreviewHost {
     }
 }
 impl Host for PreviewHost {
+    fn organizer_identity(&self, path: &Path) -> organizer::ItemId {
+        self.native
+            .is_none()
+            .then(|| file_identity(path))
+            .flatten()
+            .unwrap_or_else(|| shell_identity(path))
+    }
     fn profile(&self, area: Area, dpi: u32) -> Result<Profile> {
         self.native.as_ref().map_or_else(
             || Ok(Profile::standalone(area, dpi)),
@@ -355,6 +362,7 @@ impl Host for PreviewHost {
             .map(|path| {
                 Ok(Entry {
                     id: ids.id(&path),
+                    identity: self.organizer_identity(&path),
                     folder: self.fixture.validate(&path)?.is_dir(),
                     name: shell::display_name(&path)?,
                     icon: shell::icon_with_appearance(&path, icons, &self.wic, self.badges)?,

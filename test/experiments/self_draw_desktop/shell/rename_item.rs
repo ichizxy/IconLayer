@@ -138,12 +138,23 @@ struct Edit {
     edited: Option<Vec<u16>>,
 }
 
+pub(crate) fn prompt_box_title(owner: HWND, title: &str) -> Result<Option<String>> {
+    let units: Vec<u16> = title.encode_utf16().collect();
+    prompt_with_title(owner, &units, "重命名盒子")?
+        .map(|units| String::from_utf16(&units).map_err(Into::into))
+        .transpose()
+}
+
 fn prompt(owner: HWND, label: &[u16]) -> Result<Option<Vec<u16>>> {
+    prompt_with_title(owner, label, "重命名")
+}
+
+fn prompt_with_title(owner: HWND, label: &[u16], caption: &str) -> Result<Option<Vec<u16>>> {
     let mut edit = Edit {
         initial: label.iter().copied().chain(Some(0)).collect(),
         edited: None,
     };
-    let template = dialog_template();
+    let template = dialog_template(caption);
     let code = unsafe {
         DialogBoxIndirectParamW(
             None,
@@ -203,7 +214,7 @@ unsafe extern "system" fn on_dialog(window: HWND, message: u32, w: WPARAM, l: LP
 // Standard DLGTEMPLATE with the native dialog manager handling focus,
 // default button, Escape and modal owner. Each DLGITEMTEMPLATE and the
 // template's base address must be DWORD-aligned.
-fn dialog_template() -> Vec<u32> {
+fn dialog_template(caption: &str) -> Vec<u32> {
     fn dword(words: &mut Vec<u16>, value: u32) {
         words.extend([value as u16, (value >> 16) as u16]);
     }
@@ -216,7 +227,7 @@ fn dialog_template() -> Vec<u32> {
     dword(&mut words, style);
     dword(&mut words, 0);
     words.extend([3, 0, 0, 200, 56, 0, 0]); // count, rectangle, no menu/class
-    string(&mut words, "重命名");
+    string(&mut words, caption);
     words.push(9);
     string(&mut words, "Segoe UI");
     for (id, class, xywh, extra_style, text) in [

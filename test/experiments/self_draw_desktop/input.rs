@@ -161,7 +161,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    fn dragged(self, a: Point, b: Point) -> bool {
+    pub(crate) fn dragged(self, a: Point, b: Point) -> bool {
         axis_distance(a.x, b.x) >= i64::from(self.drag_width.max(1))
             || axis_distance(a.y, b.y) >= i64::from(self.drag_height.max(1))
     }
@@ -347,6 +347,24 @@ impl Input {
             Some(Gesture::Item(press)) => press.drag.as_ref().map(|drag| &drag.preview),
             _ => None,
         }
+    }
+
+    #[cfg(windows)]
+    pub fn reset_click_pair(&mut self) {
+        self.last_click = None;
+    }
+
+    #[cfg(windows)]
+    pub fn organized_drag(&self, point: Point, limits: Limits) -> Option<Point> {
+        let Some(Gesture::Item(press)) = self.gesture.as_ref() else {
+            return None;
+        };
+        (self.selection.ids.contains(&press.click.id)
+            && (press.drag.is_some() || limits.dragged(press.click.origin, point)))
+        .then_some(Point {
+            x: point.x - press.click.origin.x,
+            y: point.y - press.click.origin.y,
+        })
     }
 
     pub fn tracking(&self) -> bool {

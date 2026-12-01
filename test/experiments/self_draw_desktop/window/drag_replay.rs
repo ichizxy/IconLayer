@@ -85,6 +85,7 @@ impl Host for ReplayHost<'_> {
             .zip(self.seeds)
             .map(|(path, &(position, folder))| Entry {
                 id: ids.id(&path),
+                identity: crate::host::shell_identity(&path),
                 name: path.to_string_lossy().into_owned(),
                 path,
                 folder,

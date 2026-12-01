@@ -1,10 +1,14 @@
 //! Logical desktop organization. Nothing here opens, changes, or moves files.
 //! Catalogue identities are supplied by the host, never by a paint or hit-test.
 
-use serde::Serialize;
-use std::{collections::BTreeMap, fmt, path::PathBuf};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::PathBuf,
+};
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct ItemId(String);
 
@@ -14,7 +18,7 @@ impl ItemId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct BoxId(pub u64);
 
@@ -26,17 +30,56 @@ pub struct CatalogItem {
     pub source: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+/// Workspace-relative coordinates in 96-DPI units, not screen pixels.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Position {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: 256,
+            height: 232,
+        }
+    }
+}
+
+impl Bounds {
+    fn valid(self) -> bool {
+        const LIMIT: i32 = 32_768;
+        (0..LIMIT).contains(&self.x)
+            && (0..LIMIT).contains(&self.y)
+            && (1..=LIMIT).contains(&self.width)
+            && (1..=LIMIT).contains(&self.height)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "box_id", rename_all = "snake_case")]
 pub enum Home {
     Desktop,
     Box(BoxId),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BoxView {
     pub id: BoxId,
     pub title: String,
+    pub bounds: Bounds,
+    /// Ordered ownership, never a second copy of the project.
+    pub members: Vec<ItemId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -44,6 +87,8 @@ pub struct ItemView {
     #[serde(flatten)]
     pub item: CatalogItem,
     pub home: Home,
+    /// Preferred loose position, kept when the project enters a box.
+    pub position: Option<Position>,
     /// Application artwork only; None uses the host's normal icon.
     pub icon_override: Option<PathBuf>,
 }
@@ -57,12 +102,55 @@ pub struct Snapshot {
     pub dock: Vec<ItemId>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ItemPlacement {
+    pub item: ItemId,
+    #[serde(default)]
+    pub position: Option<Position>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    CreateBox { id: BoxId, title: String },
-    Place { item: ItemId, home: Home },
-    SetPinned { item: ItemId, pinned: bool },
-    SetIcon { item: ItemId, icon: Option<PathBuf> },
+    CreateBox {
+        id: BoxId,
+        title: String,
+    },
+    AddBox {
+        title: String,
+        bounds: Bounds,
+    },
+    RenameBox {
+        id: BoxId,
+        title: String,
+    },
+    SetBoxBounds {
+        id: BoxId,
+        bounds: Bounds,
+    },
+    DissolveBox {
+        id: BoxId,
+    },
+    Place {
+        item: ItemId,
+        home: Home,
+    },
+    PlaceItems {
+        items: Vec<ItemPlacement>,
+        home: Home,
+        #[serde(default)]
+        before: Option<ItemId>,
+    },
+    SetPinned {
+        item: ItemId,
+        pinned: bool,
+    },
+    SetIcon {
+        item: ItemId,
+        icon: Option<PathBuf>,
+    },
+    Undo,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -72,10 +160,25 @@ pub enum Change {
         id: BoxId,
         title: String,
     },
+    BoxRenamed {
+        id: BoxId,
+        title: String,
+    },
+    BoxReshaped {
+        id: BoxId,
+        bounds: Bounds,
+    },
+    BoxDissolved {
+        id: BoxId,
+    },
     HomeChanged {
         item: ItemId,
         from: Home,
         to: Home,
+    },
+    ItemsPlaced {
+        items: Vec<ItemId>,
+        home: Home,
     },
     PinChanged {
         item: ItemId,
@@ -85,6 +188,7 @@ pub enum Change {
         item: ItemId,
         icon_override: Option<PathBuf>,
     },
+    Undone,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -103,7 +207,12 @@ pub enum ModelError {
     MissingBox(BoxId),
     DuplicateBox(BoxId),
     EmptyBoxTitle,
+    InvalidBoxTitle,
+    InvalidBounds,
+    InvalidPlacement,
     EmptyIconPath,
+    InvalidLayout,
+    RevisionLimit,
 }
 
 impl fmt::Display for ModelError {
@@ -116,22 +225,133 @@ impl fmt::Display for ModelError {
             Self::MissingBox(id) => write!(f, "盒子不存在：{}", id.0),
             Self::DuplicateBox(id) => write!(f, "盒子已存在：{}", id.0),
             Self::EmptyBoxTitle => f.write_str("盒子名称不能为空"),
+            Self::InvalidBoxTitle => f.write_str("盒子名称不能超过 80 个字符或包含控制字符"),
+            Self::InvalidBounds => f.write_str("盒子的尺寸或位置无效"),
+            Self::InvalidPlacement => f.write_str("项目位置或顺序无效"),
             Self::EmptyIconPath => f.write_str("图标路径不能为空；恢复外观时不指定路径"),
+            Self::InvalidLayout => f.write_str("布局包含重复归属或无效记录"),
+            Self::RevisionLimit => f.write_str("布局版本已到上限"),
+        }
+    }
+}
+impl std::error::Error for ModelError {}
+
+/// Disk state contains logical records only; paths of observed catalogue items
+/// never become restore instructions. Absent items keep their records.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LayoutState {
+    revision: u64,
+    next_box: u64,
+    boxes: BTreeMap<BoxId, BoxView>,
+    positions: BTreeMap<ItemId, Position>,
+    icons: BTreeMap<ItemId, PathBuf>,
+    dock: Vec<ItemId>,
+}
+
+impl LayoutState {
+    fn validate(&self) -> Result<(), ModelError> {
+        let mut members = BTreeSet::new();
+        for (id, view) in &self.boxes {
+            title(&view.title)?;
+            if *id != view.id
+                || !view.bounds.valid()
+                || view
+                    .members
+                    .iter()
+                    .any(|item| item.0.is_empty() || !members.insert(item))
+            {
+                return Err(ModelError::InvalidLayout);
+            }
+        }
+        if self.boxes.keys().any(|id| id.0 > self.next_box)
+            || self.dock.iter().collect::<BTreeSet<_>>().len() != self.dock.len()
+            || self.dock.iter().any(|id| id.0.is_empty())
+            || self
+                .positions
+                .iter()
+                .any(|(id, position)| id.0.is_empty() || !valid_position(*position))
+            || self
+                .icons
+                .iter()
+                .any(|(id, icon)| id.0.is_empty() || icon.as_os_str().is_empty())
+        {
+            return Err(ModelError::InvalidLayout);
+        }
+        Ok(())
+    }
+
+    fn home(&self, item: &ItemId) -> Home {
+        self.boxes
+            .values()
+            .find(|view| view.members.contains(item))
+            .map_or(Home::Desktop, |view| Home::Box(view.id))
+    }
+
+    fn rekey(&mut self, old: &ItemId, new: &ItemId) {
+        if let Some(position) = self.positions.remove(old) {
+            self.positions.insert(new.clone(), position);
+        }
+        if let Some(icon) = self.icons.remove(old) {
+            self.icons.insert(new.clone(), icon);
+        }
+        for list in self
+            .boxes
+            .values_mut()
+            .map(|view| &mut view.members)
+            .chain([&mut self.dock])
+        {
+            for item in list {
+                if item == old {
+                    *item = new.clone();
+                }
+            }
         }
     }
 }
 
-impl std::error::Error for ModelError {}
-
+#[derive(Clone)]
 pub struct Organizer {
-    revision: u64,
-    boxes: BTreeMap<BoxId, BoxView>,
-    items: BTreeMap<ItemId, ItemView>,
-    dock: Vec<ItemId>,
+    catalogue: BTreeMap<ItemId, CatalogItem>,
+    layout: LayoutState,
+    undo: Vec<LayoutState>,
+}
+
+fn title(value: &str) -> Result<String, ModelError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(ModelError::EmptyBoxTitle);
+    }
+    if value.chars().count() > 80 || value.chars().any(char::is_control) {
+        return Err(ModelError::InvalidBoxTitle);
+    }
+    Ok(value.into())
+}
+
+fn valid_position(position: Position) -> bool {
+    (0..32_768).contains(&position.x) && (0..32_768).contains(&position.y)
 }
 
 impl Organizer {
     pub fn from_catalog(items: impl IntoIterator<Item = CatalogItem>) -> Result<Self, ModelError> {
+        Self::from_layout(items, LayoutState::default())
+    }
+
+    pub fn from_layout(
+        items: impl IntoIterator<Item = CatalogItem>,
+        layout: LayoutState,
+    ) -> Result<Self, ModelError> {
+        layout.validate()?;
+        Ok(Self {
+            catalogue: Self::catalogue(items)?,
+            layout,
+            undo: Vec::new(),
+        })
+    }
+
+    fn catalogue(
+        items: impl IntoIterator<Item = CatalogItem>,
+    ) -> Result<BTreeMap<ItemId, CatalogItem>, ModelError> {
         let mut catalog = BTreeMap::new();
         for item in items {
             if item.id.0.trim().is_empty() {
@@ -141,67 +361,158 @@ impl Organizer {
                 return Err(ModelError::EmptySource);
             }
             let id = item.id.clone();
-            if catalog.contains_key(&id) {
+            if catalog.insert(id.clone(), item).is_some() {
                 return Err(ModelError::DuplicateItem(id));
             }
-            catalog.insert(
-                id,
-                ItemView {
-                    item,
-                    home: Home::Desktop,
-                    icon_override: None,
-                },
-            );
         }
-        Ok(Self {
-            revision: 0,
-            boxes: BTreeMap::new(),
-            items: catalog,
-            dock: Vec::new(),
-        })
+        Ok(catalog)
+    }
+
+    pub fn update_catalog(
+        &mut self,
+        items: impl IntoIterator<Item = CatalogItem>,
+    ) -> Result<(), ModelError> {
+        self.catalogue = Self::catalogue(items)?;
+        Ok(())
+    }
+
+    /// Called only after the host has confirmed the exact renamed Shell object.
+    pub fn retain_renamed_identity(
+        &mut self,
+        old: &ItemId,
+        new: &ItemId,
+    ) -> Result<(), ModelError> {
+        if old != new {
+            for layout in self.undo.iter_mut().chain([&mut self.layout]) {
+                // A retired record for this path cannot own the confirmed object.
+                layout.positions.remove(new);
+                layout.icons.remove(new);
+                layout.dock.retain(|item| item != new);
+                for view in layout.boxes.values_mut() {
+                    view.members.retain(|item| item != new);
+                }
+                layout.rekey(old, new);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.layout.revision
+    }
+    pub fn layout(&self) -> &LayoutState {
+        &self.layout
+    }
+    pub fn member_count(&self, id: BoxId) -> Option<usize> {
+        self.layout.boxes.get(&id).map(|view| view.members.len())
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
     }
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
-            revision: self.revision,
-            boxes: self.boxes.values().cloned().collect(),
-            items: self.items.values().cloned().collect(),
-            dock: self.dock.clone(),
+            revision: self.layout.revision,
+            boxes: self.layout.boxes.values().cloned().collect(),
+            items: self
+                .catalogue
+                .values()
+                .map(|item| ItemView {
+                    item: item.clone(),
+                    home: self.layout.home(&item.id),
+                    position: self.layout.positions.get(&item.id).copied(),
+                    icon_override: self.layout.icons.get(&item.id).cloned(),
+                })
+                .collect(),
+            dock: self.layout.dock.clone(),
         }
     }
 
     pub fn apply(&mut self, command: Command) -> Result<Commit, ModelError> {
-        let change = match command {
+        let mut next = self.layout.clone();
+        let change = if command == Command::Undo {
+            self.undo.last().map(|before| {
+                next = before.clone();
+                // Box handles are never recycled, even following an undo.
+                next.next_box = self.layout.next_box;
+                Change::Undone
+            })
+        } else {
+            self.change(&mut next, command)?
+        };
+        if change.is_some() {
+            next.revision = self
+                .layout
+                .revision
+                .checked_add(1)
+                .ok_or(ModelError::RevisionLimit)?;
+            let before = std::mem::replace(&mut self.layout, next);
+            if change == Some(Change::Undone) {
+                self.undo.pop();
+            } else {
+                if self.undo.len() >= 32 {
+                    self.undo.remove(0);
+                }
+                self.undo.push(before);
+            }
+        }
+        Ok(Commit {
+            revision: self.layout.revision,
+            change,
+        })
+    }
+
+    fn change(
+        &self,
+        next: &mut LayoutState,
+        command: Command,
+    ) -> Result<Option<Change>, ModelError> {
+        Ok(match command {
             Command::CreateBox { id, title } => {
-                let title = title.trim();
-                if title.is_empty() {
-                    return Err(ModelError::EmptyBoxTitle);
-                }
-                if self.boxes.contains_key(&id) {
-                    return Err(ModelError::DuplicateBox(id));
-                }
-                let title = title.to_owned();
-                self.boxes.insert(
-                    id,
-                    BoxView {
-                        id,
-                        title: title.clone(),
-                    },
+                Some(Self::create(next, id, title, Bounds::default())?)
+            }
+            Command::AddBox { title, bounds } => {
+                let id = BoxId(
+                    next.next_box
+                        .checked_add(1)
+                        .ok_or(ModelError::RevisionLimit)?,
                 );
-                Some(Change::BoxCreated { id, title })
+                Some(Self::create(next, id, title, bounds)?)
+            }
+            Command::RenameBox { id, title: value } => {
+                let title = title(&value)?;
+                let view = next.boxes.get_mut(&id).ok_or(ModelError::MissingBox(id))?;
+                (view.title != title).then(|| {
+                    view.title.clone_from(&title);
+                    Change::BoxRenamed { id, title }
+                })
+            }
+            Command::SetBoxBounds { id, bounds } => {
+                if !bounds.valid() {
+                    return Err(ModelError::InvalidBounds);
+                }
+                let view = next.boxes.get_mut(&id).ok_or(ModelError::MissingBox(id))?;
+                (view.bounds != bounds).then(|| {
+                    view.bounds = bounds;
+                    Change::BoxReshaped { id, bounds }
+                })
+            }
+            Command::DissolveBox { id } => {
+                next.boxes.remove(&id).ok_or(ModelError::MissingBox(id))?;
+                Some(Change::BoxDissolved { id })
             }
             Command::Place { item, home } => {
-                if let Home::Box(id) = home {
-                    if !self.boxes.contains_key(&id) {
-                        return Err(ModelError::MissingBox(id));
+                self.require(&item)?;
+                Self::require_box(next, home)?;
+                let from = next.home(&item);
+                (from != home).then(|| {
+                    for view in next.boxes.values_mut() {
+                        view.members.retain(|id| *id != item);
                     }
-                }
-                let view = self
-                    .items
-                    .get_mut(&item)
-                    .ok_or_else(|| ModelError::MissingItem(item.clone()))?;
-                (view.home != home).then(|| {
-                    let from = std::mem::replace(&mut view.home, home);
+                    if let Home::Box(id) = home {
+                        next.boxes.get_mut(&id).unwrap().members.push(item.clone());
+                    }
                     Change::HomeChanged {
                         item,
                         from,
@@ -209,48 +520,127 @@ impl Organizer {
                     }
                 })
             }
-            Command::SetPinned { item, pinned } => {
-                if !self.items.contains_key(&item) {
-                    return Err(ModelError::MissingItem(item));
+            Command::PlaceItems {
+                items,
+                home,
+                before,
+            } => {
+                Self::require_box(next, home)?;
+                let mut moving = BTreeSet::new();
+                for row in &items {
+                    self.require(&row.item)?;
+                    if !moving.insert(row.item.clone())
+                        || row
+                            .position
+                            .is_some_and(|point| home != Home::Desktop || !valid_position(point))
+                    {
+                        return Err(ModelError::InvalidPlacement);
+                    }
                 }
-                match (pinned, self.dock.iter().position(|id| id == &item)) {
+                if let Some(item) = &before
+                    && (home == Home::Desktop || next.home(item) != home || moving.contains(item))
+                {
+                    return Err(ModelError::InvalidPlacement);
+                }
+                for view in next.boxes.values_mut() {
+                    view.members.retain(|id| !moving.contains(id));
+                }
+                if let Home::Box(id) = home {
+                    let members = &mut next.boxes.get_mut(&id).unwrap().members;
+                    let index = before
+                        .as_ref()
+                        .and_then(|item| members.iter().position(|id| id == item))
+                        .unwrap_or(members.len());
+                    members.splice(index..index, items.iter().map(|row| row.item.clone()));
+                } else {
+                    for row in &items {
+                        if let Some(point) = row.position {
+                            next.positions.insert(row.item.clone(), point);
+                        }
+                    }
+                }
+                (*next != self.layout).then(|| Change::ItemsPlaced {
+                    items: items.into_iter().map(|row| row.item).collect(),
+                    home,
+                })
+            }
+            Command::SetPinned { item, pinned } => {
+                self.require(&item)?;
+                match (pinned, next.dock.iter().position(|id| id == &item)) {
                     (true, None) => {
-                        self.dock.push(item.clone());
+                        next.dock.push(item.clone());
                         Some(Change::PinChanged { item, pinned })
                     }
                     (false, Some(index)) => {
-                        self.dock.remove(index);
+                        next.dock.remove(index);
                         Some(Change::PinChanged { item, pinned })
                     }
                     _ => None,
                 }
             }
             Command::SetIcon { item, icon } => {
+                self.require(&item)?;
                 if icon
                     .as_ref()
                     .is_some_and(|path| path.as_os_str().is_empty())
                 {
                     return Err(ModelError::EmptyIconPath);
                 }
-                let view = self
-                    .items
-                    .get_mut(&item)
-                    .ok_or_else(|| ModelError::MissingItem(item.clone()))?;
-                (view.icon_override != icon).then(|| {
-                    view.icon_override = icon.clone();
+                (next.icons.get(&item) != icon.as_ref()).then(|| {
+                    if let Some(path) = &icon {
+                        next.icons.insert(item.clone(), path.clone());
+                    } else {
+                        next.icons.remove(&item);
+                    }
                     Change::IconChanged {
                         item,
                         icon_override: icon,
                     }
                 })
             }
-        };
-        if change.is_some() {
-            self.revision += 1;
-        }
-        Ok(Commit {
-            revision: self.revision,
-            change,
+            Command::Undo => unreachable!(),
         })
+    }
+
+    fn require(&self, item: &ItemId) -> Result<(), ModelError> {
+        self.catalogue
+            .contains_key(item)
+            .then_some(())
+            .ok_or_else(|| ModelError::MissingItem(item.clone()))
+    }
+
+    fn require_box(layout: &LayoutState, home: Home) -> Result<(), ModelError> {
+        if let Home::Box(id) = home
+            && !layout.boxes.contains_key(&id)
+        {
+            return Err(ModelError::MissingBox(id));
+        }
+        Ok(())
+    }
+
+    fn create(
+        layout: &mut LayoutState,
+        id: BoxId,
+        value: String,
+        bounds: Bounds,
+    ) -> Result<Change, ModelError> {
+        let title = title(&value)?;
+        if !bounds.valid() {
+            return Err(ModelError::InvalidBounds);
+        }
+        if layout.boxes.contains_key(&id) {
+            return Err(ModelError::DuplicateBox(id));
+        }
+        layout.boxes.insert(
+            id,
+            BoxView {
+                id,
+                title: title.clone(),
+                bounds,
+                members: Vec::new(),
+            },
+        );
+        layout.next_box = layout.next_box.max(id.0);
+        Ok(Change::BoxCreated { id, title })
     }
 }

@@ -333,7 +333,7 @@ fn isolated_badge_settings_window_updates_live_layers() -> Result<()> {
             monitor: work,
         };
         let host = LiveHost::for_open_check(rows.clone(), area, true)?;
-        DesktopLayer::create(&class, parent.0, host, area, 96)
+        DesktopLayer::create(&class, parent.0, host, area, 96, None)
     });
     let [left, right] = layers;
     let layers = [left?, right?];

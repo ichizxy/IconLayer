@@ -4,18 +4,17 @@ use crate::{
     Result,
     badge_settings::Appearances,
     desktop::{Area, Background, ConfirmedRename, NativeEntry, NativeView, Pidl, Profile, Raster},
-    host::{Entry, Host, Ids},
+    host::{Entry, Host, Ids, file_identity, shell_identity},
     shell::{
         self, FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename,
         background::explorer::ExplorerBackground,
     },
 };
-use organizer::{CatalogItem, Home, ItemId, Organizer};
+use organizer::ItemId;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    fmt::Write,
-    os::windows::{ffi::OsStrExt, fs::MetadataExt},
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
@@ -71,6 +70,7 @@ pub(crate) struct LiveHost {
     area: Area,
     wic: IWICImagingFactory,
     product: bool,
+    organizer_identity: bool,
     badges: Cell<Appearances>,
     controller: Option<HWND>,
     explorer_background: Option<Rc<ExplorerBackground>>,
@@ -113,12 +113,18 @@ impl LiveHost {
             area,
             wic,
             product,
+            organizer_identity: false,
             badges: Cell::default(),
             controller: None,
             explorer_background: None,
             #[cfg(test)]
             open_calls: std::cell::Cell::new(0),
         })
+    }
+
+    pub(crate) fn with_organizer_identity(mut self, enabled: bool) -> Self {
+        self.organizer_identity = enabled;
+        self
     }
 
     pub(crate) fn with_controller(mut self, controller: HWND) -> Self {
@@ -161,7 +167,7 @@ impl LiveHost {
     ) -> Result<Vec<Entry>> {
         let items = LiveItems::new(inventory, self.area, &self.wic).with_badges(self.badges.get());
         if self.product {
-            items.product_entries(icons, ids)
+            items.product_entries(icons, ids, self.organizer_identity)
         } else {
             items.entries(icons, ids)
         }
@@ -243,6 +249,7 @@ impl<'a> LiveItems<'a> {
             .map(|row| {
                 Ok(Entry {
                     id: ids.id(&row.path),
+                    identity: shell_identity(&row.path),
                     path: row.path.clone(),
                     name: row.name.clone(),
                     folder: row.folder,
@@ -253,32 +260,21 @@ impl<'a> LiveItems<'a> {
             .collect()
     }
 
-    fn product_entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>> {
-        // Explorer's parsing identity is losslessly encoded and is separate
-        // from the transient render number. A confirmed in-app rename keeps
-        // that number for this session; there is no persisted reconciliation.
-        let model = Organizer::from_catalog(self.visible().map(|row| CatalogItem {
-            id: catalog_id(&row.path),
-            label: row.name.clone(),
-            source: row.path.clone(),
-        }))
-        .map_err(|_| "无法建立真实桌面项目的整理清单")?;
-        let snapshot = model.snapshot();
-        let mut projected: BTreeMap<_, _> = snapshot
-            .items
-            .into_iter()
-            .filter(|view| view.home == Home::Desktop)
-            .map(|view| (view.item.source.clone(), view.item))
-            .collect();
-        // Keep Explorer order and physical positions; the organizer owns who
-        // is shown, and Shell still provides the icon and available actions.
+    fn product_entries(
+        &self,
+        icons: i32,
+        ids: &mut Ids,
+        stable_identity: bool,
+    ) -> Result<Vec<Entry>> {
+        // Render IDs are still the existing per-session Shell binding. The
+        // layout may retain the underlying local object across a rename.
         self.visible()
-            .filter_map(|row| projected.remove(&row.path).map(|item| (row, item)))
-            .map(|(row, item)| {
+            .map(|row| {
                 Ok(Entry {
-                    id: ids.projected(&item.id),
-                    path: item.source,
-                    name: item.label,
+                    id: ids.projected(&shell_identity(&row.path)),
+                    identity: row_identity(&row.path, stable_identity && row.filesystem),
+                    path: row.path.clone(),
+                    name: row.name.clone(),
                     folder: row.folder,
                     icon: self.entry_icon(row, icons)?,
                     native_position: Some(row.position),
@@ -286,7 +282,6 @@ impl<'a> LiveItems<'a> {
             })
             .collect()
     }
-
     fn entry_icon(&self, row: &NativeEntry, size: i32) -> Result<Raster> {
         if row.filesystem {
             shell::icon_with_appearance(&row.path, size, self.wic, self.badges)
@@ -297,14 +292,11 @@ impl<'a> LiveItems<'a> {
     }
 }
 
-fn catalog_id(path: &Path) -> ItemId {
-    let mut key = String::from("shell:");
-    for octet in path.as_os_str().encode_wide() {
-        // Each UTF-16 code unit is four digits, so even non-Unicode shell
-        // parsing names never alias by a lossy U+FFFD conversion.
-        let _ = write!(key, "{octet:04x}");
-    }
-    ItemId::new(key)
+fn row_identity(path: &Path, filesystem: bool) -> ItemId {
+    filesystem
+        .then(|| file_identity(path))
+        .flatten()
+        .unwrap_or_else(|| shell_identity(path))
 }
 
 fn restricted_open(item: &NativeEntry) -> bool {
@@ -342,6 +334,15 @@ fn restricted_open(item: &NativeEntry) -> bool {
 }
 
 impl Host for LiveHost {
+    fn organizer_identity(&self, path: &Path) -> ItemId {
+        let filesystem = self.organizer_identity
+            && self
+                .inventory
+                .borrow()
+                .iter()
+                .any(|row| row.path == path && row.filesystem);
+        row_identity(path, filesystem)
+    }
     fn is_live(&self) -> bool {
         true
     }
@@ -451,7 +452,7 @@ impl Host for LiveHost {
                 .iter_mut()
                 .find(|row| row.path == before && self.area.contains(row.position))
                 .ok_or("改名时原项目已离开工作区；请刷新桌面")?;
-            ids.rekey_projected(&catalog_id(before), catalog_id(&result.path), id)?;
+            ids.rekey_projected(&shell_identity(before), shell_identity(&result.path), id)?;
             // The next right-click uses the object returned by SetNameOf,
             // not the old path or a different item found with the new name.
             row.path.clone_from(&result.path);

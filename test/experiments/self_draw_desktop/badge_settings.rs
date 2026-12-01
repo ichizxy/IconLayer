@@ -99,20 +99,23 @@ struct Settings {
     icon_badges: Preferences,
 }
 
+pub(crate) fn user_directory() -> Result<PathBuf> {
+    let root = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)? };
+    let path = unsafe {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+        let path = PathBuf::from(OsString::from_wide(root.as_wide()));
+        CoTaskMemFree(Some(root.0.cast()));
+        path
+    };
+    Ok(path.join("DesktopDrawing"))
+}
+
 pub(crate) struct Store(PathBuf);
 
 impl Store {
     pub(crate) fn for_user() -> Result<Self> {
-        let root = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)? };
-        let path = unsafe {
-            use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-            let path = PathBuf::from(OsString::from_wide(root.as_wide()));
-            CoTaskMemFree(Some(root.0.cast()));
-            path
-        };
-        Ok(Self(path.join("DesktopDrawing").join("settings.json")))
+        Ok(Self(user_directory()?.join("settings.json")))
     }
-
     #[cfg(test)]
     pub(crate) fn isolated(path: PathBuf) -> Self {
         Self(path)

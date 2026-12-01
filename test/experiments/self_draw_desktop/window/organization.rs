@@ -1,0 +1,1062 @@
+use super::*;
+use organizer::{
+    Bounds, BoxId, CatalogItem, Command, Home, ItemId, ItemPlacement, LayoutState, Organizer,
+    Position, Snapshot,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{File, OpenOptions},
+    io::{ErrorKind, Write},
+    os::windows::fs::OpenOptionsExt,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SavedLayout {
+    version: u32,
+    layout: LayoutState,
+}
+
+pub(super) struct Workspace {
+    pub(super) model: Organizer,
+    store: Option<PathBuf>,
+    _lock: Option<File>,
+}
+
+impl Workspace {
+    pub(super) fn load(entries: &[Entry], store: Option<PathBuf>) -> Result<Self> {
+        let lock = store
+            .as_ref()
+            .map(|file| -> Result<File> {
+                use windows::Win32::Storage::FileSystem::{
+                    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+                };
+                let parent = file.parent().ok_or("收纳布局缺少保存目录")?;
+                fs::create_dir_all(parent)?;
+                // An exclusive writer survives the atomic replacement of the JSON.
+                // The empty lock file is not removed, avoiding two concurrent owners.
+                let lockfile = file.with_extension("lock");
+                Ok(OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .share_mode(FILE_SHARE_READ.0)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                    .open(lockfile)
+                    .map_err(|e| format!("布局可能在另一预览中使用：{e}"))?)
+            })
+            .transpose()?;
+        let layout = match store.as_ref().map(fs::read).transpose() {
+            Ok(Some(bytes)) => {
+                let file: SavedLayout =
+                    serde_json::from_slice(&bytes).map_err(|e| format!("读取收纳布局：{e}"))?;
+                if file.version != 1 {
+                    return Err("不支持此收纳布局版本".into());
+                }
+                file.layout
+            }
+            Ok(None) => LayoutState::default(),
+            Err(error) if error.kind() == ErrorKind::NotFound => LayoutState::default(),
+            Err(error) => return Err(format!("读取收纳布局：{error}").into()),
+        };
+        Ok(Self {
+            model: Organizer::from_layout(catalogue(entries), layout)?,
+            store,
+            _lock: lock,
+        })
+    }
+
+    pub(super) fn save(&self, candidate: &Organizer) -> Result<()> {
+        let Some(target) = &self.store else {
+            return Ok(());
+        };
+        let parent = target.parent().ok_or("收纳布局缺少保存目录")?;
+        fs::create_dir_all(parent)?;
+        let bytes = serde_json::to_vec_pretty(&SavedLayout {
+            version: 1,
+            layout: candidate.layout().clone(),
+        })?;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (temporary, mut file) = loop {
+            let count = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!("layout-{}-{count}.tmp", std::process::id()));
+            match OpenOptions::new().create_new(true).write(true).open(&path) {
+                Ok(file) => break (path, file),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(format!("保存收纳布局：{error}").into()),
+            }
+        };
+        let flushed = file.write_all(&bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = flushed.and_then(|()| fs::rename(&temporary, target)) {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("保存收纳布局：{error}").into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn catalogue(entries: &[Entry]) -> impl Iterator<Item = CatalogItem> + '_ {
+    entries.iter().map(|entry| CatalogItem {
+        id: entry.identity.clone(),
+        label: entry.name.clone(),
+        source: entry.path.clone(),
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct Geometry {
+    pub(crate) create: Option<Rect>,
+    pub(crate) panels: Vec<Panel>,
+    pub(super) homes: BTreeMap<usize, (ItemId, Home)>,
+}
+
+pub(crate) struct Panel {
+    pub(crate) id: BoxId,
+    pub(crate) rect: Rect,
+    pub(crate) header: Rect,
+    pub(crate) body: Rect,
+    pub(crate) menu: Rect,
+    pub(crate) resize: Rect,
+    pub(crate) title: windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
+    pub(super) logical: Bounds,
+}
+
+fn rect(left: i32, top: i32, width: i32, height: i32) -> Rect {
+    Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+fn width(r: Rect) -> i32 {
+    r.right - r.left
+}
+fn height(r: Rect) -> i32 {
+    r.bottom - r.top
+}
+
+const SNAP: i32 = 8;
+
+fn snap(v: i32, step: i32) -> i32 {
+    ((v + step / 2).div_euclid(step)) * step
+}
+
+fn dip(v: i32, dpi: u32) -> i32 {
+    ((i64::from(v).max(0) * 96 + i64::from(dpi) / 2) / i64::from(dpi)) as i32
+}
+
+fn physical(p: &Profile, value: Position) -> Point {
+    // Profile::px clamps pixel sizes to 1; positions have a genuine zero.
+    let px = |v| if v == 0 { 0 } else { p.px(v) };
+    Point {
+        x: px(value.x),
+        y: px(value.y),
+    }
+}
+
+fn logical(p: &Profile, value: Point) -> Position {
+    Position {
+        x: dip(value.x, p.dpi),
+        y: dip(value.y, p.dpi),
+    }
+}
+
+fn loose_footprint(p: &Profile, cell: Point) -> Rect {
+    rect(cell.x, cell.y, p.grid.step.x, p.grid.step.y)
+}
+
+fn panel_rect(p: &Profile, bounds: Bounds, count: usize) -> Result<Rect> {
+    let usable = p.grid.bounds;
+    let pad = p.px(8);
+    let head = p.px(36);
+    let minimum_width = (p.grid.step.x + 2 * pad).max(p.px(152));
+    let minimum_height = p.grid.step.y + head + 2 * pad;
+    if width(usable) < minimum_width || height(usable) < minimum_height {
+        return Err("当前工作区没有可显示盒子的空间".into());
+    }
+    let origin = physical(
+        p,
+        Position {
+            x: bounds.x,
+            y: bounds.y,
+        },
+    );
+    let w = p.px(bounds.width).clamp(minimum_width, width(usable));
+    let h = p.px(bounds.height).clamp(minimum_height, height(usable));
+    let columns = ((w - 2 * pad) / p.grid.step.x) as usize;
+    let rows = ((h - head - 2 * pad) / p.grid.step.y) as usize;
+    if count > columns * rows {
+        return Err("盒子空间不足，先拉大盒子再放入项目".into());
+    }
+    Ok(rect(
+        origin.x.clamp(usable.left, usable.right - w),
+        origin.y.clamp(usable.top, usable.bottom - h),
+        w,
+        h,
+    ))
+}
+
+impl Geometry {
+    pub(super) fn arrange(
+        profile: &Profile,
+        text: &Text,
+        entries: &[Entry],
+        snapshot: &Snapshot,
+        base: &BTreeMap<usize, Point>,
+        slots: &[Point],
+    ) -> Result<(Self, BTreeMap<usize, Point>)> {
+        let p = profile;
+        let usable = p.grid.bounds;
+        let pad = p.px(8);
+        let head = p.px(36);
+        let create = rect(usable.right - p.px(44), usable.top + pad, head, head);
+        let mut reserved = vec![create];
+        let mut geometry = Self {
+            create: Some(create),
+            ..Self::default()
+        };
+        let mut positions = BTreeMap::new();
+        let by_item: BTreeMap<_, _> = entries
+            .iter()
+            .map(|entry| (entry.identity.clone(), entry.id))
+            .collect();
+        for view in &snapshot.items {
+            geometry
+                .homes
+                .insert(by_item[&view.item.id], (view.item.id.clone(), view.home));
+        }
+        for view in &snapshot.boxes {
+            let active: Vec<_> = view
+                .members
+                .iter()
+                .filter_map(|id| by_item.get(id).copied())
+                .collect();
+            let frame = panel_rect(p, view.bounds, view.members.len())?;
+            if reserved.iter().any(|r| frame.intersection(*r).is_some()) {
+                return Err("盒子不能覆盖其他盒子或新建按钮".into());
+            }
+            reserved.push(frame);
+            let body = Rect {
+                top: frame.top + head,
+                ..frame
+            };
+            let header = Rect {
+                bottom: body.top,
+                ..frame
+            };
+            let menu = rect(frame.right - head, frame.top, head, head);
+            let grip = p.px(16);
+            let resize = rect(frame.right - grip, frame.bottom - grip, grip, grip);
+            let columns = ((width(frame) - 2 * pad) / p.grid.step.x) as usize;
+            for (i, id) in active.into_iter().enumerate() {
+                positions.insert(
+                    id,
+                    Point {
+                        x: frame.left + pad + (i % columns) as i32 * p.grid.step.x,
+                        y: header.bottom + pad + (i / columns) as i32 * p.grid.step.y,
+                    },
+                );
+            }
+            let normalized = logical(
+                p,
+                Point {
+                    x: frame.left,
+                    y: frame.top,
+                },
+            );
+            geometry.panels.push(Panel {
+                id: view.id,
+                rect: frame,
+                header,
+                body,
+                menu,
+                resize,
+                title: text.panel_title(&view.title, (menu.left - frame.left - pad).max(1), p)?,
+                logical: Bounds {
+                    x: normalized.x,
+                    y: normalized.y,
+                    width: dip(width(frame), p.dpi),
+                    height: dip(height(frame), p.dpi),
+                },
+            });
+        }
+        let conflicts = |tile: Rect| reserved.iter().any(|r| tile.intersection(*r).is_some());
+        let mut occupied = Vec::new();
+        let mut explicit = Vec::new();
+        let mut deferred = Vec::new();
+        let mut loose: Vec<_> = snapshot
+            .items
+            .iter()
+            .filter(|i| i.home == Home::Desktop)
+            .collect();
+        loose.sort_by_key(|item| item.position.is_none());
+        for item in loose {
+            let id = by_item[&item.item.id];
+            let old = base.get(&id).copied().unwrap_or(p.grid.origin);
+            let preferred = item.position.map_or(old, |xy| physical(p, xy));
+            let tile = loose_footprint(p, preferred);
+            let fits = !explicit
+                .iter()
+                .any(|existing: &Rect| existing.intersection(tile).is_some());
+            let wholly_visible = tile.intersection(usable) == Some(tile);
+            if !conflicts(tile) && fits && (item.position.is_none() || wholly_visible) {
+                positions.insert(id, preferred);
+                occupied.push(tile);
+                if item.position.is_some() {
+                    explicit.push(tile);
+                }
+            } else {
+                deferred.push((id, preferred));
+            }
+        }
+        for (id, preferred) in deferred {
+            let available = |cell| {
+                let tile = loose_footprint(p, cell);
+                tile.intersection(usable) == Some(tile)
+                    && !conflicts(tile)
+                    && !occupied
+                        .iter()
+                        .any(|existing| existing.intersection(tile).is_some())
+            };
+            let best = slots
+                .iter()
+                .copied()
+                .filter(|&cell| available(cell))
+                .min_by_key(|cell| {
+                    let x = i64::from(cell.x - preferred.x);
+                    let y = i64::from(cell.y - preferred.y);
+                    (x * x + y * y, cell.y, cell.x)
+                })
+                .or_else(|| {
+                    let step = p.px(SNAP) as usize;
+                    (usable.top..usable.bottom - p.grid.step.y + 1)
+                        .step_by(step)
+                        .flat_map(|y| {
+                            (usable.left..usable.right - p.grid.step.x + 1)
+                                .step_by(step)
+                                .map(move |x| Point { x, y })
+                        })
+                        .find(|&cell| available(cell))
+                })
+                .ok_or("留出的桌面空间不足以显示所有散放项目")?;
+            positions.insert(id, best);
+            occupied.push(loose_footprint(p, best));
+        }
+        Ok((geometry, positions))
+    }
+
+    pub(super) fn furniture_hot(&self, at: Option<Point>) -> Option<(Option<BoxId>, bool)> {
+        let at = at?;
+        if self.create.is_some_and(|r| r.contains(at)) {
+            return Some((None, false));
+        }
+        let panel = self.panel_at(at)?;
+        if panel.resize.contains(at) {
+            Some((Some(panel.id), true))
+        } else {
+            panel.menu.contains(at).then_some((Some(panel.id), false))
+        }
+    }
+
+    pub(super) fn panel_at(&self, p: Point) -> Option<&Panel> {
+        self.panels.iter().find(|panel| panel.rect.contains(p))
+    }
+
+    pub(super) fn default_box(&self, profile: &Profile, name: String) -> Result<Command> {
+        let mut bounds = Bounds::default();
+        bounds.width = bounds
+            .width
+            .max(dip(2 * profile.grid.step.x + profile.px(16), profile.dpi) + 1);
+        bounds.height = bounds
+            .height
+            .max(dip(2 * profile.grid.step.y + profile.px(52), profile.dpi) + 1);
+        let usable = profile.grid.bounds;
+        for y in (16..dip(usable.bottom, profile.dpi)).step_by(24) {
+            for x in (16..dip(usable.right, profile.dpi)).rev().step_by(24) {
+                let candidate = Bounds { x, y, ..bounds };
+                let frame = panel_rect(profile, candidate, 0)?;
+                if self
+                    .create
+                    .is_none_or(|button| button.intersection(frame).is_none())
+                    && self
+                        .panels
+                        .iter()
+                        .all(|other| other.rect.intersection(frame).is_none())
+                {
+                    return Ok(Command::AddBox {
+                        title: name,
+                        bounds: Bounds {
+                            x: dip(frame.left, profile.dpi),
+                            y: dip(frame.top, profile.dpi),
+                            width: dip(width(frame), profile.dpi),
+                            height: dip(height(frame), profile.dpi),
+                        },
+                    });
+                }
+            }
+        }
+        Err("没有可放置新盒子的空位".into())
+    }
+
+    pub(super) fn drop_command(
+        &self,
+        profile: &Profile,
+        visuals: &[Visual],
+        selected: &BTreeSet<usize>,
+        point: Point,
+        delta: Point,
+    ) -> Option<Command> {
+        if !profile.grid.bounds.contains(point) || self.create.is_some_and(|r| r.contains(point)) {
+            return None;
+        }
+        // The rendered order is the order of a group added to a box.
+        if let Some(panel) = self.panel_at(point) {
+            let before = visuals
+                .iter()
+                .find(|v| {
+                    self.homes
+                        .get(&v.item.id)
+                        .is_some_and(|(_, home)| *home == Home::Box(panel.id))
+                        && !selected.contains(&v.item.id)
+                        && loose_footprint(profile, v.item.cell).contains(point)
+                })
+                .and_then(|v| self.homes.get(&v.item.id))
+                .map(|(id, _)| id.clone());
+            return Some(Command::PlaceItems {
+                items: self.selected(visuals, selected),
+                home: Home::Box(panel.id),
+                before,
+            });
+        }
+        let step = profile.px(SNAP);
+        let mut members = Vec::new();
+        let mut moved = Vec::new();
+        let first = visuals.iter().find(|v| selected.contains(&v.item.id))?;
+        let alignment = Point {
+            x: snap(first.item.cell.x + delta.x, step) - first.item.cell.x,
+            y: snap(first.item.cell.y + delta.y, step) - first.item.cell.y,
+        };
+        for visual in visuals.iter().filter(|v| selected.contains(&v.item.id)) {
+            let (id, _) = self.homes.get(&visual.item.id)?;
+            let cell = Point {
+                x: visual.item.cell.x + alignment.x,
+                y: visual.item.cell.y + alignment.y,
+            };
+            let tile = loose_footprint(profile, cell);
+            if tile.intersection(profile.grid.bounds) != Some(tile)
+                || self
+                    .panels
+                    .iter()
+                    .any(|panel| tile.intersection(panel.rect).is_some())
+                || self
+                    .create
+                    .is_some_and(|button| tile.intersection(button).is_some())
+                || visuals.iter().any(|other| {
+                    !selected.contains(&other.item.id)
+                        && tile
+                            .intersection(loose_footprint(profile, other.item.cell))
+                            .is_some()
+                })
+                || moved
+                    .iter()
+                    .any(|other| tile.intersection(*other).is_some())
+            {
+                return None;
+            }
+            moved.push(tile);
+            members.push(ItemPlacement {
+                item: id.clone(),
+                position: Some(logical(profile, cell)),
+            });
+        }
+        Some(Command::PlaceItems {
+            items: members,
+            home: Home::Desktop,
+            before: None,
+        })
+    }
+
+    pub(super) fn selected(
+        &self,
+        visuals: &[Visual],
+        selected: &BTreeSet<usize>,
+    ) -> Vec<ItemPlacement> {
+        visuals
+            .iter()
+            .filter(|v| selected.contains(&v.item.id))
+            .filter_map(|v| self.homes.get(&v.item.id))
+            .map(|(item, _)| ItemPlacement {
+                item: item.clone(),
+                position: None,
+            })
+            .collect()
+    }
+
+    pub(super) fn inspect(&self) -> Value {
+        let r = |r: Rect| [r.left, r.top, r.right, r.bottom];
+        json!({"snap_dip": SNAP, "create": self.create.map(r), "boxes": self.panels.iter().map(|panel| json!({
+            "id": panel.id,"rect":r(panel.rect), "header":r(panel.header),"body":r(panel.body),
+            "menu":r(panel.menu),"resize":r(panel.resize)
+        })).collect::<Vec<_>>()})
+    }
+}
+
+pub(super) fn gesture_bounds(
+    profile: &Profile,
+    original: Bounds,
+    delta: Point,
+    resize: bool,
+) -> Bounds {
+    let unit = |v| ((i64::from(v) * 96) / i64::from(profile.dpi)) as i32;
+    let range = profile.grid.bounds;
+    let w = dip(width(range), profile.dpi);
+    let h = dip(height(range), profile.dpi);
+    let dx = snap(unit(delta.x), SNAP);
+    let dy = snap(unit(delta.y), SNAP);
+    if resize {
+        Bounds {
+            width: (original.width + dx).clamp(
+                original.width.clamp(1, 152),
+                (w - original.x).max(original.width),
+            ),
+            height: (original.height + dy).clamp(
+                original.height.clamp(1, 100),
+                (h - original.y).max(original.height),
+            ),
+            ..original
+        }
+    } else {
+        Bounds {
+            x: (original.x + dx).clamp(0, (w - original.width).max(0)),
+            y: (original.y + dy).clamp(0, (h - original.height).max(0)),
+            ..original
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Press {
+    Create,
+    Shape {
+        id: BoxId,
+        origin: Point,
+        bounds: Bounds,
+        resize: bool,
+    },
+    Menu {
+        id: BoxId,
+        origin: Point,
+        right: bool,
+    },
+}
+
+pub(super) enum Intent {
+    Commit(Command),
+    Create,
+    BoxMenu(BoxId, Point),
+    FurnitureMenu(Point),
+    MoveMenu,
+}
+
+impl Model {
+    pub(super) fn commit_organizer(&mut self, command: Command) -> Result<organizer::Commit> {
+        let workspace = self
+            .organizer
+            .as_ref()
+            .ok_or("收纳只在正式桌面的主显示器或正式预览中可用")?;
+        let exact_positions: Vec<_> = match &command {
+            Command::PlaceItems {
+                items,
+                home: Home::Desktop,
+                ..
+            } => items
+                .iter()
+                .filter_map(|row| row.position.map(|position| (row.item.clone(), position)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut candidate = workspace.model.clone();
+        let commit = candidate.apply(command)?;
+        if commit.change.is_some() {
+            let projection = self.project(&self.entries, Some(&candidate))?;
+            if exact_positions.iter().any(|(item, wanted)| {
+                let wanted = physical(&self.profile, *wanted);
+                !projection.visuals.iter().any(|v| {
+                    v.item.cell == wanted
+                        && projection
+                            .geometry
+                            .homes
+                            .get(&v.item.id)
+                            .is_some_and(|(id, _)| id == item)
+                })
+            }) {
+                return Err("目标位置被占用或超出桌面工作区".into());
+            }
+            // A single commit order for every caller: validate both model and
+            // visible addresses, atomically save, then publish both consumers.
+            workspace.save(&candidate)?;
+            self.organizer.as_mut().unwrap().model = candidate;
+            self.install(projection);
+        }
+        self.last = json!({"kind":"organizer","commit":commit});
+        Ok(commit)
+    }
+
+    pub(super) fn organizer_placement_preview(&self) -> Option<Vec<Rect>> {
+        self.organizer.as_ref()?;
+        let at = self.pointer?;
+        let drag = self.input.drag()?;
+        if self.use_shell_folder(at) {
+            return None;
+        }
+        let frames = match self.geometry.drop_command(
+            &self.profile,
+            &self.visuals,
+            self.input.selected(),
+            at,
+            drag.delta,
+        ) {
+            Some(Command::PlaceItems {
+                items,
+                home: Home::Desktop,
+                ..
+            }) => items
+                .into_iter()
+                .filter_map(|row| {
+                    row.position
+                        .map(|point| loose_footprint(&self.profile, physical(&self.profile, point)))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Some(frames)
+    }
+
+    pub(super) fn use_shell_folder(&self, at: Point) -> bool {
+        if self.live
+            || self.geometry.panel_at(at).is_some()
+            || self.geometry.homes.iter().any(|(id, (_, home))| {
+                matches!(home, Home::Box(_)) && self.input.selected().contains(id)
+            })
+        {
+            return false;
+        }
+        let layout = self.hit_layout();
+        self.input.hit(&layout, at).is_some_and(|id| {
+            !self.input.selected().contains(&id)
+                && self.hits.iter().any(|item| item.id == id && item.folder)
+        })
+    }
+
+    /// Some means the furniture owns this input; an empty intent still
+    /// suppresses item/Explorer handling where a panel is painted.
+    pub(super) fn organize_input(&mut self, event: Event) -> Option<Option<Intent>> {
+        self.organizer.as_ref()?;
+        match event {
+            Event::Cancel | Event::Focus(false) => {
+                self.organizer_press = None;
+                self.organizer_aim = None;
+                None
+            }
+            Event::LeftDown(point, _, _) if !self.input.tracking() => {
+                self.organizer_aim = None;
+                let hit = self.input.hit(&self.hit_layout(), point);
+                self.organizer_press = if self.geometry.create.is_some_and(|r| r.contains(point)) {
+                    Some(Press::Create)
+                } else if let Some(panel) = self.geometry.panel_at(point) {
+                    if panel.menu.contains(point) {
+                        Some(Press::Menu {
+                            id: panel.id,
+                            origin: point,
+                            right: false,
+                        })
+                    } else if panel.header.contains(point) || panel.resize.contains(point) {
+                        Some(Press::Shape {
+                            id: panel.id,
+                            origin: point,
+                            bounds: panel.logical,
+                            resize: panel.resize.contains(point),
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if self.organizer_press.is_some()
+                    || (hit.is_none() && self.geometry.panel_at(point).is_some())
+                {
+                    self.input.reset_click_pair();
+                    return Some(None);
+                }
+                None
+            }
+            Event::RightDown(point) if !self.input.tracking() => {
+                if self.geometry.create.is_some_and(|r| r.contains(point)) {
+                    self.organizer_press = Some(Press::Create);
+                    return Some(None);
+                }
+                if let Some(panel) = self.geometry.panel_at(point)
+                    && (panel.header.contains(point)
+                        || panel.resize.contains(point)
+                        || self.input.hit(&self.hit_layout(), point).is_none())
+                {
+                    self.input.reset_click_pair();
+                    self.organizer_press = Some(Press::Menu {
+                        id: panel.id,
+                        origin: point,
+                        right: true,
+                    });
+                    return Some(None);
+                }
+                None
+            }
+            Event::Move(point, _) if self.organizer_press.is_some() => {
+                if let Some(Press::Shape {
+                    id,
+                    origin,
+                    bounds,
+                    resize,
+                }) = self.organizer_press
+                {
+                    let size = gesture_bounds(
+                        &self.profile,
+                        bounds,
+                        Point {
+                            x: point.x - origin.x,
+                            y: point.y - origin.y,
+                        },
+                        resize,
+                    );
+                    let count = self
+                        .organizer
+                        .as_ref()
+                        .unwrap()
+                        .model
+                        .member_count(id)
+                        .unwrap_or(0);
+                    self.organizer_aim =
+                        panel_rect(&self.profile, size, count).ok().filter(|frame| {
+                            self.geometry
+                                .create
+                                .is_none_or(|r| frame.intersection(r).is_none())
+                                && self.geometry.panels.iter().all(|other| {
+                                    other.id == id || frame.intersection(other.rect).is_none()
+                                })
+                        });
+                }
+                Some(None)
+            }
+            Event::LeftUp(point, _, _) => {
+                self.organizer_aim = None;
+                if let Some(press) = self.organizer_press.take() {
+                    return Some(match press {
+                        Press::Create
+                            if self.geometry.create.is_some_and(|r| r.contains(point)) =>
+                        {
+                            Some(Intent::Create)
+                        }
+                        Press::Shape {
+                            id,
+                            origin,
+                            bounds,
+                            resize,
+                        } if self.profile.limits.dragged(origin, point) => {
+                            let next = gesture_bounds(
+                                &self.profile,
+                                bounds,
+                                Point {
+                                    x: point.x - origin.x,
+                                    y: point.y - origin.y,
+                                },
+                                resize,
+                            );
+                            (next != bounds).then_some(Intent::Commit(Command::SetBoxBounds {
+                                id,
+                                bounds: next,
+                            }))
+                        }
+                        Press::Menu {
+                            id,
+                            origin,
+                            right: false,
+                        } if !self.profile.limits.dragged(origin, point) => {
+                            Some(Intent::BoxMenu(id, point))
+                        }
+                        _ => None,
+                    });
+                }
+                let delta = self.input.organized_drag(point, self.profile.limits)?;
+                if self.use_shell_folder(point) {
+                    return None;
+                }
+                let command = self.geometry.drop_command(
+                    &self.profile,
+                    &self.visuals,
+                    self.input.selected(),
+                    point,
+                    delta,
+                );
+                self.send(Event::Cancel);
+                self.drag = None;
+                self.effect = DROPEFFECT_NONE;
+                Some(command.map(Intent::Commit))
+            }
+            Event::RightUp(point) if self.organizer_press.is_some() => {
+                Some(match self.organizer_press.take() {
+                    Some(Press::Create)
+                        if self.geometry.create.is_some_and(|r| r.contains(point)) =>
+                    {
+                        Some(Intent::FurnitureMenu(point))
+                    }
+                    Some(Press::Menu {
+                        id,
+                        origin,
+                        right: true,
+                    }) if !self.profile.limits.dragged(origin, point) => {
+                        Some(Intent::BoxMenu(id, point))
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Window {
+    pub(super) fn organize(&self, window: HWND, intent: Intent) {
+        if self.busy.replace(true) {
+            return;
+        }
+        let result = self.execute_organizer(window, intent);
+        self.busy.set(false);
+        if let Err(error) = result {
+            self.model.borrow_mut().last = json!({"kind":"error","message":error.to_string()});
+            let message: Vec<_> = error.to_string().encode_utf16().chain([0]).collect();
+            unsafe {
+                MessageBoxW(
+                    Some(window),
+                    windows::core::PCWSTR(message.as_ptr()),
+                    w!("收纳"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(window), None, false);
+        }
+        self.report();
+    }
+
+    pub(super) fn execute_organizer(&self, window: HWND, intent: Intent) -> Result<()> {
+        match intent {
+            Intent::Commit(command) => {
+                self.model.borrow_mut().commit_organizer(command)?;
+            }
+            Intent::Create => {
+                let mut model = self.model.borrow_mut();
+                let state = model
+                    .organizer
+                    .as_ref()
+                    .ok_or("收纳不可用")?
+                    .model
+                    .snapshot();
+                let name = (1..)
+                    .map(|i| format!("盒子 {i}"))
+                    .find(|name| state.boxes.iter().all(|view| view.title != *name))
+                    .unwrap();
+                let command = model.geometry.default_box(&model.profile, name)?;
+                model.commit_organizer(command)?;
+            }
+            Intent::BoxMenu(id, point) => {
+                let (title, selected, from_here) = {
+                    let model = self.model.borrow();
+                    let snapshot = model
+                        .organizer
+                        .as_ref()
+                        .ok_or("收纳不可用")?
+                        .model
+                        .snapshot();
+                    let title = snapshot
+                        .boxes
+                        .into_iter()
+                        .find(|view| view.id == id)
+                        .ok_or("盒子已不存在")?
+                        .title;
+                    let items = model
+                        .geometry
+                        .selected(&model.visuals, model.input.selected());
+                    let member_ids: BTreeSet<_> = model
+                        .geometry
+                        .homes
+                        .values()
+                        .filter(|(_, home)| *home == Home::Box(id))
+                        .map(|(id, _)| id)
+                        .collect();
+                    let from_here = items
+                        .iter()
+                        .filter(|row| member_ids.contains(&row.item))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    (title, items, from_here)
+                };
+                let menu = Menu::new()?;
+                menu.add(1, "重命名…", true)?;
+                menu.add(2, "将选中项目移入此盒\tCtrl+M", !selected.is_empty())?;
+                menu.add(3, "从盒子移出所选项目", !from_here.is_empty())?;
+                menu.add(4, "解散盒子（保留文件）", true)?;
+                let command = match menu.open(window, point)? {
+                    1 => shell::prompt_box_title(window, &title)?
+                        .map(|title| Command::RenameBox { id, title }),
+                    2 => Some(Command::PlaceItems {
+                        items: selected,
+                        home: Home::Box(id),
+                        before: None,
+                    }),
+                    3 => Some(Command::PlaceItems {
+                        items: from_here,
+                        home: Home::Desktop,
+                        before: None,
+                    }),
+                    4 => Some(Command::DissolveBox { id }),
+                    _ => None,
+                };
+                if let Some(command) = command {
+                    self.model.borrow_mut().commit_organizer(command)?;
+                }
+            }
+            Intent::FurnitureMenu(point) => {
+                let (selected, can_undo) = {
+                    let model = self.model.borrow();
+                    (
+                        !model.input.selected().is_empty(),
+                        model
+                            .organizer
+                            .as_ref()
+                            .is_some_and(|ws| ws.model.can_undo()),
+                    )
+                };
+                let menu = Menu::new()?;
+                menu.add(1, "新建盒子\tCtrl+Shift+N", true)?;
+                menu.add(2, "移至盒子…\tCtrl+M", selected)?;
+                menu.add(3, "撤销收纳\tCtrl+Z", can_undo)?;
+                let next = match menu.open(window, point)? {
+                    1 => Intent::Create,
+                    2 => Intent::MoveMenu,
+                    3 => Intent::Commit(Command::Undo),
+                    _ => return Ok(()),
+                };
+                self.execute_organizer(window, next)?;
+            }
+            Intent::MoveMenu => {
+                let (items, inside, boxes, at) = {
+                    let model = self.model.borrow();
+                    let workspace = model.organizer.as_ref().ok_or("收纳不可用")?;
+                    let items = model
+                        .geometry
+                        .selected(&model.visuals, model.input.selected());
+                    let inside = model.geometry.homes.iter().any(|(id, (_, home))| {
+                        model.input.selected().contains(id) && matches!(home, Home::Box(_))
+                    });
+                    let at = model
+                        .input
+                        .focus()
+                        .and_then(|id| model.visuals.iter().find(|v| v.item.id == id))
+                        .map_or(Point { x: 12, y: 12 }, |v| Point {
+                            x: v.icon.left,
+                            y: v.icon.bottom,
+                        });
+                    (items, inside, workspace.model.snapshot().boxes, at)
+                };
+                if items.is_empty() || boxes.is_empty() {
+                    return Ok(());
+                }
+                let menu = Menu::new()?;
+                if inside {
+                    menu.add(1, "移出盒子", true)?;
+                }
+                for (index, view) in boxes.iter().enumerate() {
+                    menu.add(index + 2, &view.title.replace('&', "&&"), true)?;
+                }
+                let picked = menu.open(window, at)? as usize;
+                let home = match picked {
+                    0 => return Ok(()),
+                    1 if inside => Home::Desktop,
+                    n => Home::Box(boxes.get(n.saturating_sub(2)).ok_or("盒子已不存在")?.id),
+                };
+                self.model
+                    .borrow_mut()
+                    .commit_organizer(Command::PlaceItems {
+                        items,
+                        home,
+                        before: None,
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn organizer_key(&self, window: HWND, virtual_key: u16, mods: Modifiers) -> bool {
+        if !mods.ctrl || mods.alt || self.busy.get() || self.model.borrow().organizer.is_none() {
+            return false;
+        }
+        let intent = match (virtual_key, mods.shift) {
+            (0x4e, true) => Intent::Create,
+            (0x4d, false) => Intent::MoveMenu,
+            (0x5a, false) => Intent::Commit(Command::Undo),
+            _ => return false,
+        };
+        self.organize(window, intent);
+        true
+    }
+}
+
+struct Menu(HMENU);
+
+impl Menu {
+    fn new() -> Result<Self> {
+        Ok(Self(unsafe { CreatePopupMenu()? }))
+    }
+
+    fn add(&self, id: usize, title: &str, enabled: bool) -> Result<()> {
+        let units: Vec<_> = title.encode_utf16().chain([0]).collect();
+        unsafe {
+            AppendMenuW(
+                self.0,
+                MF_STRING | if enabled { MF_ENABLED } else { MF_GRAYED },
+                id,
+                windows::core::PCWSTR(units.as_ptr()),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn open(&self, window: HWND, at: Point) -> Result<u32> {
+        let anchor = screen(window, at);
+        Ok(unsafe {
+            TrackPopupMenu(
+                self.0,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                anchor.x,
+                anchor.y,
+                None,
+                window,
+                None,
+            )
+        }
+        .0 as u32)
+    }
+}
+
+impl Drop for Menu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyMenu(self.0);
+        }
+    }
+}

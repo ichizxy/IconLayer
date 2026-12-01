@@ -722,7 +722,7 @@ pub(crate) fn desktop_selection_menu(
     Ok(unsafe { SHGetDesktopFolder()?.GetUIObjectOf(window, selected, None)? })
 }
 
-pub(crate) use rename_item::{Rename, can_rename, rename};
+pub(crate) use rename_item::{Rename, can_rename, prompt_box_title, rename};
 
 pub(crate) fn rename_fixture(window: HWND, path: &Path) -> Result<Option<Rename>> {
     rename(window, &item(path)?)

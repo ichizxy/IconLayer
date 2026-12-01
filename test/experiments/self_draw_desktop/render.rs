@@ -3,6 +3,7 @@ use crate::{
     Result,
     desktop::{Background, Profile, Raster},
     input::{DragPreview, Item, Point, Rect},
+    window::organization::Geometry,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use windows::{
@@ -94,6 +95,40 @@ impl Text {
                 ellipsis,
                 line,
             })
+        }
+    }
+
+    pub(crate) fn panel_title(
+        &self,
+        title: &str,
+        width: i32,
+        profile: &Profile,
+    ) -> Result<IDWriteTextLayout> {
+        let units: Vec<_> = title.encode_utf16().collect();
+        unsafe {
+            let layout = self.factory.CreateTextLayout(
+                &units,
+                &self.format,
+                width as f32,
+                profile.px(36) as f32,
+            )?;
+            let all = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: units.len() as u32,
+            };
+            layout.SetFontSize(profile.px(14) as f32, all)?;
+            layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, all)?;
+            layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            layout.SetTrimming(
+                &DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                },
+                &self.ellipsis,
+            )?;
+            Ok(layout)
         }
     }
 
@@ -365,6 +400,12 @@ impl Visual {
             bottom: origin.y + label.height + pad,
         }
     }
+    pub(crate) fn constrain_label(&mut self) {
+        self.expanded = self.normal.clone();
+        self.expanded_bounds = self.label_bounds;
+        self.item.expanded_label = self.item.label;
+    }
+
     pub fn label_bounds(&self, expanded: Option<usize>) -> Rect {
         if expanded == Some(self.item.id) {
             self.expanded_bounds
@@ -513,6 +554,10 @@ pub(crate) struct Scene<'a> {
     pub drag: Option<&'a DragPreview>,
     pub folder_highlight: Option<usize>,
     pub drop_badge: Option<DropBadge>,
+    pub organizer: &'a Geometry,
+    pub box_preview: Option<Rect>,
+    pub placement_preview: Option<&'a [Rect]>,
+    pub box_target: Option<organizer::BoxId>,
 }
 
 #[derive(Clone, Copy)]
@@ -662,6 +707,7 @@ impl Device {
             self.target.BeginDraw();
         }
         self.background(scene.background);
+        self.organizer(scene);
         let drag = scene.drag;
         // The expanded selected label belongs in front of neighboring icons.
         let expanded = scene.expanded;
@@ -692,7 +738,14 @@ impl Device {
             self.border(marquee, color(0, 120, 215, 255));
         }
         if let Some(drag) = drag {
-            for placement in &drag.placements {
+            for r in scene.placement_preview.into_iter().flatten() {
+                self.border(*r, color(190, 222, 246, 145));
+            }
+            for placement in drag
+                .placements
+                .iter()
+                .filter(|_| scene.placement_preview.is_none())
+            {
                 if let Some(item) = scene.visuals.iter().find(|v| v.item.id == placement.id) {
                     let delta = Point {
                         x: placement.cell.x - item.item.cell.x,
@@ -721,7 +774,127 @@ impl Device {
                 self.badge(point, badge, scene.profile);
             }
         }
+        if let Some(r) = scene.box_preview {
+            self.border(r, color(112, 190, 255, 255));
+        }
         unsafe { self.target.EndDraw(None, None) }
+    }
+    fn organizer(&self, scene: &Scene<'_>) {
+        let p = scene.profile;
+        let face = color(32, 34, 38, 246);
+        let ink = color(245, 246, 248, 255);
+        let stroke = color(255, 255, 255, 65);
+        let accent = color(125, 195, 255, 255);
+        let dot = p.px(1).max(1);
+        let fill_rounded = |bounds, tint, edge| unsafe {
+            let r = D2D1_ROUNDED_RECT {
+                rect: rect(bounds),
+                radiusX: p.px(8) as f32,
+                radiusY: p.px(8) as f32,
+            };
+            self.ink.SetColor(&tint);
+            self.target.FillRoundedRectangle(&r, &self.ink);
+            self.ink.SetColor(&edge);
+            self.target.DrawRoundedRectangle(&r, &self.ink, 1., None);
+        };
+        if let Some(button) = scene.organizer.create {
+            let hot = scene.pointer.is_some_and(|at| button.contains(at));
+            fill_rounded(
+                button,
+                if hot { color(55, 60, 70, 255) } else { face },
+                stroke,
+            );
+            let x = (button.left + button.right) / 2;
+            let y = (button.top + button.bottom) / 2;
+            let arm = p.px(7);
+            self.fill(
+                Rect {
+                    left: x - arm,
+                    top: y,
+                    right: x + arm + dot,
+                    bottom: y + dot,
+                },
+                ink,
+            );
+            self.fill(
+                Rect {
+                    left: x,
+                    top: y - arm,
+                    right: x + dot,
+                    bottom: y + arm + dot,
+                },
+                ink,
+            );
+        }
+        for panel in &scene.organizer.panels {
+            let active = scene.box_target == Some(panel.id);
+            fill_rounded(panel.rect, face, if active { accent } else { stroke });
+            self.fill(
+                Rect {
+                    left: panel.header.left + p.px(1),
+                    right: panel.header.right - p.px(1),
+                    top: panel.header.bottom - dot,
+                    bottom: panel.header.bottom,
+                },
+                if active { accent } else { stroke },
+            );
+            if scene.pointer.is_some_and(|at| panel.menu.contains(at)) {
+                self.fill(
+                    Rect {
+                        left: panel.menu.left + p.px(3),
+                        right: panel.menu.right - p.px(3),
+                        top: panel.menu.top + p.px(4),
+                        bottom: panel.menu.bottom - p.px(4),
+                    },
+                    color(255, 255, 255, 30),
+                );
+            }
+            unsafe {
+                self.ink.SetColor(&ink);
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        X: (panel.header.left + p.px(8)) as f32,
+                        Y: panel.header.top as f32,
+                    },
+                    &panel.title,
+                    &self.ink,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+            let cx = (panel.menu.left + panel.menu.right) / 2;
+            let cy = (panel.menu.top + panel.menu.bottom) / 2;
+            for offset in [-5, 0, 5] {
+                let x = cx + p.px(offset);
+                self.fill(
+                    Rect {
+                        left: x,
+                        top: cy,
+                        right: x + p.px(2),
+                        bottom: cy + p.px(2),
+                    },
+                    ink,
+                );
+            }
+            let lines = if scene.pointer.is_some_and(|at| panel.resize.contains(at)) {
+                accent
+            } else {
+                color(216, 223, 231, 180)
+            };
+            for offset in [5, 9] {
+                let from = Vector2 {
+                    X: (panel.rect.right - p.px(offset + 4)) as f32,
+                    Y: (panel.rect.bottom - p.px(4)) as f32,
+                };
+                let to = Vector2 {
+                    X: (panel.rect.right - p.px(4)) as f32,
+                    Y: (panel.rect.bottom - p.px(offset + 4)) as f32,
+                };
+                unsafe {
+                    self.ink.SetColor(&lines);
+                    self.target.DrawLine(from, to, &self.ink, 1., None);
+                }
+            }
+        }
     }
     fn tile(visual: &Visual, scene: &Scene<'_>) -> Rect {
         let label = visual.label_bounds(scene.expanded);

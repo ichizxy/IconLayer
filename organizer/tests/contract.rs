@@ -177,3 +177,151 @@ fn default_binary_emits_a_model_projection_and_rejects_live_flags() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn persisted_boxes_preserve_geometry_order_and_independent_references() {
+    use organizer::{Bounds, ItemPlacement, LayoutState, Position};
+    let ids = [ItemId::new("a"), ItemId::new("b"), ItemId::new("c")];
+    let catalog = [
+        sample(&ids[0], "A.txt".into()),
+        sample(&ids[1], "B.txt".into()),
+        sample(&ids[2], "C.txt".into()),
+    ];
+    let mut model = Organizer::from_catalog(catalog.clone()).unwrap();
+    let bounds = Bounds {
+        x: 24,
+        y: 40,
+        width: 256,
+        height: 232,
+    };
+    model
+        .apply(Command::AddBox {
+            title: "项目".into(),
+            bounds,
+        })
+        .unwrap();
+    model
+        .apply(Command::AddBox {
+            title: "材料".into(),
+            bounds,
+        })
+        .unwrap();
+    let a = |position| ItemPlacement {
+        item: ids[0].clone(),
+        position,
+    };
+    let b = || ItemPlacement {
+        item: ids[1].clone(),
+        position: None,
+    };
+    model
+        .apply(Command::PlaceItems {
+            items: vec![a(Some(Position { x: 48, y: 56 }))],
+            home: Home::Desktop,
+            before: None,
+        })
+        .unwrap();
+    model
+        .apply(Command::PlaceItems {
+            items: vec![a(None)],
+            home: Home::Box(BoxId(1)),
+            before: None,
+        })
+        .unwrap();
+    model
+        .apply(Command::PlaceItems {
+            items: vec![b()],
+            home: Home::Box(BoxId(1)),
+            before: Some(ids[0].clone()),
+        })
+        .unwrap();
+    model
+        .apply(Command::SetPinned {
+            item: ids[0].clone(),
+            pinned: true,
+        })
+        .unwrap();
+    model
+        .apply(Command::SetIcon {
+            item: ids[0].clone(),
+            icon: Some("red.ico".into()),
+        })
+        .unwrap();
+    let moved = Bounds {
+        x: 144,
+        y: 96,
+        width: 320,
+        ..bounds
+    };
+    model
+        .apply(Command::SetBoxBounds {
+            id: BoxId(1),
+            bounds: moved,
+        })
+        .unwrap();
+    let snapshot = model.snapshot();
+    assert_eq!(snapshot.boxes[0].members, [ids[1].clone(), ids[0].clone()]);
+    assert_eq!(snapshot.boxes[0].bounds, moved);
+    assert_eq!(snapshot.items[2].home, Home::Desktop);
+    assert_eq!(snapshot.items[0].position, Some(Position { x: 48, y: 56 }));
+    assert_eq!(snapshot.items[0].icon_override, Some("red.ico".into()));
+    assert_eq!(snapshot.dock, [ids[0].clone()]);
+    let bytes = serde_json::to_vec(model.layout()).unwrap();
+    let layout: LayoutState = serde_json::from_slice(&bytes).unwrap();
+    let mut restarted = Organizer::from_layout(catalog.iter().skip(1).cloned(), layout).unwrap();
+    assert_eq!(
+        restarted.snapshot().boxes[0].members,
+        snapshot.boxes[0].members
+    );
+    assert!(!restarted.can_undo());
+    restarted.update_catalog(catalog).unwrap();
+    assert_eq!(restarted.snapshot(), snapshot);
+    restarted
+        .apply(Command::DissolveBox { id: BoxId(1) })
+        .unwrap();
+    let dissolved = restarted.snapshot();
+    assert_eq!(dissolved.items[0].home, Home::Desktop);
+    assert_eq!(dissolved.dock, snapshot.dock);
+    assert_eq!(
+        dissolved.items[0].icon_override,
+        snapshot.items[0].icon_override
+    );
+    let undone = restarted.apply(Command::Undo).unwrap();
+    assert_eq!(undone.revision, snapshot.revision + 2);
+    assert_eq!(restarted.snapshot().boxes, snapshot.boxes);
+    assert_eq!(restarted.snapshot().items, snapshot.items);
+}
+
+#[test]
+fn placement_is_atomic_and_undo_never_recycles_box_ids() {
+    use organizer::{Bounds, ItemPlacement};
+    let id = ItemId::new("visible");
+    let mut model = Organizer::from_catalog([sample(&id, "A.txt".into())]).unwrap();
+    let create = || Command::AddBox {
+        title: "盒子".into(),
+        bounds: Bounds::default(),
+    };
+    model.apply(create()).unwrap();
+    let before = model.snapshot();
+    assert!(matches!(
+        model.apply(Command::PlaceItems {
+            items: vec![
+                ItemPlacement {
+                    item: id.clone(),
+                    position: None
+                },
+                ItemPlacement {
+                    item: ItemId::new("missing"),
+                    position: None
+                },
+            ],
+            home: Home::Box(BoxId(1)),
+            before: None,
+        }),
+        Err(ModelError::MissingItem(_))
+    ));
+    assert_eq!(model.snapshot(), before);
+    model.apply(Command::Undo).unwrap();
+    model.apply(create()).unwrap();
+    assert_eq!(model.snapshot().boxes[0].id, BoxId(2));
+}

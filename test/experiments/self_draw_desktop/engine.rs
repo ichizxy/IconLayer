@@ -41,6 +41,15 @@ fn run(product: bool) -> Result<()> {
     use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if product {
+        if arguments.as_slice() == ["--organizer-help"] {
+            window::organizer_ipc::help();
+            return Ok(());
+        }
+        if arguments.first().is_some_and(|arg| arg == "--organizer") {
+            return window::organizer_ipc::run(&arguments[1..]);
+        }
+    }
     if let [arg] = arguments.as_slice() {
         match arg.to_str() {
             Some("--internal-takeover-guard") => return takeover_recovery::run_helper(),
@@ -57,6 +66,7 @@ fn run(product: bool) -> Result<()> {
     let mut badges = badge_settings::Overrides::default();
     let (mut fixture_path, mut inspect, mut matte) = (None, None, false);
     let mut projection = false;
+    let mut layout_state = None;
     let mut preview = false;
     let mut native_fixture_menu = false;
     while let Some(arg) = args.next() {
@@ -71,6 +81,9 @@ fn run(product: bool) -> Result<()> {
         };
         match arg.to_str() {
             Some("--fixture") if fixture_path.is_none() => fixture_path = Some(path(args.next())?),
+            Some("--layout-state") if product && layout_state.is_none() => {
+                layout_state = Some(path(args.next())?)
+            }
             Some("--inspect") if inspect.is_none() => inspect = Some(path(args.next())?),
             Some("--matte") if !matte => matte = true,
             Some("--organizer-projection") if !projection => projection = true,
@@ -92,6 +105,10 @@ fn run(product: bool) -> Result<()> {
             Some("--help" | "-h") => {
                 if product {
                     println!("desktop-drawing 默认接管 Windows 桌面；--preview 打开独立样例");
+                    println!("  --organizer-help  查看正在运行的桌面收纳命令");
+                    println!(
+                        "  --preview --fixture 路径 --layout-state JSON   在同一夹具中保留布局"
+                    );
                     if cfg!(debug_assertions) {
                         println!(
                             "  --preview --native-fixture-menu  仅在新建样例中验证正式项目菜单"
@@ -111,6 +128,9 @@ fn run(product: bool) -> Result<()> {
             }
             _ => return Err(format!("未知或重复的选项：{}", arg.to_string_lossy()).into()),
         }
+    }
+    if layout_state.is_some() && (!preview || fixture_path.is_none() || layout_state == inspect) {
+        return Err("--layout-state 需要独立 --preview --fixture，且不能与检查报告共用文件".into());
     }
     if preview && live.is_some() {
         return Err("样例预览不能与真实桌面选项混用".into());
@@ -169,14 +189,23 @@ fn run(product: bool) -> Result<()> {
     } else {
         fixture::Fixture::prepare(fixture_path)?
     };
+    let layout_state = layout_state
+        .map(|path| fixture::report_path(&path))
+        .transpose()?;
     let inspect = inspect
         .map(|path| fixture::report_path(&path))
         .transpose()?;
+    if layout_state
+        .as_ref()
+        .is_some_and(|layout| layout.starts_with(&fixture.root) || Some(layout) == inspect.as_ref())
+    {
+        return Err("布局文件必须在夹具目录以外，且不能与检查报告共用文件".into());
+    }
     if product {
         let host = fixture::PreviewHost::standalone(fixture)?
             .with_native_fixture_menu(native_fixture_menu)
             .with_badges(badges.for_fixture());
-        window::run_preview(host, inspect, true)
+        window::run_preview(host, inspect, true, layout_state)
     } else {
         let host = fixture::PreviewHost::new(fixture, matte)?.with_badges(badges.for_fixture());
         window::run(host, inspect)

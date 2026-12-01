@@ -97,35 +97,49 @@ struct Probe {
 }
 impl Probe {
     fn new(path: &Path, product: bool) -> Result<Self> {
+        Self::new_in(&[path], product, None)
+    }
+
+    fn new_in(paths: &[&Path], product: bool, state_path: Option<PathBuf>) -> Result<Self> {
         let work = RECT {
             left: 0,
             top: 0,
-            right: 480,
-            bottom: 320,
+            right: if state_path.is_some() { 800 } else { 480 },
+            bottom: if state_path.is_some() { 520 } else { 320 },
         };
         let area = Area {
             monitor: work,
             work,
         };
-        let item: IShellItem =
-            unsafe { SHCreateItemFromParsingName(PCWSTR(shell::wide(path).as_ptr()), None)? };
-        let flags = unsafe { item.GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM)? };
-        let row = NativeEntry {
-            path: path.to_owned(),
-            name: path.file_name().unwrap().to_string_lossy().into_owned(),
-            item,
-            desktop_pidl: Rc::new(Pidl(std::ptr::null_mut())),
-            position: Point { x: 50, y: 50 },
-            folder: flags.contains(SFGAO_FOLDER),
-            filesystem: flags.contains(SFGAO_FILESYSTEM),
-            renamed: None,
-        };
-        let host = Rc::new(LiveHost::for_open_check(
-            Rc::new(RefCell::new(vec![row])),
-            area,
-            product,
-        )?);
-        let model = Model::new(&*host, area, 96)?;
+        let rows = paths
+            .iter()
+            .enumerate()
+            .map(|(index, &path)| -> Result<_> {
+                let item: IShellItem = unsafe {
+                    SHCreateItemFromParsingName(PCWSTR(shell::wide(path).as_ptr()), None)?
+                };
+                let flags = unsafe { item.GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM)? };
+                Ok(NativeEntry {
+                    path: path.to_owned(),
+                    name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                    item,
+                    desktop_pidl: Rc::new(Pidl(std::ptr::null_mut())),
+                    position: Point {
+                        x: 50,
+                        y: 50 + index as i32 * 100,
+                    },
+                    folder: flags.contains(SFGAO_FOLDER),
+                    filesystem: flags.contains(SFGAO_FILESYSTEM),
+                    renamed: None,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let hosted_layout = state_path.is_some();
+        let host = Rc::new(
+            LiveHost::for_open_check(Rc::new(RefCell::new(rows)), area, product)?
+                .with_organizer_identity(hosted_layout),
+        );
+        let model = Model::with_organizer(&*host, area, 96, state_path.map(Some))?;
         let icon = model.hits[0].icon;
         let id = model.hits[0].id;
         let (x, y) = ((icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2);
@@ -176,6 +190,25 @@ impl Probe {
                 id,
             })
         }
+    }
+
+    fn use_click_target(&mut self, path: &Path) -> Result<()> {
+        let model = self.state.model.borrow();
+        self.id = model
+            .entries
+            .iter()
+            .find(|item| item.path == path)
+            .ok_or("不存在指定样例")?
+            .id;
+        let icon = model
+            .visuals
+            .iter()
+            .find(|v| v.item.id == self.id)
+            .ok_or("样例尚未投影")?
+            .icon;
+        let (x, y) = ((icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2);
+        self.point = LPARAM((x | (y << 16)) as isize);
+        Ok(())
     }
 
     fn click(&self) -> Result<()> {
@@ -459,4 +492,377 @@ fn isolated_live_double_click_opens_once() {
         .join()
         .unwrap()
         .unwrap();
+}
+
+#[test]
+#[ignore = "requires permission to create an inactive Win32 desktop"]
+fn organizer_presents_layered_frame_on_private_desktop() {
+    std::thread::spawn(|| check_organizer_frame().map_err(|error| error.to_string()))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+fn check_organizer_frame() -> Result<()> {
+    use organizer::{Bounds, BoxId, Command, Home};
+    let _isolated = IsolatedDesktop::enter()?;
+    unsafe { OleInitialize(None)? };
+    struct Ole;
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() }
+        }
+    }
+    let _ole = Ole;
+    let fixture = Fixture::standalone()?;
+    let paths = fixture.item_paths()?;
+    let [a, b, ..] = paths.as_slice() else {
+        unreachable!()
+    };
+    let save = fixture.root.join(".organizer-layout.json");
+    let probe = Probe::new_in(&[a.as_path(), b.as_path()], true, Some(save.clone()))?;
+    let mut model = probe.state.model.borrow_mut();
+    let a_id = model
+        .entries
+        .iter()
+        .find(|entry| entry.path == *a)
+        .unwrap()
+        .identity
+        .clone();
+    let b_id = model
+        .entries
+        .iter()
+        .find(|entry| entry.path == *b)
+        .unwrap()
+        .id;
+    let original_a = fs::metadata(a)?;
+    let b_start = model
+        .visuals
+        .iter()
+        .find(|visual| visual.item.id == b_id)
+        .unwrap()
+        .item
+        .cell;
+
+    for (title, bounds) in [
+        (
+            "进行中",
+            Bounds {
+                x: 470,
+                y: 68,
+                width: 248,
+                height: 230,
+            },
+        ),
+        (
+            "参考",
+            Bounds {
+                x: 188,
+                y: 68,
+                width: 248,
+                height: 230,
+            },
+        ),
+    ] {
+        model.commit_organizer(Command::AddBox {
+            title: title.into(),
+            bounds,
+        })?;
+    }
+    model.commit_organizer(Command::Place {
+        item: a_id.clone(),
+        home: Home::Box(BoxId(1)),
+    })?;
+    drop(model);
+    let out = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+        .join("test/output/self-draw-desktop/organizer-layered-frame");
+    fs::create_dir_all(&out)?;
+    let paint = |probe: &Probe, name: &str| -> Result<()> {
+        let mut state = probe.state.model.borrow_mut();
+        // The production WM_PAINT path uses this exact surface and publishes
+        // the DIB through UpdateLayeredWindow on the private desktop.
+        state.paint(probe.hwnd)?;
+        let panel = &state.geometry.panels[0];
+        let visual = state
+            .visuals
+            .iter()
+            .find(|v| {
+                state
+                    .geometry
+                    .homes
+                    .get(&v.item.id)
+                    .is_some_and(|(_, home)| *home == Home::Box(BoxId(1)))
+            })
+            .unwrap();
+        let center = |r: Rect| Point {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        };
+        assert!(panel.body.contains(center(visual.icon)));
+        assert_eq!(
+            state.input.hit(&state.hit_layout(), center(visual.icon)),
+            Some(visual.item.id)
+        );
+        assert_eq!(state.paths(&[visual.item.id])?, [a.to_owned()]);
+        assert_eq!(
+            state
+                .visuals
+                .iter()
+                .find(|v| v.item.id == b_id)
+                .unwrap()
+                .item
+                .cell,
+            b_start
+        );
+        let colors = state.render.presented_icon(visual.icon);
+        assert!(colors.windows(2).any(|pair| pair[0] != pair[1]));
+        let frame = Rect {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 520,
+        };
+        let pixels = state.render.presented_icon(frame);
+        write_bitmap(&out.join(name), frame, &pixels)?;
+        Ok(())
+    };
+    paint(&probe, "boxed.bmp")?;
+
+    let expected = {
+        let mut model = probe.state.model.borrow_mut();
+        model.commit_organizer(Command::SetBoxBounds {
+            id: BoxId(1),
+            bounds: Bounds {
+                x: 494,
+                y: 254,
+                width: 240,
+                height: 248,
+            },
+        })?;
+        model.organizer.as_ref().unwrap().model.snapshot()
+    };
+    paint(&probe, "moved.bmp")?;
+    drop(probe);
+    let restarted = Probe::new_in(&[a.as_path(), b.as_path()], true, Some(save))?;
+    let actual = restarted
+        .state
+        .model
+        .borrow()
+        .organizer
+        .as_ref()
+        .unwrap()
+        .model
+        .snapshot();
+    assert_eq!(actual, expected);
+    paint(&restarted, "restarted.bmp")?;
+    assert_eq!(fs::metadata(a)?.modified()?, original_a.modified()?);
+    assert_eq!(fs::metadata(a)?.len(), original_a.len());
+    println!("实际生产层 DIB 已发布并导出：{}", out.display());
+    Ok(())
+}
+
+fn write_bitmap(path: &Path, frame: Rect, pixels: &[u32]) -> Result<()> {
+    use std::io::{BufWriter, Write};
+    let width = frame.right - frame.left;
+    let height = frame.bottom - frame.top;
+    let bytes = u32::try_from(pixels.len() * 4)?;
+    let mut bmp = BufWriter::new(fs::File::create(path)?);
+    bmp.write_all(b"BM")?;
+    for value in [54 + bytes, 0, 54, 40, width as u32, (-height) as u32] {
+        bmp.write_all(&value.to_le_bytes())?;
+    }
+    bmp.write_all(&1u16.to_le_bytes())?;
+    bmp.write_all(&32u16.to_le_bytes())?;
+    for value in [0, bytes, 0, 0, 0, 0u32] {
+        bmp.write_all(&value.to_le_bytes())?;
+    }
+    for color in pixels {
+        let [r, g, b, _] = color.to_le_bytes();
+        bmp.write_all(&[b, g, r, 255])?;
+    }
+    bmp.flush()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "privately runs two controlled no-window Shell target fixtures"]
+fn organizer_opens_exact_boxed_shortcut_through_windows_shell() {
+    std::thread::spawn(|| check_organizer_shell_open().map_err(|error| error.to_string()))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+fn check_organizer_shell_open() -> Result<()> {
+    use organizer::{Bounds, BoxId, Command, Home};
+    let base = Path::new(env!("DESKTOP_EXPERIMENT_ROOT")).join("test/output/self-draw-desktop");
+    let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let test_root = base.join(format!(
+        "organizer-shell-open-{}-{time}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&test_root)?;
+    let prep = |index: u128| -> Result<_> {
+        let token = format!("{:032x}", time + index);
+        let dir = test_root.join(format!("m1-shell-canary-{token}"));
+        fs::create_dir(&dir)?;
+        Ok((dir.join("open.jsonl"), dir.join("OpenProof.exe"), token))
+    };
+    let (a_marker, a_target, a_token) = prep(1)?;
+    let (b_marker, b_target, b_token) = prep(2)?;
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let source = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+        .join("test/fixtures/self-draw-desktop/organizer-open-canary.rs");
+    let compilation = std::process::Command::new(rustc)
+        .args(["--edition=2024", "--crate-name", "organizer_open_canary"])
+        .arg(source)
+        .arg("-o")
+        .arg(&a_target)
+        .output()?;
+    if !compilation.status.success() {
+        return Err(format!(
+            "无法创建无窗口样例：{}",
+            String::from_utf8_lossy(&compilation.stderr)
+        )
+        .into());
+    }
+    fs::copy(&a_target, &b_target)?;
+
+    let isolated = IsolatedDesktop::enter()?;
+    unsafe { OleInitialize(None)? };
+    struct Ole;
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() }
+        }
+    }
+    let _ole = Ole;
+    let a = test_root.join("A.lnk");
+    let b = test_root.join("B.lnk");
+    shortcut(&a, &a_target, Some(Path::new(&a_token)))?;
+    shortcut(&b, &b_target, Some(Path::new(&b_token)))?;
+    let unchanged = |path: &Path| -> Result<_> {
+        let metadata = fs::metadata(path)?;
+        Ok((
+            fs::read(path)?,
+            metadata.modified()?,
+            metadata.file_attributes(),
+        ))
+    };
+    use std::os::windows::fs::MetadataExt;
+    let original = [unchanged(&a)?, unchanged(&b)?];
+    let mut probe = Probe::new_in(
+        &[a.as_path(), b.as_path()],
+        true,
+        Some(test_root.join("layout.json")),
+    )?;
+    {
+        let mut model = probe.state.model.borrow_mut();
+        assert!(!model.profile.limits.single_click);
+        let id = model
+            .entries
+            .iter()
+            .find(|entry| entry.path == a)
+            .unwrap()
+            .identity
+            .clone();
+        model.commit_organizer(Command::AddBox {
+            title: "收纳".into(),
+            bounds: Bounds {
+                x: 360,
+                y: 56,
+                width: 256,
+                height: 232,
+            },
+        })?;
+        model.commit_organizer(Command::Place {
+            item: id,
+            home: Home::Box(BoxId(1)),
+        })?;
+        model.paint(probe.hwnd)?;
+    }
+    probe.use_click_target(&a)?;
+    let recorded = |path: &Path, token: &str| -> Result<Vec<Value>> {
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let records = content
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert!(
+            records
+                .iter()
+                .all(|record| record["token"] == token && record["pid"].as_u64().is_some())
+        );
+        Ok(records)
+    };
+    let expected_opens = |count: usize| -> Result<Vec<Value>> {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let av = recorded(&a_marker, &a_token)?;
+            assert!(recorded(&b_marker, &b_token)?.is_empty());
+            if av.len() >= count || Instant::now() >= deadline {
+                assert_eq!(av.len(), count);
+                return Ok(av);
+            }
+            pump();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    probe.click()?;
+    std::thread::sleep(Duration::from_millis(75));
+    assert_eq!(probe.host.open_calls.get(), 0);
+    assert!(expected_opens(0)?.is_empty());
+    probe.click()?;
+    assert_eq!(probe.host.open_calls.get(), 1);
+    let double = expected_opens(1)?;
+    assert_eq!(probe.state.model.borrow().last["paths"], json!([a]));
+    assert!(
+        probe
+            .state
+            .model
+            .borrow()
+            .geometry
+            .homes
+            .get(&probe.id)
+            .is_some_and(|(_, home)| *home == Home::Box(BoxId(1)))
+    );
+
+    // A non-input WS_EX_NOACTIVATE window cannot gain shell focus on
+    // this desktop. Send its normal focus notification before the key.
+    unsafe {
+        SendMessageW(probe.hwnd, WM_SETFOCUS, None, None);
+        PostMessageW(
+            Some(probe.hwnd),
+            WM_KEYDOWN,
+            WPARAM(keys::VK_RETURN as usize),
+            LPARAM(0),
+        )?;
+    }
+    pump();
+    assert_eq!(probe.host.open_calls.get(), 2);
+    let enter = expected_opens(2)?;
+    assert_eq!(probe.state.model.borrow().last["paths"], json!([a]));
+    assert_eq!([unchanged(&a)?, unchanged(&b)?], original);
+    assert_ne!(isolated.owned, isolated.input);
+    let result = test_root.join("result.json");
+    fs::write(
+        &result,
+        serde_json::to_vec_pretty(&json!({
+            "private_non_input_desktop":true,
+            "actual_pidls_and_shell_default_action":true,
+            "paths_unchanged":true,
+            "a_source":a,"b_source":b,
+            "first_click_shell_calls":0,"first_click_a_target_opens":0,
+            "double_click_shell_calls":1,"double_click_a_target":double,
+            "enter_total_shell_calls":2,"enter_total_a_target":enter,
+            "b_target_opens":0,
+        }))?,
+    )?;
+    println!("{}", result.display());
+    Ok(())
 }
