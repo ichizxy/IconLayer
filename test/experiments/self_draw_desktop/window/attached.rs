@@ -2,6 +2,7 @@
 //! the exact Explorer list visibility. Neither process changes Shell settings.
 use super::*;
 use crate::{
+    badge_settings::{Appearances, Choices, Control, Overrides, Store},
     desktop::NativeView,
     live::{Inventory, LiveHost, preserve_confirmed_renames},
     shell::background::REFRESH_MESSAGE,
@@ -13,6 +14,10 @@ use windows_sys::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAw
 #[path = "desktop_changes.rs"]
 mod desktop_changes;
 use desktop_changes::{Changes, FileChanges, ShellChanges};
+
+#[cfg(test)]
+#[path = "settings_check.rs"]
+mod settings_check;
 
 const CONTROL: PCWSTR = w!("DesktopOrganizer.SelfDrawDesktop.Control.v1");
 const LAYER: PCWSTR = w!("DesktopOrganizer.SelfDrawDesktop.Layer.v1");
@@ -147,6 +152,17 @@ impl DesktopLayer {
             )?;
         }
         Ok(())
+    }
+
+    fn prepare_badges(&self, next: Appearances) -> Result<Vec<(usize, Raster)>> {
+        let model = self.state.model.borrow();
+        self.host
+            .badge_updates(&model.entries, model.profile.icon, next)
+    }
+
+    fn install_badges(&self, next: Appearances, updates: Vec<(usize, Raster)>) {
+        self.host.set_badges(next);
+        self.state.install_badge_rasters(self.window.0, updates);
     }
     fn hit_client(&self, p: POINT) -> bool {
         let mut result = 0;
@@ -290,10 +306,42 @@ fn reconcile(
     Ok(different)
 }
 
-pub(crate) fn run_live(preflight: bool, product: bool) -> Result<()> {
+fn choose_badge(
+    store: &Store,
+    choices: Choices,
+    control: Control,
+    layers: &[DesktopLayer],
+) -> Result<Choices> {
+    let after = choices.toggled(control);
+    let next = after.appearance();
+    // Prepare every monitor before saving or changing any of them. Keep the
+    // current frame and configuration if the change cannot be saved.
+    let updates = layers
+        .iter()
+        .map(|layer| layer.prepare_badges(next))
+        .collect::<Result<Vec<_>>>()?;
+    store.save_change(choices, after)?;
+    for (layer, rasters) in layers.iter().zip(updates) {
+        layer.install_badges(next, rasters);
+    }
+    Ok(after)
+}
+
+pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> Result<()> {
     if product && !preflight && takeover_recovery::is_armed() {
         return Err("已有接管会话。请先按 Ctrl+Alt+Shift+D 恢复原生桌面，再启动桌面绘制。".into());
     }
+    let mut settings = (product && !preflight)
+        .then(|| {
+            let store = Store::for_user()?;
+            let choices = store.load(overrides)?;
+            Ok::<_, Box<dyn std::error::Error>>((store, choices))
+        })
+        .transpose()?;
+    let appearance = settings.as_ref().map_or_else(
+        || overrides.for_fixture(),
+        |(_, choices)| choices.appearance(),
+    );
     let native = Rc::new(NativeView::connect()?);
     let (parent, icons) = native.handles()?;
     if !raw_visible(icons) {
@@ -332,6 +380,7 @@ pub(crate) fn run_live(preflight: bool, product: bool) -> Result<()> {
         for &(area, dpi) in &areas {
             let host = LiveHost::new(native.clone(), inventory.clone(), area, product)?
                 .with_controller(controller.0);
+            host.set_badges(appearance);
             layers.push(DesktopLayer::create(&layer_class, parent, host, area, dpi)?);
         }
         let item_count: usize = layers
@@ -370,12 +419,13 @@ pub(crate) fn run_live(preflight: bool, product: bool) -> Result<()> {
         // The product must have a working restoration control before the
         // watchdog is asked to hide Explorer. The prototype stays unchanged.
         let tray = product
-            .then(application::TrayOwner::register)
+            .then(|| application::TrayOwner::register(controller.0))
             .transpose()
             .map_err(|error| format!("无法添加通知区图标；保留原生桌面：{error}"))?;
         if tray.as_ref().is_some_and(|tray| !tray.ready()) {
             return Err("通知区图标未就绪；保留原生桌面".into());
         }
+        let mut settings_window = settings::Presenter::default();
         let folder_paths = || {
             layers
                 .iter()
@@ -449,6 +499,38 @@ pub(crate) fn run_live(preflight: bool, product: bool) -> Result<()> {
                         };
                     }
                     _ => {
+                        if message.hwnd == controller.0
+                            && let (Some(tray), Some((store, choices))) = (&tray, &mut settings)
+                        {
+                            match message.message {
+                                settings::OPEN => {
+                                    if let Err(error) = settings_window.show(
+                                        tray.window(),
+                                        controller.0,
+                                        tray.icons(),
+                                        choices.appearance(),
+                                    ) {
+                                        settings_window.error(tray.window(), &*error);
+                                    }
+                                    continue;
+                                }
+                                settings::CHANGE => {
+                                    if let Some(control) = settings::control(message.wParam) {
+                                        match choose_badge(store, *choices, control, &layers) {
+                                            Ok(next) => {
+                                                *choices = next;
+                                                settings_window.sync(choices.appearance());
+                                            }
+                                            Err(error) => {
+                                                settings_window.error(tray.window(), &*error)
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
                         if message.hwnd == controller.0 && message.message == desktop_changes::SHELL
                         {
                             changes.read_shell(message.wParam, message.lParam);
@@ -534,8 +616,10 @@ pub(crate) fn run_live(preflight: bool, product: bool) -> Result<()> {
                             }
                             continue;
                         }
-                        let _ = TranslateMessage(&message);
-                        DispatchMessageW(&message);
+                        if !settings_window.route_keys(&message) {
+                            let _ = TranslateMessage(&message);
+                            DispatchMessageW(&message);
+                        }
                     }
                 }
             }

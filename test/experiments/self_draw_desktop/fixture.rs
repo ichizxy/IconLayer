@@ -1,6 +1,7 @@
 //! Preview-only data and actions. The Window/Surface know no fixture paths.
 use crate::{
     Result,
+    badge_settings::Appearances,
     desktop::{Area, Background, NativeView, Profile, Raster},
     host::{Entry, Host, Ids},
     shell::{self, FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename},
@@ -297,6 +298,7 @@ pub(crate) struct PreviewHost {
     wic: IWICImagingFactory,
     matte: bool,
     native_fixture_menu: bool,
+    badges: Appearances,
 }
 impl PreviewHost {
     pub fn new(fixture: Fixture, matte: bool) -> Result<Self> {
@@ -306,6 +308,7 @@ impl PreviewHost {
             wic: unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? },
             matte,
             native_fixture_menu: false,
+            badges: Appearances::default(),
         })
     }
 
@@ -316,10 +319,16 @@ impl PreviewHost {
             wic: unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? },
             matte: true,
             native_fixture_menu: false,
+            badges: Appearances::default(),
         })
     }
     pub(crate) fn with_native_fixture_menu(mut self, enabled: bool) -> Self {
         self.native_fixture_menu = enabled;
+        self
+    }
+
+    pub(crate) fn with_badges(mut self, badges: Appearances) -> Self {
+        self.badges = badges;
         self
     }
 }
@@ -348,7 +357,7 @@ impl Host for PreviewHost {
                     id: ids.id(&path),
                     folder: self.fixture.validate(&path)?.is_dir(),
                     name: shell::display_name(&path)?,
-                    icon: shell::icon(&path, icons, &self.wic)?,
+                    icon: shell::icon_with_appearance(&path, icons, &self.wic, self.badges)?,
                     native_position: None,
                     path,
                 })
@@ -359,7 +368,7 @@ impl Host for PreviewHost {
         if !self.fixture.validate(path)?.is_dir() {
             return Err("夹具目录已改变".into());
         }
-        shell::icon(path, size, &self.wic)
+        shell::icon_with_appearance(path, size, &self.wic, self.badges)
     }
     fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu> {
         if let Some(paths) = paths {

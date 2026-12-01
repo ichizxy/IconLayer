@@ -1,5 +1,8 @@
 use super::*;
-use crate::shell::{Appearances, BadgeMode, icon_with_appearance};
+use crate::{
+    badge_settings::{Appearances, BadgeMode},
+    shell::icon_with_appearance,
+};
 use std::{
     fs,
     path::PathBuf,

@@ -428,6 +428,11 @@ impl Render {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn presented_icon(&self, rect: Rect) -> Vec<u32> {
+        self.layered.as_ref().unwrap().pixels(rect)
+    }
     pub fn draw<'a>(
         &mut self,
         window: HWND,

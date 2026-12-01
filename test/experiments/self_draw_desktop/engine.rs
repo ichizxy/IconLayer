@@ -1,5 +1,7 @@
 // Single Windows surface implementation, shared by the application and example.
 #[cfg(windows)]
+mod badge_settings;
+#[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
 mod fixture;
@@ -52,8 +54,7 @@ fn run(product: bool) -> Result<()> {
     }
     let mut args = arguments.into_iter();
     let mut live = None;
-    let mut arrow = None;
-    let mut shield = None;
+    let mut badges = badge_settings::Overrides::default();
     let (mut fixture_path, mut inspect, mut matte) = (None, None, false);
     let mut projection = false;
     let mut preview = false;
@@ -62,7 +63,7 @@ fn run(product: bool) -> Result<()> {
         let path = |value: Option<OsString>| -> Result<PathBuf> {
             Ok(PathBuf::from(value.ok_or("选项缺少路径")?))
         };
-        let badge = |value: Option<OsString>| -> Result<shell::BadgeMode> {
+        let badge = |value: Option<OsString>| -> Result<badge_settings::BadgeMode> {
             Ok(value
                 .and_then(|s| s.into_string().ok())
                 .ok_or("角标选项缺少模式")?
@@ -82,8 +83,12 @@ fn run(product: bool) -> Result<()> {
             Some("--takeover-desktop") if live.is_none() => live = Some("takeover"),
             Some("--takeover-preflight") if live.is_none() => live = Some("preflight"),
             Some("--status-desktop") if live.is_none() => live = Some("status"),
-            Some("--shortcut-arrow") if arrow.is_none() => arrow = Some(badge(args.next())?),
-            Some("--admin-shield") if shield.is_none() => shield = Some(badge(args.next())?),
+            Some("--shortcut-arrow") if badges.arrow.is_none() => {
+                badges.arrow = Some(badge(args.next())?);
+            }
+            Some("--admin-shield") if badges.shield.is_none() => {
+                badges.shield = Some(badge(args.next())?);
+            }
             Some("--help" | "-h") => {
                 if product {
                     println!("desktop-drawing 默认接管 Windows 桌面；--preview 打开独立样例");
@@ -118,8 +123,8 @@ fn run(product: bool) -> Result<()> {
             || preview
             || inspect.is_some()
             || matte
-            || arrow.is_some()
-            || shield.is_some()
+            || badges.arrow.is_some()
+            || badges.shield.is_some()
         {
             return Err("整理投影只接受夹具，不能与桌面或绘制选项混用".into());
         }
@@ -146,20 +151,16 @@ fn run(product: bool) -> Result<()> {
         }
     }
     let _ole = Ole;
-    if live == Some("status") && (arrow.is_some() || shield.is_some()) {
+    if live == Some("status") && (badges.arrow.is_some() || badges.shield.is_some()) {
         return Err("查询既有会话状态不改变角标外观".into());
     }
-    shell::configure_badges(shell::Appearances {
-        arrow: arrow.unwrap_or_default(),
-        shield: shield.unwrap_or_default(),
-    });
     if let Some(mode) = live {
         if fixture_path.is_some() || inspect.is_some() || matte {
             return Err("真实桌面模式不使用夹具、覆盖背景或输出个人项目明细".into());
         }
         return match mode {
-            "takeover" => window::run_live(false, product),
-            "preflight" => window::run_live(true, product),
+            "takeover" => window::run_live(false, product, badges),
+            "preflight" => window::run_live(true, product, badges),
             _ => window::status(),
         };
     }
@@ -173,9 +174,11 @@ fn run(product: bool) -> Result<()> {
         .transpose()?;
     if product {
         let host = fixture::PreviewHost::standalone(fixture)?
-            .with_native_fixture_menu(native_fixture_menu);
+            .with_native_fixture_menu(native_fixture_menu)
+            .with_badges(badges.for_fixture());
         window::run_preview(host, inspect, true)
     } else {
-        window::run(fixture::PreviewHost::new(fixture, matte)?, inspect)
+        let host = fixture::PreviewHost::new(fixture, matte)?.with_badges(badges.for_fixture());
+        window::run(host, inspect)
     }
 }

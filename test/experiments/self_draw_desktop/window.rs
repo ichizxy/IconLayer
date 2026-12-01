@@ -49,6 +49,8 @@ mod live_open_check;
 #[cfg(test)]
 #[path = "window/real_replay.rs"]
 mod real_replay;
+#[path = "window/settings.rs"]
+mod settings;
 #[path = "window/tray.rs"]
 mod tray;
 pub(crate) use attached::{run_live, status};
@@ -626,6 +628,27 @@ fn effect_name(effect: DROPEFFECT) -> &'static str {
 }
 
 impl Window {
+    fn install_badge_rasters(&self, window: HWND, updates: Vec<(usize, Raster)>) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut model = self.model.borrow_mut();
+        for (index, raster) in updates {
+            let id = model.entries[index].id;
+            if let Err(error) = model.render.replace_icon(id, &raster) {
+                // A subsequent paint rebuilds the target from the new CPU
+                // rasters. Do not leave an old texture resident on failure.
+                eprintln!("刷新角标位图：{error}");
+                model.render.reset();
+            }
+            model.entries[index].icon = raster;
+        }
+        drop(model);
+        unsafe {
+            let _ = InvalidateRect(Some(window), None, false);
+        }
+    }
+
     fn watch_folders(window: HWND, model: &Model) -> RefCell<Option<folder_icons::FolderIcons>> {
         let mut images = folder_icons::FolderIcons::new(window);
         images.sync(model.folder_paths());

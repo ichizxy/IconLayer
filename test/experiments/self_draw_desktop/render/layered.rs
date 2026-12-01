@@ -117,6 +117,18 @@ impl Layer {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(super) fn pixels(&self, rect: crate::input::Rect) -> Vec<u32> {
+        unsafe {
+            let _ = GdiFlush();
+        }
+        (rect.top..rect.bottom)
+            .flat_map(|y| {
+                (rect.left..rect.right).map(move |x| unsafe { GetPixel(self.dc, x, y).0 })
+            })
+            .collect()
+    }
 }
 impl Drop for Layer {
     fn drop(&mut self) {

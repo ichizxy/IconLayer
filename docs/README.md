@@ -18,6 +18,12 @@ cargo run -p organizer -- smoke
 
 [独立 Windows Release](../target/desktop-drawing-open-fix/release/desktop-drawing.exe)；[复现与验证](开发与验证.md#在自建样例中验证正式双击)。
 
+## 桌面图标设置
+
+正式桌面的通知区域图标菜单提供「设置」。左栏进入「桌面图标」，可以一起或分别调整快捷方式箭头和管理员盾牌。更改立即应用并按用户保存；关闭设置窗口不会退出桌面绘制。要退出仍选「恢复原生桌面并退出」。
+
+[独立 Windows Release](../target/desktop-drawing-badge-settings/release/desktop-drawing.exe)；[隔离验证](开发与验证.md#在隔离桌面验证图标角标设置)。
+
 ## 已交付：正式桌面右键菜单
 
 图标和多选的右键、菜单键、**Shift+F10** 共用 Windows Shell 菜单；重命名保留位置和选择，空白「刷新」重读各屏。本机 Windows 10 的背景菜单没有 Explorer 视图的「查看／排序」。见 [`5ec7c60` 构建和验证记录](../test/output/desktop-drawing/context-menu-check/release-5ec7c60/README.md)。
@@ -27,6 +33,7 @@ cargo run -p organizer -- smoke
 | 改动方向 | 源码入口 |
 | --- | --- |
 | 正式入口与托盘 | [app/src/main.rs](../app/src/main.rs)、[application.rs](../test/experiments/self_draw_desktop/window/application.rs)：在托盘就绪后才允许接管，退出沿独立守护的恢复路径。 |
+| 桌面图标设置 | [settings.rs](../test/experiments/self_draw_desktop/window/settings.rs) 的左栏与页面映射、[badge_settings.rs](../test/experiments/self_draw_desktop/badge_settings.rs) 的角标规则和用户设置；[attached.rs](../test/experiments/self_draw_desktop/window/attached.rs) 将角标应用到各屏。 |
 | 归属、Dock 或图标覆盖 | [organizer/src/lib.rs](../organizer/src/lib.rs)：`Command` 提交模型变更，返回带版本的 `Commit`；无变化不发增量。 |
 | 真实项目投影 | [live.rs](../test/experiments/self_draw_desktop/live.rs)：Explorer 提供清单、名称和位置；模型快照提供可显示项目及身份，绘制会话分配临时编号。 |
 | 自绘窗口 | [window.rs](../test/experiments/self_draw_desktop/window.rs)：现有 Win32 输入、绘制、命中和窗口动作。 |

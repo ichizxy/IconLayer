@@ -1,6 +1,7 @@
 //! UI-thread Shell identities, icon rasters, menus, and true folder targets.
 use crate::{
     Result,
+    badge_settings::{Appearances, BadgeMode},
     desktop::{Pidl, Raster, ShellText},
     input::Modifiers,
 };
@@ -11,7 +12,6 @@ use std::{
         fs::MetadataExt,
     },
     path::{Component, Path, PathBuf, Prefix},
-    sync::OnceLock,
 };
 use windows::{
     Win32::{
@@ -78,33 +78,6 @@ pub(crate) fn display_name(path: &Path) -> Result<String> {
     Ok(unsafe { name.0.to_string()? })
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum BadgeMode {
-    #[default]
-    System,
-    Hide,
-    Show,
-}
-
-impl std::str::FromStr for BadgeMode {
-    type Err = &'static str;
-    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        match value {
-            "system" => Ok(Self::System),
-            "hide" => Ok(Self::Hide),
-            "show" => Ok(Self::Show),
-            _ => Err("角标模式应为 system、hide 或 show"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Appearances {
-    pub arrow: BadgeMode,
-    pub shield: BadgeMode,
-}
-static APPEARANCE: OnceLock<Appearances> = OnceLock::new();
-
 #[cfg(test)]
 fn icon_test_lane() -> std::sync::MutexGuard<'static, ()> {
     // The product extracts icons on its single UI STA. An unconstrained
@@ -115,22 +88,55 @@ fn icon_test_lane() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(crate) fn configure_badges(appearance: Appearances) {
-    // A single immutable configuration, set before either host starts to
-    // resolve icons. It is not read from or written to system preferences.
-    let _ = APPEARANCE.set(appearance);
-}
-
+#[cfg(test)]
 pub(crate) fn icon(path: &Path, size: i32, wic: &IWICImagingFactory) -> Result<Raster> {
-    icon_with_appearance(
-        path,
-        size,
-        wic,
-        APPEARANCE.get().copied().unwrap_or_default(),
-    )
+    icon_with_appearance(path, size, wic, Appearances::default())
 }
 
-fn icon_with_appearance(
+#[derive(Clone, Copy)]
+enum BadgeSubject {
+    Link,
+    Url,
+    Executable,
+    Other,
+}
+
+impl BadgeSubject {
+    fn for_path(path: &Path) -> Self {
+        let ext = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        if ext.eq_ignore_ascii_case("lnk") {
+            Self::Link
+        } else if ext.eq_ignore_ascii_case("url") {
+            Self::Url
+        } else if ["exe", "msi", "com"]
+            .iter()
+            .any(|v| ext.eq_ignore_ascii_case(v))
+        {
+            Self::Executable
+        } else {
+            Self::Other
+        }
+    }
+
+    fn arrow(self) -> bool {
+        matches!(self, Self::Link | Self::Url)
+    }
+
+    fn shield(self) -> bool {
+        matches!(self, Self::Link | Self::Executable)
+    }
+}
+
+pub(crate) fn badge_change_affects(path: &Path, before: Appearances, after: Appearances) -> bool {
+    let subject = BadgeSubject::for_path(path);
+    (before.arrow != after.arrow && subject.arrow())
+        || (before.shield != after.shield && subject.shield())
+}
+
+pub(crate) fn icon_with_appearance(
     path: &Path,
     size: i32,
     wic: &IWICImagingFactory,
@@ -139,18 +145,12 @@ fn icon_with_appearance(
     #[cfg(test)]
     let _lane = icon_test_lane();
     let mut body = icon_body(path, size, wic, appearance.arrow)?;
-    let extension = path
-        .extension()
-        .and_then(|v| v.to_str())
-        .unwrap_or_default();
-    let can_have_elevation_mark = ["lnk", "exe", "msi", "com"]
-        .iter()
-        .any(|v| extension.eq_ignore_ascii_case(v));
-    if appearance.shield != BadgeMode::Hide && can_have_elevation_mark {
+    let subject = BadgeSubject::for_path(path);
+    if appearance.shield != BadgeMode::Hide && subject.shield() {
         let native_shield = elevated_icon_flags(path)
             .is_some_and(|v| v & GIL_SHIELD != 0 && v & GIL_FORCENOSHIELD == 0);
         let known_run_as = appearance.shield == BadgeMode::Show
-            && extension.eq_ignore_ascii_case("lnk")
+            && matches!(subject, BadgeSubject::Link)
             && shortcut_run_as(path);
         if (native_shield || known_run_as)
             && let Ok(badge) = stock_icon(SIID_SHIELD, wic)
@@ -426,9 +426,9 @@ fn icon_body(
         }
         let native = ShellIcon::query(PCWSTR(name.as_ptr()), INDEXED_ICON)
             .ok_or_else(|| format!("Shell 未返回图标：{}", path.display()))?;
-        let extension = path.extension();
-        let lnk = extension.is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
-        let shortcut = lnk || extension.is_some_and(|ext| ext.eq_ignore_ascii_case("url"));
+        let subject = BadgeSubject::for_path(path);
+        let lnk = matches!(subject, BadgeSubject::Link);
+        let shortcut = subject.arrow();
         let (index, overlay) = (native.index, native.overlay);
         if overlay > 15 {
             return native.raster(desired, wic);

@@ -2,13 +2,14 @@
 //! This host neither inherits the fixture mutation permissions nor writes the view.
 use crate::{
     Result,
+    badge_settings::Appearances,
     desktop::{Area, Background, ConfirmedRename, NativeEntry, NativeView, Pidl, Profile, Raster},
     host::{Entry, Host, Ids},
     shell::{self, FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename},
 };
 use organizer::{CatalogItem, Home, ItemId, Organizer};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     fmt::Write,
     os::windows::{ffi::OsStrExt, fs::MetadataExt},
@@ -67,6 +68,7 @@ pub(crate) struct LiveHost {
     area: Area,
     wic: IWICImagingFactory,
     product: bool,
+    badges: Cell<Appearances>,
     controller: Option<HWND>,
     #[cfg(test)]
     pub(crate) open_calls: std::cell::Cell<usize>,
@@ -107,6 +109,7 @@ impl LiveHost {
             area,
             wic,
             product,
+            badges: Cell::default(),
             controller: None,
             #[cfg(test)]
             open_calls: std::cell::Cell::new(0),
@@ -116,6 +119,10 @@ impl LiveHost {
     pub(crate) fn with_controller(mut self, controller: HWND) -> Self {
         self.controller = Some(controller);
         self
+    }
+
+    pub(crate) fn set_badges(&self, badges: Appearances) {
+        self.badges.set(badges);
     }
 
     fn visible_shell_item(&self, path: &Path) -> Result<IShellItem> {
@@ -128,7 +135,37 @@ impl LiveHost {
     }
 
     pub(crate) fn item_icon(&self, path: &Path, size: i32) -> Result<Raster> {
-        LiveItems::new(&self.inventory.borrow(), self.area, &self.wic).item_icon(path, size)
+        LiveItems::new(&self.inventory.borrow(), self.area, &self.wic)
+            .with_badges(self.badges.get())
+            .item_icon(path, size)
+    }
+
+    pub(crate) fn badge_updates(
+        &self,
+        entries: &[Entry],
+        size: i32,
+        next: Appearances,
+    ) -> Result<Vec<(usize, Raster)>> {
+        let previous = self.badges.get();
+        let inventory = self.inventory.borrow();
+        let source = LiveItems::new(&inventory, self.area, &self.wic).with_badges(next);
+        let rows: BTreeMap<_, _> = source
+            .visible()
+            .filter(|row| row.filesystem && shell::badge_change_affects(&row.path, previous, next))
+            .map(|row| (row.path.as_path(), row))
+            .collect();
+        let mut updates = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if let Some(row) = rows.get(entry.path.as_path()) {
+                let raster = source.entry_icon(row, size)?;
+                if (raster.width, raster.height, &raster.bytes)
+                    != (entry.icon.width, entry.icon.height, &entry.icon.bytes)
+                {
+                    updates.push((index, raster));
+                }
+            }
+        }
+        Ok(updates)
     }
 }
 
@@ -138,6 +175,7 @@ pub(crate) struct LiveItems<'a> {
     inventory: &'a [NativeEntry],
     area: Area,
     wic: &'a IWICImagingFactory,
+    badges: Appearances,
 }
 
 impl<'a> LiveItems<'a> {
@@ -150,7 +188,13 @@ impl<'a> LiveItems<'a> {
             inventory,
             area,
             wic,
+            badges: Appearances::default(),
         }
+    }
+
+    fn with_badges(mut self, badges: Appearances) -> Self {
+        self.badges = badges;
+        self
     }
 
     fn visible(&self) -> impl Iterator<Item = &NativeEntry> {
@@ -218,7 +262,7 @@ impl<'a> LiveItems<'a> {
 
     fn entry_icon(&self, row: &NativeEntry, size: i32) -> Result<Raster> {
         if row.filesystem {
-            shell::icon(&row.path, size, self.wic)
+            shell::icon_with_appearance(&row.path, size, self.wic, self.badges)
                 .or_else(|_| shell::namespace_icon(&row.item, size, self.wic))
         } else {
             shell::namespace_icon(&row.item, size, self.wic)
@@ -299,7 +343,7 @@ impl Host for LiveHost {
     }
     fn entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>> {
         let inventory = self.inventory.borrow();
-        let items = LiveItems::new(&inventory, self.area, &self.wic);
+        let items = LiveItems::new(&inventory, self.area, &self.wic).with_badges(self.badges.get());
         if self.product {
             items.product_entries(icons, ids)
         } else {

@@ -29,17 +29,18 @@ pub(super) fn set_window_icon(window: HWND, icons: &AppIcons) {
 
 struct State {
     tray: RefCell<Tray>,
+    controller: HWND,
 }
 
 pub(super) struct TrayOwner {
     window: HWND,
     instance: HINSTANCE,
     state: Box<State>,
-    _icons: AppIcons,
+    icons: AppIcons,
 }
 
 impl TrayOwner {
-    pub(super) fn register() -> Result<Self> {
+    pub(super) fn register(controller: HWND) -> Result<Self> {
         let icons = AppIcons::new()?;
         unsafe {
             let instance = HINSTANCE(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
@@ -86,19 +87,28 @@ impl TrayOwner {
             };
             let state = Box::new(State {
                 tray: RefCell::new(tray),
+                controller,
             });
             SetWindowLongPtrW(window, GWLP_USERDATA, &*state as *const State as isize);
             Ok(Self {
                 window,
                 instance,
                 state,
-                _icons: icons,
+                icons,
             })
         }
     }
 
     pub(super) fn ready(&self) -> bool {
         self.state.tray.borrow().is_ready()
+    }
+
+    pub(super) fn window(&self) -> HWND {
+        self.window
+    }
+
+    pub(super) fn icons(&self) -> &AppIcons {
+        &self.icons
     }
 }
 
@@ -124,14 +134,24 @@ unsafe extern "system" fn control(window: HWND, message: u32, w: WPARAM, l: LPAR
             if let Ok(mut tray) = state.tray.try_borrow_mut()
                 && (message == tray::MESSAGE || message == tray.taskbar_created())
             {
-                match tray.handle(message, w, l) {
-                    Some(TrayAction::RestoreAndExit) => PostQuitMessage(0),
-                    Some(TrayAction::Unavailable) => PostQuitMessage(2),
-                    None => {}
+                if let Some(action) = tray.handle(message, w, l) {
+                    dispatch_action(state.controller, action);
                 }
                 return LRESULT(0);
             }
         }
         DefWindowProcW(window, message, w, l)
+    }
+}
+
+pub(super) fn dispatch_action(controller: HWND, action: TrayAction) {
+    unsafe {
+        match action {
+            TrayAction::OpenSettings => {
+                let _ = PostMessageW(Some(controller), settings::OPEN, WPARAM(0), LPARAM(0));
+            }
+            TrayAction::RestoreAndExit => PostQuitMessage(0),
+            TrayAction::Unavailable => PostQuitMessage(2),
+        }
     }
 }

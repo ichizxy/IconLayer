@@ -6,17 +6,19 @@ use windows::{
         Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM},
         UI::{Shell::*, WindowsAndMessaging::*},
     },
-    core::w,
+    core::{PCWSTR, w},
 };
 
 const ART: &[u8] = include_bytes!("../assets/organizer.ico");
 pub(crate) const MESSAGE: u32 = WM_APP + 0x51;
 pub(crate) const ICON_ID: u32 = 1;
 const RESTORE_ID: usize = 1;
+const SETTINGS_ID: usize = 2;
 const KEY_SELECT: u32 = NIN_SELECT | NINF_KEY;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrayAction {
+    OpenSettings,
     RestoreAndExit,
     Unavailable,
 }
@@ -169,6 +171,8 @@ impl Tray {
         };
         unsafe {
             let menu = Popup(CreatePopupMenu().ok()?);
+            AppendMenuW(menu.0, MF_STRING, SETTINGS_ID, w!("设置")).ok()?;
+            AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null()).ok()?;
             AppendMenuW(menu.0, MF_STRING, RESTORE_ID, w!("恢复原生桌面并退出")).ok()?;
             let anchor = Shell_NotifyIconGetRect(&id).ok();
             let anchor = anchor.map(|rect| TPMPARAMS {
@@ -231,7 +235,11 @@ fn invokes_menu(event: LPARAM) -> bool {
 }
 
 fn menu_action(choice: i32) -> Option<TrayAction> {
-    (choice == RESTORE_ID as i32).then_some(TrayAction::RestoreAndExit)
+    match choice as usize {
+        SETTINGS_ID => Some(TrayAction::OpenSettings),
+        RESTORE_ID => Some(TrayAction::RestoreAndExit),
+        _ => None,
+    }
 }
 
 fn notify(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
@@ -292,7 +300,8 @@ mod tests {
             assert!(!invokes_menu(event(ICON_ID, kind)));
         }
         assert_eq!(menu_action(0), None);
-        assert_eq!(menu_action(2), None);
+        assert_eq!(menu_action(2), Some(TrayAction::OpenSettings));
+        assert_eq!(menu_action(3), None);
         assert_eq!(menu_action(1), Some(TrayAction::RestoreAndExit));
     }
 
