@@ -1,6 +1,6 @@
 //! The only bridge between the organized window and native OLE transfers.
 use super::*;
-use organizer::{Command, ExternalSource, ItemId};
+use organizer::{BoxId, Command, ContainerForm, ExternalSource, ItemId, TileKey};
 use shell::drag_drop::{self, Destination, Registration, ShellItem};
 
 pub(super) fn restore(
@@ -60,6 +60,11 @@ fn to_client(window: HWND, position: POINT) -> Option<Point> {
         })
 }
 
+enum ReferenceDestination {
+    Home(Home),
+    Dock(BoxId, Option<TileKey>),
+}
+
 impl Model {
     fn managed_location(&self, point: Point) -> Option<Home> {
         self.organizer.as_ref()?;
@@ -79,6 +84,9 @@ impl Model {
     }
 
     fn physical_folder_at(&self, point: Point) -> Option<&Path> {
+        if self.dock_furniture_at(point) {
+            return None;
+        }
         let id = self.input.hit(&self.hit_layout(), point)?;
         self.entries
             .iter()
@@ -129,6 +137,9 @@ impl Window {
         }
         let point = to_client(window, at)?;
         let model = self.model.try_borrow().ok()?;
+        if model.dock_destination(point).is_some() {
+            return Some(Destination::Reference);
+        }
         model.managed_location(point)?;
         let folder = model.physical_folder_at(point).map(Path::to_owned);
         drop(model);
@@ -171,8 +182,12 @@ impl Window {
         }
         let _guard = DropGuard(&self.busy, self.busy.replace(true));
         let commit = self.commit_references(items, |model| {
+            if let Some((id, before)) = model.dock_destination(point) {
+                return Ok(ReferenceDestination::Dock(id, before));
+            }
             model
                 .managed_location(point)
+                .map(ReferenceDestination::Home)
                 .ok_or_else(|| "投放位置已改变".into())
         })?;
         let published = commit.change.is_some();
@@ -190,6 +205,32 @@ impl Window {
         window: HWND,
         sources: Vec<PathBuf>,
         home: Home,
+        base: Option<u64>,
+    ) -> Result<organizer::Commit> {
+        self.link_paths_to(window, sources, ReferenceDestination::Home(home), base)
+    }
+
+    pub(super) fn pin_paths(
+        &self,
+        window: HWND,
+        sources: Vec<PathBuf>,
+        id: BoxId,
+        before: Option<TileKey>,
+        base: Option<u64>,
+    ) -> Result<organizer::Commit> {
+        self.link_paths_to(
+            window,
+            sources,
+            ReferenceDestination::Dock(id, before),
+            base,
+        )
+    }
+
+    fn link_paths_to(
+        &self,
+        window: HWND,
+        sources: Vec<PathBuf>,
+        destination: ReferenceDestination,
         base: Option<u64>,
     ) -> Result<organizer::Commit> {
         use std::os::windows::ffi::OsStringExt;
@@ -242,12 +283,22 @@ impl Window {
             if base.is_some_and(|rev| rev != ws.model.revision()) {
                 return Err("布局版本已变；请重新读取快照".into());
             }
-            if let Home::Box(id) = home
-                && !model.geometry.panels.iter().any(|panel| panel.id == id)
-            {
-                return Err("目标盒当前未在画布上放置".into());
+            match &destination {
+                ReferenceDestination::Home(Home::Box(id))
+                    if !model.geometry.panels.iter().any(|panel| panel.id == *id) =>
+                {
+                    Err("目标盒当前未在画布上放置".into())
+                }
+                ReferenceDestination::Dock(id, _)
+                    if !ws
+                        .model
+                        .container_view(*id)
+                        .is_some_and(|row| row.form == ContainerForm::Dock) =>
+                {
+                    Err("目标不是 Dock；请重新读取快照".into())
+                }
+                _ => Ok(destination),
             }
-            Ok(home)
         })?;
         if commit.change.is_some() {
             unsafe {
@@ -261,7 +312,7 @@ impl Window {
     fn commit_references(
         &self,
         items: Vec<ShellItem>,
-        locate: impl FnOnce(&Model) -> Result<Home>,
+        locate: impl FnOnce(&Model) -> Result<ReferenceDestination>,
     ) -> Result<organizer::Commit> {
         // Read Shell objects outside window state. A provider can pump messages.
         let (mut ids, size) = {
@@ -273,7 +324,7 @@ impl Window {
             .map(|item| self.host.read_external(item, size, &mut ids))
             .collect::<Result<Vec<_>>>()?;
         let mut model = self.model.try_borrow_mut().map_err(|_| "桌面正忙")?;
-        let home = locate(&model)?;
+        let destination = locate(&model)?;
         let mut ordered = Vec::new();
         let mut sources = Vec::new();
         let mut staged = BTreeMap::new();
@@ -300,14 +351,25 @@ impl Window {
         if ordered.is_empty() {
             return Err("没有可添加的项目".into());
         }
-        let commit = model.commit_layout(
-            Command::AttachExternal {
+        let command = match destination {
+            ReferenceDestination::Home(home) => Command::AttachExternal {
                 sources,
                 items: ordered,
                 home,
             },
-            Some((ids, staged)),
-        )?;
+            ReferenceDestination::Dock(id, mut before) => {
+                if matches!(&before, Some(TileKey::Item {item}) if ordered.contains(item)) {
+                    before = None;
+                }
+                Command::PinItems {
+                    id,
+                    before,
+                    sources,
+                    items: ordered,
+                }
+            }
+        };
+        let commit = model.commit_layout(command, Some((ids, staged)))?;
         self.host.install_external(&model.entries);
         Ok(commit)
     }
@@ -319,6 +381,7 @@ impl Window {
             && model.ole_feedback != new
         {
             model.ole_feedback = new;
+            model.sync_dock(window);
             unsafe {
                 let _ = InvalidateRect(Some(window), None, false);
             }
@@ -373,6 +436,7 @@ impl Window {
                 .map(|path| self.host.transfer_item(path))
                 .collect::<Result<Vec<_>>>()?;
             if let Ok(mut model) = self.model.try_borrow_mut() {
+                model.dock_input(Event::Cancel);
                 model.send(Event::Cancel);
             }
             unsafe {
@@ -384,12 +448,20 @@ impl Window {
             drag_drop::start_drag(&lease, &items)
         })();
         self.busy.set(false);
+        let incomplete = result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<drag_drop::MoveIncomplete>());
         if let Ok(mut model) = self.model.try_borrow_mut() {
             model.ole_feedback = None;
-            model.last = match result {
-                Ok(effect) => json!({"kind":"external-drag","effect":effect_name(effect)}),
+            model.last = match &result {
+                Ok(effect) => json!({"kind":"external-drag","effect":effect_name(*effect)}),
                 Err(error) => {
-                    json!({"kind":"external-drag","effect":"none","error":error.to_string()})
+                    if let Some(issue) = incomplete {
+                        json!({"kind":"external-drag", "effect":"unconfirmed", "all_originals_present":issue.all_originals_present,"error":error.to_string()})
+                    } else {
+                        json!({"kind":"external-drag","effect":"none","error":error.to_string()})
+                    }
                 }
             };
         }
@@ -397,5 +469,23 @@ impl Window {
             let _ = InvalidateRect(Some(window), None, false);
         }
         self.report();
+        let still_owned = self
+            .transfer
+            .borrow()
+            .as_ref()
+            .is_some_and(|registration| registration.lease().valid());
+        if let Some(issue) = incomplete
+            && still_owned
+        {
+            let message: Vec<_> = issue.to_string().encode_utf16().chain([0]).collect();
+            unsafe {
+                MessageBoxW(
+                    Some(window),
+                    windows::core::PCWSTR(message.as_ptr()),
+                    w!("未确认移动"),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
     }
 }

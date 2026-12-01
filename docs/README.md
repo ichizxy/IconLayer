@@ -12,17 +12,19 @@ cargo run -p organizer -- smoke
 
 第一条打开可丢弃的样例窗口，后两条不打开窗口。**裸 `cargo run` 会尝试接管真实桌面**，不要当作例行测试。托盘选「恢复原生桌面并退出」或按 **Ctrl+Alt+Shift+D** 回退。
 
-## 桌面收纳 · M1
+## 桌面收纳与 Dock
 
 主显示器支持散放和多个盒子。右上角 **＋** 新建盒子，拖标题移动，拖右下角缩放，**⋯** 可改名或解散。拖入／拖出只改变归属；选中项目按 **Ctrl+M** 也可换盒或移出，**Ctrl+Z** 撤销本次会话中的整理。解散盒子保留原文件。副屏沿用原有桌面操作。
 
-正式预览与主屏共用命令、投影和保存。用 `--organizer-help` 查看 Agent 命令。见[隔离验证与协议](开发与验证.md#验证正式收纳)；[独立 M1 Release](../target/desktop-drawing-organizer-m1/release/desktop-drawing.exe) 不替换已运行的版本。
+盒菜单 **⋯ → 转为 Dock**；Dock 菜单 **⋯ → 转为盒子**。两个形态共用顺序、分隔线和图标，回到盒子时恢复原矩形。**Ctrl+Shift+D** 可新建 Dock 或固定所选项目，也可以从桌面或 Explorer 拖入。Dock 只固定引用：文件留在原处，另一盒对该项目的归属不变。点文件夹浏览内容；右键可取消固定、更换图标或选择 Windows 项目操作。
+
+[独立 M3 Release](../target/desktop-drawing-organizer-m3/release/desktop-drawing.exe) 含 Dock 和文件操作修正。安全预览请加 `--preview`；裸启动会接管真实桌面。正式预览与主屏共用命令、投影和保存。用 `--organizer-help` 查看 Agent 命令；见 [Dock 操作与隔离复测](开发与验证.md#验证正式-dock)。历史 M1/M2 构建只用于复现，不替换现驻版。
 
 ## 外来引用、实际拖放和图标外观 · M2
 
 主屏可从 Explorer 将项目拖入散放区或盒子；添加的是引用，不会把源复制到桌面。拖到真正的文件夹图标则交给 Windows 文件操作。项目右键提供「更换图标…」「恢复默认图标」「打开所在位置」，与系统「删除」「重命名」分开。
 
-[独立 M2 Release](../target/desktop-drawing-organizer-m2/release/desktop-drawing.exe) · [外观和真实 OLE 复测](开发与验证.md#外来引用与实际文件拖放)
+[外观和真实 OLE 复测](开发与验证.md#外来引用与实际文件拖放)使用上面的 M3 候选。M2 EXE 保留作历史复现，不包含后续文件安全修正。
 
 ## 已交付：正式桌面双击打开
 
@@ -51,10 +53,11 @@ cargo run -p organizer -- smoke
 | 正式入口与托盘 | [app/src/main.rs](../app/src/main.rs)、[application.rs](../test/experiments/self_draw_desktop/window/application.rs)：在托盘就绪后才允许接管，退出沿独立守护的恢复路径。 |
 | 桌面图标设置 | [settings.rs](../test/experiments/self_draw_desktop/window/settings.rs) 的左栏与页面映射、[badge_settings.rs](../test/experiments/self_draw_desktop/badge_settings.rs) 的角标规则和用户设置；[attached.rs](../test/experiments/self_draw_desktop/window/attached.rs) 将角标应用到各屏。 |
 | 归属、布局、Dock 引用、图标覆盖记录 | [organizer/src/lib.rs](../organizer/src/lib.rs)：`Command` 提交模型变更，返回带版本的 `Commit`；无变化不发增量。 |
+| Dock 的顺序、边缘、动效和菜单 | [模型](../organizer/src/dock.rs)、[窗口与布局](../test/experiments/self_draw_desktop/window/dock.rs)、[绘制](../test/experiments/self_draw_desktop/render/dock.rs)。 |
 | 真实项目投影 | [live.rs](../test/experiments/self_draw_desktop/live.rs)：Explorer 提供清单、名称和位置；模型快照提供可显示项目及身份，绘制会话分配临时编号。 |
 | 自绘窗口 | [window.rs](../test/experiments/self_draw_desktop/window.rs)：现有 Win32 输入、绘制、命中和窗口动作。 |
 | Explorer 空白右键与同步 | [explorer.rs](../test/experiments/self_draw_desktop/shell/background/explorer.rs) 绑定真实 DefView 并等待菜单会话结束；[attached.rs](../test/experiments/self_draw_desktop/window/attached.rs) 保留旧帧直至各屏准备完毕。 |
 
-盒子与散放位置已接入正式窗口和持久保存；Dock 和图标覆盖保留模型记录，尚无对应的新界面。见[产品与架构](产品与架构.md)。
+盒、Dock、散放和图标覆盖在同一主屏窗口中绘制和持久保存。副屏仍按原桌面方式处理。见[产品与架构](产品与架构.md)。
 
 原型的 `cargo run --example self_draw_desktop` 仍默认打开夹具；它只有在显式传入 `--takeover-desktop` 时才接管。正式程序和原型都保留 `--status-desktop`、`--restore-desktop`，恢复时选用实际启动会话的程序。

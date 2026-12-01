@@ -1,0 +1,339 @@
+use super::*;
+use crate::{
+    input::Event,
+    window::{Model, Window, keys},
+};
+use organizer::{Command, ItemId};
+use serde_json::{Value, json};
+use windows::Win32::{
+    Foundation::HWND,
+    Graphics::Gdi::InvalidateRect,
+    UI::WindowsAndMessaging::{IsChild, KillTimer, SetTimer, WindowFromPoint},
+};
+
+pub(crate) const TIMER: usize = 0x444F_434B;
+
+#[derive(Default)]
+pub(in crate::window) struct Controller {
+    pub(in crate::window) motion: Motion,
+    pub(in crate::window) box_pages: BTreeMap<BoxId, usize>,
+    press: Option<Press>,
+    pub(in crate::window) held: Option<BoxId>,
+    timer: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Target {
+    Plate(BoxId),
+    Menu(BoxId),
+    Reveal(BoxId),
+    DockPage(BoxId, bool),
+    BoxPage(BoxId, bool),
+    Tile(BoxId, TileKey),
+}
+
+#[derive(Clone)]
+struct Press {
+    target: Target,
+    at: Point,
+    right: bool,
+    dragged: bool,
+}
+
+pub(in crate::window) enum Intent {
+    Manage(Point),
+    Pin(Vec<ItemId>, Point),
+    Menu(BoxId, Point),
+    TileMenu(BoxId, TileKey, Point),
+    Activate(BoxId, TileKey, Point),
+    DockPage(BoxId, bool),
+    BoxPage(BoxId, bool),
+    Commit(Command),
+}
+
+impl Controller {
+    pub(in crate::window) fn tracking(&self) -> bool {
+        self.press.is_some()
+    }
+}
+
+fn rect(rect: Rect) -> [i32; 4] {
+    [rect.left, rect.top, rect.right, rect.bottom]
+}
+
+impl Model {
+    pub(in crate::window) fn organizer_ui(&self) -> Value {
+        let mut ordinary = self.geometry.inspect();
+        let docks = self.inspect_docks();
+        for (key, value) in docks.as_object().unwrap() {
+            ordinary[key] = value.clone();
+        }
+        ordinary
+    }
+
+    pub(in crate::window) fn dock_furniture_at(&self, point: Point) -> bool {
+        self.dock_target(point).is_some()
+    }
+    pub(in crate::window) fn sync_dock(&mut self, window: HWND) -> bool {
+        let at = self.ole_feedback.map(|(point, _)| point).or(self.pointer);
+        let holding = self
+            .dock
+            .held
+            .or_else(|| self.dock.press.as_ref().map(|press| press.target.id()));
+        let (changed, timer) =
+            self.dock
+                .motion
+                .update(&self.geometry.docks, at, holding, Instant::now());
+        if self.dock.timer != timer {
+            unsafe {
+                if let Some(period) = timer {
+                    SetTimer(Some(window), TIMER, period, None);
+                } else {
+                    let _ = KillTimer(Some(window), TIMER);
+                }
+            }
+            self.dock.timer = timer;
+        }
+        changed
+    }
+
+    pub(in crate::window) fn inspect_docks(&self) -> Value {
+        let docks = self.dock.motion.frames(&self.geometry.docks).map(|frame| {
+            let hot = match frame.hot {
+                Some(Part::Tile(index)) => Some(&frame.dock.tiles[index].key),
+                _ => None,
+            };
+            let interactable = frame.opacity >= 0.8;
+            json!({
+                "id": frame.dock.id,
+                "edge": frame.dock.settings.edge,
+                "auto_hide": frame.dock.settings.auto_hide,
+                "reveal_progress": frame.opacity,
+                "expanded": interactable,
+                "trigger": rect(frame.handle),
+                "rest_rect": rect(frame.dock.bounds),
+                "rect": (frame.opacity > 0.0).then(|| frame.plate.intersection(self.profile.grid.bounds)).flatten().map(rect),
+                "menu": interactable.then_some(rect(frame.menu)),
+                "pages": frame.pages.filter(|_| interactable).map(|(back, next)| json!({"back": rect(back), "next": rect(next)})),
+                "page": frame.page,
+                "last_page": frame.last_page,
+                "hovered": hot,
+                "tiles": frame.tiles.iter().filter(|_| frame.opacity > 0.0).map(|tile| {
+                    let projected = &frame.dock.tiles[tile.index];
+                    let row = projected.entry.and_then(|id| self.entries.iter().find(|row| row.id == id));
+                    json!({"key": projected.key, "render_id": projected.entry,
+                        "icon": tile.image.intersection(self.profile.grid.bounds).map(rect),
+                        "hit": interactable.then_some(rect(tile.cell)), "hot": tile.hot,
+                        "folder": row.is_some_and(|row| row.folder), "name": row.map(|row| &row.name),
+                        "artwork_rendered": projected.entry.is_some_and(|id| self.artwork.raster(id).is_some())})
+                }).collect::<Vec<_>>(),
+            })
+        }).collect::<Vec<_>>();
+        json!({ "docks": docks, "unplaced_docks": self.geometry.docks.unplaced, "animation_timer_active": self.dock.timer.is_some() })
+    }
+
+    pub(in crate::window) fn dock_destination(
+        &self,
+        point: Point,
+    ) -> Option<(BoxId, Option<TileKey>)> {
+        let hit = self.dock.motion.hit(&self.geometry.docks, point)?;
+        let source = self
+            .dock
+            .motion
+            .frames(&self.geometry.docks)
+            .find(|frame| frame.dock.id == hit.id)?;
+        Some((
+            hit.id,
+            if hit.part == Part::Reveal {
+                None
+            } else {
+                source.before_at(point)
+            },
+        ))
+    }
+
+    fn dock_target(&self, point: Point) -> Option<Target> {
+        if let Some(hit) = self.dock.motion.hit(&self.geometry.docks, point) {
+            return Some(match hit.part {
+                Part::Plate => Target::Plate(hit.id),
+                Part::Menu => Target::Menu(hit.id),
+                Part::Reveal => Target::Reveal(hit.id),
+                Part::Previous => Target::DockPage(hit.id, false),
+                Part::Next => Target::DockPage(hit.id, true),
+                Part::Tile(index) => {
+                    let dock = self
+                        .geometry
+                        .docks
+                        .docks
+                        .iter()
+                        .find(|dock| dock.id == hit.id)?;
+                    Target::Tile(hit.id, dock.tiles[index].key.clone())
+                }
+            });
+        }
+        let panel = self.geometry.panel_at(point)?;
+        if let Some((back, next)) = panel.pages {
+            if back.contains(point) {
+                return Some(Target::BoxPage(panel.id, false));
+            }
+            if next.contains(point) {
+                return Some(Target::BoxPage(panel.id, true));
+            }
+        }
+        panel
+            .decorations
+            .iter()
+            .find(|tile| tile.contains(point))
+            .map(|tile| Target::Tile(panel.id, tile.key.clone()))
+    }
+
+    pub(in crate::window) fn dock_input(&mut self, event: Event) -> Option<Option<Intent>> {
+        self.organizer.as_ref()?;
+        match event {
+            Event::Cancel | Event::Focus(false) => {
+                self.dock.press = None;
+                None
+            }
+            Event::LeftDown(at, _, _) | Event::RightDown(at)
+                if !self.input.tracking() && self.organizer_press.is_none() =>
+            {
+                let target = self.dock_target(at)?;
+                self.input.reset_click_pair();
+                self.dock.press = Some(Press {
+                    target,
+                    at,
+                    right: matches!(event, Event::RightDown(_)),
+                    dragged: false,
+                });
+                Some(None)
+            }
+            Event::Move(at, _) if self.dock.press.is_some() => {
+                let press = self.dock.press.as_mut()?;
+                press.dragged |= !press.right
+                    && matches!(press.target, Target::Tile(_, _))
+                    && self.profile.limits.dragged(press.at, at);
+                Some(None)
+            }
+            Event::LeftUp(at, _, _) | Event::RightUp(at) if self.dock.press.is_some() => {
+                let press = self.dock.press.take()?;
+                if press.right != matches!(event, Event::RightUp(_)) {
+                    return Some(None);
+                }
+                let target = self.dock_target(at);
+                if press.dragged {
+                    let Target::Tile(id, key) = press.target else {
+                        return Some(None);
+                    };
+                    let Some((destination, mut before)) = self.dock_destination(at) else {
+                        return Some(None);
+                    };
+                    if before.as_ref() == Some(&key) {
+                        before = None;
+                        if id == destination {
+                            return Some(None);
+                        }
+                    }
+                    let command = if id == destination {
+                        Command::MoveContainerTile { id, key, before }
+                    } else if let TileKey::Item { item } = key {
+                        Command::PinItems {
+                            id: destination,
+                            items: vec![item],
+                            sources: Vec::new(),
+                            before,
+                        }
+                    } else {
+                        return Some(None);
+                    };
+                    return Some(Some(Intent::Commit(command)));
+                }
+                if target.as_ref() != Some(&press.target) {
+                    return Some(None);
+                }
+                Some(match press.target {
+                    Target::Tile(id, key) if press.right => Some(Intent::TileMenu(id, key, at)),
+                    Target::Tile(id, key) => Some(Intent::Activate(id, key, at)),
+                    Target::Menu(id) | Target::Plate(id) => Some(Intent::Menu(id, at)),
+                    Target::Reveal(id) if press.right => Some(Intent::Menu(id, at)),
+                    Target::DockPage(id, next) if !press.right => Some(Intent::DockPage(id, next)),
+                    Target::BoxPage(id, next) if !press.right => Some(Intent::BoxPage(id, next)),
+                    _ => None,
+                })
+            }
+            Event::Move(at, _)
+                if self.dock_target(at).is_some()
+                    && !self.input.tracking()
+                    && self.organizer_press.is_none() =>
+            {
+                self.hover = None;
+                Some(None)
+            }
+            _ => None,
+        }
+    }
+
+    pub(in crate::window) fn dock_transfer_source(&self) -> Option<usize> {
+        let press = self
+            .dock
+            .press
+            .as_ref()
+            .filter(|press| press.dragged && !press.right)?;
+        let Target::Tile(_, TileKey::Item { item }) = &press.target else {
+            return None;
+        };
+        self.entries
+            .iter()
+            .find(|entry| entry.identity == *item)
+            .map(|entry| entry.id)
+    }
+}
+
+impl Target {
+    fn id(&self) -> BoxId {
+        match *self {
+            Self::Plate(id)
+            | Self::Menu(id)
+            | Self::Reveal(id)
+            | Self::DockPage(id, _)
+            | Self::BoxPage(id, _)
+            | Self::Tile(id, _) => id,
+        }
+    }
+}
+
+impl Window {
+    pub(in crate::window) fn tick_dock(&self, window: HWND) {
+        let Ok(mut model) = self.model.try_borrow_mut() else {
+            return;
+        };
+        let changed = model.sync_dock(window);
+        let settled = model.dock.timer.is_none();
+        drop(model);
+        if changed {
+            unsafe {
+                let _ = InvalidateRect(Some(window), None, false);
+            }
+        }
+        if settled {
+            self.report();
+        }
+    }
+
+    pub(in crate::window) fn dock_should_transfer(
+        &self,
+        window: HWND,
+        model: &Model,
+        at: Point,
+    ) -> Option<Vec<usize>> {
+        if self.transfer.borrow().is_none()
+            || self.busy.get()
+            || unsafe { keys::GetKeyState(keys::VK_LBUTTON as i32) } >= 0
+        {
+            return None;
+        }
+        let id = model.dock_transfer_source()?;
+        let over = unsafe { WindowFromPoint(crate::window::screen(window, at)) };
+        (!over.is_invalid() && over != window && !unsafe { IsChild(window, over) }.as_bool())
+            .then_some(vec![id])
+    }
+}

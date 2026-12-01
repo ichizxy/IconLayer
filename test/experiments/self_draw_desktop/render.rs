@@ -20,6 +20,8 @@ use windows::{
 };
 use windows_numerics::Vector2;
 
+#[path = "render/dock.rs"]
+mod dock;
 #[path = "render/layered.rs"]
 mod layered;
 
@@ -555,6 +557,8 @@ pub(crate) struct Scene<'a> {
     pub folder_highlight: Option<usize>,
     pub drop_badge: Option<DropBadge>,
     pub organizer: &'a Geometry,
+    pub docks: &'a [crate::window::dock::Frame<'a>],
+    pub dock_target: Option<organizer::BoxId>,
     pub box_preview: Option<Rect>,
     pub placement_preview: Option<&'a [Rect]>,
     pub box_target: Option<organizer::BoxId>,
@@ -708,6 +712,7 @@ impl Device {
         }
         self.background(scene.background);
         self.organizer(scene);
+        self.draw_box_decorations(scene);
         let drag = scene.drag;
         // The expanded selected label belongs in front of neighboring icons.
         let expanded = scene.expanded;
@@ -771,6 +776,7 @@ impl Device {
                 );
             }
         }
+        self.draw_docks(scene);
         if let Some((point, badge)) = scene.pointer.zip(scene.drop_badge) {
             self.badge(point, badge, scene.profile);
         }

@@ -7,6 +7,8 @@ use std::{
     fmt,
     path::PathBuf,
 };
+mod dock;
+pub use dock::{ContainerForm, ContainerTile, DockEdge, DockSettings, TileKey};
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
@@ -83,6 +85,16 @@ pub struct BoxView {
     pub bounds: Bounds,
     /// Ordered ownership, never a second copy of the project.
     pub members: Vec<ItemId>,
+    #[serde(default)]
+    pub form: ContainerForm,
+    #[serde(default)]
+    pub dock_settings: DockSettings,
+    #[serde(default)]
+    pub tiles: Vec<ContainerTile>,
+    #[serde(default = "box_home")]
+    pub has_box_home: bool,
+    #[serde(default)]
+    hidden_in_dock: BTreeSet<ItemId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -95,6 +107,8 @@ pub struct ItemView {
     /// Application artwork only; None uses the host's normal icon.
     pub icon_override: Option<PathBuf>,
     pub external_reference: bool,
+    /// Imported solely as a pin; never projected as a new loose icon.
+    pub reference_only: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -131,6 +145,49 @@ pub enum Command {
     AddBox {
         title: String,
         bounds: Bounds,
+    },
+    AddDock {
+        title: String,
+        bounds: Bounds,
+        #[serde(default)]
+        settings: DockSettings,
+    },
+    SetContainerForm {
+        id: BoxId,
+        form: ContainerForm,
+        #[serde(default)]
+        first_box_bounds: Option<Bounds>,
+    },
+    SetDockSettings {
+        id: BoxId,
+        settings: DockSettings,
+    },
+    PinItems {
+        id: BoxId,
+        items: Vec<ItemId>,
+        #[serde(default)]
+        sources: Vec<ExternalSource>,
+        #[serde(default)]
+        before: Option<TileKey>,
+    },
+    UnpinItem {
+        id: BoxId,
+        item: ItemId,
+    },
+    AddSeparator {
+        id: BoxId,
+        #[serde(default)]
+        before: Option<TileKey>,
+    },
+    RemoveSeparator {
+        id: BoxId,
+        separator: u64,
+    },
+    MoveContainerTile {
+        id: BoxId,
+        key: TileKey,
+        #[serde(default)]
+        before: Option<TileKey>,
     },
     RenameBox {
         id: BoxId,
@@ -175,6 +232,13 @@ pub enum Command {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
+    DockCreated {
+        id: BoxId,
+        title: String,
+    },
+    ContainerChanged {
+        id: BoxId,
+    },
     BoxCreated {
         id: BoxId,
         title: String,
@@ -279,12 +343,14 @@ pub struct OriginWitness {
 pub struct LayoutState {
     revision: u64,
     next_box: u64,
+    next_separator: u64,
     boxes: BTreeMap<BoxId, BoxView>,
     positions: BTreeMap<ItemId, Position>,
     icons: BTreeMap<ItemId, PathBuf>,
     dock: Vec<ItemId>,
     origin_witnesses: BTreeMap<ItemId, OriginWitness>,
     external: BTreeMap<ItemId, ExternalSource>,
+    reference_only: BTreeSet<ItemId>,
 }
 
 impl LayoutState {
@@ -293,6 +359,9 @@ impl LayoutState {
     }
     pub fn references_icon(&self, path: &std::path::Path) -> bool {
         self.icons.values().any(|icon| icon == path)
+    }
+    pub fn is_reference_only(&self, item: &ItemId) -> bool {
+        self.reference_only.contains(item)
     }
 
     pub fn origin_witnesses(&self) -> &BTreeMap<ItemId, OriginWitness> {
@@ -304,14 +373,17 @@ impl LayoutState {
             || self.positions.contains_key(item)
             || self.icons.contains_key(item)
             || self.dock.contains(item)
-            || self.home(item) != Home::Desktop
+            || self.boxes.values().any(|view| view.uses_tile(item))
     }
     fn validate(&self) -> Result<(), ModelError> {
         let mut members = BTreeSet::new();
+        let mut separators = BTreeSet::new();
         for (id, view) in &self.boxes {
             title(&view.title)?;
             if *id != view.id
                 || !view.bounds.is_valid()
+                || !view.tiles_valid()
+                || view.tiles.iter().any(|tile| matches!(tile, ContainerTile::Separator {id} if *id > self.next_separator || !separators.insert(id)))
                 || view
                     .members
                     .iter()
@@ -321,6 +393,10 @@ impl LayoutState {
             }
         }
         if self.boxes.keys().any(|id| id.0 > self.next_box)
+            || self
+                .reference_only
+                .iter()
+                .any(|id| !self.external.contains_key(id) || members.contains(id))
             || self.dock.iter().collect::<BTreeSet<_>>().len() != self.dock.len()
             || self.dock.iter().any(|id| id.0.is_empty())
             || self
@@ -350,6 +426,9 @@ impl LayoutState {
             source.id = new.clone();
             self.external.insert(new.clone(), source);
         }
+        if self.reference_only.remove(old) {
+            self.reference_only.insert(new.clone());
+        }
         if let Some(position) = self.positions.remove(old) {
             self.positions.insert(new.clone(), position);
         }
@@ -367,6 +446,9 @@ impl LayoutState {
                     *item = new.clone();
                 }
             }
+        }
+        for view in self.boxes.values_mut() {
+            view.rekey_tiles(old, new);
         }
     }
 }
@@ -393,6 +475,10 @@ fn valid_position(position: Position) -> bool {
     (0..32_768).contains(&position.x) && (0..32_768).contains(&position.y)
 }
 
+fn box_home() -> bool {
+    true
+}
+
 impl Organizer {
     pub fn from_catalog(items: impl IntoIterator<Item = CatalogItem>) -> Result<Self, ModelError> {
         Self::from_layout(items, LayoutState::default())
@@ -400,8 +486,11 @@ impl Organizer {
 
     pub fn from_layout(
         items: impl IntoIterator<Item = CatalogItem>,
-        layout: LayoutState,
+        mut layout: LayoutState,
     ) -> Result<Self, ModelError> {
+        for view in layout.boxes.values_mut() {
+            view.migrate_tiles();
+        }
         layout.validate()?;
         Ok(Self {
             catalogue: Self::catalogue(items)?,
@@ -448,11 +537,12 @@ impl Organizer {
                 // A retired record for this path cannot own the confirmed object.
                 layout.origin_witnesses.remove(new);
                 layout.external.remove(new);
+                layout.reference_only.remove(new);
                 layout.positions.remove(new);
                 layout.icons.remove(new);
                 layout.dock.retain(|item| item != new);
                 for view in layout.boxes.values_mut() {
-                    view.members.retain(|item| item != new);
+                    view.purge_tile(new);
                 }
                 layout.rekey(old, new);
             }
@@ -508,6 +598,15 @@ impl Organizer {
     pub fn member_count(&self, id: BoxId) -> Option<usize> {
         self.layout.boxes.get(&id).map(|view| view.members.len())
     }
+    pub fn container_view(&self, id: BoxId) -> Option<&BoxView> {
+        self.layout.boxes.get(&id)
+    }
+    pub fn containers(&self) -> impl Iterator<Item = &BoxView> {
+        self.layout.boxes.values()
+    }
+    pub fn icon_override(&self, id: &ItemId) -> Option<&std::path::Path> {
+        self.layout.icons.get(id).map(PathBuf::as_path)
+    }
 
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
@@ -526,6 +625,7 @@ impl Organizer {
                     position: self.layout.positions.get(&item.id).copied(),
                     icon_override: self.layout.icons.get(&item.id).cloned(),
                     external_reference: self.layout.external.contains_key(&item.id),
+                    reference_only: self.layout.reference_only.contains(&item.id),
                 })
                 .collect(),
             dock: self.layout.dock.clone(),
@@ -539,6 +639,7 @@ impl Organizer {
                 next = before.clone();
                 // Box handles are never recycled, even following an undo.
                 next.next_box = self.layout.next_box;
+                next.next_separator = self.layout.next_separator;
                 Change::Undone
             })
         } else {
@@ -583,6 +684,85 @@ impl Organizer {
                 );
                 Some(Self::create(next, id, title, bounds)?)
             }
+            Command::AddDock {
+                title,
+                bounds,
+                settings,
+            } => {
+                let id = BoxId(
+                    next.next_box
+                        .checked_add(1)
+                        .ok_or(ModelError::RevisionLimit)?,
+                );
+                Self::create(next, id, title, bounds)?;
+                let view = next.boxes.get_mut(&id).unwrap();
+                view.form = ContainerForm::Dock;
+                view.dock_settings = settings;
+                view.has_box_home = false;
+                Some(Change::DockCreated {
+                    id,
+                    title: view.title.clone(),
+                })
+            }
+            Command::SetContainerForm {
+                id,
+                form,
+                first_box_bounds,
+            } => {
+                let view = Self::container(next, id)?;
+                if let Some(bounds) = first_box_bounds {
+                    if view.has_box_home || form != ContainerForm::Box || !bounds.is_valid() {
+                        return Err(ModelError::InvalidBounds);
+                    }
+                    view.bounds = bounds;
+                }
+                view.has_box_home |= form == ContainerForm::Box;
+                view.form = form;
+                (*next != self.layout).then_some(Change::ContainerChanged { id })
+            }
+            Command::SetDockSettings { id, settings } => {
+                Self::container(next, id)?.dock_settings = settings;
+                (*next != self.layout).then_some(Change::ContainerChanged { id })
+            }
+            Command::PinItems {
+                id,
+                items,
+                sources,
+                before,
+            } => {
+                self.validate_incoming(&items, &sources)?;
+                for source in sources {
+                    if !next.external.contains_key(&source.id)
+                        && next.home(&source.id) == Home::Desktop
+                    {
+                        next.reference_only.insert(source.id.clone());
+                    }
+                    next.external.insert(source.id.clone(), source);
+                }
+                Self::container(next, id)?.pin(items, before)?;
+                (*next != self.layout).then_some(Change::ContainerChanged { id })
+            }
+            Command::UnpinItem { id, item } => {
+                Self::container(next, id)?.unpin(&item);
+                (*next != self.layout).then_some(Change::ContainerChanged { id })
+            }
+            Command::AddSeparator { id, before } => {
+                let separator = next
+                    .next_separator
+                    .checked_add(1)
+                    .ok_or(ModelError::RevisionLimit)?;
+                Self::container(next, id)?.add_separator(separator, before)?;
+                next.next_separator = separator;
+                Some(Change::ContainerChanged { id })
+            }
+            Command::RemoveSeparator { id, separator } => {
+                Self::container(next, id)?.remove_separator(separator);
+                (*next != self.layout).then_some(Change::ContainerChanged { id })
+            }
+            Command::MoveContainerTile { id, key, before } => {
+                Self::container(next, id)?.move_tile(key, before)?;
+                (*next != self.layout).then_some(Change::ContainerChanged { id })
+            }
             Command::RenameBox { id, title: value } => {
                 let title = title(&value)?;
                 let view = next.boxes.get_mut(&id).ok_or(ModelError::MissingBox(id))?;
@@ -596,6 +776,9 @@ impl Organizer {
                     return Err(ModelError::InvalidBounds);
                 }
                 let view = next.boxes.get_mut(&id).ok_or(ModelError::MissingBox(id))?;
+                if view.form == ContainerForm::Dock {
+                    return Err(ModelError::InvalidBounds);
+                }
                 (view.bounds != bounds).then(|| {
                     view.bounds = bounds;
                     Change::BoxReshaped { id, bounds }
@@ -609,19 +792,24 @@ impl Organizer {
                 self.require(&item)?;
                 Self::require_box(next, home)?;
                 let from = next.home(&item);
-                (from != home).then(|| {
-                    for view in next.boxes.values_mut() {
-                        view.members.retain(|id| *id != item);
-                    }
-                    if let Home::Box(id) = home {
-                        next.boxes.get_mut(&id).unwrap().members.push(item.clone());
-                    }
-                    Change::HomeChanged {
-                        item,
-                        from,
-                        to: home,
-                    }
-                })
+                (from != home || (home == Home::Desktop && next.reference_only.contains(&item)))
+                    .then(|| {
+                        for view in next.boxes.values_mut() {
+                            view.remove_members(|id| *id == item);
+                        }
+                        if let Home::Box(id) = home {
+                            next.boxes
+                                .get_mut(&id)
+                                .unwrap()
+                                .move_members_here([item.clone()], None);
+                        }
+                        next.reference_only.remove(&item);
+                        Change::HomeChanged {
+                            item,
+                            from,
+                            to: home,
+                        }
+                    })
             }
             Command::PlaceItems {
                 items,
@@ -641,20 +829,22 @@ impl Organizer {
                     }
                 }
                 if let Some(item) = &before
-                    && (home == Home::Desktop || next.home(item) != home || moving.contains(item))
+                    && (!matches!(home, Home::Box(id) if next.boxes[&id].uses_tile(item))
+                        || moving.contains(item))
                 {
                     return Err(ModelError::InvalidPlacement);
                 }
                 for view in next.boxes.values_mut() {
-                    view.members.retain(|id| !moving.contains(id));
+                    if home != Home::Box(view.id) {
+                        view.remove_members(|id| moving.contains(id));
+                    }
                 }
+                next.reference_only.retain(|item| !moving.contains(item));
                 if let Home::Box(id) = home {
-                    let members = &mut next.boxes.get_mut(&id).unwrap().members;
-                    let index = before
-                        .as_ref()
-                        .and_then(|item| members.iter().position(|id| id == item))
-                        .unwrap_or(members.len());
-                    members.splice(index..index, items.iter().map(|row| row.item.clone()));
+                    next.boxes.get_mut(&id).unwrap().move_members_here(
+                        items.iter().map(|row| row.item.clone()),
+                        before.as_ref(),
+                    );
                 } else {
                     for row in &items {
                         if let Some(point) = row.position {
@@ -707,47 +897,41 @@ impl Organizer {
                 home,
             } => {
                 Self::require_box(next, home)?;
-                let moving: BTreeSet<_> = items.iter().collect();
-                if moving.len() != items.len() {
-                    return Err(ModelError::InvalidPlacement);
-                }
-                for id in &items {
-                    self.require(id)?;
-                }
+                let moving = self.validate_incoming(&items, &sources)?;
+                next.reference_only.retain(|item| !moving.contains(item));
                 for source in sources {
-                    if !moving.contains(&source.id)
-                        || self
-                            .catalogue
-                            .get(&source.id)
-                            .is_none_or(|item| item.source != source.source)
-                    {
-                        return Err(ModelError::InvalidPlacement);
-                    }
                     next.external.insert(source.id.clone(), source);
                 }
                 // Preserve order of members already at this destination.
                 let changes: Vec<_> = items.iter().filter(|id| next.home(id) != home).collect();
                 for view in next.boxes.values_mut() {
-                    view.members.retain(|id| !changes.contains(&id));
+                    view.remove_members(|id| changes.contains(&id));
                 }
                 if let Home::Box(box_id) = home {
                     next.boxes
                         .get_mut(&box_id)
                         .unwrap()
-                        .members
-                        .extend(changes.into_iter().cloned());
+                        .move_members_here(changes.into_iter().cloned(), None);
                 }
                 (*next != self.layout).then_some(Change::ExternalAttached { items, home })
             }
             Command::ForgetExternal { item } => {
-                if next.external.remove(&item).is_none() {
+                if !next.external.contains_key(&item) {
                     return Err(ModelError::MissingItem(item));
                 }
                 for view in next.boxes.values_mut() {
-                    view.members.retain(|id| *id != item);
+                    view.remove_members(|id| *id == item);
                 }
                 next.positions.remove(&item);
-                Some(Change::ExternalForgotten { item })
+                if next.boxes.values().any(|view| view.uses_tile(&item))
+                    || next.dock.contains(&item)
+                {
+                    next.reference_only.insert(item.clone());
+                } else {
+                    next.external.remove(&item);
+                    next.reference_only.remove(&item);
+                }
+                (*next != self.layout).then_some(Change::ExternalForgotten { item })
             }
             Command::Undo => unreachable!(),
         })
@@ -761,12 +945,49 @@ impl Organizer {
     }
 
     fn require_box(layout: &LayoutState, home: Home) -> Result<(), ModelError> {
-        if let Home::Box(id) = home
-            && !layout.boxes.contains_key(&id)
-        {
-            return Err(ModelError::MissingBox(id));
+        if let Home::Box(id) = home {
+            if layout
+                .boxes
+                .get(&id)
+                .ok_or(ModelError::MissingBox(id))?
+                .form
+                != ContainerForm::Box
+            {
+                return Err(ModelError::InvalidPlacement);
+            }
         }
         Ok(())
+    }
+
+    fn container(layout: &mut LayoutState, id: BoxId) -> Result<&mut BoxView, ModelError> {
+        layout.boxes.get_mut(&id).ok_or(ModelError::MissingBox(id))
+    }
+
+    fn validate_incoming<'a>(
+        &self,
+        items: &'a [ItemId],
+        sources: &[ExternalSource],
+    ) -> Result<BTreeSet<&'a ItemId>, ModelError> {
+        let moving: BTreeSet<_> = items.iter().collect();
+        let mut seen = BTreeSet::new();
+        if moving.len() != items.len() {
+            return Err(ModelError::InvalidPlacement);
+        }
+        for id in items {
+            self.require(id)?;
+        }
+        for source in sources {
+            if !moving.contains(&source.id)
+                || !seen.insert(&source.id)
+                || self
+                    .catalogue
+                    .get(&source.id)
+                    .is_none_or(|item| item.source != source.source)
+            {
+                return Err(ModelError::InvalidPlacement);
+            }
+        }
+        Ok(moving)
     }
 
     fn create(
@@ -789,6 +1010,11 @@ impl Organizer {
                 title: title.clone(),
                 bounds,
                 members: Vec::new(),
+                form: ContainerForm::Box,
+                dock_settings: DockSettings::default(),
+                tiles: Vec::new(),
+                hidden_in_dock: BTreeSet::new(),
+                has_box_home: true,
             },
         );
         layout.next_box = layout.next_box.max(id.0);

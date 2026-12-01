@@ -1,0 +1,753 @@
+use super::*;
+use organizer::{Bounds, BoxId, Command, ContainerForm, DockEdge, DockSettings, TileKey};
+use windows::Win32::{
+    Foundation::POINTL,
+    System::SystemServices::{MK_LBUTTON, MK_SHIFT},
+};
+
+const FRAME: Rect = Rect {
+    left: 0,
+    top: 0,
+    right: 800,
+    bottom: 520,
+};
+const DOCK: BoxId = BoxId(2);
+
+#[test]
+#[ignore = "observes the production layer, native Shell and private HWND without taking over the input desktop"]
+fn organizer_m3_dock_presents_and_launches_on_private_desktop() {
+    std::thread::spawn(|| check().map_err(|error| error.to_string()))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+fn center(r: Rect) -> Point {
+    Point {
+        x: (r.left + r.right) / 2,
+        y: (r.top + r.bottom) / 2,
+    }
+}
+fn as_lparam(p: Point) -> LPARAM {
+    LPARAM(((p.x as u16 as u32) | ((p.y as u16 as u32) << 16)) as isize)
+}
+
+fn mouse(probe: &Probe, message: u32, at: Point, flags: usize) {
+    unsafe {
+        SendMessageW(
+            probe.hwnd,
+            message,
+            Some(WPARAM(flags)),
+            Some(as_lparam(at)),
+        );
+    }
+}
+
+fn move_mouse(probe: &Probe, at: Point) {
+    mouse(probe, WM_MOUSEMOVE, at, 0);
+}
+fn click(probe: &Probe, at: Point) {
+    mouse(probe, WM_LBUTTONDOWN, at, 1);
+    mouse(probe, WM_LBUTTONUP, at, 0);
+}
+fn id(probe: &Probe, path: &Path) -> organizer::ItemId {
+    probe
+        .state
+        .model
+        .borrow()
+        .entries
+        .iter()
+        .find(|entry| entry.path == path)
+        .unwrap()
+        .identity
+        .clone()
+}
+fn commit(probe: &Probe, command: Command) -> Result<organizer::Commit> {
+    probe.state.model.borrow_mut().commit_organizer(command)
+}
+
+fn pulse(probe: &Probe) {
+    unsafe {
+        SendMessageW(probe.hwnd, WM_TIMER, Some(WPARAM(dock::TIMER)), None);
+    }
+}
+
+fn await_tick(probe: &Probe, mut condition: impl FnMut(&Model) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        pulse(probe);
+        if condition(&probe.state.model.borrow()) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Dock animation did not settle: {:?}",
+            probe.state.model.borrow().inspect_docks()
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn dock_ui(model: &Model) -> Value {
+    model.inspect_docks()["docks"][0].clone()
+}
+
+fn record(probe: &Probe, out: &Path, name: &str, crop: Rect) -> Result<(Value, Vec<u32>)> {
+    let mut model = probe.state.model.borrow_mut();
+    model.paint(probe.hwnd, &*probe.host)?;
+    let report = model.inspect();
+    fs::write(
+        out.join(format!("{name}.json")),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    let pixels = model.render.presented_icon(crop);
+    write_bitmap(&out.join(format!("{name}.bmp")), crop, &pixels)?;
+    Ok((report, pixels))
+}
+
+fn tile(ui: &Value, id: &organizer::ItemId) -> Value {
+    ui["tiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tile| tile["key"]["item"] == id.as_str())
+        .unwrap()
+        .clone()
+}
+
+fn rect_from(value: &Value) -> Rect {
+    let at = |i: usize| value[i].as_i64().unwrap() as i32;
+    Rect {
+        left: at(0),
+        top: at(1),
+        right: at(2),
+        bottom: at(3),
+    }
+}
+
+fn select_menu_rows(
+    isolated: &IsolatedDesktop,
+    hwnd: HWND,
+    labels: Vec<Option<String>>,
+) -> std::thread::JoinHandle<std::result::Result<(), String>> {
+    // This driver only sees windows created by the production probe's one
+    // thread on the inactive desktop. Never inject input into system queues.
+    let private = isolated.owned as usize;
+    let owner_thread = unsafe { GetCurrentThreadId() };
+    let raw_hwnd = hwnd.0 as usize;
+    std::thread::spawn(move || {
+        let run = || -> Result<()> {
+            unsafe extern "system" fn candidate(hwnd: HWND, state: LPARAM) -> windows::core::BOOL {
+                let mut class = [0u16; 16];
+                let length = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+                if class[..length].iter().copied().eq("#32768".encode_utf16())
+                    && unsafe { IsWindowVisible(hwnd) }.as_bool()
+                {
+                    unsafe {
+                        (*(state.0 as *mut Vec<HWND>)).push(hwnd);
+                    }
+                }
+                true.into()
+            }
+            if unsafe { SetThreadDesktop(private as HDESK) } == 0 {
+                return Err("cannot attach menu driver to the inactive desktop".into());
+            }
+            for label in labels {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let wait = |check: &mut dyn FnMut() -> bool| -> bool {
+                    while Instant::now() < deadline {
+                        if check() {
+                            return true;
+                        }
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                    false
+                };
+                let mut choice = None;
+                let mut native_only = false;
+                if !wait(&mut || {
+                    let mut windows = Vec::new();
+                    unsafe {
+                        let _ = EnumThreadWindows(
+                            owner_thread,
+                            Some(candidate),
+                            LPARAM((&mut windows as *mut Vec<HWND>) as isize),
+                        );
+                    }
+                    for popup in windows {
+                        let mut bar = MENUBARINFO {
+                            cbSize: size_of::<MENUBARINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if unsafe { GetMenuBarInfo(popup, OBJID_CLIENT, 0, &mut bar) }.is_err() {
+                            continue;
+                        }
+                        let count = unsafe { GetMenuItemCount(Some(bar.hMenu)) }.max(0) as u32;
+                        let rows: Vec<_> = (0..count)
+                            .map(|i| {
+                                let mut text = [0u16; 260];
+                                let n = unsafe {
+                                    GetMenuStringW(bar.hMenu, i, Some(&mut text), MF_BYPOSITION)
+                                }
+                                .max(0) as usize;
+                                String::from_utf16_lossy(&text[..n])
+                            })
+                            .collect();
+                        if let Some(label) = &label {
+                            if let Some(i) = rows.iter().position(|value| value == label) {
+                                choice = Some((popup, bar.hMenu, i as u32, count));
+                                return true;
+                            }
+                        } else if rows
+                            .iter()
+                            .any(|value| value.contains("属性") || value.contains("Properties"))
+                        {
+                            native_only = rows.iter().all(|row| {
+                                ![
+                                    "移出盒子",
+                                    "移至盒子",
+                                    "更换图标",
+                                    "固定到 Dock",
+                                    "取消引用",
+                                ]
+                                .iter()
+                                .any(|action| row.contains(action))
+                            });
+                            choice = Some((popup, bar.hMenu, 0, count));
+                            return true;
+                        }
+                    }
+                    false
+                }) {
+                    return Err(format!("menu row was not found: {label:?}").into());
+                }
+                let (popup, menu, wanted, count) = choice.unwrap();
+                if label.is_none() {
+                    unsafe {
+                        PostMessageW(
+                            Some(popup),
+                            WM_KEYDOWN,
+                            WPARAM(keys::VK_ESCAPE as usize),
+                            LPARAM(1),
+                        )?;
+                    }
+                    if !native_only {
+                        return Err("The pin's Windows menu contains organizer commands".into());
+                    }
+                    continue;
+                }
+                let focused = || {
+                    (0..count).find(|pos| {
+                        let flags = unsafe { GetMenuState(menu, *pos, MF_BYPOSITION) };
+                        flags != u32::MAX && flags & MF_HILITE.0 != 0
+                    })
+                };
+                for _ in 0..=count {
+                    let old = focused();
+                    if old == Some(wanted) {
+                        break;
+                    }
+                    unsafe {
+                        PostMessageW(
+                            Some(popup),
+                            WM_KEYDOWN,
+                            WPARAM(keys::VK_DOWN as usize),
+                            LPARAM(1),
+                        )?;
+                    }
+                    if !wait(&mut || focused().is_some_and(|next| Some(next) != old)) {
+                        return Err(format!("no verified menu highlight for {label:?}").into());
+                    }
+                }
+                assert_eq!(focused(), Some(wanted));
+                unsafe {
+                    PostMessageW(
+                        Some(popup),
+                        WM_KEYDOWN,
+                        WPARAM(keys::VK_RETURN as usize),
+                        LPARAM(1),
+                    )?;
+                }
+            }
+            Ok(())
+        };
+        let result = run().map_err(|error| error.to_string());
+        if result.is_err() {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw_hwnd as *mut _)),
+                    WM_CANCELMODE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        result
+    })
+}
+
+fn check() -> Result<()> {
+    let isolated = IsolatedDesktop::enter()?;
+    assert_ne!(isolated.owned, isolated.input);
+    unsafe {
+        OleInitialize(None)?;
+    }
+    struct Ole;
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() };
+        }
+    }
+    let _ole = Ole;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let out = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+        .join("test/output/self-draw-desktop")
+        .join(format!("m3-dock-layer-{}-{stamp}", std::process::id()));
+    let native = out.join("native-fixture");
+    let incoming = out.join("incoming-fixture");
+    let folder = incoming.join("Pinned folder");
+    let sub = folder.join("Nested chosen folder");
+    fs::create_dir_all(&native)?;
+    fs::create_dir_all(&sub)?;
+    let a = native.join("A-owned.txt");
+    let b = native.join("B-owned.txt");
+    let x = incoming.join("Transferred sample.txt");
+    for f in [&a, &b, &x] {
+        fs::write(f, format!("owned fixture {}", f.display()))?;
+    }
+    let token = format!("{stamp:032x}");
+    let canary = out.join(format!("m1-shell-canary-{token}"));
+    fs::create_dir(&canary)?;
+    let executable = canary.join("OpenProof.exe");
+    let compile =
+        std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--edition=2024", "--crate-name", "organizer_open_canary"])
+            .arg(
+                Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+                    .join("test/fixtures/self-draw-desktop/organizer-open-canary.rs"),
+            )
+            .arg("-o")
+            .arg(&executable)
+            .output()?;
+    if !compile.status.success() {
+        return Err(String::from_utf8_lossy(&compile.stderr).into_owned().into());
+    }
+    let link = sub.join("M3 exact open witness.lnk");
+    shortcut(&link, &executable, Some(Path::new(&token)))?;
+    let direct_link = incoming.join("Direct launch.lnk");
+    shortcut(&direct_link, &executable, Some(Path::new(&token)))?;
+    let originals = [&a, &b, &x, &link, &direct_link]
+        .map(fs::read)
+        .into_iter()
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let store = out.join("layout.json");
+    let probe = Probe::new_in(&[&a, &b], true, Some(store.clone()))?;
+    probe.state.bind_transfer(probe.hwnd)?;
+    let aid = id(&probe, &a);
+    let bid = id(&probe, &b);
+    let box_bounds = Bounds {
+        x: 326,
+        y: 62,
+        width: 300,
+        height: 232,
+    };
+    commit(
+        &probe,
+        Command::AddBox {
+            title: "来源".into(),
+            bounds: Bounds {
+                x: 52,
+                y: 62,
+                width: 250,
+                height: 232,
+            },
+        },
+    )?;
+    commit(
+        &probe,
+        Command::AddBox {
+            title: "工作区".into(),
+            bounds: box_bounds,
+        },
+    )?;
+    commit(
+        &probe,
+        Command::Place {
+            item: aid.clone(),
+            home: Home::Box(BoxId(1)),
+        },
+    )?;
+    commit(
+        &probe,
+        Command::Place {
+            item: bid.clone(),
+            home: Home::Box(DOCK),
+        },
+    )?;
+    let source_box = probe
+        .state
+        .model
+        .borrow()
+        .geometry
+        .panels
+        .iter()
+        .find(|panel| panel.id == DOCK)
+        .unwrap()
+        .rect;
+    let form = |form| Command::SetContainerForm {
+        id: DOCK,
+        form,
+        first_box_bounds: None,
+    };
+    commit(&probe, form(ContainerForm::Dock))?;
+    let settings = |edge, auto_hide| Command::SetDockSettings {
+        id: DOCK,
+        settings: DockSettings { edge, auto_hide },
+    };
+    commit(
+        &probe,
+        Command::PinItems {
+            id: DOCK,
+            items: vec![aid.clone()],
+            sources: vec![],
+            before: None,
+        },
+    )?;
+    probe
+        .state
+        .pin_paths(probe.hwnd, vec![folder.clone()], DOCK, None, None)?;
+    let fid = id(&probe, &folder);
+    let art = Rect {
+        left: 0,
+        top: 0,
+        right: 48,
+        bottom: 48,
+    };
+    let colors = [0x00f63891, 0x002ad0f1];
+    for (index, item) in [&aid, &bid].into_iter().enumerate() {
+        let art_path = out.join(format!("custom-{index}.bmp"));
+        write_bitmap(&art_path, art, &vec![colors[index]; 48 * 48])?;
+        probe
+            .state
+            .model
+            .borrow_mut()
+            .set_art(&*probe.host, item.clone(), Some(art_path))?;
+    }
+    // Send a real Explorer-format IDataObject to the registered production
+    // target on top of a Dock folder, with Shift requesting MOVE. A Dock is
+    // a reference target even here; it cannot write to the displayed folder.
+    let data = shell::drag_drop::explorer_file_data_for_test(probe.hwnd, &x)?;
+    let target = probe
+        .state
+        .transfer
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .registered_target_for_test();
+    let (initial, _) = record(&probe, &out, "01-start", FRAME)?;
+    let folder_at = center(rect_from(
+        &tile(&initial["organizer_ui"]["docks"][0], &fid)["hit"],
+    ));
+    let point = screen(probe.hwnd, folder_at);
+    let point = POINTL {
+        x: point.x,
+        y: point.y,
+    };
+    let offered = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
+    let mut effect = offered;
+    unsafe {
+        target.DragEnter(&data, MK_SHIFT | MK_LBUTTON, point, &mut effect)?;
+    }
+    assert_eq!(effect, DROPEFFECT_LINK);
+    effect = offered;
+    unsafe {
+        target.Drop(&data, MK_SHIFT, point, &mut effect)?;
+    }
+    assert_eq!(effect, DROPEFFECT_LINK);
+    assert!(!folder.join(x.file_name().unwrap()).exists());
+    let xid = id(&probe, &x);
+    assert!(
+        !probe
+            .state
+            .model
+            .borrow()
+            .visuals
+            .iter()
+            .any(|v| id_to_entry(&probe, v.item.id) == xid)
+    );
+    commit(
+        &probe,
+        Command::AddSeparator {
+            id: DOCK,
+            before: Some(TileKey::Item { item: fid.clone() }),
+        },
+    )?;
+    let initial_snapshot = probe
+        .state
+        .model
+        .borrow()
+        .organizer
+        .as_ref()
+        .unwrap()
+        .model
+        .snapshot();
+    let mut edges = Vec::new();
+    for edge in [
+        DockEdge::Left,
+        DockEdge::Top,
+        DockEdge::Right,
+        DockEdge::Bottom,
+    ] {
+        commit(&probe, settings(edge, true))?;
+        move_mouse(&probe, Point { x: 390, y: 365 });
+        await_tick(&probe, |model| dock_ui(model)["reveal_progress"] == 0.0);
+        let hidden = dock_ui(&probe.state.model.borrow());
+        let trigger = rect_from(&hidden["trigger"]);
+        let bounds = rect_from(&hidden["rest_rect"]);
+        assert_eq!(bounds.intersection(FRAME), Some(bounds));
+        assert!(match edge {
+            DockEdge::Left => trigger.left == 0,
+            DockEdge::Top => trigger.top == 0,
+            DockEdge::Right => trigger.right == 800,
+            DockEdge::Bottom => trigger.bottom == 520,
+        });
+        assert!(
+            !probe.state.model.borrow().inspect_docks()["animation_timer_active"]
+                .as_bool()
+                .unwrap()
+        );
+        move_mouse(&probe, center(trigger));
+        await_tick(&probe, |model| dock_ui(model)["reveal_progress"] == 1.0);
+        let name = format!("02-edge-{edge:?}").to_lowercase();
+        edges.push(record(&probe, &out, &name, FRAME)?.0["organizer_ui"]["docks"][0].clone());
+    }
+    let mut samples = Vec::new();
+    let crop = rect_from(&dock_ui(&probe.state.model.borrow())["rest_rect"]);
+    let (rest, p0) = record(&probe, &out, "03-hover-0", crop)?;
+    let frame = &rest["organizer_ui"]["docks"][0];
+    let a_at = center(rect_from(&tile(frame, &aid)["hit"]));
+    move_mouse(&probe, a_at);
+    std::thread::sleep(Duration::from_millis(42));
+    pulse(&probe);
+    let (r1, p1) = record(&probe, &out, "03-hover-1", crop)?;
+    await_tick(&probe, |model| {
+        !model.inspect_docks()["animation_timer_active"]
+            .as_bool()
+            .unwrap()
+    });
+    let (r2, p2) = record(&probe, &out, "03-hover-2", crop)?;
+    for (report, pixels) in [(&rest, &p0), (&r1, &p1), (&r2, &p2)] {
+        let frame = &report["organizer_ui"]["docks"][0];
+        let size = |id| {
+            let r = rect_from(&tile(frame, id)["icon"]);
+            r.right - r.left
+        };
+        samples.push((
+            size(&aid),
+            size(&bid),
+            colors.map(|color| pixels.iter().filter(|&&p| p == color).count()),
+        ));
+    }
+    assert!(
+        samples[0].0 < samples[1].0 && samples[1].0 < samples[2].0,
+        "{samples:?}"
+    );
+    assert!(
+        samples[0].1 < samples[1].1 && samples[1].1 < samples[2].1,
+        "{samples:?}"
+    );
+    assert!(
+        samples[0].2[0] < samples[1].2[0] && samples[1].2[0] < samples[2].2[0],
+        "{samples:?}"
+    );
+    assert!(
+        samples[0].2[1] < samples[1].2[1] && samples[1].2[1] < samples[2].2[1],
+        "{samples:?}"
+    );
+
+    let menu = select_menu_rows(
+        &isolated,
+        probe.hwnd,
+        vec![Some("Windows 菜单…".into()), None],
+    );
+    mouse(&probe, WM_RBUTTONDOWN, a_at, 2);
+    mouse(&probe, WM_RBUTTONUP, a_at, 0);
+    menu.join().unwrap()?;
+    {
+        let model = probe.state.model.borrow();
+        let render_id = model
+            .entries
+            .iter()
+            .find(|entry| entry.identity == aid && entry.path == a)
+            .unwrap()
+            .id;
+        assert_eq!(model.last["kind"], "item-menu");
+        assert_eq!(model.last["items"], json!([render_id]));
+        assert_eq!(model.last["state"], "dismissed");
+    }
+    let after = dock_ui(&probe.state.model.borrow());
+    let folder_at = center(rect_from(&tile(&after, &fid)["hit"]));
+    let driver = select_menu_rows(
+        &isolated,
+        probe.hwnd,
+        vec![
+            Some("Nested chosen folder ›".into()),
+            Some("M3 exact open witness".into()),
+        ],
+    );
+    click(&probe, folder_at);
+    driver.join().unwrap()?;
+    let marker = canary.join("open.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !marker.exists() && Instant::now() < deadline {
+        pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(probe.state.model.borrow().open_dispatches, 1);
+    let marks = fs::read_to_string(&marker)?;
+    let records = marks
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["token"], token);
+    probe
+        .state
+        .pin_paths(probe.hwnd, vec![direct_link.clone()], DOCK, None, None)?;
+    let direct_id = id(&probe, &direct_link);
+    await_tick(&probe, |model| dock_ui(model)["reveal_progress"] == 1.0);
+    let direct_at = center(rect_from(
+        &tile(&dock_ui(&probe.state.model.borrow()), &direct_id)["hit"],
+    ));
+    click(&probe, direct_at);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if fs::read_to_string(&marker)?.lines().count() == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no isolated direct shortcut open"
+        );
+        pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(probe.state.model.borrow().open_dispatches, 2);
+    let actual = probe.state.model.borrow().last["paths"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        Path::new(&actual).canonicalize()?,
+        direct_link.canonicalize()?
+    );
+    commit(
+        &probe,
+        Command::UnpinItem {
+            id: DOCK,
+            item: direct_id,
+        },
+    )?;
+    commit(&probe, form(ContainerForm::Box))?;
+    let (returned, _) = record(&probe, &out, "04-returned-box", FRAME)?;
+    let bounds = returned["organizer_ui"]["boxes"][1]["rect"].clone();
+    assert_eq!(rect_from(&bounds), source_box);
+    let restored = probe
+        .state
+        .model
+        .borrow()
+        .organizer
+        .as_ref()
+        .unwrap()
+        .model
+        .snapshot();
+    assert_eq!(restored.boxes[0].members, vec![aid.clone()]);
+    assert_eq!(restored.boxes[1].members, vec![bid]);
+    assert_eq!(restored.boxes[1].tiles, initial_snapshot.boxes[1].tiles);
+    assert_eq!(
+        [&a, &b, &x, &link, &direct_link]
+            .map(fs::read)
+            .into_iter()
+            .collect::<std::io::Result<Vec<_>>>()?,
+        originals
+    );
+    commit(&probe, form(ContainerForm::Dock))?;
+    let expected = probe
+        .state
+        .model
+        .borrow()
+        .organizer
+        .as_ref()
+        .unwrap()
+        .model
+        .snapshot();
+    drop(probe);
+    let restarted = Probe::new_in(&[&a, &b], true, Some(store))?;
+    assert_eq!(
+        restarted
+            .state
+            .model
+            .borrow()
+            .organizer
+            .as_ref()
+            .unwrap()
+            .model
+            .snapshot(),
+        expected
+    );
+    assert_eq!(id(&restarted, &x), xid);
+    assert!(restarted.host.transfer_item(&x).is_ok());
+    assert_eq!(
+        dock_ui(&restarted.state.model.borrow())["reveal_progress"],
+        0.0
+    );
+    commit(
+        &restarted,
+        Command::AddDock {
+            title: "并排 Dock".into(),
+            bounds: Bounds::default(),
+            settings: DockSettings::default(),
+        },
+    )?;
+    let first = rect_from(&dock_ui(&restarted.state.model.borrow())["trigger"]);
+    move_mouse(&restarted, center(first));
+    await_tick(&restarted, |model| dock_ui(model)["reveal_progress"] == 1.0);
+    let (coexistent, _) = record(&restarted, &out, "05-two-docks-and-box", FRAME)?;
+    let docks = coexistent["organizer_ui"]["docks"].as_array().unwrap();
+    assert_eq!(docks.len(), 2);
+    assert!(
+        rect_from(&docks[0]["rect"])
+            .intersection(rect_from(&docks[1]["rect"]))
+            .is_none()
+    );
+    assert_eq!(
+        coexistent["organizer_ui"]["boxes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let result = out.join("result.json");
+    fs::write(
+        &result,
+        serde_json::to_vec_pretty(
+            &json!({"edges":edges,"hover_sizes_and_actual_colors":samples,"folder_open_witness":records,"direct_shortcut_open":direct_link,"original_box_rect":bounds,"two_docks_and_box":true,"windows_menu_native_only_and_exact_pin_source": true,
+        "non_input_desktop":true,"drop_effect_over_dock_folder":"link","destination_did_not_copy":true,"sources_unchanged":true,"restart_preserved_bindings_and_tabs":true}),
+        )?,
+    )?;
+    println!("{}", result.display());
+    Ok(())
+}
+
+fn id_to_entry(probe: &Probe, key: usize) -> organizer::ItemId {
+    probe
+        .state
+        .model
+        .borrow()
+        .entries
+        .iter()
+        .find(|entry| entry.id == key)
+        .unwrap()
+        .identity
+        .clone()
+}

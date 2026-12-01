@@ -35,6 +35,8 @@ use windows_sys::Win32::UI::{
 mod appearance;
 #[path = "window/application.rs"]
 mod application;
+#[path = "window/dock.rs"]
+pub(crate) mod dock;
 #[path = "window/organization.rs"]
 pub(crate) mod organization;
 #[path = "window/organizer_ipc.rs"]
@@ -80,6 +82,7 @@ struct Model {
     external_cache: BTreeMap<organizer::ItemId, Entry>,
     ole_feedback: Option<(Point, DROPEFFECT)>,
     geometry: Geometry,
+    dock: dock::Controller,
     organizer_press: Option<organization::Press>,
     organizer_aim: Option<Rect>,
     open_dispatches: u64,
@@ -167,6 +170,7 @@ impl Model {
             external_cache,
             ole_feedback: None,
             geometry: Geometry::default(),
+            dock: dock::Controller::default(),
             organizer_press: None,
             organizer_aim: None,
             open_dispatches: 0,
@@ -194,7 +198,7 @@ impl Model {
         Ok(state)
     }
     fn tracking(&self) -> bool {
-        self.input.tracking() || self.organizer_press.is_some()
+        self.input.tracking() || self.organizer_press.is_some() || self.dock.tracking()
     }
 
     fn layout(&mut self) -> Result<()> {
@@ -214,10 +218,18 @@ impl Model {
                 })
             })
             .collect();
+        let base_entries: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                entry.external.is_none()
+                    || !organizer
+                        .is_some_and(|model| model.layout().is_reference_only(&entry.identity))
+            })
+            .collect();
         let positions = if self.live {
-            self.native_cells(entries, &slots)?
+            self.native_cells(&base_entries, &slots)?
         } else {
-            if slots.is_empty() && !entries.is_empty() {
+            if slots.is_empty() && !base_entries.is_empty() {
                 return Err("工作区没有可用的图标位置".into());
             }
             let mut occupied = BTreeSet::new();
@@ -225,14 +237,14 @@ impl Model {
                 .positions
                 .iter()
                 .filter_map(|(&id, &cell)| {
-                    (entries.iter().any(|entry| entry.id == id)
+                    (base_entries.iter().any(|entry| entry.id == id)
                         && slots.contains(&cell)
                         && occupied.insert(cell))
                     .then_some((id, cell))
                 })
                 .collect();
             let mut free = slots.iter().filter(|cell| !occupied.contains(cell));
-            for entry in entries {
+            for entry in base_entries {
                 if let std::collections::btree_map::Entry::Vacant(position) =
                     positions.entry(entry.id)
                 {
@@ -249,9 +261,12 @@ impl Model {
                 &self.text,
                 entries,
                 &organizer.snapshot(),
-                &base,
-                &slots,
+                organization::BaseGrid {
+                    positions: &base,
+                    slots: &slots,
+                },
                 &self.visuals,
+                &self.dock.box_pages,
             )?
         } else {
             (Geometry::default(), base.clone())
@@ -293,7 +308,7 @@ impl Model {
             geometry,
         })
     }
-    fn native_cells(&self, entries: &[Entry], slots: &[Point]) -> Result<BTreeMap<usize, Point>> {
+    fn native_cells(&self, entries: &[&Entry], slots: &[Point]) -> Result<BTreeMap<usize, Point>> {
         let old_native: BTreeMap<_, _> = self
             .entries
             .iter()
@@ -695,6 +710,7 @@ impl Model {
         action
     }
     fn paint(&mut self, window: HWND, host: &dyn Host) -> Result<()> {
+        self.sync_dock(window);
         if let Some(workspace) = &self.organizer {
             self.artwork.sync(
                 host,
@@ -710,6 +726,7 @@ impl Model {
             .filter(|(_, effect)| *effect != DROPEFFECT_NONE)
             .map(|(at, _)| at);
         let ole_folder = ole_point
+            .filter(|&at| self.dock_destination(at).is_none())
             .and_then(|at| self.input.hit(&self.hit_layout(), at))
             .filter(|id| {
                 self.entries
@@ -731,8 +748,10 @@ impl Model {
             artwork,
             ole_feedback,
             organizer_aim,
+            dock,
             ..
         } = self;
+        let docks: Vec<_> = dock.motion.frames(&geometry.docks).collect();
         let drag = input.drag();
         let target = drag.and_then(|drag| drag.target);
         let painted_effect = ole_feedback.map_or(*effect, |(_, value)| value);
@@ -763,6 +782,10 @@ impl Model {
                     .or_else(|| target.filter(|_| *effect != DROPEFFECT_NONE)),
                 drop_badge,
                 organizer: geometry,
+                docks: &docks,
+                dock_target: ole_point
+                    .or_else(|| drag.and(*pointer))
+                    .and_then(|p| dock.motion.hit(&geometry.docks, p).map(|row| row.id)),
                 box_preview: *organizer_aim,
                 placement_preview: placement_preview.as_deref(),
                 box_target: ole_point
@@ -842,7 +865,7 @@ impl Model {
         json!({
             "version": 1, "dpi": self.profile.dpi,
             "organizer": self.organizer.as_ref().map(|workspace| workspace.model.snapshot()),
-            "organizer_ui": self.organizer.as_ref().map(|_| self.geometry.inspect()),
+            "organizer_ui": self.organizer.as_ref().map(|_| self.organizer_ui()),
             "open_dispatches": self.open_dispatches,
             "work_area_screen": [work.left, work.top, work.right, work.bottom],
             "grid": { "origin": pt(self.profile.grid.origin), "spacing": pt(self.profile.grid.step),
@@ -1001,7 +1024,10 @@ impl Window {
             if let Some(pointer) = pointer {
                 state.pointer = pointer;
             }
-            let (action, intent) = match state.organize_input(event) {
+            let owned = state
+                .dock_input(event)
+                .map(|intent| intent.map(organization::Intent::Dock));
+            let (action, intent) = match owned.or_else(|| state.organize_input(event)) {
                 Some(intent) => (None, intent),
                 None => (state.send(event), None),
             };
@@ -1009,11 +1035,14 @@ impl Window {
                 state.set_drag(window, &*self.host);
             }
             let native_drag = match event {
-                Event::Move(point, mods) => self.should_transfer(window, &state, point, mods),
+                Event::Move(point, mods) => self
+                    .dock_should_transfer(window, &state, point)
+                    .or_else(|| self.should_transfer(window, &state, point, mods)),
                 _ => None,
             };
             let tracking = state.tracking();
-            let repaint = !matches!(event, Event::Move(..))
+            let repaint = state.sync_dock(window)
+                || !matches!(event, Event::Move(..))
                 || tracking
                 || old_hot != state.hover
                 || furniture_hot != state.geometry.furniture_hot(state.pointer);
@@ -1067,6 +1096,10 @@ impl Window {
         }
     }
     fn execute(&self, window: HWND, action: Action) -> Result<()> {
+        self.execute_with_app_menu(window, action, true)
+    }
+
+    fn execute_with_app_menu(&self, window: HWND, action: Action, app_menu: bool) -> Result<()> {
         match action {
             Action::Open(ids) => {
                 let paths = self.model.borrow().paths(&ids)?;
@@ -1126,8 +1159,21 @@ impl Window {
                 unsafe {
                     let _ = UpdateWindow(window);
                 }
-                let choice = if let Some(ids) = &ids {
-                    let app = self.app_actions(ids);
+                let choice = if let Some(ids) = &ids
+                    && app_menu
+                {
+                    let mut app = self.app_actions(ids);
+                    if self.model.borrow().organizer.as_ref().is_some_and(|work| {
+                        work.model
+                            .containers()
+                            .any(|value| value.form == organizer::ContainerForm::Dock)
+                    }) {
+                        app.push(shell::AppMenuItem {
+                            id: dock::PIN_ACTION,
+                            label: "固定到 Dock…\tCtrl+Shift+D",
+                            enabled: true,
+                        });
+                    }
                     shell::show_menu_with_app(
                         window,
                         &context,
@@ -1162,6 +1208,24 @@ impl Window {
                 let (state, verb) = match choice {
                     shell::MenuChoice::Dismissed => ("dismissed", None),
                     shell::MenuChoice::Blocked => ("blocked", None),
+                    shell::MenuChoice::App(command) if command == dock::PIN_ACTION => {
+                        let items = {
+                            let model = self.model.borrow();
+                            ids.as_ref()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|id| {
+                                    model
+                                        .entries
+                                        .iter()
+                                        .find(|entry| entry.id == *id)
+                                        .map(|entry| entry.identity.clone())
+                                })
+                                .collect()
+                        };
+                        self.execute_dock(window, dock::Intent::Pin(items, point))?;
+                        ("invoked", Some("pin-dock".into()))
+                    }
                     shell::MenuChoice::App(command) => native_result(self.execute_app_action(
                         window,
                         command,
@@ -1399,6 +1463,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             WM_SETCURSOR if l.0 & 0xffff == HTCLIENT as isize => {
                 let cursor = state.model.try_borrow().ok().and_then(|model| {
                     let point = model.pointer?;
+                    if model.dock_furniture_at(point) {
+                        return Some(IDC_HAND);
+                    }
                     let panel = model.geometry.panel_at(point)?;
                     if panel.resize.contains(point) {
                         Some(IDC_SIZENWSE)
@@ -1447,9 +1514,42 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 }
                 LRESULT(0)
             }
+            WM_MOUSEWHEEL => {
+                let mut point = client(l);
+                let mut native = POINT {
+                    x: point.x,
+                    y: point.y,
+                };
+                if ScreenToClient(window, &mut native).as_bool() {
+                    point = Point {
+                        x: native.x,
+                        y: native.y,
+                    };
+                    let forward = ((w.0 >> 16) as i16) < 0;
+                    let changed = {
+                        let model = state.model.borrow();
+                        model
+                            .dock_destination(point)
+                            .map(|(id, _)| dock::Intent::DockPage(id, forward))
+                            .or_else(|| {
+                                model
+                                    .geometry
+                                    .panel_at(point)
+                                    .filter(|panel| panel.pages.is_some())
+                                    .map(|panel| dock::Intent::BoxPage(panel.id, forward))
+                            })
+                    };
+                    if let Some(intent) = changed {
+                        state.organize(window, organization::Intent::Dock(intent));
+                        return LRESULT(0);
+                    }
+                }
+                DefWindowProcW(window, message, w, l)
+            }
             WM_CAPTURECHANGED | WM_CANCELMODE => {
                 if let Ok(mut model) = state.model.try_borrow_mut() {
                     let tracking = model.tracking();
+                    model.dock_input(Event::Cancel);
                     model.organize_input(Event::Cancel);
                     model.send(Event::Cancel);
                     if tracking || message == WM_CANCELMODE {
@@ -1472,10 +1572,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 {
                     return LRESULT(0);
                 }
-                if message == WM_KEYDOWN
-                    && w.0 as u16 == keys::VK_ESCAPE
-                    && state.model.borrow().organizer_press.is_some()
-                {
+                if message == WM_KEYDOWN && w.0 as u16 == keys::VK_ESCAPE && {
+                    let model = state.model.borrow();
+                    model.organizer_press.is_some() || model.dock.tracking()
+                } {
                     state.dispatch(window, Event::Cancel, None);
                     return LRESULT(0);
                 }
@@ -1532,6 +1632,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     .as_mut()
                     .map_or_else(Vec::new, |images| images.due());
                 state.refresh_folder_paths(window, &paths);
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == dock::TIMER => {
+                state.tick_dock(window);
                 LRESULT(0)
             }
             WM_TIMER if (1..=8).contains(&w.0) => {

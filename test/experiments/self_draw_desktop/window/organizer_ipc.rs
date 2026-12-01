@@ -1,7 +1,7 @@
 // Windows marshals bounded WM_COPYDATA buffers. The CLI does not open a
 // second model or write the layout file behind a running Window.
 use super::*;
-use organizer::Command;
+use organizer::{BoxId, Command, TileKey};
 use serde::Deserialize;
 use std::io::Read;
 use windows::{
@@ -29,6 +29,13 @@ enum Request {
         home: Home,
         if_revision: Option<u64>,
     },
+    PinPaths {
+        version: u32,
+        paths: Vec<PathBuf>,
+        id: BoxId,
+        before: Option<TileKey>,
+        if_revision: Option<u64>,
+    },
     Commit {
         version: u32,
         command: Command,
@@ -41,7 +48,8 @@ impl Request {
         match self {
             Self::Snapshot { version }
             | Self::Commit { version, .. }
-            | Self::LinkPaths { version, .. } => *version,
+            | Self::LinkPaths { version, .. }
+            | Self::PinPaths { version, .. } => *version,
         }
     }
 }
@@ -136,21 +144,28 @@ impl Window {
         if request.version() != 1 {
             return Err("不支持此收纳协议版本；请用 --organizer-help".into());
         }
-        if let Request::LinkPaths {
-            paths,
-            home,
-            if_revision,
-            ..
-        } = request
-        {
-            let commit = self.link_paths(window, paths, home, if_revision)?;
-            let model = self.model.borrow();
-            let workspace = model.organizer.as_ref().ok_or("当前没有收纳图层")?;
-            return Ok(
-                json!({"version":1,"ok":true,"snapshot":workspace.model.snapshot(),
-                "ui":model.geometry.inspect(),"can_undo":workspace.model.can_undo(),"commit":commit}),
-            );
-        }
+        let request = match request {
+            Request::LinkPaths {
+                paths,
+                home,
+                if_revision,
+                ..
+            } => {
+                let commit = self.link_paths(window, paths, home, if_revision)?;
+                return self.read_organizer_references(commit);
+            }
+            Request::PinPaths {
+                paths,
+                id,
+                before,
+                if_revision,
+                ..
+            } => {
+                let commit = self.pin_paths(window, paths, id, before, if_revision)?;
+                return self.read_organizer_references(commit);
+            }
+            request => request,
+        };
         let mut state = self
             .model
             .try_borrow_mut()
@@ -161,7 +176,7 @@ impl Window {
             .ok_or("收纳只在正式桌面的主显示器或正式预览中可用")?;
         let commit = match request {
             Request::Snapshot { .. } => None,
-            Request::LinkPaths { .. } => unreachable!(),
+            Request::LinkPaths { .. } | Request::PinPaths { .. } => unreachable!(),
             Request::Commit {
                 command,
                 if_revision,
@@ -181,6 +196,9 @@ impl Window {
                 ) {
                     return Err("此命令未开放给桌面收纳；请用 --organizer-help 查看可用命令".into());
                 }
+                if matches!(&command, Command::PinItems {sources, ..} if !sources.is_empty()) {
+                    return Err("固定外部路径请用 pin_paths，让 Windows 验证源对象".into());
+                }
                 let commit = match command {
                     Command::SetIcon { item, icon } => state.set_art(&*self.host, item, icon)?,
                     command => state.commit_organizer(command)?,
@@ -195,13 +213,22 @@ impl Window {
         };
         let workspace = state.organizer.as_ref().unwrap();
         let response = json!({"version":1,"ok":true,"snapshot":workspace.model.snapshot(),
-            "ui":state.geometry.inspect(),"can_undo":workspace.model.can_undo(),"commit":commit});
+            "ui":state.organizer_ui(),"can_undo":workspace.model.can_undo(),"commit":commit,"last_action":state.last});
         drop(state);
         if commit.is_some() {
             self.host.install_external(&self.model.borrow().entries);
             self.report();
         }
         Ok(response)
+    }
+
+    fn read_organizer_references(&self, commit: organizer::Commit) -> Result<Value> {
+        let model = self.model.borrow();
+        let workspace = model.organizer.as_ref().ok_or("当前没有收纳图层")?;
+        Ok(
+            json!({"version":1,"ok":true,"snapshot":workspace.model.snapshot(),
+                "ui":model.organizer_ui(),"can_undo":workspace.model.can_undo(),"commit":commit, "last_action":model.last}),
+        )
     }
 }
 
@@ -212,10 +239,17 @@ pub(crate) fn help() {
   写入: {"version":1,"op":"commit","if_revision":7,"command":{"kind":"undo"}}
   command: add_box(title,bounds), rename_box(id,title), set_box_bounds(id,bounds), dissolve_box(id),
            place_items(items,home,before?), set_icon(item,icon), forget_external(item), undo
+           add_dock(title,bounds,settings?), set_container_form(id,form,first_box_bounds?),
+           set_dock_settings(id,settings), pin_items(id,items,before?), unpin_item(id,item),
+           add_separator(id,before?), remove_separator(id,separator), move_container_tile(id,key,before?)
+  form: "box" 或 "dock"；settings: {"edge":"bottom","auto_hide":false}（四边 left/top/right/bottom）。
+  固定使用快照中的稳定 ID 数组；key/before: {"kind":"item","item":"…"} 或 {"kind":"separator","id":1}。
+  ui.docks 提供边缘触发区、实际绘制和命中矩形、页与动画状态；固定始终不改项目归属。
   bounds: {"x":100,"y":80,"width":256,"height":232}，单位为 96-DPI 逻辑像素。
   items: [{"item":"快照中的稳定 ID","position":{"x":96,"y":80}}]；position 仅对散放有效。
   home: {"kind":"desktop"} 或 {"kind":"box","box_id":1}；before 是目标盒内的项目 ID。
   正式桌面也接受 op=link_paths，提供 paths（绝对 Shell 路径数组）、home、if_revision（可选）。
+  从外部固定到 Dock: op=pin_paths，提供 paths、Dock 的 id、before（可选）、if_revision（可选）。
   icon: PNG/JPG/BMP/ICO 绝对路径，或 null 恢复默认图标；样例只读夹具内图像。
   结果在 stdout：ok、snapshot、ui、can_undo、commit；失败返回非零状态。"#;
     println!("{HELP}");

@@ -1,7 +1,7 @@
 use super::*;
 use organizer::{
-    Bounds, BoxId, CatalogItem, Command, Home, ItemId, ItemPlacement, LayoutState, Organizer,
-    Position, Snapshot,
+    Bounds, BoxId, CatalogItem, Command, ContainerForm, Home, ItemId, ItemPlacement, LayoutState,
+    Organizer, Position, Snapshot, TileKey,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -117,6 +117,8 @@ pub(super) fn catalogue<'a>(
 pub(crate) struct Geometry {
     pub(crate) create: Option<Rect>,
     pub(crate) panels: Vec<Panel>,
+    pub(crate) docks: dock::Layout,
+    reserved_boxes: Vec<Rect>,
     pub(crate) overflow: Vec<usize>,
     pending_boxes: Vec<BoxId>,
     pub(crate) overflow_label: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
@@ -131,7 +133,31 @@ pub(crate) struct Panel {
     pub(crate) menu: Rect,
     pub(crate) resize: Rect,
     pub(crate) title: windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
+    pub(crate) pages: Option<(Rect, Rect)>,
+    pub(crate) page: usize,
+    pub(crate) last_page: usize,
+    pub(crate) decorations: Vec<Decoration>,
     pub(super) logical: Bounds,
+}
+
+pub(crate) struct Decoration {
+    pub(crate) key: TileKey,
+    pub(crate) cell: Rect,
+    pub(crate) visual: Option<Visual>,
+}
+
+pub(super) struct BaseGrid<'a> {
+    pub(super) positions: &'a BTreeMap<usize, Point>,
+    pub(super) slots: &'a [Point],
+}
+
+impl Decoration {
+    pub(super) fn contains(&self, point: Point) -> bool {
+        self.visual.as_ref().map_or_else(
+            || self.cell.contains(point),
+            |visual| visual.item.icon.contains(point) || visual.item.label.contains(point),
+        )
+    }
 }
 
 fn rect(left: i32, top: i32, width: i32, height: i32) -> Rect {
@@ -227,9 +253,9 @@ impl Geometry {
         text: &Text,
         entries: &[Entry],
         snapshot: &Snapshot,
-        base: &BTreeMap<usize, Point>,
-        slots: &[Point],
+        base: BaseGrid<'_>,
         current: &[Visual],
+        pages: &BTreeMap<BoxId, usize>,
     ) -> Result<(Self, BTreeMap<usize, Point>)> {
         let p = profile;
         let usable = p.grid.bounds;
@@ -239,29 +265,42 @@ impl Geometry {
         let mut reserved = vec![create];
         let mut geometry = Self {
             create: Some(create),
+            docks: dock::Layout::arrange(profile, snapshot, entries),
             ..Self::default()
         };
         let mut positions = BTreeMap::new();
         let by_item: BTreeMap<_, _> = entries
             .iter()
-            .map(|entry| (entry.identity.clone(), entry.id))
+            .map(|entry| (&entry.identity, entry))
             .collect();
         for view in &snapshot.items {
             geometry
                 .homes
-                .insert(by_item[&view.item.id], (view.item.id.clone(), view.home));
+                .insert(by_item[&view.item.id].id, (view.item.id.clone(), view.home));
         }
-        for view in &snapshot.boxes {
+        geometry.reserved_boxes.extend(
+            snapshot
+                .boxes
+                .iter()
+                .filter(|view| view.form == ContainerForm::Dock && view.has_box_home)
+                .filter_map(|view| panel_rect(p, view.bounds, view.members.len()).ok()),
+        );
+        for view in snapshot
+            .boxes
+            .iter()
+            .filter(|view| view.form == ContainerForm::Box)
+        {
             let active: Vec<_> = view
                 .members
                 .iter()
-                .filter_map(|id| by_item.get(id).copied())
+                .filter_map(|id| by_item.get(id).map(|entry| entry.id))
                 .collect();
             let frame = panel_rect(p, view.bounds, view.members.len())
                 .ok()
                 .filter(|frame| {
                     reserved
                         .iter()
+                        .chain(&geometry.reserved_boxes)
                         .all(|other| frame.intersection(*other).is_none())
                 });
             let Some(frame) = frame else {
@@ -284,14 +323,50 @@ impl Geometry {
             let grip = p.px(16);
             let resize = rect(frame.right - grip, frame.bottom - grip, grip, grip);
             let columns = ((width(frame) - 2 * pad) / p.grid.step.x) as usize;
-            for (i, id) in active.into_iter().enumerate() {
-                positions.insert(
-                    id,
-                    Point {
-                        x: frame.left + pad + (i % columns) as i32 * p.grid.step.x,
-                        y: header.bottom + pad + (i / columns) as i32 * p.grid.step.y,
-                    },
-                );
+            let rows = ((height(body) - 2 * pad) / p.grid.step.y) as usize;
+            let page_capacity = columns * rows;
+            let visible: Vec<_> = view
+                .visible_tiles()
+                .filter(|tile| tile.item().is_none_or(|id| by_item.contains_key(id)))
+                .collect();
+            let last_page = visible.len().saturating_sub(1) / page_capacity;
+            let page = pages.get(&view.id).copied().unwrap_or(0).min(last_page);
+            let arrow = p.px(22);
+            let page_controls = (last_page > 0).then(|| {
+                (
+                    rect(menu.left - 2 * arrow, frame.top, arrow, head),
+                    rect(menu.left - arrow, frame.top, arrow, head),
+                )
+            });
+            let mut decorations = Vec::new();
+            for (i, tile) in visible
+                .into_iter()
+                .skip(page * page_capacity)
+                .take(page_capacity)
+                .enumerate()
+            {
+                let cell = Point {
+                    x: frame.left + pad + (i % columns) as i32 * p.grid.step.x,
+                    y: header.bottom + pad + (i / columns) as i32 * p.grid.step.y,
+                };
+                let visual = if let Some(item) = tile.item() {
+                    let entry = by_item[item];
+                    if view.members.contains(item) {
+                        positions.insert(entry.id, cell);
+                        continue;
+                    }
+                    let mut visual =
+                        Visual::new(entry.id, &entry.name, entry.folder, cell, p, text)?;
+                    visual.constrain_label();
+                    Some(visual)
+                } else {
+                    None
+                };
+                decorations.push(Decoration {
+                    key: tile.key(),
+                    cell: loose_footprint(p, cell),
+                    visual,
+                });
             }
             let normalized = logical(
                 p,
@@ -307,7 +382,16 @@ impl Geometry {
                 body,
                 menu,
                 resize,
-                title: text.panel_title(&view.title, (menu.left - frame.left - pad).max(1), p)?,
+                title: text.panel_title(
+                    &view.title,
+                    (page_controls.map_or(menu.left, |(back, _)| back.left) - frame.left - pad)
+                        .max(1),
+                    p,
+                )?,
+                pages: page_controls,
+                page,
+                last_page,
+                decorations,
                 logical: Bounds {
                     x: normalized.x,
                     y: normalized.y,
@@ -323,18 +407,21 @@ impl Geometry {
         let mut loose: Vec<_> = snapshot
             .items
             .iter()
-            .filter(|i| i.home == Home::Desktop)
+            .filter(|i| {
+                i.home == Home::Desktop
+                    && (!i.reference_only || by_item[&i.item.id].external.is_none())
+            })
             .collect();
         let visible: BTreeSet<_> = current.iter().map(|visual| visual.item.id).collect();
         loose.sort_by_key(|item| {
             (
                 item.position.is_none(),
-                !visible.contains(&by_item[&item.item.id]),
+                !visible.contains(&by_item[&item.item.id].id),
             )
         });
         for item in loose {
-            let id = by_item[&item.item.id];
-            let old = base.get(&id).copied();
+            let id = by_item[&item.item.id].id;
+            let old = base.positions.get(&id).copied();
             let preferred = item
                 .position
                 .map(|xy| physical(p, xy))
@@ -368,7 +455,8 @@ impl Geometry {
                         .iter()
                         .any(|existing| existing.intersection(tile).is_some())
             };
-            let best = slots
+            let best = base
+                .slots
                 .iter()
                 .copied()
                 .filter(|&cell| available(cell))
@@ -431,7 +519,7 @@ impl Geometry {
         })
     }
 
-    fn available_box_bounds(&self, profile: &Profile, members: usize) -> Result<Bounds> {
+    pub(super) fn available_box_bounds(&self, profile: &Profile, members: usize) -> Result<Bounds> {
         let usable = profile.grid.bounds;
         let max_columns = ((width(usable) - profile.px(16)) / profile.grid.step.x).max(1) as usize;
         let measures = |slots: usize, step: i32, chrome: i32| {
@@ -464,6 +552,10 @@ impl Geometry {
                             .panels
                             .iter()
                             .all(|other| other.rect.intersection(frame).is_none())
+                        && self
+                            .reserved_boxes
+                            .iter()
+                            .all(|other| other.intersection(frame).is_none())
                     {
                         return Ok(applied_bounds(profile, frame));
                     }
@@ -599,7 +691,9 @@ impl Geometry {
         let r = |r: Rect| [r.left, r.top, r.right, r.bottom];
         json!({"snap_dip": SNAP, "create": self.create.map(r), "pending_boxes": self.pending_boxes, "overflow": self.overflow.iter().filter_map(|id| self.homes.get(id).map(|(key, _)| key)).collect::<Vec<_>>(), "boxes": self.panels.iter().map(|panel| json!({
             "id": panel.id,"rect":r(panel.rect), "header":r(panel.header),"body":r(panel.body),
-            "menu":r(panel.menu),"resize":r(panel.resize)
+            "menu":r(panel.menu),"resize":r(panel.resize), "page":panel.page,
+            "last_page":panel.last_page, "pages":panel.pages.map(|(back, next)| json!({"back":r(back),"next":r(next)})),
+            "decorations": panel.decorations.iter().map(|tile| json!({"key":tile.key,"cell":r(tile.cell),"icon":tile.visual.as_ref().map(|v|r(v.icon)),"hit_icon":tile.visual.as_ref().map(|v|r(v.item.icon)),"hit_label":tile.visual.as_ref().map(|v|r(v.item.label))})).collect::<Vec<_>>()
         })).collect::<Vec<_>>()})
     }
 }
@@ -660,6 +754,7 @@ pub(super) enum Intent {
     FurnitureMenu(Point),
     MoveMenu,
     Overflow(Point),
+    Dock(dock::Intent),
 }
 
 impl Model {
@@ -695,6 +790,34 @@ impl Model {
                     )?,
                 ),
             },
+            Command::SetContainerForm {
+                id,
+                form: ContainerForm::Box,
+                first_box_bounds,
+            } => {
+                let view = workspace
+                    .model
+                    .container_view(id)
+                    .ok_or(organizer::ModelError::MissingBox(id))?;
+                let first_box_bounds = if view.has_box_home {
+                    first_box_bounds
+                } else if let Some(bounds) = first_box_bounds {
+                    Some(applied_bounds(
+                        &self.profile,
+                        panel_rect(&self.profile, bounds, view.members.len())?,
+                    ))
+                } else {
+                    Some(
+                        self.geometry
+                            .available_box_bounds(&self.profile, view.members.len())?,
+                    )
+                };
+                Command::SetContainerForm {
+                    id,
+                    form: ContainerForm::Box,
+                    first_box_bounds,
+                }
+            }
             command => command,
         };
         let mut moving = BTreeSet::new();
@@ -816,6 +939,9 @@ impl Model {
         self.organizer.as_ref()?;
         let at = self.pointer?;
         let drag = self.input.drag()?;
+        if self.dock_destination(at).is_some() {
+            return Some(Vec::new());
+        }
         if self.use_shell_folder(at) {
             return None;
         }
@@ -844,6 +970,7 @@ impl Model {
 
     pub(super) fn use_shell_folder(&self, at: Point) -> bool {
         if self.live
+            || self.dock_destination(at).is_some()
             || self.geometry.panel_at(at).is_some()
             || self.geometry.homes.iter().any(|(id, (_, home))| {
                 matches!(home, Home::Box(_)) && self.input.selected().contains(id)
@@ -953,6 +1080,11 @@ impl Model {
                                 && self.geometry.panels.iter().all(|other| {
                                     other.id == id || frame.intersection(other.rect).is_none()
                                 })
+                                && self
+                                    .geometry
+                                    .reserved_boxes
+                                    .iter()
+                                    .all(|other| frame.intersection(*other).is_none())
                         });
                 }
                 Some(None)
@@ -1004,13 +1136,31 @@ impl Model {
                 if self.use_shell_folder(point) {
                     return None;
                 }
-                let command = self.geometry.drop_command(
-                    &self.profile,
-                    &self.visuals,
-                    self.input.selected(),
-                    point,
-                    delta,
-                );
+                let command = if let Some((id, mut before)) = self.dock_destination(point) {
+                    let items: Vec<_> = self
+                        .geometry
+                        .selected(&self.visuals, self.input.selected())
+                        .into_iter()
+                        .map(|row| row.item)
+                        .collect();
+                    if matches!(&before, Some(TileKey::Item {item}) if items.contains(item)) {
+                        before = None;
+                    }
+                    (!items.is_empty()).then_some(Command::PinItems {
+                        id,
+                        items,
+                        sources: Vec::new(),
+                        before,
+                    })
+                } else {
+                    self.geometry.drop_command(
+                        &self.profile,
+                        &self.visuals,
+                        self.input.selected(),
+                        point,
+                        delta,
+                    )
+                };
                 self.send(Event::Cancel);
                 self.drag = None;
                 self.effect = DROPEFFECT_NONE;
@@ -1066,6 +1216,7 @@ impl Window {
 
     pub(super) fn execute_organizer(&self, window: HWND, intent: Intent) -> Result<()> {
         match intent {
+            Intent::Dock(intent) => self.execute_dock(window, intent)?,
             Intent::Commit(command) => {
                 self.model.borrow_mut().commit_organizer(command)?;
             }
@@ -1121,6 +1272,8 @@ impl Window {
                 menu.add(2, "将选中项目移入此盒\tCtrl+M", !selected.is_empty())?;
                 menu.add(3, "从盒子移出所选项目", !from_here.is_empty())?;
                 menu.add(4, "解散盒子（保留文件）", true)?;
+                menu.add(5, "转为 Dock", true)?;
+                menu.add(6, "添加分隔线", true)?;
                 let command = match menu.open(window, point)? {
                     1 => shell::prompt_box_title(window, &title)?
                         .map(|title| Command::RenameBox { id, title }),
@@ -1135,6 +1288,12 @@ impl Window {
                         before: None,
                     }),
                     4 => Some(Command::DissolveBox { id }),
+                    5 => Some(Command::SetContainerForm {
+                        id,
+                        form: ContainerForm::Dock,
+                        first_box_bounds: None,
+                    }),
+                    6 => Some(Command::AddSeparator { id, before: None }),
                     _ => None,
                 };
                 if let Some(command) = command {
@@ -1156,10 +1315,12 @@ impl Window {
                 menu.add(1, "新建盒子\tCtrl+Shift+N", true)?;
                 menu.add(2, "移至盒子…\tCtrl+M", selected)?;
                 menu.add(3, "撤销收纳\tCtrl+Z", can_undo)?;
+                menu.add(4, "Dock…\tCtrl+Shift+D", true)?;
                 let next = match menu.open(window, point)? {
                     1 => Intent::Create,
                     2 => Intent::MoveMenu,
                     3 => Intent::Commit(Command::Undo),
+                    4 => Intent::Dock(dock::Intent::Manage(point)),
                     _ => return Ok(()),
                 };
                 self.execute_organizer(window, next)?;
@@ -1179,7 +1340,10 @@ impl Window {
                         .ok_or("收纳不可用")?
                         .model
                         .snapshot()
-                        .boxes;
+                        .boxes
+                        .into_iter()
+                        .filter(|view| view.form == ContainerForm::Box)
+                        .collect::<Vec<_>>();
                     let hidden = model.geometry.pending_boxes.clone();
                     (rows, boxes, hidden)
                 };
@@ -1215,6 +1379,7 @@ impl Window {
                     let actions = Menu::new()?;
                     actions.add(1, "重新摆放", true)?;
                     actions.add(2, "解散盒子（保留文件）", true)?;
+                    actions.add(3, "转为 Dock", true)?;
                     let choice = actions.open(window, point)?;
                     let mut model = self.model.borrow_mut();
                     let command = match choice {
@@ -1225,6 +1390,11 @@ impl Window {
                                 .available_box_bounds(&model.profile, view.members.len())?,
                         },
                         2 => Command::DissolveBox { id },
+                        3 => Command::SetContainerForm {
+                            id,
+                            form: ContainerForm::Dock,
+                            first_box_bounds: None,
+                        },
                         _ => return Ok(()),
                     };
                     model.commit_organizer(command)?;
@@ -1274,7 +1444,17 @@ impl Window {
                             x: v.icon.left,
                             y: v.icon.bottom,
                         });
-                    (has_selection, inside, workspace.model.snapshot().boxes, at)
+                    (
+                        has_selection,
+                        inside,
+                        workspace
+                            .model
+                            .containers()
+                            .filter(|view| view.form == ContainerForm::Box)
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        at,
+                    )
                 };
                 if !has_selection || boxes.is_empty() {
                     return Ok(());
@@ -1316,6 +1496,17 @@ impl Window {
         }
         let intent = match (virtual_key, mods.shift) {
             (0x4e, true) => Intent::Create,
+            (0x44, true) => {
+                let model = self.model.borrow();
+                let at = model
+                    .geometry
+                    .create
+                    .map_or(Point { x: 12, y: 12 }, |button| Point {
+                        x: button.left,
+                        y: button.bottom,
+                    });
+                Intent::Dock(dock::Intent::Manage(at))
+            }
             (0x4d, false) => Intent::MoveMenu,
             (0x4d, true) => {
                 let model = self.model.borrow();
@@ -1339,14 +1530,14 @@ impl Window {
     }
 }
 
-struct Menu(HMENU);
+pub(super) struct Menu(HMENU);
 
 impl Menu {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         Ok(Self(unsafe { CreatePopupMenu()? }))
     }
 
-    fn add(&self, id: usize, title: &str, enabled: bool) -> Result<()> {
+    pub(super) fn add(&self, id: usize, title: &str, enabled: bool) -> Result<()> {
         let units: Vec<_> = title.encode_utf16().chain([0]).collect();
         unsafe {
             AppendMenuW(
@@ -1359,7 +1550,17 @@ impl Menu {
         Ok(())
     }
 
-    fn open(&self, window: HWND, at: Point) -> Result<u32> {
+    pub(super) fn check(&self, id: usize, checked: bool) {
+        unsafe {
+            CheckMenuItem(
+                self.0,
+                id as u32,
+                (MF_BYCOMMAND | if checked { MF_CHECKED } else { MF_UNCHECKED }).0,
+            );
+        }
+    }
+
+    pub(super) fn open(&self, window: HWND, at: Point) -> Result<u32> {
         let anchor = screen(window, at);
         Ok(unsafe {
             TrackPopupMenu(

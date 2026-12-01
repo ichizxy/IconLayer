@@ -24,6 +24,9 @@ use windows::{
 };
 use windows_sys::Win32::System::{StationsAndDesktops::*, Threading::GetCurrentThreadId};
 
+#[path = "dock/live_check.rs"]
+mod dock_m3;
+
 struct IsolatedDesktop {
     owned: HDESK,
     previous: HDESK,
