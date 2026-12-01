@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     desktop::NativeView,
     live::{Inventory, LiveHost},
+    shell::background::REFRESH_MESSAGE,
     takeover_recovery::{self, Recovery},
 };
 use windows::{Win32::Foundation::RECT, core::PCWSTR};
@@ -250,9 +251,15 @@ fn raw_visible(window: HWND) -> bool {
     unsafe { GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 }
 }
 
-fn reconcile(native: &NativeView, inventory: &Inventory, layers: &[DesktopLayer]) -> Result<bool> {
+fn reconcile(
+    native: &NativeView,
+    inventory: &Inventory,
+    layers: &[DesktopLayer],
+    force_reload: bool,
+) -> Result<bool> {
     let new = native.catalogue()?;
-    let different = new.len() != inventory.borrow().len()
+    let different = force_reload
+        || new.len() != inventory.borrow().len()
         || new.iter().zip(inventory.borrow().iter()).any(|(a, b)| {
             a.path != b.path
                 || a.name != b.name
@@ -318,7 +325,8 @@ pub(crate) fn run_live(preflight: bool, product: bool) -> Result<()> {
         )?);
         let mut layers = Vec::new();
         for &(area, dpi) in &areas {
-            let host = LiveHost::new(native.clone(), inventory.clone(), area, product)?;
+            let host = LiveHost::new(native.clone(), inventory.clone(), area, product)?
+                .with_controller(controller.0);
             layers.push(DesktopLayer::create(&layer_class, parent, host, area, dpi)?);
         }
         let item_count: usize = layers
@@ -424,6 +432,7 @@ pub(crate) fn run_live(preflight: bool, product: bool) -> Result<()> {
             );
             let mut message = MSG::default();
             let mut changes = Changes::default();
+            let mut refresh_requested = false;
             loop {
                 match GetMessageW(&mut message, None, 0, 0).0 {
                     -1 => return Err(windows::core::Error::from_thread().into()),
@@ -460,9 +469,14 @@ pub(crate) fn run_live(preflight: bool, product: bool) -> Result<()> {
                             }
                             continue;
                         }
-                        if message.hwnd == controller.0
-                            && message.message == WM_TIMER
-                            && message.wParam.0 == CHECK
+                        let refresh = product
+                            && message.hwnd == controller.0
+                            && message.message == REFRESH_MESSAGE;
+                        refresh_requested |= refresh;
+                        if refresh
+                            || message.hwnd == controller.0
+                                && message.message == WM_TIMER
+                                && message.wParam.0 == CHECK
                         {
                             if tray.as_ref().is_some_and(|tray| !tray.ready()) {
                                 return Err("通知区图标不可用，已恢复原生桌面".into());
@@ -484,10 +498,12 @@ pub(crate) fn run_live(preflight: bool, product: bool) -> Result<()> {
                                 .iter()
                                 .any(|layer| layer.state.model.borrow().input.tracking())
                             {
+                                let force_reload = std::mem::take(&mut refresh_requested);
                                 let batch = files.on_health_check(&mut changes, |catalogue| {
-                                    Ok((catalogue
+                                    Ok((force_reload
+                                        || catalogue
                                         || native.item_count()? != inventory.borrow().len())
-                                        && reconcile(&native, &inventory, &layers)?)
+                                        && reconcile(&native, &inventory, &layers, force_reload)?)
                                 })?;
                                 if batch.reloaded {
                                     report_count(inventory.borrow().len());
