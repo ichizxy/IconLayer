@@ -17,6 +17,7 @@ const CONTROL: PCWSTR = w!("DesktopOrganizer.SelfDrawDesktop.Control.v1");
 const LAYER: PCWSTR = w!("DesktopOrganizer.SelfDrawDesktop.Layer.v1");
 const STATUS: u32 = WM_APP + 71;
 const CHECK: usize = 25;
+const PRODUCT_TRAY: usize = 1 << 29;
 
 struct Class(PCWSTR, HINSTANCE);
 impl Class {
@@ -240,7 +241,7 @@ pub(crate) fn status() -> Result<()> {
         json!({"active": armed && responding && state != 0 && visible == Some(false),
         "native_icons_visible":visible,"watchdog_armed":armed,"responding":responding,
         "monitors":state & 31, "items": (state >> 5) & 8191,
-        "all_children_accept_client_hit":state & (1 << 28) != 0,
+        "all_children_accept_client_hit":state & (1 << 28) != 0, "product_tray":state & PRODUCT_TRAY != 0,
         "monitors_with_exposed_blank_hit":(state >> 18) & 31, "monitors_with_exposed_icon_hit":(state >> 23) & 31})
     );
     Ok(())
@@ -277,7 +278,10 @@ fn reconcile(native: &NativeView, inventory: &Inventory, layers: &[DesktopLayer]
     Ok(different)
 }
 
-pub(crate) fn run_live(preflight: bool) -> Result<()> {
+pub(crate) fn run_live(preflight: bool, product: bool) -> Result<()> {
+    if product && !preflight && takeover_recovery::is_armed() {
+        return Err("已有接管会话。请先按 Ctrl+Alt+Shift+D 恢复原生桌面，再启动桌面绘制。".into());
+    }
     let native = Rc::new(NativeView::connect()?);
     let (parent, icons) = native.handles()?;
     if !raw_visible(icons) {
@@ -314,7 +318,7 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
         )?);
         let mut layers = Vec::new();
         for &(area, dpi) in &areas {
-            let host = LiveHost::new(native.clone(), inventory.clone(), area)?;
+            let host = LiveHost::new(native.clone(), inventory.clone(), area, product)?;
             layers.push(DesktopLayer::create(&layer_class, parent, host, area, dpi)?);
         }
         let item_count: usize = layers
@@ -350,6 +354,15 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
         let mut files = FileChanges::new(controller.0)?;
         files.sync(&inventory.borrow());
         let mut recovery = Recovery::arm(icons, controller.0)?;
+        // The product must have a working restoration control before the
+        // watchdog is asked to hide Explorer. The prototype stays unchanged.
+        let tray = product
+            .then(application::TrayOwner::register)
+            .transpose()
+            .map_err(|error| format!("无法添加通知区图标；保留原生桌面：{error}"))?;
+        if tray.as_ref().is_some_and(|tray| !tray.ready()) {
+            return Err("通知区图标未就绪；保留原生桌面".into());
+        }
         let folder_paths = || {
             layers
                 .iter()
@@ -396,7 +409,8 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
                 SetWindowLongPtrW(
                     controller.0,
                     GWLP_USERDATA,
-                    (encoded | (1usize << 28)) as isize,
+                    (encoded | (1usize << 28) | if tray.is_some() { PRODUCT_TRAY } else { 0 })
+                        as isize,
                 );
             };
             report_count(item_count);
@@ -405,7 +419,7 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
             }
             println!(
                 "{}",
-                json!({"active":true,"monitors":areas.len(),"items":item_count,"all_children_accept_client_hit":true,
+                json!({"active":true,"monitors":areas.len(),"items":item_count,"all_children_accept_client_hit":true,"product_tray":tray.is_some(),
                 "monitors_with_exposed_blank_hit":blanks,"monitors_with_exposed_icon_hit":item_hits,"native_icons_visible":false})
             );
             let mut message = MSG::default();
@@ -414,10 +428,10 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
                 match GetMessageW(&mut message, None, 0, 0).0 {
                     -1 => return Err(windows::core::Error::from_thread().into()),
                     0 => {
-                        return if message.wParam.0 == 0 {
-                            Ok(())
-                        } else {
-                            Err("接管绘制已停止".into())
+                        return match message.wParam.0 {
+                            0 => Ok(()),
+                            2 => Err("通知区图标不可用，已恢复原生桌面".into()),
+                            _ => Err("接管绘制已停止".into()),
                         };
                     }
                     _ => {
@@ -450,6 +464,9 @@ pub(crate) fn run_live(preflight: bool) -> Result<()> {
                             && message.message == WM_TIMER
                             && message.wParam.0 == CHECK
                         {
+                            if tray.as_ref().is_some_and(|tray| !tray.ready()) {
+                                return Err("通知区图标不可用，已恢复原生桌面".into());
+                            }
                             if !recovery.healthy()
                                 || raw_visible(icons)
                                 || Area::all()? != areas

@@ -92,6 +92,29 @@ pub(crate) struct Fixture {
     pub root: PathBuf,
 }
 impl Fixture {
+    pub(crate) fn standalone() -> Result<Self> {
+        let base = std::env::temp_dir();
+        for part in base.ancestors() {
+            reject_reparse(part)?;
+        }
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = base.join(format!("desktop-drawing-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root)?;
+        fs::write(root.join("01 计划.txt"), "用于演示选择和收纳的样例。\r\n")?;
+        fs::create_dir(root.join("02 资料"))?;
+        fs::write(root.join("03 备忘.txt"), "这是可丢弃的样例。\r\n")?;
+        fs::write(
+            root.join("04 图标.ico"),
+            include_bytes!("assets/organizer.ico"),
+        )?;
+        fs::write(
+            root.join("05 项目清单.txt"),
+            "整理项目不会移动真实桌面文件。\r\n",
+        )?;
+        fs::write(root.join(MARKER), b"self-draw-desktop-fixture-v1")?;
+        Ok(Self { root })
+    }
+
     pub fn prepare(path: Option<PathBuf>) -> Result<Self> {
         let base = output_ready()?;
         let root = if let Some(path) = path {
@@ -270,7 +293,7 @@ impl Fixture {
 
 pub(crate) struct PreviewHost {
     fixture: Fixture,
-    native: NativeView,
+    native: Option<NativeView>,
     wic: IWICImagingFactory,
     matte: bool,
 }
@@ -278,15 +301,27 @@ impl PreviewHost {
     pub fn new(fixture: Fixture, matte: bool) -> Result<Self> {
         Ok(Self {
             fixture,
-            native: NativeView::connect()?,
+            native: Some(NativeView::connect()?),
             wic: unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? },
             matte,
+        })
+    }
+
+    pub(crate) fn standalone(fixture: Fixture) -> Result<Self> {
+        Ok(Self {
+            fixture,
+            native: None,
+            wic: unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? },
+            matte: true,
         })
     }
 }
 impl Host for PreviewHost {
     fn profile(&self, area: Area, dpi: u32) -> Result<Profile> {
-        self.native.profile(area, dpi)
+        self.native.as_ref().map_or_else(
+            || Ok(Profile::standalone(area, dpi)),
+            |native| native.profile(area, dpi),
+        )
     }
     fn background(&self, area: Area) -> Result<Background> {
         if self.matte {

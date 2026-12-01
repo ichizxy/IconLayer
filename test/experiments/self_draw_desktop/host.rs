@@ -49,6 +49,7 @@ pub(crate) trait Host {
 #[derive(Default)]
 pub(crate) struct Ids {
     seen: BTreeMap<PathBuf, usize>,
+    projected: BTreeMap<organizer::ItemId, usize>,
     next: usize,
 }
 
@@ -61,5 +62,13 @@ impl Ids {
         self.next += 1;
         self.seen.insert(path.to_owned(), id);
         id
+    }
+
+    pub fn projected(&mut self, item: &organizer::ItemId) -> usize {
+        *self.projected.entry(item.clone()).or_insert_with(|| {
+            let id = self.next;
+            self.next += 1;
+            id
+        })
     }
 }

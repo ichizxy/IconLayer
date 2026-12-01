@@ -6,9 +6,12 @@ use crate::{
     host::{Entry, Host, Ids},
     shell::{self, FolderDrag, MenuAccess, PropertiesCommand},
 };
+use organizer::{CatalogItem, Home, ItemId, Organizer};
 use std::{
     cell::RefCell,
-    os::windows::fs::MetadataExt,
+    collections::BTreeMap,
+    fmt::Write,
+    os::windows::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -29,9 +32,15 @@ pub(crate) struct LiveHost {
     inventory: Inventory,
     area: Area,
     wic: IWICImagingFactory,
+    product: bool,
 }
 impl LiveHost {
-    pub fn new(native: Rc<NativeView>, inventory: Inventory, area: Area) -> Result<Self> {
+    pub fn new(
+        native: Rc<NativeView>,
+        inventory: Inventory,
+        area: Area,
+        product: bool,
+    ) -> Result<Self> {
         let wic =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
         Ok(Self {
@@ -39,6 +48,7 @@ impl LiveHost {
             inventory,
             area,
             wic,
+            product,
         })
     }
 
@@ -97,6 +107,40 @@ impl<'a> LiveItems<'a> {
             .collect()
     }
 
+    fn product_entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>> {
+        // Explorer's parsing identity is losslessly encoded and is separate
+        // from the transient render number. A rename is still a new item in
+        // this stage: there is no persisted namespace reconciliation.
+        let model = Organizer::from_catalog(self.visible().map(|row| CatalogItem {
+            id: catalog_id(&row.path),
+            label: row.name.clone(),
+            source: row.path.clone(),
+        }))
+        .map_err(|_| "无法建立真实桌面项目的整理清单")?;
+        let snapshot = model.snapshot();
+        let mut projected: BTreeMap<_, _> = snapshot
+            .items
+            .into_iter()
+            .filter(|view| view.home == Home::Desktop)
+            .map(|view| (view.item.source.clone(), view.item))
+            .collect();
+        // Keep Explorer order and physical positions; the organizer owns who
+        // is shown, and Shell still provides the icon and available actions.
+        self.visible()
+            .filter_map(|row| projected.remove(&row.path).map(|item| (row, item)))
+            .map(|(row, item)| {
+                Ok(Entry {
+                    id: ids.projected(&item.id),
+                    path: item.source,
+                    name: item.label,
+                    folder: row.folder,
+                    icon: self.entry_icon(row, icons)?,
+                    native_position: Some(row.position),
+                })
+            })
+            .collect()
+    }
+
     fn entry_icon(&self, row: &NativeEntry, size: i32) -> Result<Raster> {
         if row.filesystem {
             shell::icon(&row.path, size, self.wic)
@@ -105,6 +149,16 @@ impl<'a> LiveItems<'a> {
             shell::namespace_icon(&row.item, size, self.wic)
         }
     }
+}
+
+fn catalog_id(path: &Path) -> ItemId {
+    let mut key = String::from("shell:");
+    for octet in path.as_os_str().encode_wide() {
+        // Each UTF-16 code unit is four digits, so even non-Unicode shell
+        // parsing names never alias by a lossy U+FFFD conversion.
+        let _ = write!(key, "{octet:04x}");
+    }
+    ItemId::new(key)
 }
 
 fn safe_open(item: &NativeEntry) -> bool {
@@ -161,7 +215,13 @@ impl Host for LiveHost {
             .collect())
     }
     fn entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>> {
-        LiveItems::new(&self.inventory.borrow(), self.area, &self.wic).entries(icons, ids)
+        let inventory = self.inventory.borrow();
+        let items = LiveItems::new(&inventory, self.area, &self.wic);
+        if self.product {
+            items.product_entries(icons, ids)
+        } else {
+            items.entries(icons, ids)
+        }
     }
     fn folder_icon(&self, path: &Path, size: i32) -> Result<Raster> {
         if !self

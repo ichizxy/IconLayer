@@ -401,6 +401,69 @@ pub(crate) struct Profile {
     pub checkboxes: bool,
 }
 impl Profile {
+    pub fn standalone(area: Area, dpi: u32) -> Self {
+        let px = |value: i32| (value * dpi as i32 + 48) / 96;
+        let icon = px(48);
+        let step = Point {
+            x: px(98),
+            y: px(90),
+        };
+        let mut font = LOGFONTW::default();
+        let mut flags = SHELLFLAGSTATE::default();
+        unsafe {
+            SHGetSettings(&mut flags, SSF_DOUBLECLICKINWEBVIEW.0);
+            SystemParametersInfoForDpi(
+                SPI_GETICONTITLELOGFONT.0,
+                std::mem::size_of::<LOGFONTW>() as u32,
+                (&mut font as *mut LOGFONTW).cast(),
+                0,
+                dpi,
+            );
+        }
+        if font.lfFaceName[0] == 0 {
+            font.lfHeight = -px(12);
+            for (out, unit) in font.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+                *out = unit;
+            }
+        }
+        let limits = unsafe {
+            Limits {
+                double_ms: windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime(),
+                double_width: GetSystemMetricsForDpi(SM_CXDOUBLECLK.0, dpi),
+                double_height: GetSystemMetricsForDpi(SM_CYDOUBLECLK.0, dpi),
+                drag_width: GetSystemMetricsForDpi(SM_CXDRAG.0, dpi),
+                drag_height: GetSystemMetricsForDpi(SM_CYDRAG.0, dpi),
+                single_click: flags._bitfield & (1 << 5) == 0,
+            }
+        };
+        Self {
+            dpi,
+            icon,
+            inset: Point {
+                x: (step.x - icon) / 2,
+                y: px(3),
+            },
+            grid: Grid {
+                bounds: Rect {
+                    left: 0,
+                    top: 0,
+                    right: area.work.right - area.work.left,
+                    bottom: area.work.bottom - area.work.top,
+                },
+                origin: Point {
+                    x: px(12),
+                    y: px(10),
+                },
+                step,
+            },
+            limits,
+            font,
+            text_color: COLORREF(0x00ff_ffff),
+            text_shadow: true,
+            checkboxes: false,
+        }
+    }
+
     pub fn px(&self, dip: i32) -> i32 {
         (dip * self.dpi as i32 + 48) / 96
     }

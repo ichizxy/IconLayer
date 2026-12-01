@@ -31,6 +31,8 @@ use windows_sys::Win32::UI::{
     Controls::WM_MOUSELEAVE, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse as keys,
 };
 
+#[path = "window/application.rs"]
+mod application;
 #[path = "window/attached.rs"]
 mod attached;
 #[cfg(test)]
@@ -44,6 +46,8 @@ mod folder_refresh_check;
 #[cfg(test)]
 #[path = "window/real_replay.rs"]
 mod real_replay;
+#[path = "window/tray.rs"]
+mod tray;
 pub(crate) use attached::{run_live, status};
 
 struct Window {
@@ -1057,7 +1061,20 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
 }
 
 pub(crate) fn run(host: impl Host + 'static, inspect: Option<PathBuf>) -> Result<()> {
-    let class = w!("DesktopOrganizer.SelfDrawDesktopPreview.v1");
+    run_preview(host, inspect, false)
+}
+
+pub(crate) fn run_preview(
+    host: impl Host + 'static,
+    inspect: Option<PathBuf>,
+    product: bool,
+) -> Result<()> {
+    let icon = product.then(tray::AppIcons::new).transpose()?;
+    let class = if product {
+        w!("DesktopOrganizer.DesktopDrawing.Preview.v1")
+    } else {
+        w!("DesktopOrganizer.SelfDrawDesktopPreview.v1")
+    };
     let area = Area::current(HWND::default())?;
     unsafe {
         let instance = HINSTANCE(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
@@ -1067,6 +1084,7 @@ pub(crate) fn run(host: impl Host + 'static, inspect: Option<PathBuf>) -> Result
             hInstance: instance,
             lpfnWndProc: Some(procedure),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: icon.as_ref().map(tray::AppIcons::large).unwrap_or_default(),
             lpszClassName: class,
             ..Default::default()
         };
@@ -1076,7 +1094,11 @@ pub(crate) fn run(host: impl Host + 'static, inspect: Option<PathBuf>) -> Result
         let window = match CreateWindowExW(
             WS_EX_APPWINDOW,
             class,
-            w!("自绘桌面预览"),
+            if product {
+                w!("桌面绘制 · 预览")
+            } else {
+                w!("自绘桌面预览")
+            },
             WS_POPUP | WS_SYSMENU,
             area.work.left,
             area.work.top,
@@ -1094,6 +1116,9 @@ pub(crate) fn run(host: impl Host + 'static, inspect: Option<PathBuf>) -> Result
             }
         };
         let result = (|| -> Result<()> {
+            if let Some(icon) = &icon {
+                application::set_window_icon(window, icon);
+            }
             let dpi = GetDpiForWindow(window.0).max(96);
             let model = Model::new(&host, area, dpi)?;
             let state = Box::new(Window {
@@ -1105,8 +1130,8 @@ pub(crate) fn run(host: impl Host + 'static, inspect: Option<PathBuf>) -> Result
             });
             SetWindowLongPtrW(window, GWLP_USERDATA, &*state as *const Window as isize);
             let result = (|| -> Result<()> {
-                let _ = ShowWindow(window, SW_SHOW);
-                if !IsWindowVisible(window).as_bool() {
+                let _ = ShowWindow(window, if product { SW_SHOWDEFAULT } else { SW_SHOW });
+                if !product && !IsWindowVisible(window).as_bool() {
                     SetWindowPos(
                         window,
                         None,
@@ -1117,8 +1142,10 @@ pub(crate) fn run(host: impl Host + 'static, inspect: Option<PathBuf>) -> Result
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
                     )?;
                 }
-                let _ = SetForegroundWindow(window);
-                let _ = keys::SetFocus(window.0);
+                if !product {
+                    let _ = SetForegroundWindow(window);
+                    let _ = keys::SetFocus(window.0);
+                }
                 let _ = UpdateWindow(window);
                 state.report();
                 let mut message = MSG::default();

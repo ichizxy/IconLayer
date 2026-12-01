@@ -1,0 +1,11 @@
+[package]
+name = "desktop-drawing"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+desktop-prototypes = { path = "../preview" }
+windows.workspace = true
+windows-sys.workspace = true

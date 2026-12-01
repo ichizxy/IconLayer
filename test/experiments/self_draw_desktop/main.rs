@@ -1,135 +1,16 @@
-//! Standalone preview and explicitly opted-in live Explorer desktop host.
-#[cfg(windows)]
-mod desktop;
-#[cfg(windows)]
-mod fixture;
-#[cfg(windows)]
-mod host;
-#[cfg(any(test, windows))]
-mod input;
-#[cfg(windows)]
-mod live;
-#[cfg(windows)]
-mod organizer_projection;
-#[cfg(windows)]
-mod render;
-#[cfg(windows)]
-mod shell;
-#[cfg(windows)]
-mod takeover_recovery;
-#[cfg(windows)]
-mod window;
-
-#[cfg(windows)]
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+// The example keeps its historical test harness (including the hot-path probe).
+#[cfg(test)]
+include!("engine.rs");
 
 #[cfg(windows)]
 fn main() {
-    if let Err(error) = run() {
+    #[cfg(not(test))]
+    use desktop_surface::run_prototype;
+
+    if let Err(error) = run_prototype() {
         eprintln!("自绘桌面：{error}");
         std::process::exit(1);
     }
-}
-
-#[cfg(windows)]
-fn run() -> Result<()> {
-    use std::{ffi::OsString, path::PathBuf};
-    use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
-
-    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    if let [arg] = arguments.as_slice() {
-        match arg.to_str() {
-            Some("--internal-takeover-guard") => return takeover_recovery::run_helper(),
-            Some("--internal-takeover-recovery-probe") => {
-                return takeover_recovery::run_probe_parent();
-            }
-            Some("--takeover-recovery-check") => return takeover_recovery::run_checks(),
-            Some("--restore-desktop") => return takeover_recovery::request_restore(),
-            _ => {}
-        }
-    }
-    let mut args = arguments.into_iter();
-    let mut live = None;
-    let mut arrow = None;
-    let mut shield = None;
-    let (mut fixture_path, mut inspect, mut matte) = (None, None, false);
-    let mut projection = false;
-    while let Some(arg) = args.next() {
-        let path = |value: Option<OsString>| -> Result<PathBuf> {
-            Ok(PathBuf::from(value.ok_or("选项缺少路径")?))
-        };
-        let badge = |value: Option<OsString>| -> Result<shell::BadgeMode> {
-            Ok(value
-                .and_then(|s| s.into_string().ok())
-                .ok_or("角标选项缺少模式")?
-                .parse()?)
-        };
-        match arg.to_str() {
-            Some("--fixture") if fixture_path.is_none() => fixture_path = Some(path(args.next())?),
-            Some("--inspect") if inspect.is_none() => inspect = Some(path(args.next())?),
-            Some("--matte") if !matte => matte = true,
-            Some("--organizer-projection") if !projection => projection = true,
-            Some("--takeover-desktop") if live.is_none() => live = Some("takeover"),
-            Some("--takeover-preflight") if live.is_none() => live = Some("preflight"),
-            Some("--status-desktop") if live.is_none() => live = Some("status"),
-            Some("--shortcut-arrow") if arrow.is_none() => arrow = Some(badge(args.next())?),
-            Some("--admin-shield") if shield.is_none() => shield = Some(badge(args.next())?),
-            Some("--help" | "-h") => {
-                println!(
-                    "cargo run --example self_draw_desktop -- [--fixture 路径] [--inspect 路径] [--matte]"
-                );
-                println!(
-                    "  --takeover-desktop | --takeover-preflight | --status-desktop | --restore-desktop"
-                );
-                println!("  --shortcut-arrow system|hide|show    --admin-shield system|hide|show");
-                println!("  --organizer-projection [--fixture 路径]  输出新版整理模型的夹具投影");
-                return Ok(());
-            }
-            _ => return Err(format!("未知或重复的选项：{}", arg.to_string_lossy()).into()),
-        }
-    }
-    if projection {
-        if live.is_some() || inspect.is_some() || matte || arrow.is_some() || shield.is_some() {
-            return Err("整理投影只接受夹具，不能与桌面或绘制选项混用".into());
-        }
-        return organizer_projection::run(fixture::Fixture::prepare(fixture_path)?);
-    }
-    unsafe {
-        windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
-            windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-        );
-        OleInitialize(None)?;
-    }
-    struct Ole;
-    impl Drop for Ole {
-        fn drop(&mut self) {
-            unsafe { OleUninitialize() };
-        }
-    }
-    let _ole = Ole;
-    if live == Some("status") && (arrow.is_some() || shield.is_some()) {
-        return Err("查询既有会话状态不改变角标外观".into());
-    }
-    shell::configure_badges(shell::Appearances {
-        arrow: arrow.unwrap_or_default(),
-        shield: shield.unwrap_or_default(),
-    });
-    if let Some(mode) = live {
-        if fixture_path.is_some() || inspect.is_some() || matte {
-            return Err("真实桌面模式不使用夹具、覆盖背景或输出个人项目明细".into());
-        }
-        return match mode {
-            "takeover" => window::run_live(false),
-            "preflight" => window::run_live(true),
-            _ => window::status(),
-        };
-    }
-    let fixture = fixture::Fixture::prepare(fixture_path)?;
-    let inspect = inspect
-        .map(|path| fixture::report_path(&path))
-        .transpose()?;
-    let host = fixture::PreviewHost::new(fixture, matte)?;
-    window::run(host, inspect)
 }
 
 #[cfg(not(windows))]

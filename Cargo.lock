@@ -9,6 +9,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 
 [[package]]
+name = "desktop-drawing"
+version = "0.1.0"
+dependencies = [
+ "desktop-prototypes",
+ "windows",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "desktop-organizer"
 version = "0.1.0"
 dependencies = [

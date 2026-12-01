@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.88"
 publish = false
 
+[lib]
+name = "desktop_surface"
+path = "../test/experiments/self_draw_desktop/engine.rs"
+
 [[example]]
 name = "self_draw_desktop"
 path = "../test/experiments/self_draw_desktop/main.rs"

@@ -6,8 +6,8 @@ rust-version = "1.85"
 description = "Windows desktop boxes that preserve original file locations"
 
 [workspace]
-members = ["organizer", "preview"]
-default-members = ["organizer", "preview"]
+members = ["app", "organizer", "preview"]
+default-members = ["app", "preview"]
 resolver = "3"
 
 [workspace.dependencies]
