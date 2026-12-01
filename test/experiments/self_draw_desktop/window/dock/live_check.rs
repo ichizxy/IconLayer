@@ -5,6 +5,9 @@ use windows::Win32::{
     System::SystemServices::{MK_LBUTTON, MK_SHIFT},
 };
 
+#[path = "../../../self_draw_desktop_evidence/OrganizerNativeDeleteCheck.rs"]
+mod daily_shell;
+
 const FRAME: Rect = Rect {
     left: 0,
     top: 0,
