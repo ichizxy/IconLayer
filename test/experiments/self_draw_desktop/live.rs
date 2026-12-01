@@ -4,13 +4,12 @@ use crate::{
     Result,
     badge_settings::Appearances,
     desktop::{Area, Background, ConfirmedRename, NativeEntry, NativeView, Pidl, Profile, Raster},
-    host::{Entry, Host, Ids, file_identity, shell_identity},
+    host::{Entry, Host, Ids, observe_file, shell_identity},
     shell::{
         self, FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename,
         background::explorer::ExplorerBackground,
     },
 };
-use organizer::ItemId;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -272,7 +271,11 @@ impl<'a> LiveItems<'a> {
             .map(|row| {
                 Ok(Entry {
                     id: ids.projected(&shell_identity(&row.path)),
-                    identity: row_identity(&row.path, stable_identity && row.filesystem),
+                    identity: if stable_identity && row.filesystem {
+                        ids.identity(&row.path, observe_file(&row.path))
+                    } else {
+                        shell_identity(&row.path)
+                    },
                     path: row.path.clone(),
                     name: row.name.clone(),
                     folder: row.folder,
@@ -290,13 +293,6 @@ impl<'a> LiveItems<'a> {
             shell::namespace_icon(&row.item, size, self.wic)
         }
     }
-}
-
-fn row_identity(path: &Path, filesystem: bool) -> ItemId {
-    filesystem
-        .then(|| file_identity(path))
-        .flatten()
-        .unwrap_or_else(|| shell_identity(path))
 }
 
 fn restricted_open(item: &NativeEntry) -> bool {
@@ -334,14 +330,18 @@ fn restricted_open(item: &NativeEntry) -> bool {
 }
 
 impl Host for LiveHost {
-    fn organizer_identity(&self, path: &Path) -> ItemId {
+    fn organizer_identity(&self, path: &Path, ids: &mut Ids) -> organizer::ItemId {
         let filesystem = self.organizer_identity
             && self
                 .inventory
                 .borrow()
                 .iter()
                 .any(|row| row.path == path && row.filesystem);
-        row_identity(path, filesystem)
+        if filesystem {
+            ids.identity(path, observe_file(path))
+        } else {
+            shell_identity(path)
+        }
     }
     fn is_live(&self) -> bool {
         true

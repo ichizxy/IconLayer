@@ -3,7 +3,7 @@ use crate::{
     Result,
     badge_settings::Appearances,
     desktop::{Area, Background, NativeView, Profile, Raster},
-    host::{Entry, Host, Ids, file_identity, shell_identity},
+    host::{Entry, Host, Ids, observe_file, shell_identity},
     shell::{self, FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename},
 };
 use std::{
@@ -89,6 +89,74 @@ pub(crate) fn report_path(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn named_destination(path: &Path) -> Result<PathBuf> {
+    // Resolve long/short aliases and the on-disk case of existing names.
+    // For a not-yet-created file, canonicalize its validated parent.
+    match fs::canonicalize(path) {
+        Ok(existing) => Ok(existing),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path.parent().ok_or("报告目录不存在")?;
+            Ok(fs::canonicalize(parent)?.join(path.file_name().ok_or("报告文件名不存在")?))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn same_windows_name(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    // Windows ordinal comparison follows the filesystem's case folding,
+    // without lossy round-tripping through UTF-8 or applying a locale.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CompareStringOrdinal(
+            lhs: *const u16,
+            ll: i32,
+            rhs: *const u16,
+            rl: i32,
+            ignore_case: i32,
+        ) -> i32;
+    }
+    let a: Vec<_> = left.encode_wide().collect();
+    let b: Vec<_> = right.encode_wide().collect();
+    match unsafe {
+        CompareStringOrdinal(
+            a.as_ptr(),
+            i32::try_from(a.len())?,
+            b.as_ptr(),
+            i32::try_from(b.len())?,
+            1,
+        )
+    } {
+        0 => Err(std::io::Error::last_os_error().into()),
+        result => Ok(result == 2),
+    }
+}
+
+pub(crate) fn validate_layout_destination(
+    layout: &Path,
+    inspect: Option<&Path>,
+    fixture: &Path,
+) -> Result<()> {
+    let layout = named_destination(layout)?;
+    let fixture = fs::canonicalize(fixture)?;
+    let in_fixture = layout
+        .ancestors()
+        .skip(1)
+        .map(|ancestor| same_windows_name(ancestor.as_os_str(), fixture.as_os_str()))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .any(|same| same);
+    let same_report = if let Some(inspect) = inspect.map(named_destination).transpose()? {
+        same_windows_name(layout.as_os_str(), inspect.as_os_str())?
+            || matches!((observe_file(&layout), observe_file(&inspect)), (Some(left), Some(right)) if left.key == right.key)
+    } else {
+        false
+    };
+    if in_fixture || same_report {
+        return Err("布局文件必须在夹具目录以外，且不能与检查报告共用文件".into());
+    }
+    Ok(())
+}
 pub(crate) struct Fixture {
     pub root: PathBuf,
 }
@@ -333,12 +401,12 @@ impl PreviewHost {
     }
 }
 impl Host for PreviewHost {
-    fn organizer_identity(&self, path: &Path) -> organizer::ItemId {
-        self.native
-            .is_none()
-            .then(|| file_identity(path))
-            .flatten()
-            .unwrap_or_else(|| shell_identity(path))
+    fn organizer_identity(&self, path: &Path, ids: &mut Ids) -> organizer::ItemId {
+        if self.native.is_none() {
+            ids.identity(path, observe_file(path))
+        } else {
+            shell_identity(path)
+        }
     }
     fn profile(&self, area: Area, dpi: u32) -> Result<Profile> {
         self.native.as_ref().map_or_else(
@@ -362,7 +430,7 @@ impl Host for PreviewHost {
             .map(|path| {
                 Ok(Entry {
                     id: ids.id(&path),
-                    identity: self.organizer_identity(&path),
+                    identity: self.organizer_identity(&path, ids),
                     folder: self.fixture.validate(&path)?.is_dir(),
                     name: shell::display_name(&path)?,
                     icon: shell::icon_with_appearance(&path, icons, &self.wic, self.badges)?,
@@ -507,5 +575,51 @@ mod tests {
         fs::remove_file(alias).unwrap();
         fs::remove_file(document).unwrap();
         fs::remove_dir(fixture.root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod destination_tests {
+    use super::*;
+
+    #[test]
+    fn windows_aliases_cannot_overwrite_layout_or_enter_fixture() -> Result<()> {
+        let base = output_ready()?;
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let layout = base.join(format!(
+            "layout-destination-{}-{nonce}.json",
+            std::process::id()
+        ));
+        let alias =
+            layout.with_file_name(layout.file_name().unwrap().to_string_lossy().to_uppercase());
+        let distinct = layout.with_extension("inspect.json");
+        let fixture = base.join(format!(
+            "fixture-destination-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&fixture)?;
+        let data = br#"{"version":1,"layout":{"revision":7}}"#;
+        fs::write(&layout, data)?;
+        let ok = validate_layout_destination(&layout, Some(&distinct), &fixture);
+        assert!(ok.is_ok(), "{ok:?}");
+        assert!(validate_layout_destination(&layout, Some(&alias), &fixture).is_err());
+        assert_eq!(fs::read(&layout)?, data);
+        fs::hard_link(&layout, &distinct)?;
+        assert!(validate_layout_destination(&layout, Some(&distinct), &fixture).is_err());
+        assert_eq!(fs::read(&layout)?, data);
+        fs::remove_file(&distinct)?;
+        let fixture_alias = fixture.with_file_name(
+            fixture
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_uppercase(),
+        );
+        assert!(
+            validate_layout_destination(&fixture.join("save.json"), None, &fixture_alias).is_err()
+        );
+        fs::remove_file(layout)?;
+        fs::remove_dir(fixture)?;
+        Ok(())
     }
 }

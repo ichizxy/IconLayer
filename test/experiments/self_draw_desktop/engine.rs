@@ -195,11 +195,8 @@ fn run(product: bool) -> Result<()> {
     let inspect = inspect
         .map(|path| fixture::report_path(&path))
         .transpose()?;
-    if layout_state
-        .as_ref()
-        .is_some_and(|layout| layout.starts_with(&fixture.root) || Some(layout) == inspect.as_ref())
-    {
-        return Err("布局文件必须在夹具目录以外，且不能与检查报告共用文件".into());
+    if let Some(layout) = &layout_state {
+        fixture::validate_layout_destination(layout, inspect.as_deref(), &fixture.root)?;
     }
     if product {
         let host = fixture::PreviewHost::standalone(fixture)?

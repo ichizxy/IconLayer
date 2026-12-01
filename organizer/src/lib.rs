@@ -13,6 +13,9 @@ use std::{
 pub struct ItemId(String);
 
 impl ItemId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
@@ -57,7 +60,7 @@ impl Default for Bounds {
 }
 
 impl Bounds {
-    fn valid(self) -> bool {
+    pub fn is_valid(self) -> bool {
         const LIMIT: i32 = 32_768;
         (0..LIMIT).contains(&self.x)
             && (0..LIMIT).contains(&self.y)
@@ -236,6 +239,14 @@ impl fmt::Display for ModelError {
 }
 impl std::error::Error for ModelError {}
 
+/// Evidence about the file at a particular Shell parsing name. A locator
+/// observed in the catalogue is still required for Shell operations.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct OriginWitness {
+    pub source_key: ItemId,
+    pub file_key: ItemId,
+}
+
 /// Disk state contains logical records only; paths of observed catalogue items
 /// never become restore instructions. Absent items keep their records.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -247,15 +258,26 @@ pub struct LayoutState {
     positions: BTreeMap<ItemId, Position>,
     icons: BTreeMap<ItemId, PathBuf>,
     dock: Vec<ItemId>,
+    origin_witnesses: BTreeMap<ItemId, OriginWitness>,
 }
 
 impl LayoutState {
+    pub fn origin_witnesses(&self) -> &BTreeMap<ItemId, OriginWitness> {
+        &self.origin_witnesses
+    }
+
+    fn uses(&self, item: &ItemId) -> bool {
+        self.positions.contains_key(item)
+            || self.icons.contains_key(item)
+            || self.dock.contains(item)
+            || self.home(item) != Home::Desktop
+    }
     fn validate(&self) -> Result<(), ModelError> {
         let mut members = BTreeSet::new();
         for (id, view) in &self.boxes {
             title(&view.title)?;
             if *id != view.id
-                || !view.bounds.valid()
+                || !view.bounds.is_valid()
                 || view
                     .members
                     .iter()
@@ -289,6 +311,7 @@ impl LayoutState {
     }
 
     fn rekey(&mut self, old: &ItemId, new: &ItemId) {
+        self.origin_witnesses.remove(old);
         if let Some(position) = self.positions.remove(old) {
             self.positions.insert(new.clone(), position);
         }
@@ -385,6 +408,7 @@ impl Organizer {
         if old != new {
             for layout in self.undo.iter_mut().chain([&mut self.layout]) {
                 // A retired record for this path cannot own the confirmed object.
+                layout.origin_witnesses.remove(new);
                 layout.positions.remove(new);
                 layout.icons.remove(new);
                 layout.dock.retain(|item| item != new);
@@ -395,6 +419,29 @@ impl Organizer {
             }
         }
         Ok(())
+    }
+
+    pub fn remember_origins(&mut self, current: impl IntoIterator<Item = (ItemId, OriginWitness)>) {
+        let retired: Vec<_> = self
+            .layout
+            .origin_witnesses
+            .keys()
+            .filter(|id| !self.layout.uses(id))
+            .cloned()
+            .collect();
+        for id in retired {
+            self.layout.origin_witnesses.remove(&id);
+        }
+        for (id, origin) in current {
+            if self.layout.uses(&id) {
+                // A replacement with a distinct file key does not become
+                // the prior record merely because it used the same name.
+                self.layout
+                    .origin_witnesses
+                    .retain(|other, known| *other == id || known.source_key != origin.source_key);
+                self.layout.origin_witnesses.insert(id, origin);
+            }
+        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -489,7 +536,7 @@ impl Organizer {
                 })
             }
             Command::SetBoxBounds { id, bounds } => {
-                if !bounds.valid() {
+                if !bounds.is_valid() {
                     return Err(ModelError::InvalidBounds);
                 }
                 let view = next.boxes.get_mut(&id).ok_or(ModelError::MissingBox(id))?;
@@ -625,7 +672,7 @@ impl Organizer {
         bounds: Bounds,
     ) -> Result<Change, ModelError> {
         let title = title(&value)?;
-        if !bounds.valid() {
+        if !bounds.is_valid() {
             return Err(ModelError::InvalidBounds);
         }
         if layout.boxes.contains_key(&id) {

@@ -558,3 +558,273 @@ fn live_capacity_error_does_not_drop_or_partially_install_items() -> Result<()> 
     assert_eq!(model.input.selected(), &BTreeSet::from([0]));
     Ok(())
 }
+
+fn organizer_replay(seeds: &[(Point, bool)], store: Option<PathBuf>) -> Result<Model> {
+    let work = RECT {
+        left: 0,
+        top: 0,
+        right: 1200,
+        bottom: 800,
+    };
+    Model::with_organizer(
+        &ReplayHost { seeds },
+        Area {
+            work,
+            monitor: work,
+        },
+        144,
+        Some(store),
+    )
+}
+
+fn model_box(
+    model: &mut Model,
+    title: &str,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<()> {
+    model.commit_organizer(organizer::Command::AddBox {
+        title: title.into(),
+        bounds: organizer::Bounds {
+            x,
+            y,
+            width,
+            height,
+        },
+    })?;
+    Ok(())
+}
+
+#[test]
+fn an_own_cell_or_same_home_menu_does_not_reorder_but_body_end_does() -> Result<()> {
+    use organizer::{BoxId, Command};
+    let seeds = [(p(45, 60), false), (p(45, 160), false), (p(45, 260), false)];
+    let mut model = organizer_replay(&seeds, None)?;
+    model_box(&mut model, "三个项目", 200, 65, 420, 320)?;
+    let target = Home::Box(BoxId(1));
+    let [a, b, c] = [0, 1, 2].map(|row| model.entries[row].identity.clone());
+    for id in [&a, &b, &c] {
+        model.commit_organizer(Command::Place {
+            item: id.clone(),
+            home: target,
+        })?;
+    }
+    let original = model.organizer.as_ref().unwrap().model.snapshot();
+    let own = model
+        .visuals
+        .iter()
+        .find(|visual| visual.item.id == 0)
+        .unwrap()
+        .item
+        .cell;
+    let released = p(own.x + 20, own.y + 20);
+    for selected in [BTreeSet::from([0]), BTreeSet::from([0, 1])] {
+        assert!(
+            model
+                .geometry
+                .drop_command(
+                    &model.profile,
+                    &model.visuals,
+                    &selected,
+                    released,
+                    p(20, 20)
+                )
+                .is_none()
+        );
+        assert!(
+            model
+                .geometry
+                .selected_moving_home(&model.visuals, &selected, target)
+                .is_empty()
+        );
+        assert_eq!(model.organizer.as_ref().unwrap().model.snapshot(), original);
+    }
+    let body = model.geometry.panels[0].body;
+    let command = model
+        .geometry
+        .drop_command(
+            &model.profile,
+            &model.visuals,
+            &BTreeSet::from([0]),
+            p(body.left + 20, body.bottom - 10),
+            p(20, 20),
+        )
+        .ok_or("末尾没有接收拖动")?;
+    model.commit_organizer(command)?;
+    assert_eq!(
+        model.organizer.as_ref().unwrap().model.snapshot().boxes[0].members,
+        [b, c, a]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pending_catalogue_waits_for_box_move_and_resize_then_includes_arrival() -> Result<()> {
+    use organization::Intent;
+    let before = [(p(45, 60), false)];
+    let after = [(p(45, 60), false), (p(45, 160), false)];
+    let mut model = organizer_replay(&before, None)?;
+    model_box(&mut model, "拖动期间", 210, 65, 320, 280)?;
+    for resize in [false, true] {
+        let panel = &model.geometry.panels[0];
+        let initial = panel.logical;
+        let r = if resize { panel.resize } else { panel.header };
+        let start = p(r.left + 4, r.top + 4);
+        model.organize_input(Event::LeftDown(start, Modifiers::default(), 1));
+        let end = p(start.x + 40, start.y + 40);
+        model.organize_input(Event::Move(end, Modifiers::default()));
+        assert!(model.tracking() && !model.input.tracking());
+        let next_catalog = ReplayHost { seeds: &after };
+        // Same tracking gate as the attached health and preview refresh.
+        if !model.tracking() {
+            model.reload(&next_catalog)?;
+        }
+        assert!(model.organizer_press.is_some());
+        let Some(Some(Intent::Commit(command))) =
+            model.organize_input(Event::LeftUp(end, Modifiers::default(), 2))
+        else {
+            return Err("刷新前未提交形状拖动".into());
+        };
+        model.commit_organizer(command)?;
+        assert!(!model.tracking());
+        model.reload(&next_catalog)?;
+        assert_eq!(model.entries.len(), 2);
+        let final_bounds = model.geometry.panels[0].logical;
+        if resize {
+            assert!(final_bounds.width > initial.width);
+        } else {
+            assert!(final_bounds.x > initial.x);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_saturated_primary_retains_every_project_through_refresh_and_restart() -> Result<()> {
+    use organizer::{BoxId, Command};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let name = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let store = std::env::temp_dir().join(format!(
+        "desktop-saturation-{}-{name}.json",
+        std::process::id()
+    ));
+    let seeds: Vec<_> = (0..12).map(|i| (p(45, 60 + i * 80), false)).collect();
+    let mut model = organizer_replay(&seeds[..3], Some(store.clone()))?;
+    model_box(&mut model, "大盒", 0, 0, 720, 480)?;
+    model.reload(&ReplayHost { seeds: &seeds })?;
+    assert!(!model.geometry.overflow.is_empty());
+    assert_eq!(
+        model.visuals.len() + model.geometry.overflow.len(),
+        seeds.len()
+    );
+    assert_eq!(
+        model
+            .organizer
+            .as_ref()
+            .unwrap()
+            .model
+            .snapshot()
+            .items
+            .len(),
+        seeds.len()
+    );
+    let overflow: Vec<_> = model
+        .geometry
+        .overflow
+        .iter()
+        .map(|id| model.paths(&[*id]).unwrap().remove(0))
+        .collect();
+    assert!(overflow.iter().all(|path| !path.as_os_str().is_empty()));
+    let current = model.organizer.as_ref().unwrap().model.snapshot();
+    drop(model);
+    let mut restarted = organizer_replay(&seeds, Some(store.clone()))?;
+    assert!(!restarted.geometry.overflow.is_empty());
+    assert_eq!(
+        restarted.organizer.as_ref().unwrap().model.snapshot(),
+        current
+    );
+    restarted.commit_organizer(Command::DissolveBox { id: BoxId(1) })?;
+    assert!(restarted.geometry.overflow.is_empty());
+    assert_eq!(restarted.visuals.len(), seeds.len());
+    drop(restarted);
+    fs::remove_file(store.with_extension("lock"))?;
+    fs::remove_file(store)?;
+    Ok(())
+}
+
+#[test]
+fn exact_agent_and_ui_placement_share_conflict_and_bounds_validation() -> Result<()> {
+    use organizer::{Bounds, BoxId, Command, ItemPlacement, Position};
+    let seeds = [(p(44, 60), false), (p(44, 180), false)];
+    let mut model = organizer_replay(&seeds, None)?;
+    let before = model.organizer.as_ref().unwrap().model.snapshot();
+    for (moving, stopped) in [(0, 1), (1, 0)] {
+        let from = model
+            .visuals
+            .iter()
+            .find(|v| v.item.id == moving)
+            .unwrap()
+            .item
+            .cell;
+        let to = model
+            .visuals
+            .iter()
+            .find(|v| v.item.id == stopped)
+            .unwrap()
+            .item
+            .cell;
+        let target = p(to.x + 20, to.y + 20);
+        assert!(
+            model
+                .geometry
+                .drop_command(
+                    &model.profile,
+                    &model.visuals,
+                    &BTreeSet::from([moving]),
+                    target,
+                    p(to.x - from.x, to.y - from.y)
+                )
+                .is_none()
+        );
+        let item = model
+            .entries
+            .iter()
+            .find(|entry| entry.id == moving)
+            .unwrap()
+            .identity
+            .clone();
+        assert!(
+            model
+                .commit_organizer(Command::PlaceItems {
+                    items: vec![ItemPlacement {
+                        item,
+                        position: Some(Position {
+                            x: to.x * 2 / 3,
+                            y: to.y * 2 / 3
+                        })
+                    }],
+                    home: Home::Desktop,
+                    before: None,
+                })
+                .is_err()
+        );
+        assert_eq!(model.organizer.as_ref().unwrap().model.snapshot(), before);
+    }
+    model_box(&mut model, "边界", 222, 88, 240, 220)?;
+    let outside = Bounds {
+        x: 1200,
+        y: 750,
+        width: 240,
+        height: 220,
+    };
+    model.commit_organizer(Command::SetBoxBounds {
+        id: BoxId(1),
+        bounds: outside,
+    })?;
+    let saved = model.organizer.as_ref().unwrap().model.snapshot().boxes[0].bounds;
+    assert_ne!(saved, outside);
+    assert_eq!(saved, model.geometry.panels[0].logical);
+    Ok(())
+}

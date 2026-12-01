@@ -143,7 +143,7 @@ impl Window {
                 if_revision,
                 ..
             } => {
-                if self.busy.get() || state.input.tracking() || state.organizer_press.is_some() {
+                if self.busy.get() || state.tracking() {
                     return Err("桌面正在处理输入；请在完成当前操作后重试".into());
                 }
                 if if_revision.is_some_and(|expected| expected != workspace.model.revision()) {

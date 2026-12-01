@@ -33,9 +33,14 @@ pub(crate) fn shell_identity(path: &Path) -> organizer::ItemId {
     organizer::ItemId::new(key)
 }
 
-/// Use an object identity only when it uniquely identifies one visible name.
-/// Hard links, namespace items and unverified paths keep their exact Shell key.
-pub(crate) fn file_identity(path: &Path) -> Option<organizer::ItemId> {
+#[derive(Clone)]
+pub(crate) struct FileObservation {
+    pub(crate) key: organizer::ItemId,
+    links: u32,
+}
+
+/// Reading a witness does not establish ownership of a hard-linked name.
+pub(crate) fn observe_file(path: &Path) -> Option<FileObservation> {
     use std::{
         fs::OpenOptions,
         os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
@@ -57,23 +62,25 @@ pub(crate) fn file_identity(path: &Path) -> Option<organizer::ItemId> {
         GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).ok()?;
     }
     if info.dwFileAttributes & (0x400 | 0x1000) != 0
-        || info.nNumberOfLinks != 1
         || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0)
     {
         return None;
     }
-    Some(organizer::ItemId::new(format!(
-        "file:{:08x}:{:08x}{:08x}:{:08x}{:08x}",
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-        info.ftCreationTime.dwHighDateTime,
-        info.ftCreationTime.dwLowDateTime
-    )))
+    Some(FileObservation {
+        links: info.nNumberOfLinks,
+        key: organizer::ItemId::new(format!(
+            "file:{:08x}:{:08x}{:08x}:{:08x}{:08x}",
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+            info.ftCreationTime.dwHighDateTime,
+            info.ftCreationTime.dwLowDateTime
+        )),
+    })
 }
 
 pub(crate) trait Host {
-    fn organizer_identity(&self, path: &Path) -> organizer::ItemId {
+    fn organizer_identity(&self, path: &Path, _: &mut Ids) -> organizer::ItemId {
         shell_identity(path)
     }
     fn is_live(&self) -> bool {
@@ -126,9 +133,70 @@ pub(crate) struct Ids {
     seen: BTreeMap<PathBuf, usize>,
     projected: BTreeMap<organizer::ItemId, usize>,
     next: usize,
+    origins: BTreeMap<organizer::ItemId, (organizer::ItemId, organizer::ItemId)>,
 }
 
 impl Ids {
+    pub(crate) fn restore_origins(&mut self, layout: &organizer::LayoutState) {
+        for (id, witness) in layout.origin_witnesses() {
+            self.origins.insert(
+                witness.source_key.clone(),
+                (id.clone(), witness.file_key.clone()),
+            );
+        }
+    }
+
+    pub(crate) fn origins<'a>(
+        &'a self,
+        entries: &'a [Entry],
+    ) -> impl Iterator<Item = (organizer::ItemId, organizer::OriginWitness)> + 'a {
+        entries.iter().filter_map(|entry| {
+            let source_key = shell_identity(&entry.path);
+            let (identity, file_key) = self.origins.get(&source_key)?;
+            (entry.identity == *identity).then(|| {
+                (
+                    identity.clone(),
+                    organizer::OriginWitness {
+                        source_key,
+                        file_key: file_key.clone(),
+                    },
+                )
+            })
+        })
+    }
+
+    pub(crate) fn rename_origin(&mut self, before: &Path, after: &Path) {
+        let old = shell_identity(before);
+        if let Some(known) = self.origins.remove(&old) {
+            self.origins.insert(shell_identity(after), known);
+        }
+    }
+
+    pub(crate) fn identity(
+        &mut self,
+        path: &Path,
+        observed: Option<FileObservation>,
+    ) -> organizer::ItemId {
+        let source = shell_identity(path);
+        let previous = self.origins.get(&source);
+        let Some(file) = observed else {
+            // Unavailable attributes are not evidence that the Shell name
+            // now points at a different object.
+            return previous.map(|(id, _)| id.clone()).unwrap_or(source);
+        };
+        if let Some((id, file_key)) = previous
+            && *file_key == file.key
+        {
+            return id.clone();
+        }
+        let id = if file.links == 1 {
+            file.key.clone()
+        } else {
+            organizer::ItemId::new(format!("link:{}:{}", file.key.as_str(), source.as_str()))
+        };
+        self.origins.insert(source, (id.clone(), file.key));
+        id
+    }
     pub(crate) fn rekey<K, Q>(
         keys: &mut BTreeMap<K, usize>,
         before: &Q,
@@ -165,11 +233,107 @@ impl Ids {
         id
     }
 
+    /// Retire the render number when a newly observed object reused this
+    /// pathname. A retained selection must never activate the replacement.
+    pub(crate) fn replace_render_binding(&mut self, path: &Path, before: usize) -> usize {
+        let binding = self
+            .seen
+            .get_mut(path)
+            .filter(|id| **id == before)
+            .or_else(|| {
+                self.projected
+                    .get_mut(&shell_identity(path))
+                    .filter(|id| **id == before)
+            });
+        if let Some(binding) = binding {
+            *binding = self.next;
+            self.next += 1;
+            *binding
+        } else {
+            before
+        }
+    }
+
     pub fn projected(&mut self, item: &organizer::ItemId) -> usize {
         *self.projected.entry(item.clone()).or_insert_with(|| {
             let id = self.next;
             self.next += 1;
             id
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use organizer::{BoxId, CatalogItem, Command, Home, Organizer};
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn retained_project_survives_real_hardlinks_missing_witness_and_restart() -> crate::Result<()> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("desktop-identity-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root)?;
+        let desktop = root.join("managed");
+        fs::create_dir(&desktop)?;
+        let original = desktop.join("original.txt");
+        let other = root.join("outside.txt");
+        fs::write(&original, "same on-disk object")?;
+        let mut ids = Ids::default();
+        let previous = ids.identity(&original, observe_file(&original));
+        assert!(previous.as_str().starts_with("file:"));
+        let mut model = Organizer::from_catalog([CatalogItem {
+            id: previous.clone(),
+            label: "original".into(),
+            source: original.clone(),
+        }])?;
+        model.apply(Command::CreateBox {
+            id: BoxId(1),
+            title: "不丢归属".into(),
+        })?;
+        model.apply(Command::Place {
+            item: previous.clone(),
+            home: Home::Box(BoxId(1)),
+        })?;
+        let file = observe_file(&original).unwrap();
+        model.remember_origins([(
+            previous.clone(),
+            organizer::OriginWitness {
+                source_key: shell_identity(&original),
+                file_key: file.key.clone(),
+            },
+        )]);
+        fs::hard_link(&original, &other)?;
+        assert_eq!(observe_file(&original).unwrap().links, 2);
+        assert_eq!(ids.identity(&original, observe_file(&original)), previous);
+        assert_eq!(ids.identity(&original, None), previous);
+        assert_ne!(ids.identity(&other, observe_file(&other)), previous);
+        let mut restarted = Ids::default();
+        restarted.restore_origins(model.layout());
+        assert_eq!(
+            restarted.identity(&original, observe_file(&original)),
+            previous
+        );
+        assert_ne!(restarted.identity(&other, observe_file(&other)), previous);
+        fs::remove_file(&original)?;
+        fs::write(&original, "verified replacement")?;
+        let replacement = restarted.identity(&original, observe_file(&original));
+        assert_ne!(replacement, previous);
+        model.update_catalog([CatalogItem {
+            id: replacement,
+            label: "replacement".into(),
+            source: original.clone(),
+        }])?;
+        assert_eq!(model.snapshot().items[0].home, Home::Desktop);
+        assert_eq!(model.snapshot().boxes[0].members, [previous]);
+        fs::remove_file(original)?;
+        fs::remove_file(other)?;
+        fs::remove_dir(desktop)?;
+        fs::remove_dir(root)?;
+        Ok(())
     }
 }

@@ -600,7 +600,10 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
         }
         let item_count: usize = layers
             .iter()
-            .map(|layer| layer.state.model.borrow().visuals.len())
+            .map(|layer| {
+                let model = layer.state.model.borrow();
+                model.visuals.len() + model.geometry.overflow.len()
+            })
             .sum();
         if item_count != inventory.borrow().len() {
             return Err("自绘项目数与真实桌面不一致，未接管".into());
@@ -811,7 +814,7 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                             }
                             if !layers
                                 .iter()
-                                .any(|layer| layer.state.model.borrow().input.tracking())
+                                .any(|layer| layer.state.model.borrow().tracking())
                             {
                                 if explorer_background
                                     .as_ref()

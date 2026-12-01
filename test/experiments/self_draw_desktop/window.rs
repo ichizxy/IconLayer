@@ -123,7 +123,11 @@ impl Model {
         let profile = host
             .profile(area, dpi)
             .map_err(|error| format!("读取桌面几何：{error}"))?;
+        let mut organizer = store.map(|store| Workspace::load(&[], store)).transpose()?;
         let mut ids = Ids::default();
+        if let Some(workspace) = &organizer {
+            ids.restore_origins(workspace.model.layout());
+        }
         let entries = host
             .entries(profile.icon, &mut ids)
             .map_err(|error| format!("读取桌面项目：{error}"))?;
@@ -131,9 +135,11 @@ impl Model {
             .background(area)
             .map_err(|error| format!("读取桌面背景：{error}"))?;
         let text = Text::new(&profile).map_err(|error| format!("读取图标字体：{error}"))?;
-        let organizer = store
-            .map(|store| Workspace::load(&entries, store))
-            .transpose()?;
+        if let Some(workspace) = &mut organizer {
+            workspace
+                .model
+                .update_catalog(organization::catalogue(&entries))?;
+        }
         let mut state = Self {
             organizer,
             geometry: Geometry::default(),
@@ -163,6 +169,10 @@ impl Model {
         state.layout()?;
         Ok(state)
     }
+    fn tracking(&self) -> bool {
+        self.input.tracking() || self.organizer_press.is_some()
+    }
+
     fn layout(&mut self) -> Result<()> {
         let projection = self.project(&self.entries, self.organizer.as_ref().map(|o| &o.model))?;
         self.install(projection);
@@ -217,6 +227,7 @@ impl Model {
                 &organizer.snapshot(),
                 &base,
                 &slots,
+                &self.visuals,
             )?
         } else {
             (Geometry::default(), base.clone())
@@ -326,7 +337,7 @@ impl Model {
         // Only relocate actual conflicts, after all usable native anchors have
         // been claimed. If we cannot show every item, leave Explorer in charge.
         for (id, preferred) in conflicts {
-            let (cell, image) = slots
+            let position = slots
                 .iter()
                 .copied()
                 .filter_map(|cell| {
@@ -338,8 +349,15 @@ impl Model {
                     let dx = i128::from(cell.x) - i128::from(preferred.x);
                     let dy = i128::from(cell.y) - i128::from(preferred.y);
                     (dx * dx + dy * dy, cell.y, cell.x)
-                })
-                .ok_or("当前工作区没有可安置全部原生项目的空位")?;
+                });
+            let Some((cell, image)) = position else {
+                // The primary organizer retains saturated rows as a
+                // reachable overflow list. Legacy layers keep their gate.
+                if self.organizer.is_some() {
+                    continue;
+                }
+                return Err("当前工作区没有可安置全部原生项目的空位".into());
+            };
             used.push(image);
             positions.insert(id, cell);
         }
@@ -416,12 +434,21 @@ impl Model {
         read: impl FnOnce(i32, &mut Ids) -> Result<Vec<Entry>>,
     ) -> Result<PreparedReload> {
         let mut ids = self.ids.clone();
-        let entries = read(self.profile.icon, &mut ids)?;
+        let mut entries = read(self.profile.icon, &mut ids)?;
         let mut organizer = self
             .organizer
             .as_ref()
             .map(|workspace| workspace.model.clone());
         if let Some(organizer) = &mut organizer {
+            for entry in &mut entries {
+                if self.entries.iter().any(|before| {
+                    before.id == entry.id
+                        && before.path == entry.path
+                        && before.identity != entry.identity
+                }) {
+                    entry.id = ids.replace_render_binding(&entry.path, entry.id);
+                }
+            }
             organizer.update_catalog(organization::catalogue(&entries))?;
         }
         let projection = self.project(&entries, organizer.as_ref())?;
@@ -475,7 +502,8 @@ impl Model {
         // old path no longer aliases this ID if a new item arrives there.
         host.retain_renamed_id(&mut self.ids, before, &result, id)?;
         let old_identity = entry.identity.clone();
-        entry.identity = host.organizer_identity(&result.path);
+        self.ids.rename_origin(before, &result.path);
+        entry.identity = host.organizer_identity(&result.path, &mut self.ids);
         let identity = entry.identity.clone();
         entry.path = result.path;
         entry.name = result.name;
@@ -484,9 +512,10 @@ impl Model {
             let mut organizer = workspace.model.clone();
             organizer.retain_renamed_identity(&old_identity, &identity)?;
             organizer.update_catalog(organization::catalogue(&self.entries))?;
+            organizer.remember_origins(self.ids.origins(&self.entries));
             // The confirmed Shell operation cannot be undone by reverting a
             // layout save. Retain its identity in memory even on disk error.
-            let saved = if old_identity != identity {
+            let saved = if organizer.layout() != workspace.model.layout() {
                 workspace.save(&organizer)
             } else {
                 Ok(())
@@ -856,7 +885,7 @@ impl Window {
             if !matches!(action, Some(Action::Drop { .. })) {
                 state.set_drag(window, &*self.host);
             }
-            let tracking = state.input.tracking() || state.organizer_press.is_some();
+            let tracking = state.tracking();
             let repaint = !matches!(event, Event::Move(..))
                 || tracking
                 || old_hot != state.hover
@@ -1272,7 +1301,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             }
             WM_CAPTURECHANGED | WM_CANCELMODE => {
                 if let Ok(mut model) = state.model.try_borrow_mut() {
-                    let tracking = model.input.tracking() || model.organizer_press.is_some();
+                    let tracking = model.tracking();
                     model.organize_input(Event::Cancel);
                     model.send(Event::Cancel);
                     if tracking || message == WM_CANCELMODE {
@@ -1359,9 +1388,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             }
             WM_TIMER if (1..=8).contains(&w.0) => {
                 KillTimer(Some(window), w.0).ok();
-                if let Ok(mut model) = state.model.try_borrow_mut()
-                    && !model.input.tracking()
-                {
+                let deferred = state
+                    .model
+                    .try_borrow()
+                    .map_or(true, |model| model.tracking());
+                if !deferred && let Ok(mut model) = state.model.try_borrow_mut() {
                     match model.reconcile(&*state.host) {
                         Ok(true) => {
                             if let Some(images) = state.folder_icons.borrow_mut().as_mut() {
@@ -1373,8 +1404,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                         Err(error) => eprintln!("夹具刷新：{error}"),
                     }
                 }
-                if w.0 < 8 {
-                    SetTimer(Some(window), w.0 + 1, 150, None);
+                if deferred || w.0 < 8 {
+                    SetTimer(
+                        Some(window),
+                        if deferred { w.0 } else { w.0 + 1 },
+                        150,
+                        None,
+                    );
                 }
                 state.report();
                 LRESULT(0)

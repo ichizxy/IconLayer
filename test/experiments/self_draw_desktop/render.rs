@@ -804,27 +804,42 @@ impl Device {
                 if hot { color(55, 60, 70, 255) } else { face },
                 stroke,
             );
-            let x = (button.left + button.right) / 2;
-            let y = (button.top + button.bottom) / 2;
-            let arm = p.px(7);
-            self.fill(
-                Rect {
-                    left: x - arm,
-                    top: y,
-                    right: x + arm + dot,
-                    bottom: y + dot,
-                },
-                ink,
-            );
-            self.fill(
-                Rect {
-                    left: x,
-                    top: y - arm,
-                    right: x + dot,
-                    bottom: y + arm + dot,
-                },
-                ink,
-            );
+            if let Some(label) = &scene.organizer.overflow_label {
+                unsafe {
+                    self.ink.SetColor(&accent);
+                    self.target.DrawTextLayout(
+                        Vector2 {
+                            X: (button.left + p.px(8)) as f32,
+                            Y: button.top as f32,
+                        },
+                        label,
+                        &self.ink,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+            } else {
+                let x = (button.left + button.right) / 2;
+                let y = (button.top + button.bottom) / 2;
+                let arm = p.px(7);
+                self.fill(
+                    Rect {
+                        left: x - arm,
+                        top: y,
+                        right: x + arm + dot,
+                        bottom: y + dot,
+                    },
+                    ink,
+                );
+                self.fill(
+                    Rect {
+                        left: x,
+                        top: y - arm,
+                        right: x + dot,
+                        bottom: y + arm + dot,
+                    },
+                    ink,
+                );
+            }
         }
         for panel in &scene.organizer.panels {
             let active = scene.box_target == Some(panel.id);
