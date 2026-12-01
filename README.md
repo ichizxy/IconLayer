@@ -1,28 +1,28 @@
-# 桌面收纳工具
+# 桌面绘制
 
-新版从独立的整理模型和现有自绘桌面原型起步。收纳、固定和图标覆盖只改变应用内状态，不移动源文件，也不改系统图标。
-
-```powershell
-cargo run
-cargo test -p organizer
-```
-
-裸 `cargo run` 输出可检查的模型快照和变化：入盒、固定到 Dock、恢复图标，再回到散放。这个入口不开窗、不接管桌面。
-
-## 自绘原型
+Windows 程序默认接管真实 Explorer 桌面的图标区：使用原有图标、名称和位置，支持框选、会话内重排和 Shell 右键。壁纸、任务栏和桌面文件不变。
 
 ```powershell
-cargo run --example self_draw_desktop
-cargo run --example self_draw_desktop -- --organizer-projection
+cargo build --release -p desktop-drawing
 ```
 
-第一条打开原有夹具预览；第二条将同一夹具清单接到新版模型，输出项目、临时绘制 ID 与稳定身份的对应，不打开窗口。实际盒子、Dock 界面和持久保存还未接入。
+双击 `target/release/desktop-drawing.exe` 或在仓库运行 `cargo run` 开始接管。若已有接管，先在原会话按 **Ctrl+Alt+Shift+D** 恢复，新版不会抢占。
 
-已有真桌面原型仍需显式传入 `--takeover-desktop`。恢复用 **Ctrl+Alt+Shift+D** 或原会话的 `--restore-desktop`。见[原型操作与诊断](test/experiments/self_draw_desktop/README.md)。
+**恢复：**托盘图标 → **恢复原生桌面并退出**（图标也可能在任务栏溢出区），或按 **Ctrl+Alt+Shift+D**。退出与崩溃由独立守护恢复原生图标。
 
-## 开发入口
+## 在不接管桌面的情况下开发
 
-- [新版交接](docs/README.md)：开工命令、源码入口与下一条验收闭环。
-- [organizer/](organizer/)：新版模型、命令、投影和安全诊断；不依赖旧版或 Win32。
-- [preview/](preview/)：独立登记现有 Windows 示例，共用原自绘源码。
-- [src/](src/)：上一版，源码和本地改动留在原处。仅在确需旧版时显式运行 `cargo run -p desktop-organizer -- <旧版参数>`。见[旧版记录](archive/legacy-v1/README.md)。
+```powershell
+cargo run -- --preview
+cargo run -p organizer -- smoke
+cargo test --example self_draw_desktop
+```
+
+样例窗口使用临时夹具；模型演示不打开窗口。原 `cargo run --example self_draw_desktop` 仍默认打开夹具，接管必须显式传入 `--takeover-desktop`。
+
+## 入口
+
+- [新版交接](docs/README.md)：恢复、验证和下一条实现闭环。
+- [app/](app/)：正式入口；[preview/](preview/)：复用同一个 Rust 自绘引擎。
+- [organizer/](organizer/)：整理模型；正式桌面已消费它的项目投影，盒子界面、Dock 和持久设置尚未接入。
+- [src/](src/)：上一版，不参与新版默认构建或运行。见[旧版记录](archive/legacy-v1/README.md)。
