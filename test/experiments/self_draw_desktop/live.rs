@@ -6,7 +6,7 @@ use crate::{
     desktop::{Area, Background, ConfirmedRename, NativeEntry, NativeView, Pidl, Profile, Raster},
     host::{Entry, ExternalBinding, Host, Ids, observe_file, shell_identity},
     shell::{
-        self, FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename,
+        self, FolderDrag, MenuAccess, MenuContext, MenuPolicy, PropertiesCommand, Rename,
         background::explorer::ExplorerBackground,
     },
 };
@@ -501,26 +501,17 @@ impl Host for LiveHost {
         }
         self.item_icon(path, size)
     }
-    fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu> {
-        if let Some(paths) = paths {
-            if let [path] = paths {
-                return shell::desktop_item_menu(window, &self.visible_shell_item(path)?);
-            }
-            if self.product
-                && paths
-                    .iter()
-                    .any(|path| self.external.borrow().contains_key(path))
-            {
-                let selected = paths
-                    .iter()
-                    .map(|path| {
-                        self.visible_shell_item(path)
-                            .and_then(|item| Ok(Pidl(unsafe { SHGetIDListFromObject(&item)? })))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let pointers: Vec<_> = selected.iter().map(|id| id.0.cast_const()).collect();
-                return shell::desktop_selection_menu(window, &pointers);
-            }
+    fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<MenuContext> {
+        let Some(paths) = paths else {
+            return Ok(MenuContext::Native(shell::background_menu(window)?));
+        };
+        if let [path] = paths {
+            return Ok(MenuContext::Native(shell::desktop_item_menu(
+                window,
+                &self.visible_shell_item(path)?,
+            )?));
+        }
+        {
             let inventory = self.inventory.borrow();
             let selection = paths
                 .iter()
@@ -528,17 +519,21 @@ impl Host for LiveHost {
                     inventory
                         .iter()
                         .find(|row| &row.path == path && self.area.contains(row.position))
-                        .and_then(|row| {
-                            (!row.desktop_pidl.0.is_null())
-                                .then_some(row.desktop_pidl.0.cast_const())
-                        })
-                        .ok_or("桌面选择已变更")
+                        .map(|row| row.desktop_pidl.0.cast_const())
+                        .filter(|&child| shell::single_child(child))
                 })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            shell::desktop_selection_menu(window, &selection)
-        } else {
-            shell::background_menu(window)
+                .collect::<Option<Vec<_>>>();
+            if let Some(selection) = selection {
+                return Ok(MenuContext::Native(shell::desktop_selection_menu(
+                    window, &selection,
+                )?));
+            }
         }
+        let items = paths
+            .iter()
+            .map(|path| self.visible_shell_item(path))
+            .collect::<Result<Vec<_>>>()?;
+        MenuContext::exact_selection(window, &items)
     }
     fn menu_policy(&self, paths: Option<&[PathBuf]>) -> MenuPolicy {
         match (self.product, paths) {

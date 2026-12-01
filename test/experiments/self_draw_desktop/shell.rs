@@ -35,7 +35,9 @@ pub(crate) mod drag_drop;
 pub(crate) use drag_drop::FolderDrag;
 mod icon_resource;
 mod rename_item;
+mod selection;
 use icon_resource::IconScale;
+pub(crate) use selection::{AcrossFolders, DeleteOutcome, Verb as SelectionVerb};
 
 pub(crate) fn wide(value: &Path) -> Vec<u16> {
     // Win32 filenames can accept '/', but Shell parsing names do not always
@@ -740,13 +742,72 @@ pub(crate) fn desktop_selection_menu(
     window: HWND,
     selected: &[*const ITEMIDLIST],
 ) -> Result<IContextMenu> {
-    if selected.len() < 2 {
+    if selected.len() < 2 || !selected.iter().all(|&pidl| single_child(pidl)) {
         return Err("桌面多选菜单需要全部选定项目".into());
     }
     // The Desktop is a merged namespace (the user and common physical
     // folders plus virtual children). Its view supplies child PIDLs from
     // that namespace; piecing together absolute file paths loses this parent.
     Ok(unsafe { SHGetDesktopFolder()?.GetUIObjectOf(window, selected, None)? })
+}
+
+pub(crate) fn single_child(pidl: *const ITEMIDLIST) -> bool {
+    // Trusted, live PIDLs from Windows. Their allocated length is declared
+    // in the first 16-bit element; field pointers need not be aligned.
+    if pidl.is_null() {
+        return false;
+    }
+    unsafe {
+        let bytes = pidl.cast::<u8>();
+        let size = bytes.cast::<u16>().read_unaligned() as usize;
+        size >= 2 && bytes.add(size).cast::<u16>().read_unaligned() == 0
+    }
+}
+
+pub(crate) enum MenuContext {
+    Native(IContextMenu),
+    AcrossFolders(AcrossFolders),
+}
+
+impl MenuContext {
+    pub(crate) fn exact_selection(window: HWND, items: &[IShellItem]) -> Result<Self> {
+        selection::bind(window, items)
+    }
+
+    pub(crate) fn native(&self) -> Result<&IContextMenu> {
+        if let Self::Native(context) = self {
+            Ok(context)
+        } else {
+            Err("跨目录项目没有共同的完整 Windows 菜单".into())
+        }
+    }
+
+    pub(crate) fn across_folders(&self) -> Result<&AcrossFolders> {
+        if let Self::AcrossFolders(context) = self {
+            Ok(context)
+        } else {
+            Err("这条命令需要跨目录选择".into())
+        }
+    }
+
+    pub(crate) fn show(
+        &self,
+        window: HWND,
+        point: POINT,
+        extended: bool,
+        policy: MenuPolicy,
+        app: &[AppMenuItem<'_>],
+    ) -> Result<MenuChoice> {
+        match self {
+            Self::Native(context) => {
+                show_menu_with_app(window, context, point, extended, policy, app)
+            }
+            Self::AcrossFolders(context) if matches!(policy, MenuPolicy::NativeItems { .. }) => {
+                context.show(window, point, app)
+            }
+            Self::AcrossFolders(_) => Ok(MenuChoice::Blocked),
+        }
+    }
 }
 
 pub(crate) use rename_item::{Rename, can_rename, prompt_box_title, rename};
@@ -851,6 +912,7 @@ pub(crate) enum MenuChoice {
     Open,
     Properties(PropertiesCommand),
     Native(NativeCommand),
+    AcrossFolders(SelectionVerb),
     Rename,
     Refresh,
     App(u32),
@@ -1092,16 +1154,6 @@ unsafe extern "system" fn on_menu(
         }
         DefSubclassProc(window, message, word, long)
     }
-}
-
-pub(crate) fn show_menu(
-    window: HWND,
-    context: &IContextMenu,
-    point: POINT,
-    extended: bool,
-    policy: MenuPolicy,
-) -> Result<MenuChoice> {
-    show_menu_with_app(window, context, point, extended, policy, &[])
 }
 
 pub(crate) fn show_menu_with_app(

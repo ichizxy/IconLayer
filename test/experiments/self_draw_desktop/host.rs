@@ -3,7 +3,7 @@ use crate::{
     Result,
     desktop::{Area, Background, Profile, Raster},
     input::Point,
-    shell::{FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename},
+    shell::{FolderDrag, MenuAccess, MenuContext, MenuPolicy, PropertiesCommand, Rename},
 };
 use std::{
     collections::BTreeMap,
@@ -121,7 +121,7 @@ pub(crate) trait Host {
     fn item_paths(&self) -> Result<Vec<PathBuf>>;
     fn entries(&self, icons: i32, ids: &mut Ids) -> Result<Vec<Entry>>;
     fn folder_icon(&self, path: &Path, size: i32) -> Result<Raster>;
-    fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu>;
+    fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<MenuContext>;
     fn menu_access(&self, paths: Option<&[PathBuf]>) -> MenuAccess;
     /// True means the background action is handled by its external owner,
     /// including when a second request is suppressed during an open menu.

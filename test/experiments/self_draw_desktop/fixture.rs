@@ -4,7 +4,7 @@ use crate::{
     badge_settings::Appearances,
     desktop::{Area, Background, NativeView, Profile, Raster},
     host::{Entry, Host, Ids, observe_file, shell_identity},
-    shell::{self, FolderDrag, MenuAccess, MenuPolicy, PropertiesCommand, Rename},
+    shell::{self, FolderDrag, MenuAccess, MenuContext, MenuPolicy, PropertiesCommand, Rename},
 };
 use std::{
     fs,
@@ -459,15 +459,16 @@ impl Host for PreviewHost {
         }
         shell::icon_with_appearance(path, size, &self.wic, self.badges)
     }
-    fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<IContextMenu> {
-        if let Some(paths) = paths {
+    fn menu(&self, window: HWND, paths: Option<&[PathBuf]>) -> Result<MenuContext> {
+        let context = if let Some(paths) = paths {
             for path in paths {
                 self.fixture.validate(path)?;
             }
             shell::item_menu(window, paths)
         } else {
             shell::background_menu(window)
-        }
+        }?;
+        Ok(MenuContext::Native(context))
     }
     fn menu_access(&self, paths: Option<&[PathBuf]>) -> MenuAccess {
         paths.map_or_else(MenuAccess::default, |paths| MenuAccess {

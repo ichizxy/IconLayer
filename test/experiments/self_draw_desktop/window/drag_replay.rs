@@ -102,7 +102,7 @@ impl Host for ReplayHost<'_> {
     fn folder_icon(&self, _: &Path, _: i32) -> Result<Raster> {
         unreachable!("drag replay does not load files")
     }
-    fn menu(&self, _: HWND, _: Option<&[PathBuf]>) -> Result<IContextMenu> {
+    fn menu(&self, _: HWND, _: Option<&[PathBuf]>) -> Result<shell::MenuContext> {
         unreachable!("drag replay does not call Shell")
     }
     fn menu_access(&self, _: Option<&[PathBuf]>) -> MenuAccess {

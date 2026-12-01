@@ -42,7 +42,9 @@
 
 ## 正式桌面右键菜单
 
-正式接管时，空白处由 Explorer 弹菜单，沿用 Explorer 已生效的扩展。图标单选、多选仍由自绘窗口呈现对应选择的 Windows Shell 菜单，预览仍用隔离样例。背景菜单收起后，自绘用完整快照重读所有屏幕，保留仍显示项目的会话位置和选区；空白右键本身仍会清除所在图层的选择。
+正式接管时，空白处由 Explorer 弹菜单，沿用 Explorer 已生效的扩展。单选或同一 Shell 父目录多选保留原生项目菜单。跨目录多选只显示 Windows 能对整组选中项目执行的命令，例如「删除」和可合并的「属性」；「移出盒子」只改收纳，「删除」才操作源文件。
+
+背景菜单关闭后，自绘用完整快照重读所有屏幕，保留仍显示项目的会话位置和选区；空白右键本身仍会清除所在图层的选择。普通预览仍用隔离样例。
 
 [现驻旧版的实机证据与复测](开发与验证.md#验证-explorer-空白菜单与刷新)。
 
@@ -58,6 +60,7 @@
 | 自绘窗口 | [window.rs](../test/experiments/self_draw_desktop/window.rs)：现有 Win32 输入、绘制、命中和窗口动作。 |
 | 整桌临时显隐 | [visibility.rs](../test/experiments/self_draw_desktop/window/visibility.rs)：真正空白的双击、会话共享显隐和各图层的同步重绘。 |
 | Explorer 空白右键与同步 | [explorer.rs](../test/experiments/self_draw_desktop/shell/background/explorer.rs) 绑定真实 DefView 并等待菜单会话结束；[attached.rs](../test/experiments/self_draw_desktop/window/attached.rs) 保留旧帧直至各屏准备完毕。 |
+| 跨目录项目菜单 | [selection.rs](../test/experiments/self_draw_desktop/shell/selection.rs)：保留源 PIDL，验证完整的 Windows 项目数组和删除完成回执。 |
 
 盒、Dock、散放和图标覆盖在同一主屏窗口中绘制和持久保存。副屏仍按原桌面方式处理。见[产品与架构](产品与架构.md)。
 

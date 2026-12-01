@@ -1212,37 +1212,33 @@ impl Window {
                             enabled: true,
                         });
                     }
-                    shell::show_menu_with_app(
-                        window,
-                        &context,
-                        anchor,
-                        modifiers().shift,
-                        policy,
-                        &app,
-                    )?
+                    context.show(window, anchor, modifiers().shift, policy, &app)?
                 } else {
-                    shell::show_menu(window, &context, anchor, modifiers().shift, policy)?
+                    context.show(window, anchor, modifiers().shift, policy, &[])?
                 };
-                let native_result = |result: Result<(&'static str, Option<String>)>| match result {
-                    Ok(state) => state,
-                    Err(error) if shell::operation_cancelled(&*error) => ("dismissed", None),
-                    Err(error) => {
-                        let message: Vec<_> = format!("无法执行此命令：{error}")
-                            .encode_utf16()
-                            .chain(Some(0))
-                            .collect();
-                        unsafe {
-                            MessageBoxW(
-                                Some(window),
-                                windows::core::PCWSTR(message.as_ptr()),
-                                w!("桌面"),
-                                MB_OK | MB_ICONERROR,
-                            );
+                let mut failure = None;
+                let mut native_result =
+                    |result: Result<(&'static str, Option<String>)>| match result {
+                        Ok(state) => state,
+                        Err(error) if shell::operation_cancelled(&*error) => ("dismissed", None),
+                        Err(error) => {
+                            let message: Vec<_> = format!("无法执行此命令：{error}")
+                                .encode_utf16()
+                                .chain(Some(0))
+                                .collect();
+                            unsafe {
+                                MessageBoxW(
+                                    Some(window),
+                                    windows::core::PCWSTR(message.as_ptr()),
+                                    w!("桌面"),
+                                    MB_OK | MB_ICONERROR,
+                                );
+                            }
+                            eprintln!("{error}");
+                            failure = Some(error.to_string());
+                            ("failed", None)
                         }
-                        eprintln!("{error}");
-                        ("failed", None)
-                    }
-                };
+                    };
                 let (state, verb) = match choice {
                     shell::MenuChoice::Dismissed => ("dismissed", None),
                     shell::MenuChoice::Blocked => ("blocked", None),
@@ -1278,7 +1274,7 @@ impl Window {
                         self.host.properties(
                             window,
                             paths.as_deref().ok_or("背景菜单没有项目")?,
-                            &context,
+                            context.native()?,
                             command,
                             anchor,
                         )?;
@@ -1289,6 +1285,24 @@ impl Window {
                             .invoke(window, anchor)
                             .map(|verb| ("submitted", verb)),
                     ),
+                    shell::MenuChoice::AcrossFolders(shell::SelectionVerb::Delete) => {
+                        let outcome = context.across_folders()?.delete(window);
+                        // External sources may not emit a desktop watch
+                        // event. Re-read after full or partial execution.
+                        let _ = self.host.refresh_background();
+                        native_result(outcome.map(|outcome| match outcome {
+                            shell::DeleteOutcome::Completed => ("completed", Some("delete".into())),
+                            shell::DeleteOutcome::Cancelled => ("dismissed", None),
+                        }))
+                    }
+                    shell::MenuChoice::AcrossFolders(shell::SelectionVerb::Properties) => {
+                        native_result(
+                            context
+                                .across_folders()?
+                                .properties()
+                                .map(|()| ("submitted", Some("properties".into()))),
+                        )
+                    }
                     shell::MenuChoice::Rename => {
                         let (Some([id]), Some([path])) = (ids.as_deref(), paths.as_deref()) else {
                             return Err("重命名需要选择一个项目".into());
@@ -1312,8 +1326,11 @@ impl Window {
                             .map(|()| ("submitted", Some("refresh".into()))),
                     ),
                 };
-                self.model.borrow_mut().last = json!({"kind":kind,"items":ids,
-                    "state":state,"verb":verb});
+                let mut action = json!({"kind":kind,"items":ids,"state":state,"verb":verb});
+                if let Some(message) = failure {
+                    action["message"] = Value::String(message);
+                }
+                self.model.borrow_mut().last = action;
                 if !self.host.is_live() && state == "submitted" {
                     // Owned debug fixture only; the real desktop gets its
                     // roster updates from Explorer Shell notifications.
