@@ -251,7 +251,8 @@ pub(crate) fn help() {
   写入: {"version":1,"op":"commit","if_revision":7,"command":{"kind":"undo"}}
   command: add_box(title,bounds), rename_box(id,title), set_box_bounds(id,bounds), set_box_background(id,background), dissolve_box(id),
   background: "opaque"、"translucent" 或 "transparent"；不改变归属或位置。
-           place_items(items,home,before?), set_icon(item,icon), forget_external(item), undo
+           place_items(items,home,before?), place_box_items(id,items,before?), move_box_reference(from,to,item,before?),
+           set_icon(item,icon), forget_external(item), undo
            add_dock(title,bounds,settings?), set_container_form(id,form,first_box_bounds?),
            set_dock_settings(id,settings), pin_items(id,items,before?), unpin_item(id,item),
            add_separator(id,before?), remove_separator(id,separator), move_container_tile(id,key,before?)
@@ -260,7 +261,8 @@ pub(crate) fn help() {
   ui.docks 提供边缘触发区、实际绘制和命中矩形、页与动画状态；固定始终不改项目归属。
   bounds: {"x":100,"y":80,"width":256,"height":232}，单位为 96-DPI 逻辑像素。
   items: [{"item":"快照中的稳定 ID","position":{"x":96,"y":80}}]；position 仅对散放有效。
-  home: {"kind":"desktop"} 或 {"kind":"box","box_id":1}；before 是目标盒内的项目 ID。
+  home: {"kind":"desktop"} 或 {"kind":"box","box_id":1}。place_items 的 before 是项目 ID；
+  place_box_items 使用稳定项目 ID 数组、用 tile key 指定插入锚点。move_box_reference 只移动盒内引用，不改变源归属。
   正式桌面也接受 op=link_paths，提供 paths（绝对 Shell 路径数组）、home、if_revision（可选）。
   从外部固定到 Dock: op=pin_paths，提供 paths、Dock 的 id、before（可选）、if_revision（可选）。
   icon: PNG/JPG/BMP/ICO 绝对路径，或 null 恢复默认图标；样例只读夹具内图像。

@@ -138,7 +138,7 @@ impl BoxView {
     pub(super) fn move_members_here(
         &mut self,
         items: impl IntoIterator<Item = ItemId>,
-        before: Option<&ItemId>,
+        before: Option<&TileKey>,
     ) {
         let mut moving = Vec::new();
         for item in items {
@@ -157,11 +157,7 @@ impl BoxView {
             moving.push(tile);
         }
         let index = before
-            .and_then(|before| {
-                self.tiles
-                    .iter()
-                    .position(|tile| tile.item() == Some(before))
-            })
+            .and_then(|key| self.index(key).ok())
             .unwrap_or(self.tiles.len());
         self.tiles.splice(index..index, moving);
         self.sync_member_order();
@@ -231,7 +227,7 @@ impl BoxView {
         }
     }
 
-    fn index(&self, key: &TileKey) -> Result<usize, ModelError> {
+    pub(super) fn index(&self, key: &TileKey) -> Result<usize, ModelError> {
         self.tiles
             .iter()
             .position(|tile| &tile.key() == key)
@@ -279,6 +275,12 @@ impl BoxView {
 
     pub(super) fn uses_tile(&self, lookup: &ItemId) -> bool {
         self.tiles.iter().any(|tile| tile.item() == Some(lookup))
+    }
+
+    pub(super) fn has_pin(&self, lookup: &ItemId) -> bool {
+        self.tiles.iter().any(
+            |tile| matches!(tile, ContainerTile::Item { item, pinned: true } if item == lookup),
+        )
     }
 
     pub(super) fn purge_tile(&mut self, item: &ItemId) {

@@ -1077,6 +1077,167 @@ fn a_new_desktop_item_keeps_its_alternate_cell_after_release_undo_and_restart() 
 }
 
 #[test]
+fn a_full_box_page_inserts_before_the_next_page_and_reveals_the_arrival() -> Result<()> {
+    use organizer::{BoxId, Command, TileKey};
+    let seeds = [
+        (p(45, 50), false),
+        (p(45, 250), false),
+        (p(45, 450), false),
+        (p(45, 650), false),
+    ];
+    let mut model = organizer_replay(&seeds, None)?;
+    model_box(&mut model, "两格", 260, 50, 200, 180)?;
+    let id = BoxId(1);
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| model.entries[i].identity.clone());
+    for item in [&a, &b, &c] {
+        model.commit_organizer(Command::Place {
+            item: item.clone(),
+            home: Home::Box(id),
+        })?;
+    }
+    let panel = &model.geometry.panels[0];
+    assert_eq!(
+        (panel.page_capacity, panel.page, panel.last_page),
+        (2, 0, 1)
+    );
+    let source = model.visuals.iter().find(|v| v.item.id == 3).unwrap().icon;
+    let last_visible = model.visuals.iter().find(|v| v.item.id == 1).unwrap().item;
+    let grab = p(
+        (source.left + source.right) / 2,
+        (source.top + source.bottom) / 2,
+    );
+    let insertion = p(
+        last_visible.cell.x + (3 * model.profile.grid.step.x) / 4,
+        last_visible.image.top + 20,
+    );
+    start(&mut model, grab);
+    model.pointer = Some(insertion);
+    model.send(Event::Move(insertion, Modifiers::default()));
+    let preview = model
+        .organizer_placement_preview()
+        .unwrap()
+        .box_insertion
+        .unwrap();
+    assert_eq!(preview.before, Some(TileKey::Item { item: c.clone() }));
+    assert!(preview.rect.left > insertion.x);
+    let Some(Some(organization::Intent::Commit(command))) =
+        model.organize_input(Event::LeftUp(insertion, Modifiers::default(), 150))
+    else {
+        return Err("分页插入未提交".into());
+    };
+    model.commit_organizer(command)?;
+    assert_eq!(
+        model.organizer.as_ref().unwrap().model.snapshot().boxes[0].members,
+        [a.clone(), b.clone(), d, c.clone()]
+    );
+    assert_eq!(model.geometry.panels[0].page, 1);
+    assert!(model.visuals.iter().any(|v| v.item.id == 3));
+    model.commit_organizer(Command::Undo)?;
+    assert_eq!(
+        model.organizer.as_ref().unwrap().model.snapshot().boxes[0].members,
+        [a, b, c]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pure_box_reference_uses_the_visible_insert_mark_without_changing_primary_home() -> Result<()> {
+    use organizer::{BoxId, Command, TileKey};
+    let seeds = [(p(45, 50), false), (p(45, 250), false), (p(45, 450), false)];
+    let mut model = organizer_replay(&seeds, None)?;
+    for (title, x) in [("归属", 20), ("引用", 270), ("目标", 520)] {
+        model_box(&mut model, title, x, 40, 190, 200)?;
+    }
+    let [owner, source, target] = [BoxId(1), BoxId(2), BoxId(3)];
+    let a = model.entries[0].identity.clone();
+    let b = model.entries[1].identity.clone();
+    model.commit_organizer(Command::Place {
+        item: a.clone(),
+        home: Home::Box(owner),
+    })?;
+    model.commit_organizer(Command::Place {
+        item: b.clone(),
+        home: Home::Box(target),
+    })?;
+    model.commit_organizer(Command::PinItems {
+        id: source,
+        items: vec![a.clone()],
+        sources: Vec::new(),
+        before: None,
+    })?;
+    model.commit_organizer(Command::AddSeparator {
+        id: target,
+        before: Some(TileKey::Item { item: b.clone() }),
+    })?;
+    let initial = model.organizer.as_ref().unwrap().model.snapshot();
+    let icon = model.geometry.panels[1].decorations[0]
+        .visual
+        .as_ref()
+        .unwrap()
+        .icon;
+    let grab = p((icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2);
+    let to = model.visuals.iter().find(|v| v.item.id == 1).unwrap().item;
+    let hit = p(to.cell.x + model.profile.grid.step.x / 4, to.image.top + 20);
+    let desktop = p(660, 630);
+    let mods = Modifiers::default();
+    assert!(matches!(
+        model.dock_input(Event::LeftDown(grab, mods, 100)),
+        Some(None)
+    ));
+    model.pointer = Some(desktop);
+    model.dock_input(Event::Move(desktop, mods));
+    assert!(model.organizer_placement_preview().is_none());
+    assert!(matches!(
+        model.dock_input(Event::LeftUp(desktop, mods, 150)),
+        Some(None)
+    ));
+    assert_eq!(model.organizer.as_ref().unwrap().model.snapshot(), initial);
+
+    assert!(matches!(
+        model.dock_input(Event::LeftDown(grab, mods, 200)),
+        Some(None)
+    ));
+    model.pointer = Some(hit);
+    model.dock_input(Event::Move(hit, mods));
+    let marker = model
+        .organizer_placement_preview()
+        .unwrap()
+        .box_insertion
+        .unwrap();
+    assert_eq!(marker.id, target);
+    assert_eq!(marker.before, Some(TileKey::Item { item: b.clone() }));
+    let Some(Some(dock::Intent::Commit(command))) = model.dock_input(Event::LeftUp(hit, mods, 250))
+    else {
+        return Err("未提交盒引用移动".into());
+    };
+    let result = model.commit_organizer(command)?;
+    assert_eq!(result.revision, initial.revision + 1);
+    let snapshot = model.organizer.as_ref().unwrap().model.snapshot();
+    assert!(snapshot.boxes[1].tiles.is_empty());
+    assert_eq!(snapshot.boxes[0].members, std::slice::from_ref(&a));
+    assert_eq!(snapshot.boxes[2].members, std::slice::from_ref(&b));
+    assert_eq!(
+        snapshot.boxes[2]
+            .tiles
+            .iter()
+            .filter_map(organizer::ContainerTile::item)
+            .cloned()
+            .collect::<Vec<_>>(),
+        [a, b]
+    );
+    assert!(matches!(
+        snapshot.boxes[2].tiles[0],
+        organizer::ContainerTile::Separator { .. }
+    ));
+    model.commit_organizer(Command::Undo)?;
+    assert_eq!(
+        model.organizer.as_ref().unwrap().model.snapshot().boxes,
+        initial.boxes
+    );
+    Ok(())
+}
+
+#[test]
 fn a_transient_rename_roster_keeps_selection_and_rebinds_only_after_converging() -> Result<()> {
     use organizer::{BoxId, Command, ModelError};
     let seeds = [(p(45, 60), false)];

@@ -333,7 +333,18 @@ impl Model {
         key: TileKey,
         at: Point,
     ) -> Option<Command> {
-        let (destination, mut before) = self.dock_destination(at)?;
+        let Some((destination, mut before)) = self.dock_destination(at) else {
+            let TileKey::Item { item } = &key else {
+                return None;
+            };
+            if !self.geometry.panels.iter().any(|panel| panel.id == id) {
+                return None;
+            }
+            return self
+                .geometry
+                .plan_box_reference(&self.profile, id, item, at)?
+                .command;
+        };
         if before.as_ref() == Some(&key) {
             before = None;
             if id == destination {
@@ -352,6 +363,22 @@ impl Model {
         } else {
             None
         }
+    }
+
+    pub(in crate::window) fn box_reference_drag(&self) -> Option<(BoxId, &ItemId)> {
+        let press = self
+            .dock
+            .press
+            .as_ref()
+            .filter(|press| press.dragged && !press.right)?;
+        let Target::Tile(id, TileKey::Item { item }) = &press.target else {
+            return None;
+        };
+        self.geometry
+            .panels
+            .iter()
+            .any(|panel| panel.id == *id)
+            .then_some((*id, item))
     }
 
     pub(in crate::window) fn dock_transfer_source(&self) -> Option<(BoxId, &Entry)> {

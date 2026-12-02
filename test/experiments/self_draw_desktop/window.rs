@@ -220,6 +220,14 @@ impl Model {
         Ok(())
     }
     fn project(&self, entries: &[Entry], organizer: Option<&Organizer>) -> Result<Projection> {
+        self.project_on_pages(entries, organizer, &self.dock.box_pages)
+    }
+    fn project_on_pages(
+        &self,
+        entries: &[Entry],
+        organizer: Option<&Organizer>,
+        box_pages: &BTreeMap<organizer::BoxId, usize>,
+    ) -> Result<Projection> {
         let grid = self.profile.grid;
         let slots: Vec<_> = (0..((grid.bounds.right - grid.origin.x) / grid.step.x).max(0))
             .flat_map(|x| {
@@ -279,7 +287,7 @@ impl Model {
                     slots: &slots,
                 },
                 &self.visuals,
-                &self.dock.box_pages,
+                box_pages,
             )?
         } else {
             (Geometry::default(), base.clone())
@@ -891,6 +899,14 @@ impl Model {
         let expanded = self.input.raised();
         let hit_layout = self.hit_layout();
         let box_hot = self.hovered_box_decoration();
+        let preview = self.organizer_placement_preview();
+        let box_insertion = preview.as_ref().and_then(|preview| {
+            let slot = preview.box_insertion.as_ref()?;
+            Some(
+                json!({"id":slot.id,"before":slot.before,"rect":rect(slot.rect),
+                "state": if preview.rejection.is_some() { "blocked" } else { "available" }}),
+            )
+        });
         json!({
             "version": 1, "dpi": self.profile.dpi,
             "content_visible":self.content_visible(), "visibility_layers":self.visibility_layers(),
@@ -910,11 +926,12 @@ impl Model {
             "drag": self.input.drag().map(|drag| json!({
                 "delta": pt(drag.delta), "target": drag.target, "effect": effect_name(self.effect),
                 "placements": drag.placements.iter().map(|p| json!({"id":p.id, "cell":pt(p.cell)})).collect::<Vec<_>>(),
-                "desktop_preview": self.organizer_placement_preview().filter(|preview| !preview.frames.is_empty()).map(|preview| json!({
+                "desktop_preview": preview.as_ref().filter(|preview| !preview.frames.is_empty()).map(|preview| json!({
                     "state": if preview.rejection.is_some() { "blocked" } else { "available" },
-                    "rects":preview.frames.into_iter().map(rect).collect::<Vec<_>>()
-                }))
-            })),
+                    "rects":preview.frames.iter().copied().map(rect).collect::<Vec<_>>()
+                })),
+                "box_insertion":box_insertion
+            })).or_else(|| box_insertion.map(|slot| json!({"reference":true,"box_insertion":slot}))),
             "items": self.visuals.iter().filter(|_| self.content_visible()).filter_map(|v| {
                 let hit = v.item;
                 let entry = self.entries.iter().find(|entry| entry.id == hit.id)?;

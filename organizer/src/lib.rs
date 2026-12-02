@@ -225,6 +225,19 @@ pub enum Command {
         #[serde(default)]
         before: Option<ItemId>,
     },
+    PlaceBoxItems {
+        id: BoxId,
+        items: Vec<ItemId>,
+        #[serde(default)]
+        before: Option<TileKey>,
+    },
+    MoveBoxReference {
+        from: BoxId,
+        to: BoxId,
+        item: ItemId,
+        #[serde(default)]
+        before: Option<TileKey>,
+    },
     SetPinned {
         item: ItemId,
         pinned: bool,
@@ -277,6 +290,11 @@ pub enum Change {
     ItemsPlaced {
         items: Vec<ItemId>,
         home: Home,
+    },
+    BoxReferenceMoved {
+        item: ItemId,
+        from: BoxId,
+        to: BoxId,
     },
     PinChanged {
         item: ItemId,
@@ -860,47 +878,43 @@ impl Organizer {
                 items,
                 home,
                 before,
+            } => self.place_items(next, items, home, before.map(|item| TileKey::Item { item }))?,
+            Command::PlaceBoxItems { id, items, before } => self.place_items(
+                next,
+                items
+                    .into_iter()
+                    .map(|item| ItemPlacement {
+                        item,
+                        position: None,
+                    })
+                    .collect(),
+                Home::Box(id),
+                before,
+            )?,
+            Command::MoveBoxReference {
+                from,
+                to,
+                item,
+                before,
             } => {
-                Self::require_box(next, home)?;
-                let mut moving = BTreeSet::new();
-                for row in &items {
-                    self.require(&row.item)?;
-                    if !moving.insert(row.item.clone())
-                        || row
-                            .position
-                            .is_some_and(|point| home != Home::Desktop || !valid_position(point))
-                    {
-                        return Err(ModelError::InvalidPlacement);
-                    }
-                }
-                if let Some(item) = &before
-                    && (!matches!(home, Home::Box(id) if next.boxes[&id].uses_tile(item))
-                        || moving.contains(item))
-                {
+                self.require(&item)?;
+                Self::require_box(next, Home::Box(from))?;
+                Self::require_box(next, Home::Box(to))?;
+                if next.home(&item) == Home::Box(from) || !next.boxes[&from].has_pin(&item) {
                     return Err(ModelError::InvalidPlacement);
                 }
-                for view in next.boxes.values_mut() {
-                    if home != Home::Box(view.id) {
-                        view.remove_members(|id| moving.contains(id));
-                    }
-                }
-                next.reference_only.retain(|item| !moving.contains(item));
-                if let Home::Box(id) = home {
-                    next.boxes.get_mut(&id).unwrap().move_members_here(
-                        items.iter().map(|row| row.item.clone()),
-                        before.as_ref(),
-                    );
+                let key = TileKey::Item { item: item.clone() };
+                if from == to {
+                    Self::container(next, to)?.move_tile(key, before)?;
                 } else {
-                    for row in &items {
-                        if let Some(point) = row.position {
-                            next.positions.insert(row.item.clone(), point);
-                        }
+                    let destination = Self::container(next, to)?;
+                    destination.pin(vec![item.clone()], before.clone())?;
+                    if before.is_none() {
+                        destination.move_tile(key, None)?;
                     }
+                    Self::container(next, from)?.unpin(&item);
                 }
-                (*next != self.layout).then(|| Change::ItemsPlaced {
-                    items: items.into_iter().map(|row| row.item).collect(),
-                    home,
-                })
+                (*next != self.layout).then_some(Change::BoxReferenceMoved { item, from, to })
             }
             Command::SetPinned { item, pinned } => {
                 self.require(&item)?;
@@ -980,6 +994,55 @@ impl Organizer {
             }
             Command::Undo => unreachable!(),
         })
+    }
+
+    fn place_items(
+        &self,
+        next: &mut LayoutState,
+        items: Vec<ItemPlacement>,
+        home: Home,
+        before: Option<TileKey>,
+    ) -> Result<Option<Change>, ModelError> {
+        Self::require_box(next, home)?;
+        let mut moving = BTreeSet::new();
+        for row in &items {
+            self.require(&row.item)?;
+            if !moving.insert(row.item.clone())
+                || row
+                    .position
+                    .is_some_and(|point| home != Home::Desktop || !valid_position(point))
+            {
+                return Err(ModelError::InvalidPlacement);
+            }
+        }
+        if let Some(key) = &before
+            && (!matches!(home, Home::Box(id) if next.boxes[&id].index(key).is_ok())
+                || matches!(key, TileKey::Item { item } if moving.contains(item)))
+        {
+            return Err(ModelError::InvalidPlacement);
+        }
+        for view in next.boxes.values_mut() {
+            if home != Home::Box(view.id) {
+                view.remove_members(|id| moving.contains(id));
+            }
+        }
+        next.reference_only.retain(|item| !moving.contains(item));
+        if let Home::Box(id) = home {
+            next.boxes
+                .get_mut(&id)
+                .unwrap()
+                .move_members_here(items.iter().map(|row| row.item.clone()), before.as_ref());
+        } else {
+            for row in &items {
+                if let Some(point) = row.position {
+                    next.positions.insert(row.item.clone(), point);
+                }
+            }
+        }
+        Ok((*next != self.layout).then(|| Change::ItemsPlaced {
+            items: items.into_iter().map(|row| row.item).collect(),
+            home,
+        }))
     }
 
     fn require(&self, item: &ItemId) -> Result<(), ModelError> {

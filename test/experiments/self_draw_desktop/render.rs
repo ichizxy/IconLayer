@@ -743,6 +743,9 @@ impl Device {
             self.border(marquee, color(0, 120, 215, 255));
         }
         if let Some(drag) = drag {
+            let inserting = scene
+                .placement_preview
+                .is_some_and(|preview| preview.over_box);
             if let Some(preview) = scene.placement_preview {
                 for &r in &preview.frames {
                     if preview.rejection.is_some() {
@@ -770,7 +773,7 @@ impl Device {
             for visual in scene
                 .visuals
                 .iter()
-                .filter(|v| scene.selected.contains(&v.item.id))
+                .filter(|v| !inserting && scene.selected.contains(&v.item.id))
             {
                 self.item(
                     visual,
@@ -782,6 +785,22 @@ impl Device {
                     },
                 );
             }
+        }
+        if let Some(slot) = scene
+            .placement_preview
+            .and_then(|preview| preview.box_insertion.as_ref())
+        {
+            let r = slot.rect;
+            self.fill(
+                Rect {
+                    left: r.left - 1,
+                    top: r.top - 1,
+                    right: r.right + 1,
+                    bottom: r.bottom + 1,
+                },
+                color(18, 35, 49, 245),
+            );
+            self.fill(r, color(112, 190, 255, 255));
         }
         self.draw_docks(scene);
         if let Some((point, badge)) = scene.pointer.zip(scene.drop_badge) {

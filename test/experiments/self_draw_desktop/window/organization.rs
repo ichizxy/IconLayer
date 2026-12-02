@@ -130,13 +130,21 @@ pub(crate) struct Geometry {
 #[derive(Default)]
 pub(super) struct DropPlan {
     pub(super) command: Option<Command>,
-    pub(super) desktop: Option<PlacementPreview>,
+    preview: PlacementPreview,
 }
 
 #[derive(Default)]
 pub(crate) struct PlacementPreview {
     pub(crate) frames: Vec<Rect>,
+    pub(crate) box_insertion: Option<BoxInsertion>,
+    pub(crate) over_box: bool,
     pub(crate) rejection: Option<PlacementError>,
+}
+
+pub(crate) struct BoxInsertion {
+    pub(crate) id: BoxId,
+    pub(crate) before: Option<TileKey>,
+    pub(crate) rect: Rect,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -172,6 +180,121 @@ pub(crate) struct Panel {
     pub(crate) page_capacity: usize,
     pub(crate) decorations: Vec<Decoration>,
     pub(super) logical: Bounds,
+    slots: BoxSlots,
+}
+
+struct BoxSlots {
+    origin: Point,
+    columns: usize,
+    rows: usize,
+    order: Vec<TileKey>,
+    on_page: Vec<(usize, Rect)>,
+    page_end: usize,
+}
+
+struct InsertionAt {
+    boundary: usize,
+    hovered: Option<usize>,
+    rect: Rect,
+}
+
+impl Panel {
+    fn insertion_at(&self, p: &Profile, point: Point) -> InsertionAt {
+        let slots = &self.slots;
+        let step = p.grid.step;
+        let line = p.px(3).max(2);
+        let length = p.px(28).max(4);
+        if let Some(separator) = self
+            .decorations
+            .iter()
+            .find(|d| d.visual.is_none() && d.cell.contains(point))
+            && let Some(index) = slots.order.iter().position(|key| *key == separator.key)
+        {
+            let cell = separator.cell;
+            let (after, rect) = if width(cell) >= height(cell) {
+                let after = point.y >= (cell.top + cell.bottom) / 2;
+                (
+                    after,
+                    rect(
+                        point.x - length / 2,
+                        if after { cell.bottom } else { cell.top - line },
+                        length,
+                        line,
+                    ),
+                )
+            } else {
+                let after = point.x >= (cell.left + cell.right) / 2;
+                (
+                    after,
+                    rect(
+                        if after { cell.right } else { cell.left - line },
+                        point.y - length / 2,
+                        line,
+                        length,
+                    ),
+                )
+            };
+            if let Some(rect) = rect.intersection(self.body) {
+                return InsertionAt {
+                    boundary: index + usize::from(after),
+                    hovered: Some(index),
+                    rect,
+                };
+            }
+        }
+        let column = ((point.x - slots.origin.x).div_euclid(step.x))
+            .clamp(0, slots.columns as i32 - 1) as usize;
+        let row = ((point.y - slots.origin.y).div_euclid(step.y)).max(0) as usize;
+        let line_at = |cell: Rect, after| {
+            rect(
+                if after {
+                    cell.right - line - 1
+                } else {
+                    cell.left + 1
+                },
+                cell.top + p.inset.y + (p.icon - length) / 2,
+                line,
+                length,
+            )
+        };
+        if row < slots.rows
+            && let Some(&(index, cell)) = slots.on_page.get(row * slots.columns + column)
+        {
+            let after = point.x >= (cell.left + cell.right) / 2;
+            return InsertionAt {
+                boundary: index + usize::from(after),
+                hovered: cell.contains(point).then_some(index),
+                rect: line_at(cell, after),
+            };
+        }
+        let tail = slots.on_page.len();
+        let rect = if tail == self.page_capacity {
+            line_at(slots.on_page[tail - 1].1, true)
+        } else {
+            line_at(
+                loose_footprint(
+                    p,
+                    Point {
+                        x: slots.origin.x + (tail % slots.columns) as i32 * step.x,
+                        y: slots.origin.y + (tail / slots.columns) as i32 * step.y,
+                    },
+                ),
+                false,
+            )
+        };
+        InsertionAt {
+            boundary: slots.page_end,
+            hovered: None,
+            rect,
+        }
+    }
+
+    fn insertion_before(&self, boundary: usize, moving: &BTreeSet<&ItemId>) -> Option<TileKey> {
+        self.slots.order[boundary..]
+            .iter()
+            .find(|key| !matches!(key, TileKey::Item { item } if moving.contains(item)))
+            .cloned()
+    }
 }
 
 pub(crate) struct Decoration {
@@ -275,7 +398,7 @@ fn loose_footprint(p: &Profile, cell: Point) -> Rect {
     rect(cell.x, cell.y, p.grid.step.x, p.grid.step.y)
 }
 
-fn panel_rect(p: &Profile, bounds: Bounds, count: usize) -> Result<Rect> {
+fn panel_rect(p: &Profile, bounds: Bounds) -> Result<Rect> {
     if !bounds.is_valid() {
         return Err(organizer::ModelError::InvalidBounds.into());
     }
@@ -296,11 +419,6 @@ fn panel_rect(p: &Profile, bounds: Bounds, count: usize) -> Result<Rect> {
     );
     let w = p.px(bounds.width).clamp(minimum_width, width(usable));
     let h = p.px(bounds.height).clamp(minimum_height, height(usable));
-    let columns = ((w - 2 * pad) / p.grid.step.x) as usize;
-    let rows = ((h - head - 2 * pad) / p.grid.step.y) as usize;
-    if count > columns * rows {
-        return Err("盒子空间不足，先拉大盒子再放入项目".into());
-    }
     Ok(rect(
         origin.x.clamp(usable.left, usable.right - w),
         origin.y.clamp(usable.top, usable.bottom - h),
@@ -396,7 +514,7 @@ impl Geometry {
                 .boxes
                 .iter()
                 .filter(|view| view.form == ContainerForm::Dock && view.has_box_home)
-                .filter_map(|view| panel_rect(p, view.bounds, view.members.len()).ok()),
+                .filter_map(|view| panel_rect(p, view.bounds).ok()),
         );
         for view in snapshot
             .boxes
@@ -408,14 +526,12 @@ impl Geometry {
                 .iter()
                 .filter_map(|id| by_item.get(id).map(|entry| entry.id))
                 .collect();
-            let frame = panel_rect(p, view.bounds, view.members.len())
-                .ok()
-                .filter(|frame| {
-                    reserved
-                        .iter()
-                        .chain(&geometry.reserved_boxes)
-                        .all(|other| frame.intersection(*other).is_none())
-                });
+            let frame = panel_rect(p, view.bounds).ok().filter(|frame| {
+                reserved
+                    .iter()
+                    .chain(&geometry.reserved_boxes)
+                    .all(|other| frame.intersection(*other).is_none())
+            });
             let Some(frame) = frame else {
                 // A narrower work area can invalidate yesterday's geometry.
                 // Keep the saved box and its members reachable from overflow.
@@ -442,6 +558,7 @@ impl Geometry {
                 .visible_tiles()
                 .filter(|tile| tile.item().is_none_or(|id| by_item.contains_key(id)))
                 .collect();
+            let order: Vec<_> = visible.iter().map(|tile| tile.key()).collect();
             let item_count = visible.iter().filter(|tile| tile.item().is_some()).count();
             let last_page = item_count.saturating_sub(1) / page_capacity;
             let page = pages.get(&view.id).copied().unwrap_or(0).min(last_page);
@@ -459,6 +576,7 @@ impl Geometry {
             let start = page * page_capacity;
             let end = start + page_capacity;
             let mut decorations = Vec::new();
+            let mut on_page = Vec::new();
             let mut separators: BTreeMap<usize, Vec<(usize, TileKey)>> = BTreeMap::new();
             let mut next_item = 0;
             for (order, tile) in visible.into_iter().enumerate() {
@@ -485,6 +603,7 @@ impl Geometry {
                     x: origin.x + (i % columns) as i32 * p.grid.step.x,
                     y: origin.y + (i / columns) as i32 * p.grid.step.y,
                 };
+                on_page.push((order, loose_footprint(p, cell)));
                 let entry = by_item[item];
                 if view.members.contains(item) {
                     positions.insert(entry.id, cell);
@@ -551,6 +670,18 @@ impl Geometry {
                     y: normalized.y,
                     width: dip(width(frame), p.dpi),
                     height: dip(height(frame), p.dpi),
+                },
+                slots: BoxSlots {
+                    origin,
+                    columns,
+                    rows,
+                    page_end: if page < last_page {
+                        on_page.last().unwrap().0 + 1
+                    } else {
+                        order.len()
+                    },
+                    order,
+                    on_page,
                 },
             });
         }
@@ -744,6 +875,29 @@ impl Geometry {
         self.panels.iter().find(|panel| panel.rect.contains(p))
     }
 
+    fn page_revealing(&self, id: BoxId, moved: &[ItemId]) -> Option<usize> {
+        let panel = self.panels.iter().find(|panel| panel.id == id)?;
+        let pages = panel
+            .slots
+            .order
+            .iter()
+            .filter_map(|key| match key {
+                TileKey::Item { item } => Some(item),
+                TileKey::Separator { .. } => None,
+            })
+            .enumerate()
+            .filter(|(_, item)| moved.contains(item))
+            .map(|(index, _)| index / panel.page_capacity);
+        let mut first = None;
+        for page in pages {
+            if page == panel.page {
+                return None;
+            }
+            first.get_or_insert(page);
+        }
+        first
+    }
+
     pub(super) fn default_box(&self, profile: &Profile, name: String) -> Result<Command> {
         Ok(Command::AddBox {
             title: name,
@@ -774,7 +928,7 @@ impl Geometry {
                         width: w,
                         height: h,
                     };
-                    let Ok(frame) = panel_rect(profile, candidate, members) else {
+                    let Ok(frame) = panel_rect(profile, candidate) else {
                         break;
                     };
                     if self
@@ -813,30 +967,47 @@ impl Geometry {
         // The rendered order is the order of a group added to a box.
         if let Some(panel) = self.drop_panel_at(point) {
             let home = Home::Box(panel.id);
-            let hovered = visuals.iter().find(|v| {
-                self.homes
-                    .get(&v.item.id)
-                    .is_some_and(|(_, owner)| *owner == home)
-                    && loose_footprint(profile, v.item.cell).contains(point)
+            let slot = panel.insertion_at(profile, point);
+            let resident_under_pointer = slot.hovered.is_some_and(|index| {
+                matches!(&panel.slots.order[index], TileKey::Item { item }
+                    if selected.iter().any(|id| self.homes.get(id).is_some_and(|(key, owner)| key == item && *owner == home)))
             });
-            let items = if hovered.is_some_and(|v| selected.contains(&v.item.id)) {
-                // Crossing the drag threshold within an original cell is not
-                // an end-of-list insertion. For a mixed selection, only move
-                // arrivals and leave the resident selection as the anchor.
-                self.selected_moving_home(visuals, selected, home)
-            } else {
-                self.selected(visuals, selected)
-            };
-            let before = hovered
-                .and_then(|v| self.homes.get(&v.item.id))
-                .map(|(id, _)| id.clone());
+            // Do not disturb the resident part of a selection pointed at its
+            // own slot. Arrivals can still join it on the chosen side.
+            let ordered: Vec<_> = visuals
+                .iter()
+                .filter_map(|v| {
+                    let (item, owner) = self.homes.get(&v.item.id)?;
+                    (selected.contains(&v.item.id) && (!resident_under_pointer || *owner != home))
+                        .then_some((item, *owner))
+                })
+                .collect();
+            if ordered.is_empty() {
+                return DropPlan {
+                    preview: PlacementPreview {
+                        over_box: true,
+                        ..PlacementPreview::default()
+                    },
+                    ..DropPlan::default()
+                };
+            }
+            let moving = ordered.iter().map(|&(item, _)| item).collect();
+            let before = panel.insertion_before(slot.boundary, &moving);
             return DropPlan {
-                command: (!items.is_empty()).then_some(Command::PlaceItems {
-                    items,
-                    home,
-                    before,
+                command: Some(Command::PlaceBoxItems {
+                    id: panel.id,
+                    items: ordered.into_iter().map(|(item, _)| item.clone()).collect(),
+                    before: before.clone(),
                 }),
-                desktop: None,
+                preview: PlacementPreview {
+                    over_box: true,
+                    box_insertion: Some(BoxInsertion {
+                        id: panel.id,
+                        before,
+                        rect: slot.rect,
+                    }),
+                    ..PlacementPreview::default()
+                },
             };
         }
         let step = profile.px(SNAP);
@@ -890,11 +1061,45 @@ impl Geometry {
                 home: Home::Desktop,
                 before: None,
             }),
-            desktop: Some(PlacementPreview {
+            preview: PlacementPreview {
                 frames: moved,
                 rejection,
-            }),
+                ..PlacementPreview::default()
+            },
         }
+    }
+
+    pub(super) fn plan_box_reference(
+        &self,
+        profile: &Profile,
+        from: BoxId,
+        item: &ItemId,
+        point: Point,
+    ) -> Option<DropPlan> {
+        let panel = self.drop_panel_at(point)?;
+        let slot = panel.insertion_at(profile, point);
+        if from == panel.id && slot.hovered.is_some_and(|index| {
+            matches!(&panel.slots.order[index], TileKey::Item { item: hovered } if hovered == item)
+        }) {
+            return Some(DropPlan::default());
+        }
+        let before = panel.insertion_before(slot.boundary, &BTreeSet::from([item]));
+        Some(DropPlan {
+            command: Some(Command::MoveBoxReference {
+                from,
+                to: panel.id,
+                item: item.clone(),
+                before: before.clone(),
+            }),
+            preview: PlacementPreview {
+                box_insertion: Some(BoxInsertion {
+                    id: panel.id,
+                    before,
+                    rect: slot.rect,
+                }),
+                ..PlacementPreview::default()
+            },
+        })
     }
 
     pub(super) fn selected_moving_home(
@@ -1019,21 +1224,11 @@ impl Model {
         let command = match command {
             Command::AddBox { title, bounds } => Command::AddBox {
                 title,
-                bounds: applied_bounds(&self.profile, panel_rect(&self.profile, bounds, 0)?),
+                bounds: applied_bounds(&self.profile, panel_rect(&self.profile, bounds)?),
             },
             Command::SetBoxBounds { id, bounds } => Command::SetBoxBounds {
                 id,
-                bounds: applied_bounds(
-                    &self.profile,
-                    panel_rect(
-                        &self.profile,
-                        bounds,
-                        workspace
-                            .model
-                            .member_count(id)
-                            .ok_or(organizer::ModelError::MissingBox(id))?,
-                    )?,
-                ),
+                bounds: applied_bounds(&self.profile, panel_rect(&self.profile, bounds)?),
             },
             Command::SetContainerForm {
                 id,
@@ -1049,7 +1244,7 @@ impl Model {
                 } else if let Some(bounds) = first_box_bounds {
                     Some(applied_bounds(
                         &self.profile,
-                        panel_rect(&self.profile, bounds, view.members.len())?,
+                        panel_rect(&self.profile, bounds)?,
                     ))
                 } else {
                     Some(
@@ -1081,6 +1276,11 @@ impl Model {
             _ => Vec::new(),
         };
         let mut candidate = workspace.model.clone();
+        let reveal_items = match &command {
+            Command::PlaceBoxItems { id, items, .. } => Some((*id, items.clone())),
+            Command::MoveBoxReference { to, item, .. } => Some((*to, vec![item.clone()])),
+            _ => None,
+        };
         if let Some((_, staged)) = &staged {
             let mut rows: Vec<_> = organization::catalogue(&self.entries).collect();
             rows.extend(organization::catalogue(staged.values()).filter(|row| {
@@ -1180,6 +1380,17 @@ impl Model {
             if !exact_positions.is_empty() && displaced_by_change(&projection).next().is_some() {
                 return Err(PlacementError::Occupied.into());
             }
+            let revealed = reveal_items.and_then(|(id, items)| {
+                projection
+                    .geometry
+                    .page_revealing(id, &items)
+                    .map(|page| (id, page))
+            });
+            if let Some((id, page)) = revealed {
+                let mut pages = self.dock.box_pages.clone();
+                pages.insert(id, page);
+                projection = self.project_on_pages(entries, Some(&candidate), &pages)?;
+            }
             // A single commit order for every caller: validate both model and
             // visible addresses, atomically save, then publish both consumers.
             let bindings = staged.as_ref().map(|(ids, _)| ids).unwrap_or(&self.ids);
@@ -1193,6 +1404,9 @@ impl Model {
                 self.entries = entries;
                 self.render.reset();
             }
+            if let Some((id, page)) = revealed {
+                self.dock.box_pages.insert(id, page);
+            }
             self.organizer.as_mut().unwrap().model = candidate;
             self.install(projection);
         }
@@ -1203,6 +1417,17 @@ impl Model {
     pub(super) fn organizer_placement_preview(&self) -> Option<PlacementPreview> {
         self.organizer.as_ref()?;
         let at = self.pointer?;
+        if let Some((from, item)) = self.box_reference_drag() {
+            // References have no valid loose desktop destination. They can
+            // still follow the existing Dock/OLE routes outside box bodies.
+            if self.dock_destination(at).is_some() {
+                return None;
+            }
+            return self
+                .geometry
+                .plan_box_reference(&self.profile, from, item, at)
+                .map(|plan| plan.preview);
+        }
         let drag = self.input.drag()?;
         if self.dock_destination(at).is_some() {
             return Some(PlacementPreview::default());
@@ -1219,8 +1444,7 @@ impl Model {
                     at,
                     drag.delta,
                 )
-                .desktop
-                .unwrap_or_default(),
+                .preview,
         )
     }
 
@@ -1329,15 +1553,8 @@ impl Model {
                         },
                         resize,
                     );
-                    let count = self
-                        .organizer
-                        .as_ref()
-                        .unwrap()
-                        .model
-                        .member_count(id)
-                        .unwrap_or(0);
                     self.organizer_aim =
-                        panel_rect(&self.profile, size, count).ok().filter(|frame| {
+                        panel_rect(&self.profile, size).ok().filter(|frame| {
                             self.geometry.panels.iter().all(|other| {
                                 other.id == id || frame.intersection(other.rect).is_none()
                             }) && self
@@ -1421,7 +1638,7 @@ impl Model {
                         point,
                         delta,
                     );
-                    if let Some(rejection) = plan.desktop.and_then(|preview| preview.rejection) {
+                    if let Some(rejection) = plan.preview.rejection {
                         Some(Intent::PlacementRejected(rejection))
                     } else {
                         plan.command.map(Intent::Commit)
@@ -1749,10 +1966,17 @@ impl Window {
                     home,
                 );
                 if !items.is_empty() {
-                    model.commit_organizer(Command::PlaceItems {
-                        items,
-                        home,
-                        before: None,
+                    model.commit_organizer(match home {
+                        Home::Box(id) => Command::PlaceBoxItems {
+                            id,
+                            items: items.into_iter().map(|row| row.item).collect(),
+                            before: None,
+                        },
+                        Home::Desktop => Command::PlaceItems {
+                            items,
+                            home,
+                            before: None,
+                        },
                     })?;
                 }
             }
