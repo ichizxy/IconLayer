@@ -108,6 +108,47 @@ pub enum BoxBackground {
     Transparent,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopPlacementMode {
+    #[default]
+    Grid,
+    Free,
+}
+
+/// A workspace-relative measured point. Its recorded DPI preserves pixels
+/// at the original scale while retaining a logical position on other DPIs.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopPixels {
+    pub x: i32,
+    pub y: i32,
+    pub dpi: u32,
+}
+
+impl DesktopPixels {
+    fn valid(self) -> bool {
+        (96..=1536).contains(&self.dpi)
+            && (-32768..32768).contains(&self.x)
+            && (-32768..32768).contains(&self.y)
+    }
+    fn logical(self) -> Position {
+        let dip = |v: i32| {
+            ((i64::from(v).max(0) * 96 + i64::from(self.dpi) / 2) / i64::from(self.dpi)) as i32
+        };
+        Position {
+            x: dip(self.x),
+            y: dip(self.y),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DesktopPlacement {
+    pub item: ItemId,
+    pub pixels: DesktopPixels,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ItemView {
     #[serde(flatten)]
@@ -115,6 +156,7 @@ pub struct ItemView {
     pub home: Home,
     /// Preferred loose position, kept when the project enters a box.
     pub position: Option<Position>,
+    pub desktop_pixels: Option<DesktopPixels>,
     /// Application artwork only; None uses the host's normal icon.
     pub icon_override: Option<PathBuf>,
     pub external_reference: bool,
@@ -125,6 +167,8 @@ pub struct ItemView {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Snapshot {
     pub revision: u64,
+    pub desktop_placement_mode: DesktopPlacementMode,
+    pub desktop_stack: Vec<ItemId>,
     pub boxes: Vec<BoxView>,
     pub items: Vec<ItemView>,
     /// Ordered references to the same items; pinning creates no second owner.
@@ -225,6 +269,20 @@ pub enum Command {
         #[serde(default)]
         before: Option<ItemId>,
     },
+    SetDesktopPlacementMode {
+        mode: DesktopPlacementMode,
+    },
+    /// User or Agent requests the position of the first selected item.
+    MoveDesktopItems {
+        items: Vec<ItemId>,
+        position: Position,
+    },
+    /// Complete world-space plan resolved by the Windows host. Includes any
+    /// shifted neighbors in back-to-front order, followed by the dragged set.
+    #[serde(skip_deserializing)]
+    PlaceDesktopItems {
+        items: Vec<DesktopPlacement>,
+    },
     PlaceBoxItems {
         id: BoxId,
         items: Vec<ItemId>,
@@ -260,6 +318,9 @@ pub enum Command {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
+    DesktopPlacementModeChanged {
+        mode: DesktopPlacementMode,
+    },
     DockCreated {
         id: BoxId,
         title: String,
@@ -379,11 +440,21 @@ pub struct LayoutState {
     next_separator: u64,
     boxes: BTreeMap<BoxId, BoxView>,
     positions: BTreeMap<ItemId, Position>,
+    #[serde(skip_serializing_if = "default_grid")]
+    desktop_placement_mode: DesktopPlacementMode,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    desktop_pixels: BTreeMap<ItemId, DesktopPixels>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    desktop_stack: Vec<ItemId>,
     icons: BTreeMap<ItemId, PathBuf>,
     dock: Vec<ItemId>,
     origin_witnesses: BTreeMap<ItemId, OriginWitness>,
     external: BTreeMap<ItemId, ExternalSource>,
     reference_only: BTreeSet<ItemId>,
+}
+
+fn default_grid(mode: &DesktopPlacementMode) -> bool {
+    *mode == DesktopPlacementMode::Grid
 }
 
 impl LayoutState {
@@ -436,6 +507,14 @@ impl LayoutState {
                 .positions
                 .iter()
                 .any(|(id, position)| id.0.is_empty() || !valid_position(*position))
+            || self.desktop_pixels.iter().any(|(id, pixels)| {
+                !pixels.valid() || self.positions.get(id) != Some(&pixels.logical())
+            })
+            || self.desktop_stack.iter().collect::<BTreeSet<_>>().len() != self.desktop_stack.len()
+            || self
+                .desktop_stack
+                .iter()
+                .any(|id| !self.desktop_pixels.contains_key(id))
             || self
                 .icons
                 .iter()
@@ -465,6 +544,9 @@ impl LayoutState {
         if let Some(position) = self.positions.remove(old) {
             self.positions.insert(new.clone(), position);
         }
+        if let Some(pixels) = self.desktop_pixels.remove(old) {
+            self.desktop_pixels.insert(new.clone(), pixels);
+        }
         if let Some(icon) = self.icons.remove(old) {
             self.icons.insert(new.clone(), icon);
         }
@@ -472,7 +554,7 @@ impl LayoutState {
             .boxes
             .values_mut()
             .map(|view| &mut view.members)
-            .chain([&mut self.dock])
+            .chain([&mut self.dock, &mut self.desktop_stack])
         {
             for item in list {
                 if item == old {
@@ -572,6 +654,8 @@ impl Organizer {
                 layout.external.remove(new);
                 layout.reference_only.remove(new);
                 layout.positions.remove(new);
+                layout.desktop_pixels.remove(new);
+                layout.desktop_stack.retain(|item| item != new);
                 layout.icons.remove(new);
                 layout.dock.retain(|item| item != new);
                 for view in layout.boxes.values_mut() {
@@ -671,6 +755,8 @@ impl Organizer {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             revision: self.layout.revision,
+            desktop_placement_mode: self.layout.desktop_placement_mode,
+            desktop_stack: self.layout.desktop_stack.clone(),
             boxes: self.layout.boxes.values().cloned().collect(),
             items: self
                 .catalogue
@@ -679,6 +765,7 @@ impl Organizer {
                     item: item.clone(),
                     home: self.layout.home(&item.id),
                     position: self.layout.positions.get(&item.id).copied(),
+                    desktop_pixels: self.layout.desktop_pixels.get(&item.id).copied(),
                     icon_override: self.layout.icons.get(&item.id).cloned(),
                     external_reference: self.layout.external.contains_key(&item.id),
                     reference_only: self.layout.reference_only.contains(&item.id),
@@ -710,6 +797,10 @@ impl Organizer {
             let before = std::mem::replace(&mut self.layout, next);
             if change == Some(Change::Undone) {
                 self.undo.pop();
+            } else if let Some(Change::DesktopPlacementModeChanged { mode }) = change.as_ref() {
+                for layout in &mut self.undo {
+                    layout.desktop_placement_mode = *mode;
+                }
             } else {
                 if self.undo.len() >= 32 {
                     self.undo.remove(0);
@@ -879,6 +970,41 @@ impl Organizer {
                 home,
                 before,
             } => self.place_items(next, items, home, before.map(|item| TileKey::Item { item }))?,
+            Command::SetDesktopPlacementMode { mode } => {
+                if next.desktop_placement_mode == mode {
+                    None
+                } else {
+                    next.desktop_placement_mode = mode;
+                    Some(Change::DesktopPlacementModeChanged { mode })
+                }
+            }
+            Command::MoveDesktopItems { .. } => return Err(ModelError::InvalidPlacement),
+            Command::PlaceDesktopItems { items } => {
+                if items.iter().any(|row| !row.pixels.valid()) {
+                    return Err(ModelError::InvalidPlacement);
+                }
+                self.place_items(
+                    next,
+                    items
+                        .iter()
+                        .map(|row| ItemPlacement {
+                            item: row.item.clone(),
+                            position: Some(row.pixels.logical()),
+                        })
+                        .collect(),
+                    Home::Desktop,
+                    None,
+                )?;
+                for row in &items {
+                    next.desktop_pixels.insert(row.item.clone(), row.pixels);
+                    next.desktop_stack.retain(|id| id != &row.item);
+                    next.desktop_stack.push(row.item.clone());
+                }
+                (*next != self.layout).then(|| Change::ItemsPlaced {
+                    items: items.into_iter().map(|row| row.item).collect(),
+                    home: Home::Desktop,
+                })
+            }
             Command::PlaceBoxItems { id, items, before } => self.place_items(
                 next,
                 items
@@ -982,6 +1108,8 @@ impl Organizer {
                     view.remove_members(|id| *id == item);
                 }
                 next.positions.remove(&item);
+                next.desktop_pixels.remove(&item);
+                next.desktop_stack.retain(|id| id != &item);
                 if next.boxes.values().any(|view| view.uses_tile(&item))
                     || next.dock.contains(&item)
                 {
@@ -1036,6 +1164,8 @@ impl Organizer {
             for row in &items {
                 if let Some(point) = row.position {
                     next.positions.insert(row.item.clone(), point);
+                    next.desktop_pixels.remove(&row.item);
+                    next.desktop_stack.retain(|id| id != &row.item);
                 }
             }
         }

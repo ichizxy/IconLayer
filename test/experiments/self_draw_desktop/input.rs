@@ -1,6 +1,6 @@
 //! Desktop selection and pointer gestures in the host's physical coordinates.
 //! The host owns input capture and commits actions. Previews never edit layout.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "input/drag.rs"]
 mod drag;
@@ -124,6 +124,7 @@ pub struct Layout<'a> {
 #[derive(Default)]
 pub struct LayerMask {
     pub upper: BTreeSet<usize>,
+    pub desktop_stack: BTreeMap<usize, usize>,
     pub chrome: Vec<Rect>,
     pub lower_covers: Vec<Rect>,
     pub decoration_labels: Vec<Rect>,
@@ -147,13 +148,17 @@ impl Layout<'_> {
             return None;
         }
         let covered = self.covers(raised).any(|area| area.contains(p));
-        let top = raised.and_then(|id| self.item(id));
+        let raised_in_order = raised.filter(|&id| {
+            self.layers
+                .is_none_or(|layers| layers.desktop_stack.is_empty() || layers.upper.contains(&id))
+        });
+        let top = raised_in_order.and_then(|id| self.item(id));
         let mut padding = None;
         for item in top.into_iter().chain(
             self.items
                 .iter()
                 .rev()
-                .filter(|item| raised != Some(item.id)),
+                .filter(|item| raised_in_order != Some(item.id)),
         ) {
             if !accept(item) || (covered && !self.is_upper(item.id)) {
                 continue;
@@ -176,6 +181,14 @@ impl Layout<'_> {
         self.layers.is_some_and(|layers| layers.upper.contains(&id))
     }
 
+    fn above_on_desktop(&self, id: usize, below: usize) -> bool {
+        !self.is_upper(id)
+            && self.layers.is_some_and(|layers| {
+                layers.desktop_stack.get(&id).copied().unwrap_or(0)
+                    > layers.desktop_stack.get(&below).copied().unwrap_or(0)
+            })
+    }
+
     pub(crate) fn suppresses_label(&self, item: &Item, raised: Option<usize>) -> bool {
         let Some(layers) = self.layers else {
             return false;
@@ -193,6 +206,12 @@ impl Layout<'_> {
                     .iter()
                     .filter(|upper| self.is_upper(upper.id))
                     .map(|upper| upper.label_ink_at(raised)),
+            )
+            .chain(
+                self.items
+                    .iter()
+                    .filter(|above| self.above_on_desktop(above.id, item.id))
+                    .map(|above| above.label_ink_at(raised)),
             )
             .any(|upper| upper.intersection(label).is_some())
     }
@@ -243,6 +262,12 @@ impl Layout<'_> {
                 .copied()
                 .filter(|_| upper)
                 .chain(self.covers(raised).filter(|_| !upper))
+                .chain(
+                    self.items
+                        .iter()
+                        .filter(|above| !upper && self.above_on_desktop(above.id, item.id))
+                        .flat_map(|above| above.painted_regions(raised)),
+                )
             {
                 if !exposed.iter().any(|r| r.intersection(cover).is_some()) {
                     continue;

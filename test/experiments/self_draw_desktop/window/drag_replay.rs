@@ -761,19 +761,12 @@ fn a_saturated_primary_retains_every_project_through_refresh_and_restart() -> Re
 }
 
 #[test]
-fn exact_agent_and_ui_placement_share_conflict_and_bounds_validation() -> Result<()> {
+fn legacy_agent_exact_placement_keeps_its_strict_occupancy_and_bounds_contract() -> Result<()> {
     use organizer::{Bounds, BoxId, Command, ItemPlacement, Position};
     let seeds = [(p(44, 60), false), (p(44, 180), false)];
     let mut model = organizer_replay(&seeds, None)?;
     let before = model.organizer.as_ref().unwrap().model.snapshot();
     for (moving, stopped) in [(0, 1), (1, 0)] {
-        let from = model
-            .visuals
-            .iter()
-            .find(|v| v.item.id == moving)
-            .unwrap()
-            .item
-            .cell;
         let to = model
             .visuals
             .iter()
@@ -781,20 +774,6 @@ fn exact_agent_and_ui_placement_share_conflict_and_bounds_validation() -> Result
             .unwrap()
             .item
             .cell;
-        let target = p(to.x + 20, to.y + 20);
-        assert!(
-            model
-                .geometry
-                .plan_drop(
-                    &model.profile,
-                    &model.visuals,
-                    &BTreeSet::from([moving]),
-                    target,
-                    p(to.x - from.x, to.y - from.y)
-                )
-                .command
-                .is_none()
-        );
         let item = model
             .entries
             .iter()
@@ -837,6 +816,324 @@ fn exact_agent_and_ui_placement_share_conflict_and_bounds_validation() -> Result
 }
 
 #[test]
+fn an_off_grid_desktop_grab_can_return_exactly_to_its_original_cell() -> Result<()> {
+    let rows = [(p(45, 152), false), (p(45, 302), false)];
+    let mut model = organizer_replay(&rows, None)?;
+    let a = model.visuals.iter().find(|v| v.item.id == 0).unwrap().item;
+    let grab = p(a.image.left + 22, a.image.top + 30);
+    start(&mut model, grab);
+    model.send(Event::Move(
+        p(grab.x + 100, grab.y + 100),
+        Modifiers::default(),
+    ));
+    model.pointer = Some(grab);
+    model.send(Event::Move(grab, Modifiers::default()));
+    let plan = model.organizer_placement_preview().unwrap();
+    assert!(plan.displaced.is_empty());
+    let target = plan.frames[0];
+    assert_eq!(p(target.left, target.top), a.cell);
+    assert!(matches!(
+        model.organize_input(Event::LeftUp(grab, Modifiers::default(), 160)),
+        Some(None)
+    ));
+    assert_eq!(model.organizer.as_ref().unwrap().model.revision(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_second_drag_restores_the_native_pixel_even_at_150_percent() -> Result<()> {
+    use organizer::DesktopPlacementMode;
+    let rows = [(p(45, 152), false), (p(45, 302), false)];
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    for mode in [DesktopPlacementMode::Grid, DesktopPlacementMode::Free] {
+        let store = std::env::temp_dir().join(format!(
+            "desktop-native-return-{}-{stamp}-{mode:?}.json",
+            std::process::id()
+        ));
+        let mut model = organizer_replay(&rows, Some(store.clone()))?;
+        model.commit_organizer(organizer::Command::SetDesktopPlacementMode { mode })?;
+        let at = |model: &Model, id| {
+            model
+                .visuals
+                .iter()
+                .find(|row| row.item.id == id)
+                .unwrap()
+                .item
+        };
+        let initial = at(&model, 0).cell;
+        let neighbor = at(&model, 1).cell;
+        assert_eq!(initial, p(25, 152));
+        for (intended, bias) in [(p(399, 379), p(22, 32)), (initial, p(29, 38))] {
+            let source = at(&model, 0);
+            let grab = p(source.image.left + bias.x, source.image.top + bias.y);
+            let drop = p(
+                grab.x + intended.x - source.cell.x,
+                grab.y + intended.y - source.cell.y,
+            );
+            start(&mut model, grab);
+            model.pointer = Some(drop);
+            model.send(Event::Move(drop, Modifiers::default()));
+            let preview = model.organizer_placement_preview().unwrap();
+            assert!(preview.displaced.is_empty());
+            let target = p(preview.frames[0].left, preview.frames[0].top);
+            if intended == initial || mode == DesktopPlacementMode::Free {
+                assert_eq!(target, intended);
+            }
+            let Some(Some(organization::Intent::Commit(command))) =
+                model.organize_input(Event::LeftUp(drop, Modifiers::default(), 150))
+            else {
+                return Err("没有提交散放目标".into());
+            };
+            model.commit_organizer(command)?;
+            assert_eq!(at(&model, 0).cell, target);
+            assert_eq!(at(&model, 1).cell, neighbor);
+        }
+        drop(model);
+        let cold = organizer_replay(&rows, Some(store.clone()))?;
+        assert_eq!(at(&cold, 0).cell, initial);
+        assert_eq!(at(&cold, 1).cell, neighbor);
+        assert_eq!(cold.geometry.desktop_mode, mode);
+        drop(cold);
+        fs::remove_file(store.with_extension("lock"))?;
+        fs::remove_file(store)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn grid_displaces_the_whole_queue_into_the_draggers_vacated_seat_in_one_move() -> Result<()> {
+    use organizer::{Command, Position};
+    let seeds = [(p(20, 2), false), (p(135, 2), false), (p(250, 2), false)];
+    let work = RECT {
+        left: 0,
+        top: 0,
+        right: 345,
+        bottom: 152,
+    };
+    let mut model = Model::with_organizer(
+        &ReplayHost { seeds: &seeds },
+        Area {
+            work,
+            monitor: work,
+        },
+        144,
+        Some(None),
+    )?;
+    let at = |model: &Model, id| {
+        model
+            .visuals
+            .iter()
+            .find(|row| row.item.id == id)
+            .unwrap()
+            .item
+    };
+    let saved = model.organizer.as_ref().unwrap().model.snapshot();
+    let source = at(&model, 2);
+    let origin = p(source.image.left + 30, source.image.top + 28);
+    let drop = p(origin.x - 230, origin.y);
+    start(&mut model, origin);
+    model.pointer = Some(drop);
+    model.send(Event::Move(drop, Modifiers::default()));
+    let preview = model.organizer_placement_preview().unwrap();
+    assert_eq!(preview.frames[0].left, 0);
+    assert_eq!(
+        preview
+            .displaced
+            .iter()
+            .map(|shift| shift.rect.left)
+            .collect::<Vec<_>>(),
+        [115, 230]
+    );
+    assert_eq!(model.organizer.as_ref().unwrap().model.snapshot(), saved);
+    let Some(Some(organization::Intent::Commit(command))) =
+        model.organize_input(Event::LeftUp(drop, Modifiers::default(), 150))
+    else {
+        return Err("网格推位未提交".into());
+    };
+    let commit = model.commit_organizer(command)?;
+    assert_eq!(commit.revision, saved.revision + 1);
+    assert_eq!(
+        [
+            at(&model, 0).cell.x,
+            at(&model, 1).cell.x,
+            at(&model, 2).cell.x
+        ],
+        [115, 230, 0]
+    );
+    model.commit_organizer(Command::Undo)?;
+    assert_eq!(
+        [
+            at(&model, 0).cell.x,
+            at(&model, 1).cell.x,
+            at(&model, 2).cell.x
+        ],
+        [0, 115, 230]
+    );
+    model.commit_organizer(Command::MoveDesktopItems {
+        items: vec![model.entries[2].identity.clone()],
+        position: Position { x: 0, y: 1 },
+    })?;
+    assert_eq!(
+        [
+            at(&model, 0).cell.x,
+            at(&model, 1).cell.x,
+            at(&model, 2).cell.x
+        ],
+        [115, 230, 0]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_full_grid_accepts_a_box_member_without_losing_its_terminal_item() -> Result<()> {
+    use organizer::{BoxId, Command, Position};
+    let seats = [
+        p(0, 2),
+        p(0, 152),
+        p(115, 2),
+        p(115, 152),
+        p(230, 2),
+        p(230, 152),
+    ];
+    let seeds: Vec<_> = seats
+        .into_iter()
+        .chain([seats[0]])
+        .map(|cell| (p(cell.x + 20, cell.y), false))
+        .collect();
+    let work = RECT {
+        left: 0,
+        top: 0,
+        right: 345,
+        bottom: 302,
+    };
+    let mut model = Model::with_organizer(
+        &ReplayHost { seeds: &seeds },
+        Area {
+            work,
+            monitor: work,
+        },
+        144,
+        Some(None),
+    )?;
+    model_box(&mut model, "满桌面", 36, 0, 190, 200)?;
+    let item = model.entries[6].identity.clone();
+    model.commit_organizer(Command::Place {
+        item: item.clone(),
+        home: Home::Box(BoxId(1)),
+    })?;
+    let organizer = |model: &Model| model.organizer.as_ref().unwrap().model.snapshot();
+    let before = organizer(&model);
+    model.commit_organizer(Command::MoveDesktopItems {
+        items: vec![item.clone()],
+        position: Position { x: 0, y: 1 },
+    })?;
+    let after = organizer(&model);
+    assert_eq!(after.revision, before.revision + 1);
+    assert!(after.boxes[0].members.is_empty());
+    assert_eq!(model.visuals.len(), seeds.len());
+    let placed = |entry: usize| {
+        model
+            .visuals
+            .iter()
+            .find(|visual| visual.item.id == model.entries[entry].id)
+            .unwrap()
+            .item
+            .cell
+    };
+    assert_eq!(placed(6), seats[0]);
+    for (entry, cell) in seats.iter().copied().skip(1).enumerate() {
+        assert_eq!(placed(entry), cell);
+    }
+    assert_eq!(placed(5), seats[5]);
+    model.commit_organizer(Command::Undo)?;
+    let undone = organizer(&model);
+    assert_eq!(undone.items, before.items);
+    assert_eq!(undone.boxes[0].members, [item]);
+    Ok(())
+}
+
+#[test]
+fn free_overlap_keeps_the_new_top_item_hittable_after_cold_read_and_mode_change() -> Result<()> {
+    use organizer::{Command, DesktopPlacementMode, Position};
+    let seeds = [(p(45, 152), false), (p(45, 302), false)];
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let store = std::env::temp_dir().join(format!(
+        "desktop-free-stack-{}-{stamp}.json",
+        std::process::id()
+    ));
+    let mut model = organizer_replay(&seeds, Some(store.clone()))?;
+    let at = |model: &Model, id| {
+        model
+            .visuals
+            .iter()
+            .find(|row| row.item.id == id)
+            .unwrap()
+            .item
+    };
+    // Select the lower render ID so legacy reverse row order cannot make the
+    // assertion pass accidentally once the two icons share a cell.
+    let a = model.entries[0].identity.clone();
+    let b = at(&model, 1);
+    model.commit_organizer(Command::SetDesktopPlacementMode {
+        mode: DesktopPlacementMode::Free,
+    })?;
+    assert!(!model.organizer.as_ref().unwrap().model.can_undo());
+    let a_before = at(&model, 0);
+    let grab = p(a_before.image.left + 22, a_before.image.top + 33);
+    let dest = p(
+        grab.x + b.cell.x - a_before.cell.x,
+        grab.y + b.cell.y - a_before.cell.y,
+    );
+    start(&mut model, grab);
+    model.pointer = Some(dest);
+    model.send(Event::Move(dest, Modifiers::default()));
+    let preview = model.organizer_placement_preview().unwrap();
+    assert!(preview.displaced.is_empty());
+    let Some(Some(organization::Intent::Commit(command))) =
+        model.organize_input(Event::LeftUp(dest, Modifiers::default(), 150))
+    else {
+        return Err("任意位置未提交".into());
+    };
+    model.commit_organizer(command)?;
+    let same = p(b.image.left + 28, b.image.top + 32);
+    let matches = |model: &Model| model.input.hit(&model.hit_layout(), same);
+    assert_eq!(matches(&model), Some(0));
+    assert_eq!(at(&model, 1).cell, b.cell);
+    let next_store = store.with_extension("preview.json");
+    fs::copy(&store, &next_store)?;
+    let cold = organizer_replay(&seeds, Some(next_store.clone()))?;
+    assert_eq!(matches(&cold), Some(0));
+    assert_eq!(cold.geometry.desktop_mode, DesktopPlacementMode::Free);
+    assert_eq!(at(&cold, 0).cell, b.cell);
+    drop(cold);
+    model.commit_organizer(Command::SetDesktopPlacementMode {
+        mode: DesktopPlacementMode::Grid,
+    })?;
+    assert_eq!(matches(&model), Some(0));
+    model.commit_organizer(Command::Undo)?;
+    assert_eq!(model.geometry.desktop_mode, DesktopPlacementMode::Grid);
+    assert_eq!(matches(&model), Some(1));
+    model.commit_organizer(Command::SetDesktopPlacementMode {
+        mode: DesktopPlacementMode::Free,
+    })?;
+    model.commit_organizer(Command::MoveDesktopItems {
+        items: vec![a],
+        position: Position { x: 130, y: 117 },
+    })?;
+    assert_eq!(at(&model, 0).cell, p(195, 176));
+    drop(model);
+    for file in [store, next_store] {
+        fs::remove_file(file.with_extension("lock"))?;
+        fs::remove_file(file)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn taking_the_first_box_item_to_an_empty_desktop_cell_compacts_only_its_box() -> Result<()> {
     use organization::{Intent, PlacementError};
     use organizer::{BoxId, Command, ItemPlacement, Position};
@@ -871,12 +1168,9 @@ fn taking_the_first_box_item_to_an_empty_desktop_cell_compacts_only_its_box() ->
     model.pointer = Some(blocked);
     model.send(Event::Move(blocked, Modifiers::default()));
     let preview = model.organizer_placement_preview().unwrap();
-    assert_eq!(preview.rejection, Some(PlacementError::Occupied));
+    assert_eq!(preview.displaced.len(), 1);
     assert_eq!(preview.frames.len(), 1);
-    assert!(matches!(
-        model.organize_input(Event::LeftUp(blocked, Modifiers::default(), 150)),
-        Some(Some(Intent::PlacementRejected(PlacementError::Occupied)))
-    ));
+    model.send(Event::Cancel);
     let error = model
         .commit_organizer(Command::PlaceItems {
             items: vec![ItemPlacement {
@@ -900,7 +1194,7 @@ fn taking_the_first_box_item_to_an_empty_desktop_cell_compacts_only_its_box() ->
     model.pointer = Some(release);
     model.send(Event::Move(release, Modifiers::default()));
     let preview = model.organizer_placement_preview().unwrap();
-    assert_eq!(preview.rejection, None);
+    assert!(preview.displaced.is_empty());
     assert_eq!(preview.frames.len(), 1);
     assert_eq!(p(preview.frames[0].left, preview.frames[0].top), target);
 
@@ -1011,7 +1305,7 @@ fn a_new_desktop_item_keeps_its_alternate_cell_after_release_undo_and_restart() 
         model.pointer = Some(end);
         model.send(Event::Move(end, Modifiers::default()));
         let preview = model.organizer_placement_preview().unwrap();
-        assert_eq!(preview.rejection, None);
+        assert!(preview.displaced.is_empty());
         assert_eq!(preview.frames.len(), if mixed { 2 } else { 1 });
         let promised: Vec<_> = preview.frames.iter().map(|r| p(r.left, r.top)).collect();
         let Some(Some(organization::Intent::Commit(command))) =

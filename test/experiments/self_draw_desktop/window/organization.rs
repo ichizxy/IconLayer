@@ -1,7 +1,8 @@
 use super::*;
 use organizer::{
-    Bounds, BoxBackground, BoxId, CatalogItem, Command, ContainerForm, Home, ItemId, ItemPlacement,
-    LayoutState, Organizer, Position, Snapshot, TileKey,
+    Bounds, BoxBackground, BoxId, CatalogItem, Command, ContainerForm, DesktopPixels,
+    DesktopPlacement, DesktopPlacementMode, Home, ItemId, ItemPlacement, LayoutState, Organizer,
+    Position, Snapshot, TileKey,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -10,6 +11,9 @@ use std::{
     os::windows::fs::OpenOptionsExt,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+#[path = "organization/desktop_arrangement.rs"]
+mod desktop_arrangement;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -121,6 +125,8 @@ pub(crate) struct Geometry {
     pub(crate) docks: dock::Layout,
     reserved_boxes: Vec<Rect>,
     displaced_native: BTreeMap<usize, Position>,
+    native_cells: BTreeMap<usize, Point>,
+    pub(super) desktop_mode: DesktopPlacementMode,
     pub(crate) overflow: Vec<usize>,
     pending_boxes: Vec<BoxId>,
     pub(crate) overflow_label: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
@@ -136,9 +142,32 @@ pub(super) struct DropPlan {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct PlacementPreview {
     pub(crate) frames: Vec<Rect>,
+    pub(crate) dragged_ids: Vec<usize>,
+    pub(crate) displaced: Vec<DesktopShift>,
+    pub(crate) stacked: bool,
     pub(crate) box_insertion: Option<BoxInsertion>,
     pub(crate) over_box: bool,
-    pub(crate) rejection: Option<PlacementError>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DesktopShift {
+    pub(crate) render: usize,
+    pub(crate) item: ItemId,
+    pub(crate) rect: Rect,
+}
+
+impl PlacementPreview {
+    pub(crate) fn changed_cells(&self) -> impl Iterator<Item = (usize, Rect)> + '_ {
+        self.displaced
+            .iter()
+            .map(|shift| (shift.render, shift.rect))
+            .chain(
+                self.dragged_ids
+                    .iter()
+                    .copied()
+                    .zip(self.frames.iter().copied()),
+            )
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -406,11 +435,26 @@ fn dip(v: i32, dpi: u32) -> i32 {
 }
 
 fn physical(p: &Profile, value: Position) -> Point {
-    // Profile::px clamps pixel sizes to 1; positions have a genuine zero.
-    let px = |v| if v == 0 { 0 } else { p.px(v) };
+    measured(
+        p,
+        DesktopPixels {
+            x: value.x,
+            y: value.y,
+            dpi: 96,
+        },
+    )
+}
+
+fn measured(p: &Profile, value: DesktopPixels) -> Point {
+    let scale = |v: i32| {
+        let n = i64::from(v) * i64::from(p.dpi);
+        let den = i64::from(value.dpi);
+        let rounded = n.signum() * ((n.abs() + den / 2) / den);
+        rounded.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
     Point {
-        x: px(value.x),
-        y: px(value.y),
+        x: scale(value.x),
+        y: scale(value.y),
     }
 }
 
@@ -524,6 +568,8 @@ impl Geometry {
         let mut reserved = Vec::new();
         let mut geometry = Self {
             docks: dock::Layout::arrange(profile, snapshot, entries),
+            native_cells: base.positions.clone(),
+            desktop_mode: snapshot.desktop_placement_mode,
             ..Self::default()
         };
         let mut positions = BTreeMap::new();
@@ -733,23 +779,30 @@ impl Geometry {
         for item in loose {
             let id = by_item[&item.item.id].id;
             let old = base.positions.get(&id).copied();
+            let precise = item.desktop_pixels.is_some();
             let preferred = item
-                .position
-                .map(|xy| physical(p, xy))
+                .desktop_pixels
+                .map(|value| measured(p, value))
+                .or_else(|| item.position.map(|xy| physical(p, xy)))
                 .or(old)
                 .unwrap_or(p.grid.origin);
             let tile = loose_footprint(p, preferred);
-            let fits = !explicit
-                .iter()
-                .any(|existing: &Rect| existing.intersection(tile).is_some());
+            let fits = precise
+                || !explicit
+                    .iter()
+                    .any(|existing: &Rect| existing.intersection(tile).is_some());
             let wholly_visible = tile.intersection(usable) == Some(tile);
+            let drawable = precise
+                && Visual::icon_rect(preferred, p)
+                    .intersection(usable)
+                    .is_some();
             if fits
                 && (old.is_some() || item.position.is_some())
-                && (item.position.is_none() || wholly_visible)
+                && (item.position.is_none() || wholly_visible || drawable)
             {
                 positions.insert(id, preferred);
                 occupied.push(tile);
-                if item.position.is_some() {
+                if item.position.is_some() && !precise {
                     explicit.push(tile);
                 }
             } else {
@@ -826,6 +879,15 @@ impl Geometry {
             ));
         }
         geometry.layers = geometry.layer_mask(p);
+        geometry.layers.desktop_stack = snapshot
+            .desktop_stack
+            .iter()
+            .enumerate()
+            .filter_map(|(rank, item)| {
+                let entry = by_item.get(item)?;
+                (!geometry.boxed(entry.id)).then_some((entry.id, rank + 1))
+            })
+            .collect();
         Ok((geometry, positions))
     }
 
@@ -1029,6 +1091,17 @@ impl Geometry {
         grip: &DragGrip,
         point: Point,
     ) -> DropPlan {
+        let all_loose = grip.items.iter().all(|item| item.home == Home::Desktop);
+        let delta = Point {
+            x: point.x - grip.origin.x,
+            y: point.y - grip.origin.y,
+        };
+        if all_loose && point == grip.origin {
+            // No placement is performed at the exact pressed location. In
+            // particular, don't resnap a native cell or import it into a
+            // transparent box that happened to cover the grab point.
+            return Self::unchanged_grip(profile, grip);
+        }
         if !profile.grid.bounds.contains(point)
             || self.layers.chrome.iter().any(|r| r.contains(point))
         {
@@ -1080,59 +1153,52 @@ impl Geometry {
                 },
             };
         }
-        let step = profile.px(SNAP);
-        let mut members = Vec::new();
-        let mut moved = Vec::new();
-        let first = &grip.items[0];
-        let alignment = Point {
-            x: snap(first.cell.x + (point.x - grip.origin.x), step) - first.cell.x,
-            y: snap(first.cell.y + (point.y - grip.origin.y), step) - first.cell.y,
-        };
-        let selected: BTreeSet<_> = grip.rendered_ids().collect();
-        let mut rejection = None;
-        for grabbed in &grip.items {
-            let cell = Point {
-                x: grabbed.cell.x + alignment.x,
-                y: grabbed.cell.y + alignment.y,
-            };
-            let position = logical(profile, cell);
-            let tile = loose_footprint(profile, physical(profile, position));
-            let raw = loose_footprint(profile, cell);
-            if raw.intersection(profile.grid.bounds) != Some(raw)
-                || tile.intersection(profile.grid.bounds) != Some(tile)
-                || moved
-                    .iter()
-                    .any(|other| tile.intersection(*other).is_some())
-            {
-                rejection = Some(PlacementError::Unavailable);
-            } else if visuals.iter().any(|other| {
-                !selected.contains(&other.item.id)
-                    && !self.boxed(other.item.id)
-                    && tile
-                        .intersection(loose_footprint(profile, other.item.cell))
-                        .is_some()
-            }) && rejection.is_none()
-            {
-                rejection = Some(PlacementError::Occupied);
-            }
-            moved.push(tile);
-            members.push(ItemPlacement {
-                item: grabbed.identity.clone(),
-                position: Some(position),
-            });
-        }
+        self.plan_desktop(profile, visuals, grip, delta)
+    }
+
+    fn unchanged_grip(profile: &Profile, grip: &DragGrip) -> DropPlan {
         DropPlan {
-            command: rejection.is_none().then_some(Command::PlaceItems {
-                items: members,
-                home: Home::Desktop,
-                before: None,
-            }),
             preview: PlacementPreview {
-                frames: moved,
-                rejection,
+                frames: grip
+                    .items
+                    .iter()
+                    .map(|item| loose_footprint(profile, item.cell))
+                    .collect(),
+                dragged_ids: grip.rendered_ids().collect(),
                 ..PlacementPreview::default()
             },
+            ..DropPlan::default()
         }
+    }
+
+    fn native_return(
+        &self,
+        grip: &DragGrip,
+        delta: Point,
+        profile: &Profile,
+    ) -> Option<Vec<Point>> {
+        let first = &grip.items[0];
+        let native = self.native_cells.get(&first.render)?;
+        let shift = Point {
+            x: native.x - first.cell.x,
+            y: native.y - first.cell.y,
+        };
+        let reach = profile.px(SNAP) / 2;
+        if (shift.x - delta.x).abs() > reach || (shift.y - delta.y).abs() > reach {
+            return None;
+        }
+        // Any difference between members must be explainable by integer-DIP
+        // projection, not a nearby unrelated arrangement of the group.
+        let rounding = profile.px(1);
+        grip.items
+            .iter()
+            .map(|item| {
+                let native = *self.native_cells.get(&item.render)?;
+                ((native.x - item.cell.x - shift.x).abs() <= rounding
+                    && (native.y - item.cell.y - shift.y).abs() <= rounding)
+                    .then_some(native)
+            })
+            .collect()
     }
 
     pub(super) fn plan_box_reference(
@@ -1204,7 +1270,7 @@ impl Geometry {
 
     pub(super) fn inspect(&self) -> Value {
         let r = |r: Rect| [r.left, r.top, r.right, r.bottom];
-        json!({"snap_dip": SNAP, "create": null, "overflow_control": self.overflow_control.map(r), "pending_boxes": self.pending_boxes, "overflow": self.overflow.iter().filter_map(|id| self.homes.get(id).map(|(key, _)| key)).collect::<Vec<_>>(), "boxes": self.panels.iter().map(|panel| json!({
+        json!({"desktop_placement_mode": self.desktop_mode, "snap_dip": SNAP, "create": null, "overflow_control": self.overflow_control.map(r), "pending_boxes": self.pending_boxes, "overflow": self.overflow.iter().filter_map(|id| self.homes.get(id).map(|(key, _)| key)).collect::<Vec<_>>(), "boxes": self.panels.iter().map(|panel| json!({
             "id": panel.id,"rect":r(panel.rect), "header":r(panel.header),"body":r(panel.body),
             "background":panel.background,
             "menu":r(panel.menu),"resize":r(panel.resize), "page":panel.page,
@@ -1265,7 +1331,6 @@ pub(super) enum Press {
 
 pub(super) enum Intent {
     Commit(Command),
-    PlacementRejected(PlacementError),
     Create,
     BoxMenu(BoxId, Point),
     MoveMenu,
@@ -1288,6 +1353,53 @@ impl Model {
             .as_ref()
             .ok_or("收纳只在正式桌面的主显示器或正式预览中可用")?;
         let command = match command {
+            Command::MoveDesktopItems { items, position } => {
+                if items.is_empty()
+                    || !(0..32768).contains(&position.x)
+                    || !(0..32768).contains(&position.y)
+                {
+                    return Err(organizer::ModelError::InvalidPlacement.into());
+                }
+                let selected: BTreeSet<_> = items
+                    .iter()
+                    .filter_map(|id| {
+                        self.entries
+                            .iter()
+                            .find(|row| &row.identity == id)
+                            .map(|row| row.id)
+                    })
+                    .collect();
+                if selected.len() != items.len() {
+                    return Err(organizer::ModelError::InvalidPlacement.into());
+                }
+                let mut grip = self
+                    .geometry
+                    .capture_grip(&self.visuals, &selected, Point::default())
+                    .ok_or(PlacementError::Unavailable)?;
+                let first = grip
+                    .items
+                    .iter()
+                    .position(|item| item.identity == items[0])
+                    .unwrap();
+                let first = grip.items.remove(first);
+                let at = physical(&self.profile, position);
+                let delta = Point {
+                    x: at.x - first.cell.x,
+                    y: at.y - first.cell.y,
+                };
+                grip.items.insert(0, first);
+                let Some(command) = self
+                    .geometry
+                    .plan_desktop(&self.profile, &self.visuals, &grip, delta)
+                    .command
+                else {
+                    return Ok(organizer::Commit {
+                        revision: workspace.model.revision(),
+                        change: None,
+                    });
+                };
+                command
+            }
             Command::AddBox { title, bounds } => Command::AddBox {
                 title,
                 bounds: applied_bounds(&self.profile, panel_rect(&self.profile, bounds)?),
@@ -1328,15 +1440,30 @@ impl Model {
         };
         let mut moving = BTreeSet::new();
         let mut exact_positions = Vec::new();
+        let legacy_exact = matches!(
+            &command,
+            Command::PlaceItems {
+                home: Home::Desktop,
+                ..
+            }
+        );
         let into_box = match &command {
             Command::PlaceItems { items, home, .. } => {
                 moving.extend(items.iter().map(|row| row.item.clone()));
                 if *home == Home::Desktop {
                     exact_positions.extend(items.iter().filter_map(|row| {
-                        row.position.map(|position| (row.item.clone(), position))
+                        row.position
+                            .map(|position| (row.item.clone(), physical(&self.profile, position)))
                     }));
                 }
                 matches!(home, Home::Box(_))
+            }
+            Command::PlaceDesktopItems { items } => {
+                for row in items {
+                    moving.insert(row.item.clone());
+                    exact_positions.push((row.item.clone(), measured(&self.profile, row.pixels)));
+                }
+                false
             }
             Command::PlaceBoxItems { items, .. }
             | Command::AttachExternal {
@@ -1381,6 +1508,27 @@ impl Model {
         }
         let commit = candidate.apply(command)?;
         if commit.change.is_some() {
+            if legacy_exact
+                && exact_positions.iter().any(|(_, point)| {
+                    self.visuals.iter().any(|visual| {
+                        self.geometry
+                            .homes
+                            .get(&visual.item.id)
+                            .is_some_and(|(item, home)| {
+                                *home == Home::Desktop
+                                    && !moving.contains(item)
+                                    && loose_footprint(&self.profile, *point)
+                                        .intersection(loose_footprint(
+                                            &self.profile,
+                                            visual.item.cell,
+                                        ))
+                                        .is_some()
+                            })
+                    })
+                })
+            {
+                return Err(PlacementError::Occupied.into());
+            }
             let new_entries =
                 if candidate.layout().external() != workspace.model.layout().external() {
                     let mut merge = self.external_cache.clone();
@@ -1451,9 +1599,8 @@ impl Model {
                 return Err("盒子空间不足，或覆盖其他盒子".into());
             }
             if exact_positions.iter().any(|(item, wanted)| {
-                let wanted = physical(&self.profile, *wanted);
                 !projection.visuals.iter().any(|v| {
-                    v.item.cell == wanted
+                    v.item.cell == *wanted
                         && projection
                             .geometry
                             .homes
@@ -1736,11 +1883,7 @@ impl Model {
                     .map_or_else(DropPlan::default, |grip| {
                         self.plan_primary_drop(&grip, point)
                     });
-                let intent = if let Some(rejection) = plan.preview.rejection {
-                    Some(Intent::PlacementRejected(rejection))
-                } else {
-                    plan.command.map(Intent::Commit)
-                };
+                let intent = plan.command.map(Intent::Commit);
                 self.send(Event::Cancel);
                 self.drag = None;
                 self.effect = DROPEFFECT_NONE;
@@ -1807,7 +1950,6 @@ impl Window {
             Intent::Commit(command) => {
                 self.model.borrow_mut().commit_organizer(command)?;
             }
-            Intent::PlacementRejected(reason) => return Err(reason.into()),
             Intent::Create => {
                 let mut model = self.model.borrow_mut();
                 let state = model

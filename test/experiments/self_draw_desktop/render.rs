@@ -734,6 +734,7 @@ impl Device {
         // Desktop -> box fills/chrome -> box content -> transient gestures
         // -> Dock. Expanded labels rise within their own item layer only.
         self.draw_items(scene, false);
+        self.draw_desktop_preview(scene);
         self.organizer(scene);
         self.draw_box_decorations(scene);
         self.draw_items(scene, true);
@@ -742,20 +743,10 @@ impl Device {
             self.fill(marquee, color(0, 120, 215, 48));
             self.border(marquee, color(0, 120, 215, 255));
         }
-        if let Some(preview) = scene.placement_preview {
-            for &r in &preview.frames {
-                if preview.rejection.is_some() {
-                    self.fill(r, color(216, 55, 55, 36));
-                    self.border(r, color(244, 86, 86, 255));
-                } else {
-                    self.border(r, color(190, 222, 246, 145));
-                }
-            }
-        }
         if let Some(drag) = drag {
             let inserting = scene
                 .placement_preview
-                .is_some_and(|preview| preview.over_box);
+                .is_some_and(|preview| preview.over_box || !preview.dragged_ids.is_empty());
             for placement in drag
                 .placements
                 .iter()
@@ -813,15 +804,51 @@ impl Device {
     }
     fn draw_items(&self, scene: &Scene<'_>, boxed: bool) {
         let expanded = scene.expanded;
-        for visual in scene
+        let mut layer: Vec<_> = scene
             .visuals
             .iter()
-            .filter(|v| expanded != Some(v.item.id))
-            .chain(scene.visuals.iter().filter(|v| expanded == Some(v.item.id)))
             .filter(|v| scene.organizer.boxed(v.item.id) == boxed)
-        {
+            .collect();
+        if !boxed && !scene.organizer.layers.desktop_stack.is_empty() {
+            layer.sort_by_key(|v| {
+                scene
+                    .organizer
+                    .layers
+                    .desktop_stack
+                    .get(&v.item.id)
+                    .copied()
+                    .unwrap_or(0)
+            });
+        } else {
+            layer.sort_by_key(|v| expanded == Some(v.item.id));
+        }
+        for visual in layer {
             let id = visual.item.id;
             let selected = scene.selected.contains(&id);
+            let moves = scene
+                .placement_preview
+                .is_some_and(|preview| preview.changed_cells().any(|(moving, _)| moving == id));
+            if moves {
+                continue;
+            }
+            let label_covered = !boxed
+                && scene.placement_preview.is_some_and(|preview| {
+                    preview.changed_cells().any(|(moving, frame)| {
+                        let Some(source) = scene.visuals.iter().find(|row| row.item.id == moving)
+                        else {
+                            return false;
+                        };
+                        let offset = Point {
+                            x: frame.left - source.item.cell.x,
+                            y: frame.top - source.item.cell.y,
+                        };
+                        source
+                            .label_bounds(scene.expanded)
+                            .translated(offset)
+                            .intersection(visual.label_bounds(scene.expanded))
+                            .is_some()
+                    })
+                });
             self.item(
                 visual,
                 scene,
@@ -829,7 +856,7 @@ impl Device {
                     selected,
                     hot: scene.hot == Some(id),
                     folder_target: scene.folder_highlight == Some(id),
-                    hide_label: !boxed && scene.hidden_labels.contains(&id),
+                    hide_label: label_covered || (!boxed && scene.hidden_labels.contains(&id)),
                     opacity: if scene.drag.is_some() && selected {
                         0.45
                     } else {
@@ -838,6 +865,35 @@ impl Device {
                     ..Default::default()
                 },
             );
+        }
+    }
+    fn draw_desktop_preview(&self, scene: &Scene<'_>) {
+        let Some(preview) = scene.placement_preview else {
+            return;
+        };
+        let ghost = |render, frame: Rect, outline| {
+            if let Some(source) = scene.visuals.iter().find(|row| row.item.id == render) {
+                let shift = Point {
+                    x: frame.left - source.item.cell.x,
+                    y: frame.top - source.item.cell.y,
+                };
+                self.item(
+                    source,
+                    scene,
+                    Appearance {
+                        opacity: 0.88,
+                        shift,
+                        ..Default::default()
+                    },
+                );
+            }
+            self.border(frame, outline);
+        };
+        for shift in &preview.displaced {
+            ghost(shift.render, shift.rect, color(152, 187, 213, 176));
+        }
+        for (&id, &frame) in preview.dragged_ids.iter().zip(&preview.frames) {
+            ghost(id, frame, color(190, 222, 246, 145));
         }
     }
     fn organizer(&self, scene: &Scene<'_>) {

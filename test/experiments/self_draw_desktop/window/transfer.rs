@@ -290,10 +290,10 @@ impl Window {
             .map(|row| row.path.clone())
             .filter(|path| path.is_dir());
         let managed = !location.local
-            || model
-                .outbound_drag
-                .as_ref()
-                .is_some_and(|drag| drag.plan(&model, point).command.is_some());
+            || model.outbound_drag.as_ref().is_some_and(|drag| {
+                let plan = drag.plan(&model, point);
+                plan.command.is_some() || !plan.preview.frames.is_empty()
+            });
         drop(model);
         if let Some(folder) = folder {
             return self
@@ -570,7 +570,7 @@ impl Window {
             }
             let plan = model.outbound_drag.as_ref()?.plan(&model, point);
             let preview = plan.preview;
-            if feedback.effect == DROPEFFECT_NONE && preview.rejection.is_none() {
+            if feedback.effect == DROPEFFECT_NONE {
                 return None;
             }
             (!preview.frames.is_empty() || preview.over_box || preview.box_insertion.is_some())

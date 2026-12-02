@@ -15,11 +15,14 @@ pub(crate) const ICON_ID: u32 = 1;
 const RESTORE_ID: usize = 1;
 const SETTINGS_ID: usize = 2;
 const NEW_BOX_ID: usize = 3;
+const FREE_ID: usize = 4;
+const GRID_ID: usize = 5;
 const KEY_SELECT: u32 = NIN_SELECT | NINF_KEY;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrayAction {
     NewBox,
+    SetPlacement(organizer::DesktopPlacementMode),
     OpenSettings,
     RestoreAndExit,
     Unavailable,
@@ -139,7 +142,13 @@ impl Tray {
         self.ready
     }
 
-    pub(crate) fn handle(&mut self, message: u32, _: WPARAM, event: LPARAM) -> Option<TrayAction> {
+    pub(crate) fn handle(
+        &mut self,
+        message: u32,
+        _: WPARAM,
+        event: LPARAM,
+        mode: organizer::DesktopPlacementMode,
+    ) -> Option<TrayAction> {
         if message == self.taskbar_created() {
             self.remove();
             // Explorer also broadcasts when primary DPI changes. Load the
@@ -153,7 +162,7 @@ impl Tray {
             return (!self.is_ready()).then_some(TrayAction::Unavailable);
         }
         if message == MESSAGE && self.is_ready() && invokes_menu(event) {
-            return self.menu();
+            return self.menu(mode);
         }
         None
     }
@@ -164,7 +173,7 @@ impl Tray {
         }
     }
 
-    fn menu(&self) -> Option<TrayAction> {
+    fn menu(&self, mode: organizer::DesktopPlacementMode) -> Option<TrayAction> {
         let id = NOTIFYICONIDENTIFIER {
             cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
             hWnd: self.data.hWnd,
@@ -174,6 +183,7 @@ impl Tray {
         unsafe {
             let menu = Popup(CreatePopupMenu().ok()?);
             populate_menu(menu.0).ok()?;
+            add_placement_menu(menu.0, mode).ok()?;
             let anchor = Shell_NotifyIconGetRect(&id).ok();
             let anchor = anchor.map(|rect| TPMPARAMS {
                 cbSize: size_of::<TPMPARAMS>() as u32,
@@ -214,6 +224,33 @@ impl Tray {
     }
 }
 
+fn add_placement_menu(menu: HMENU, mode: organizer::DesktopPlacementMode) -> Result<()> {
+    use organizer::DesktopPlacementMode::{Free, Grid};
+    unsafe {
+        let placement = Popup(CreatePopupMenu()?);
+        for (id, label, value) in [
+            (FREE_ID, w!("任意位置"), Free),
+            (GRID_ID, w!("对齐网格"), Grid),
+        ] {
+            let check = if value == mode {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            AppendMenuW(placement.0, MF_STRING | check, id, label)?;
+        }
+        InsertMenuW(
+            menu,
+            1,
+            MF_BYPOSITION | MF_POPUP,
+            placement.0.0 as usize,
+            w!("桌面摆放"),
+        )?;
+        std::mem::forget(placement); // Owned by the parent menu after insert.
+    }
+    Ok(())
+}
+
 impl Drop for Tray {
     fn drop(&mut self) {
         self.remove();
@@ -248,6 +285,12 @@ pub(super) fn menu_action(choice: i32) -> Option<TrayAction> {
     match choice as usize {
         SETTINGS_ID => Some(TrayAction::OpenSettings),
         NEW_BOX_ID => Some(TrayAction::NewBox),
+        FREE_ID => Some(TrayAction::SetPlacement(
+            organizer::DesktopPlacementMode::Free,
+        )),
+        GRID_ID => Some(TrayAction::SetPlacement(
+            organizer::DesktopPlacementMode::Grid,
+        )),
         RESTORE_ID => Some(TrayAction::RestoreAndExit),
         _ => None,
     }
@@ -315,6 +358,62 @@ mod tests {
         assert_eq!(menu_action(3), Some(TrayAction::NewBox));
         assert_eq!(menu_action(7), None);
         assert_eq!(menu_action(1), Some(TrayAction::RestoreAndExit));
+    }
+
+    #[test]
+    fn real_placement_menu_checks_only_the_saved_mode() -> Result<()> {
+        use organizer::DesktopPlacementMode::{Free, Grid};
+        let mut observed = Vec::new();
+        for mode in [Grid, Free] {
+            let main = Popup(unsafe { CreatePopupMenu()? });
+            populate_menu(main.0)?;
+            add_placement_menu(main.0, mode)?;
+            let submenu = unsafe { GetSubMenu(main.0, 1) };
+            assert!(!submenu.is_invalid());
+            let title = |menu, index| {
+                let mut buffer = [0; 32];
+                let len = unsafe { GetMenuStringW(menu, index, Some(&mut buffer), MF_BYPOSITION) };
+                String::from_utf16_lossy(&buffer[..len.max(0) as usize])
+            };
+            assert_eq!(title(main.0, 1), "桌面摆放");
+            let mut rows = Vec::new();
+            for (index, id, entry, label) in [
+                (0, FREE_ID, Free, "任意位置"),
+                (1, GRID_ID, Grid, "对齐网格"),
+            ] {
+                let actual = unsafe { GetMenuItemID(submenu, index) };
+                assert_eq!(actual as usize, id);
+                assert_eq!(title(submenu, index as u32), label);
+                let checked =
+                    unsafe { GetMenuState(submenu, actual, MF_BYCOMMAND) } & MF_CHECKED.0 != 0;
+                assert_eq!(checked, entry == mode);
+                assert_eq!(
+                    menu_action(actual as i32),
+                    Some(TrayAction::SetPlacement(entry))
+                );
+                rows.push(serde_json::json!({"label":label,"checked":checked}));
+            }
+            observed.push(serde_json::json!({"mode":mode,"heading":"桌面摆放","rows":rows}));
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let root = std::path::Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+            .join("test/output/self-draw-desktop")
+            .join(format!(
+                "desktop-placement-tray-{}-{stamp}",
+                std::process::id()
+            ));
+        std::fs::create_dir_all(&root)?;
+        let report = root.join("result.json");
+        std::fs::write(
+            &report,
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"native_hmenu":true,"registered_tray_icon":false,"observed":observed}),
+            )?,
+        )?;
+        println!("{}", report.display());
+        Ok(())
     }
 
     #[test]

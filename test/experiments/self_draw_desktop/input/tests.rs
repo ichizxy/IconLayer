@@ -65,6 +65,7 @@ fn layer_coverage_controls_pointer_marquee_and_activation() {
     let items = [upper, lower]; // Lower deliberately sorts last.
     let layers = LayerMask {
         upper: BTreeSet::from([upper.id]),
+        desktop_stack: Default::default(),
         chrome: vec![rect(20, 12, 95, 34)],
         lower_covers: Vec::new(),
         decoration_labels: Vec::new(),
@@ -99,6 +100,7 @@ fn layer_coverage_controls_pointer_marquee_and_activation() {
     send(Event::LeftUp(pt(52, 65), PLAIN, 520));
     assert_eq!(driver.state.selected(), &BTreeSet::from([upper.id]));
     let opaque = LayerMask {
+        desktop_stack: Default::default(),
         lower_covers: vec![rect(20, 34, 95, 90)],
         upper: layers.upper.clone(),
         chrome: layers.chrome.clone(),

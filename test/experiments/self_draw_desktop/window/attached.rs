@@ -986,6 +986,12 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
             };
             if let Some((index, _)) = &primary_organizer {
                 organizer_ipc::set_route(controller.0, layers[*index].window.0)?;
+                if let Some(tray) = &tray {
+                    let mut model = layers[*index].state.model.borrow_mut();
+                    let mode = tray.placement();
+                    mode.set(model.geometry.desktop_mode);
+                    model.tray_placement = Some(mode);
+                }
             }
             report_count(item_count);
             if SetTimer(Some(controller.0), CHECK, 750, None) == 0 {
@@ -1019,6 +1025,25 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                                     if let Some((primary, _)) = &primary_organizer {
                                         let layer = &layers[*primary];
                                         application::create_box(layer.window.0, &layer.state);
+                                    }
+                                    continue;
+                                }
+                                application::SET_PLACEMENT => {
+                                    if let Some((primary, _)) = &primary_organizer {
+                                        let mode = match message.wParam.0 {
+                                            0 => organizer::DesktopPlacementMode::Grid,
+                                            1 => organizer::DesktopPlacementMode::Free,
+                                            _ => continue,
+                                        };
+                                        let layer = &layers[*primary];
+                                        layer.state.organize(
+                                            layer.window.0,
+                                            organization::Intent::Commit(
+                                                organizer::Command::SetDesktopPlacementMode {
+                                                    mode,
+                                                },
+                                            ),
+                                        );
                                     }
                                     continue;
                                 }

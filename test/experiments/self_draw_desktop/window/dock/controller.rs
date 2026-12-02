@@ -68,7 +68,7 @@ fn rect(rect: Rect) -> [i32; 4] {
 impl Model {
     pub(in crate::window) fn organizer_ui(&self) -> Value {
         if !self.content_visible() {
-            return json!({"create":null,"overflow_control":null,"boxes":[],"docks":[],"pending_boxes":[],"overflow":[],"unplaced_docks":[],"animation_timer_active":false});
+            return json!({"desktop_placement_mode":self.geometry.desktop_mode,"create":null,"overflow_control":null,"boxes":[],"docks":[],"pending_boxes":[],"overflow":[],"unplaced_docks":[],"animation_timer_active":false});
         }
         let mut ordinary = self.geometry.inspect();
         let docks = self.inspect_docks();

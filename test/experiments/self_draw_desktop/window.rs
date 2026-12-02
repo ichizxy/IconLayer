@@ -89,6 +89,7 @@ struct Model {
     outbound_drag: Option<Rc<transfer::LocalDrag>>,
     outbound_press: BTreeMap<usize, shell::drag_drop::PressWitness>,
     page_drag: Option<organization::DragGrip>,
+    tray_placement: Option<Rc<Cell<organizer::DesktopPlacementMode>>>,
     geometry: Geometry,
     dock: dock::Controller,
     organizer_press: Option<organization::Press>,
@@ -183,6 +184,7 @@ impl Model {
             outbound_drag: None,
             outbound_press: BTreeMap::new(),
             page_drag: None,
+            tray_placement: None,
             geometry: Geometry::default(),
             dock: dock::Controller::default(),
             organizer_press: None,
@@ -445,6 +447,9 @@ impl Model {
             .motion
             .reproject(&self.geometry.docks, &geometry.docks, at);
         self.geometry = geometry;
+        if let Some(mode) = &self.tray_placement {
+            mode.set(self.geometry.desktop_mode);
+        }
         self.artwork.dirty();
         self.organizer_press = None;
         self.organizer_aim = None;
@@ -466,6 +471,19 @@ impl Model {
         self.hits.clear();
         self.hits
             .extend(self.visuals.iter().map(|visual| visual.item));
+        if !self.geometry.layers.desktop_stack.is_empty() {
+            self.hits.sort_by_key(|item| {
+                (
+                    self.geometry.boxed(item.id),
+                    self.geometry
+                        .layers
+                        .desktop_stack
+                        .get(&item.id)
+                        .copied()
+                        .unwrap_or(0),
+                )
+            });
+        }
     }
     fn sync_hit_layout(&mut self) {
         self.rebuild_hits();
@@ -978,8 +996,7 @@ impl Model {
         let box_insertion = preview.as_ref().and_then(|preview| {
             let slot = preview.box_insertion.as_ref()?;
             Some(
-                json!({"id":slot.id,"before":slot.before,"rect":rect(slot.rect),
-                "state": if preview.rejection.is_some() { "blocked" } else { "available" }}),
+                json!({"id":slot.id,"before":slot.before,"rect":rect(slot.rect),"state":"available"}),
             )
         });
         let desktop_preview = preview
@@ -987,8 +1004,9 @@ impl Model {
             .filter(|preview| !preview.frames.is_empty())
             .map(|preview| {
                 json!({
-                    "state": if preview.rejection.is_some() { "blocked" } else { "available" },
-                    "rects":preview.frames.iter().copied().map(rect).collect::<Vec<_>>()
+            "state": if preview.stacked { "stacked" } else { "available" },
+            "rects":preview.frames.iter().copied().map(rect).collect::<Vec<_>>(),
+                "displaced":preview.displaced.iter().map(|shift| json!({"item":shift.item,"rect":rect(shift.rect)})).collect::<Vec<_>>()
                 })
             });
         json!({
@@ -1663,11 +1681,6 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                         return None;
                     }
                     let point = model.pointer?;
-                    if let Some(preview) = model.organizer_placement_preview()
-                        && preview.rejection.is_some()
-                    {
-                        return Some(IDC_NO);
-                    }
                     if model.dock_furniture_at(point) {
                         return Some(IDC_HAND);
                     }

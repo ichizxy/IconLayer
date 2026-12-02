@@ -10,6 +10,7 @@ use windows::core::PCWSTR;
 
 const CLASS: PCWSTR = w!("DesktopOrganizer.DesktopDrawing.Control.v1");
 pub(super) const NEW_BOX: u32 = WM_APP + 0x59;
+pub(super) const SET_PLACEMENT: u32 = WM_APP + 0x5a;
 
 pub(super) fn create_box(hwnd: HWND, layer: &Window) {
     layer.organize(hwnd, organization::Intent::Create);
@@ -35,6 +36,7 @@ pub(super) fn set_window_icon(window: HWND, icons: &AppIcons) {
 struct State {
     tray: RefCell<Tray>,
     controller: HWND,
+    placement: Rc<Cell<organizer::DesktopPlacementMode>>,
 }
 
 pub(super) struct TrayOwner {
@@ -93,6 +95,7 @@ impl TrayOwner {
             let state = Box::new(State {
                 tray: RefCell::new(tray),
                 controller,
+                placement: Rc::default(),
             });
             SetWindowLongPtrW(window, GWLP_USERDATA, &*state as *const State as isize);
             Ok(Self {
@@ -114,6 +117,10 @@ impl TrayOwner {
 
     pub(super) fn icons(&self) -> &AppIcons {
         &self.icons
+    }
+
+    pub(super) fn placement(&self) -> Rc<Cell<organizer::DesktopPlacementMode>> {
+        self.state.placement.clone()
     }
 }
 
@@ -139,7 +146,7 @@ unsafe extern "system" fn control(window: HWND, message: u32, w: WPARAM, l: LPAR
             if let Ok(mut tray) = state.tray.try_borrow_mut()
                 && (message == tray::MESSAGE || message == tray.taskbar_created())
             {
-                if let Some(action) = tray.handle(message, w, l) {
+                if let Some(action) = tray.handle(message, w, l, state.placement.get()) {
                     dispatch_action(state.controller, action);
                 }
                 return LRESULT(0);
@@ -154,6 +161,10 @@ pub(super) fn dispatch_action(controller: HWND, action: TrayAction) {
         match action {
             TrayAction::NewBox => {
                 let _ = PostMessageW(Some(controller), NEW_BOX, WPARAM(0), LPARAM(0));
+            }
+            TrayAction::SetPlacement(mode) => {
+                let value = usize::from(mode == organizer::DesktopPlacementMode::Free);
+                let _ = PostMessageW(Some(controller), SET_PLACEMENT, WPARAM(value), LPARAM(0));
             }
             TrayAction::OpenSettings => {
                 let _ = PostMessageW(Some(controller), settings::OPEN, WPARAM(0), LPARAM(0));

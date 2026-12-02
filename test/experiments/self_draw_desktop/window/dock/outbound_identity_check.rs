@@ -272,17 +272,27 @@ fn check_managed_return() -> Result<()> {
     assert_eq!(item(&a).cell, wanted);
     assert_eq!(item(&c).cell, initial_c);
 
-    let layout = fs::read(&store)?;
     let now = snapshot();
-    let blocked = run(
+    let occupied = run(
         center(item(&a).image),
         center(item(&c).image),
-        DROPEFFECT_NONE,
+        DROPEFFECT_LINK,
         None,
     )?;
-    assert_eq!(blocked["desktop_preview"]["state"], "blocked");
-    assert_eq!(snapshot(), now);
-    assert_eq!(fs::read(&store)?, layout);
+    assert_eq!(
+        occupied["desktop_preview"]["displaced"][0]["item"],
+        c.as_str()
+    );
+    assert_eq!(item(&a).cell, initial_c);
+    assert_ne!(item(&c).cell, initial_c);
+    assert_eq!(snapshot().revision, now.revision + 1);
+    probe
+        .state
+        .model
+        .borrow_mut()
+        .commit_organizer(Command::Undo)?;
+    assert_eq!(snapshot().items, now.items);
+    assert_eq!(item(&c).cell, initial_c);
 
     let ref_icon = {
         let mut model = probe.state.model.borrow_mut();
@@ -353,7 +363,7 @@ fn check_managed_return() -> Result<()> {
         serde_json::to_vec_pretty(&json!({
             "private_registered_target":true,"ole_leave_and_return_driven":true,
             "native_source_started_through_explicit_directory_gate":true,"physical_mouse_delivery":false,"actual_marker_pixels":true,
-            "box_insertion":boxed,"desktop_placement":desktop,"blocked":blocked,"moved_reference":reference,
+            "box_insertion":boxed,"desktop_placement":desktop,"occupied_grid":occupied,"moved_reference":reference,
             "loose_c_preserved":true,"exact_replacement_after_source_release_rejected":true,
             "disk_unchanged_by_drop":true,"open_dispatches":0,
         }))?,
