@@ -356,20 +356,24 @@ fn native_ole_private_reference_and_cancel() -> Result<()> {
     // WM_DESTROY's early revocation renders the old source incapable of
     // running its native drag loop, including from a nested teardown path.
     let lease = active.lease();
-    let shown = DisplayedSource::new(resolve(&cancel_file)?, cancel_file.clone(), None)?;
+    let shown = DisplayedSource::new(
+        resolve(&cancel_file)?,
+        cancel_file.clone(),
+        Some(PressWitness::Entry(EntryWitness::read(&cancel_file)?)),
+    )?;
     unsafe {
         // This enters DoDragDrop on the private desktop, with no physical
         // cursor/window interaction and an Escape queued to the test STA.
         PostThreadMessageW(GetCurrentThreadId(), WM_KEYDOWN, WPARAM(0x1b), LPARAM(1))?;
     }
     assert_eq!(
-        start_drag(&lease, std::slice::from_ref(&shown))?,
+        start_drag(&lease, std::slice::from_ref(&shown), || true)?,
         DROPEFFECT_NONE
     );
     window_destroying(window.0);
     assert!(!lease.valid());
     assert_eq!(
-        start_drag(&lease, std::slice::from_ref(&shown))?,
+        start_drag(&lease, std::slice::from_ref(&shown), || true)?,
         DROPEFFECT_NONE
     );
     assert_eq!(text(&cancel_file)?.as_deref(), Some(PAYLOAD));

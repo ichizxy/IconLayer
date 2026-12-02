@@ -544,6 +544,17 @@ impl Input {
         })
     }
 
+    #[cfg(windows)]
+    pub(crate) fn pressed_drag_items(&self) -> Option<&BTreeSet<usize>> {
+        let Some(Gesture::Item(press)) = self.gesture.as_ref() else {
+            return None;
+        };
+        self.selection
+            .ids
+            .contains(&press.click.id)
+            .then_some(&self.selection.ids)
+    }
+
     pub fn tracking(&self) -> bool {
         self.gesture.is_some()
     }

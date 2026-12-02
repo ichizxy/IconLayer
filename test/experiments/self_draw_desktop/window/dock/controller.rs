@@ -355,11 +355,12 @@ impl Model {
     }
 
     pub(in crate::window) fn dock_transfer_source(&self) -> Option<(BoxId, &Entry)> {
-        let press = self
-            .dock
-            .press
-            .as_ref()
-            .filter(|press| press.dragged && !press.right)?;
+        self.dock.press.as_ref().filter(|press| press.dragged)?;
+        self.dock_pressed_source()
+    }
+
+    pub(in crate::window) fn dock_pressed_source(&self) -> Option<(BoxId, &Entry)> {
+        let press = self.dock.press.as_ref().filter(|press| !press.right)?;
         let Target::Tile(id, TileKey::Item { item }) = &press.target else {
             return None;
         };

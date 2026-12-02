@@ -1,8 +1,9 @@
 //! Shell produces the outgoing data object and performs native optimized moves.
 //! The callback's receipts alone cannot authorize deleting a source.
+use super::source_witness::{EntryWitness, PressWitness};
 use super::{Lease, Result, TRANSFER, data};
-use crate::{desktop::Pidl, host::observe_file};
-use std::{cell::Cell, ffi::c_void, fmt, fs, io::ErrorKind, path::PathBuf, rc::Rc};
+use crate::desktop::Pidl;
+use std::{cell::Cell, ffi::c_void, fmt, io::ErrorKind, path::PathBuf, rc::Rc};
 use windows::{
     Win32::{
         Foundation::{
@@ -98,23 +99,27 @@ impl DisplayedSource {
     pub(crate) fn new(
         item: IShellItem,
         path: PathBuf,
-        expected: Option<organizer::ItemId>,
+        expected: Option<PressWitness>,
     ) -> Result<Self> {
         let binding = data::ShellItem::new(item)?;
         if binding.path != path {
             return Err("拖放源的 Shell 路径已变更".into());
         }
         let file = if binding.filesystem {
-            let present = observe_file(&path).map(|witness| witness.key);
-            if expected
-                .as_ref()
-                .is_some_and(|expected| present.as_ref() != Some(expected))
-                || fs::symlink_metadata(&path).is_err()
-            {
+            let expected =
+                expected.ok_or("按下时无法核实文件系统源的身份；未向 Windows 提交拖放")?;
+            let present = EntryWitness::read(&path).map_err(|_| source_changed())?;
+            if !expected.matches(&present) {
                 return Err(source_changed());
             }
-            Some(SourceEntry { path, key: present })
+            Some(SourceEntry {
+                path,
+                witness: present,
+            })
         } else {
+            if expected.is_some() {
+                return Err(source_changed());
+            }
             None
         };
         Ok(Self {
@@ -130,7 +135,11 @@ fn source_changed() -> Box<dyn std::error::Error> {
 
 /// Run the native drag loop. Call with no window/model borrow or mouse capture.
 /// The registration lease invalidates even while the loop dispatches messages.
-pub(crate) fn start_drag(lease: &Lease, items: &[DisplayedSource]) -> Result<DROPEFFECT> {
+pub(crate) fn start_drag(
+    lease: &Lease,
+    items: &[DisplayedSource],
+    allow_release: impl Fn() -> bool + 'static,
+) -> Result<DROPEFFECT> {
     if !lease.valid() || ACTIVE_SOURCE.get().is_some() {
         return Ok(DROPEFFECT_NONE);
     }
@@ -163,6 +172,7 @@ pub(crate) fn start_drag(lease: &Lease, items: &[DisplayedSource]) -> Result<DRO
         lease: lease.clone(),
         sources: sources.clone(),
         changed: changed.clone(),
+        allow_release: Box::new(allow_release),
     }
     .into();
     let (status, immediate) = drive(&data, &source, allowed)?;
@@ -281,7 +291,7 @@ struct MoveSources(Vec<SourceEntry>);
 #[derive(Clone)]
 struct SourceEntry {
     path: PathBuf,
-    key: Option<organizer::ItemId>,
+    witness: EntryWitness,
 }
 
 #[derive(PartialEq, Eq)]
@@ -293,15 +303,9 @@ enum SourceState {
 
 impl SourceEntry {
     fn state(&self) -> SourceState {
-        match fs::symlink_metadata(&self.path) {
+        match EntryWitness::read(&self.path) {
             Err(error) if error.kind() == ErrorKind::NotFound => SourceState::Vacated,
-            Ok(_)
-                if self.key.as_ref().is_some_and(|key| {
-                    observe_file(&self.path).is_some_and(|current| current.key == *key)
-                }) =>
-            {
-                SourceState::Original
-            }
+            Ok(witness) if witness == self.witness => SourceState::Original,
             _ => SourceState::Unverified,
         }
     }
@@ -319,9 +323,8 @@ impl MoveSources {
                 }
                 // Check the selected directory entry, not a shortcut or
                 // reparse point's target. No source handles lock a native move.
-                fs::symlink_metadata(&source.path)?;
                 Ok(SourceEntry {
-                    key: observe_file(&source.path).map(|observation| observation.key),
+                    witness: EntryWitness::read(&source.path)?,
                     path: source.path,
                 })
             })
@@ -330,15 +333,9 @@ impl MoveSources {
     }
 
     fn still_present(&self) -> bool {
-        self.0.iter().all(|entry| {
-            // A provider without a local file ID keeps its previous Shell
-            // behavior; never reinterpret a known witness as merely a path.
-            if entry.key.is_some() {
-                entry.state() == SourceState::Original
-            } else {
-                fs::symlink_metadata(&entry.path).is_ok()
-            }
-        })
+        self.0
+            .iter()
+            .all(|entry| entry.state() == SourceState::Original)
     }
 
     fn incomplete(&self, reason: &'static str) -> Box<dyn std::error::Error> {
@@ -408,6 +405,7 @@ struct Source {
     lease: Lease,
     sources: Rc<MoveSources>,
     changed: Rc<Cell<bool>>,
+    allow_release: Box<dyn Fn() -> bool>,
 }
 
 impl IDropSource_Impl for Source_Impl {
@@ -416,6 +414,8 @@ impl IDropSource_Impl for Source_Impl {
             DRAGDROP_S_CANCEL
         } else if keys.contains(MK_LBUTTON) {
             S_OK
+        } else if !(self.allow_release)() {
+            DRAGDROP_S_CANCEL
         } else if self.sources.still_present() {
             DRAGDROP_S_DROP
         } else {

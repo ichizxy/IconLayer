@@ -86,6 +86,7 @@ struct Model {
     external_cache: BTreeMap<organizer::ItemId, Entry>,
     ole_feedback: Option<(Point, DROPEFFECT)>,
     outbound_reference: Option<transfer::ReferenceSource>,
+    outbound_press: BTreeMap<usize, shell::drag_drop::PressWitness>,
     geometry: Geometry,
     dock: dock::Controller,
     organizer_press: Option<organization::Press>,
@@ -177,6 +178,7 @@ impl Model {
             external_cache,
             ole_feedback: None,
             outbound_reference: None,
+            outbound_press: BTreeMap::new(),
             geometry: Geometry::default(),
             dock: dock::Controller::default(),
             organizer_press: None,
@@ -1079,6 +1081,14 @@ impl Window {
                 Some(intent) => (None, intent),
                 None => (state.send(event), None),
             };
+            if matches!(event, Event::LeftDown(..)) && self.transfer.borrow().is_some() {
+                state.remember_outbound_press();
+            } else if matches!(
+                event,
+                Event::LeftUp(..) | Event::Cancel | Event::Focus(false)
+            ) {
+                state.outbound_press.clear();
+            }
             if !matches!(action, Some(Action::Drop { .. })) {
                 state.set_drag(window, &*self.host);
             }

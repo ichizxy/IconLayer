@@ -76,15 +76,21 @@ pub(crate) fn observe_file(path: &Path) -> Option<FileObservation> {
     }
     Some(FileObservation {
         links: info.nNumberOfLinks,
-        key: organizer::ItemId::new(format!(
-            "file:{:08x}:{:08x}{:08x}:{:08x}{:08x}",
-            info.dwVolumeSerialNumber,
-            info.nFileIndexHigh,
-            info.nFileIndexLow,
-            info.ftCreationTime.dwHighDateTime,
-            info.ftCreationTime.dwLowDateTime
-        )),
+        key: file_information_key(&info),
     })
+}
+
+pub(crate) fn file_information_key(
+    info: &windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+) -> organizer::ItemId {
+    organizer::ItemId::new(format!(
+        "file:{:08x}:{:08x}{:08x}:{:08x}{:08x}",
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        info.ftCreationTime.dwHighDateTime,
+        info.ftCreationTime.dwLowDateTime
+    ))
 }
 
 pub(crate) trait Host {

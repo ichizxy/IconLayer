@@ -4,6 +4,7 @@
 mod data;
 mod folder;
 mod source;
+mod source_witness;
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +14,7 @@ pub(crate) use source::MoveIncomplete;
 pub(crate) use source::{DisplayedSource, start_drag};
 #[cfg(test)]
 pub(crate) use source::{with_drag_driver_for_test, with_local_payload_for_test};
+pub(crate) use source_witness::{EntryWitness, PressWitness};
 
 use crate::Result;
 use std::{

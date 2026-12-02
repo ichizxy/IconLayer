@@ -4,10 +4,10 @@
 
 ## 从这里开始
 
-[在用盒子分层 Release](../target/desktop-drawing-box-layers/release/desktop-drawing.exe)（源码 `f130f73`）已接管当前双屏。[拖放候选](../target/desktop-drawing-organizer-outbound/release/desktop-drawing.exe) 未替换在用版。从仓库根目录打开候选的安全预览：
+[在用盒子分层 Release](../target/desktop-drawing-box-layers/release/desktop-drawing.exe)（源码 `f130f73`）已接管当前双屏。[拖放候选](../target/desktop-drawing-organizer-outbound-reviewed/release/desktop-drawing.exe) 未替换在用版。从仓库根目录打开候选的安全预览：
 
 ```powershell
-& .\target\desktop-drawing-organizer-outbound\release\desktop-drawing.exe --preview
+& .\target\desktop-drawing-organizer-outbound-reviewed\release\desktop-drawing.exe --preview
 ```
 
 预览用可丢弃样例，不读取个人布局或接管桌面。直接双击 EXE 或裸 `cargo run` 会尝试接管真实桌面。回到原生桌面可用托盘「恢复原生桌面并退出」、**Ctrl+Alt+Shift+D**，或从仓库根目录运行：

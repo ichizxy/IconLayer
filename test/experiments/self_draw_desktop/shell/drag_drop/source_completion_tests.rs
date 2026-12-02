@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 use crate::shell::drag_drop::{MoveIncomplete, folder::NativeFolder, resolve};
 use serde_json::{Value, json};
 use std::{

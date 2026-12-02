@@ -2,7 +2,7 @@ use super::*;
 use std::cell::Cell;
 use windows::Win32::{
     Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, POINTL},
-    System::SystemServices::{MK_CONTROL, MK_LBUTTON, MODIFIERKEYS_FLAGS},
+    System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS},
 };
 
 #[test]
@@ -36,6 +36,11 @@ fn mouse(window: HWND, message: u32, point: Point, flags: MODIFIERKEYS_FLAGS) {
 }
 
 fn gesture(probe: &Probe, from: Point, to: Point, mods: MODIFIERKEYS_FLAGS) {
+    mouse(probe.hwnd, WM_LBUTTONDOWN, from, MK_LBUTTON);
+    move_and_release(probe, to, mods);
+}
+
+fn move_and_release(probe: &Probe, to: Point, mods: MODIFIERKEYS_FLAGS) {
     let mut old = [0u8; 256];
     unsafe {
         assert_ne!(keys::GetKeyboardState(old.as_mut_ptr()), 0);
@@ -53,9 +58,474 @@ fn gesture(probe: &Probe, from: Point, to: Point, mods: MODIFIERKEYS_FLAGS) {
     unsafe {
         assert_ne!(keys::SetKeyboardState(old.as_ptr()), 0);
     }
-    mouse(probe.hwnd, WM_LBUTTONDOWN, from, MK_LBUTTON);
     mouse(probe.hwnd, WM_MOUSEMOVE, to, mods | MK_LBUTTON);
     mouse(probe.hwnd, WM_LBUTTONUP, to, mods);
+}
+
+#[test]
+#[ignore = "uses only private-window NTFS junction and Shell drop fixtures"]
+fn organizer_outbound_junction_binds_the_entry_at_press_and_release() {
+    std::thread::spawn(|| check_junction().map_err(|error| error.to_string()))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+#[ignore = "two real owned layer HWNDs on a private desktop; resolved cursor HWND supplied by the fixture"]
+fn organizer_outbound_cannot_release_on_another_owned_layer() {
+    std::thread::spawn(|| check_sibling().map_err(|error| error.to_string()))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+fn check_sibling() -> Result<()> {
+    use crate::window::transfer::allow_outbound_release;
+    use shell::drag_drop::{
+        Destination, DisplayedSource, EntryWitness, PressWitness, Registration, resolve,
+        start_drag, with_drag_driver_for_test,
+    };
+    let _private = IsolatedDesktop::enter()?;
+    unsafe {
+        OleInitialize(None)?;
+    }
+    struct Ole;
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() };
+        }
+    }
+    let _ole = Ole;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let output = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+        .join("test/output/self-draw-desktop")
+        .join(format!("outbound-sibling-{}-{stamp}", std::process::id()));
+    let dest = output.join("external-directory");
+    fs::create_dir_all(&dest)?;
+    let source = output.join("source.txt");
+    fs::write(&source, b"external destination witness")?;
+    let item = DisplayedSource::new(
+        resolve(&source)?,
+        source.clone(),
+        Some(PressWitness::Entry(EntryWitness::read(&source)?)),
+    )?;
+    attached::with_owned_layer_fixtures(|[main, sibling]| {
+        let outside = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                100,
+                100,
+                80,
+                80,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        struct OwnWindow(HWND);
+        impl Drop for OwnWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        let _outside = OwnWindow(outside);
+        let outgoing = Registration::new(main, |_, _| None, |_, _, _| Ok(false), |_| {})?;
+        let resolved = resolve(&dest)?;
+        let incoming = Registration::new(
+            outside,
+            move |_, _| Some(Destination::Folder(resolved.clone())),
+            |_, _, _| Ok(false),
+            |_| {},
+        )?;
+        assert!(allow_outbound_release(main, main));
+        assert!(!allow_outbound_release(main, sibling));
+        assert!(allow_outbound_release(main, outside));
+        let receiver = Rc::new(Cell::new(outside));
+        for return_to_sibling in [true, false] {
+            receiver.set(outside);
+            let target = incoming.registered_target_for_test();
+            let during = receiver.clone();
+            let release = receiver.clone();
+            let effect = with_drag_driver_for_test(
+                move |data, drop_source, allowed| {
+                    let at = POINTL { x: 115, y: 115 };
+                    let mut hover = allowed;
+                    unsafe {
+                        target.DragEnter(data, MK_LBUTTON | MK_CONTROL, at, &mut hover)?;
+                    }
+                    if hover != DROPEFFECT_COPY {
+                        return Err("real external directory did not negotiate Copy".into());
+                    }
+                    if return_to_sibling {
+                        unsafe {
+                            target.DragLeave()?;
+                        }
+                        during.set(sibling);
+                    }
+                    let status = unsafe { drop_source.QueryContinueDrag(false, MK_CONTROL) };
+                    let expected = if return_to_sibling {
+                        DRAGDROP_S_CANCEL
+                    } else {
+                        DRAGDROP_S_DROP
+                    };
+                    if status != expected {
+                        return Err(format!("unexpected IDropSource release: {status:?}").into());
+                    }
+                    let mut immediate = DROPEFFECT_NONE;
+                    if status == DRAGDROP_S_DROP {
+                        immediate = allowed;
+                        unsafe {
+                            target.Drop(data, MK_CONTROL, at, &mut immediate)?;
+                        }
+                    }
+                    Ok((status, immediate))
+                },
+                || {
+                    start_drag(&outgoing.lease(), std::slice::from_ref(&item), move || {
+                        allow_outbound_release(main, release.get())
+                    })
+                },
+            )?;
+            if return_to_sibling {
+                assert_eq!(effect, DROPEFFECT_NONE);
+                assert_eq!(fs::read_dir(&dest)?.count(), 0);
+            } else {
+                assert_eq!(effect, DROPEFFECT_COPY);
+                assert_eq!(fs::read(dest.join("source.txt"))?, fs::read(&source)?);
+            }
+        }
+        Ok(())
+    })?;
+    assert_eq!(fs::read(&source)?, b"external destination witness");
+    let result = output.join("result.json");
+    fs::write(
+        &result,
+        serde_json::to_vec_pretty(
+            &json!({"private_desktop":true,"two_actual_owned_layer_hwnds":true,
+        "cursor_hwnd_supplied_by_fixture":true,"source_released_to_sibling_before_drop_cancelled":true,"actual_unrelated_window_directory_copy":true,"origin_is_not_filtered":true}),
+        )?,
+    )?;
+    println!("{}", result.display());
+    Ok(())
+}
+
+fn junction_at(link: &Path, target: &Path) -> Result<()> {
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::{GENERIC_WRITE, HANDLE},
+        Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},
+        System::{
+            IO::DeviceIoControl, Ioctl::FSCTL_SET_REPARSE_POINT,
+            SystemServices::IO_REPARSE_TAG_MOUNT_POINT,
+        },
+    };
+    fs::create_dir(link)?; // The mount point is a new empty directory we own.
+    let file = fs::OpenOptions::new()
+        .access_mode(GENERIC_WRITE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(link)?;
+    let print: Vec<_> = target.as_os_str().encode_wide().collect();
+    let substitute: Vec<_> = r"\??\"
+        .encode_utf16()
+        .chain(print.iter().copied())
+        .collect();
+    let substitute_len = u16::try_from(substitute.len() * 2)?;
+    let print_len = u16::try_from(print.len() * 2)?;
+    let mut body = Vec::new();
+    for unit in [0, substitute_len, substitute_len + 2, print_len]
+        .into_iter()
+        .chain(substitute)
+        .chain([0])
+        .chain(print)
+        .chain([0])
+    {
+        body.extend(unit.to_le_bytes());
+    }
+    let mut buffer = Vec::new();
+    buffer.extend(IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buffer.extend(u16::try_from(body.len())?.to_le_bytes());
+    buffer.extend([0, 0]);
+    buffer.extend(body);
+    let mut bytes = 0;
+    unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            FSCTL_SET_REPARSE_POINT,
+            Some(buffer.as_ptr().cast()),
+            buffer.len() as u32,
+            None,
+            0,
+            Some(&mut bytes),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+fn check_junction() -> Result<()> {
+    use organizer::{Bounds, BoxId, Command, DockSettings};
+    use shell::drag_drop::{DisplayedSource, EntryWitness, resolve, with_drag_driver_for_test};
+    let isolated = IsolatedDesktop::enter()?;
+    assert_ne!(isolated.owned, isolated.input);
+    unsafe {
+        OleInitialize(None)?;
+    }
+    struct Ole;
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() };
+        }
+    }
+    let _ole = Ole;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let output = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+        .join("test/output/self-draw-desktop")
+        .join(format!("outbound-junction-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&output)?;
+    let root = std::env::temp_dir().join(format!(
+        "DesktopDrawing.OutboundJunction.{}.{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir(&root)?;
+    let a = root.join("original-target");
+    let b = root.join("replacement-target");
+    let positive = root.join("accepted-destination");
+    let rejected = root.join("rejected-destination");
+    for path in [&a, &b, &positive, &rejected] {
+        fs::create_dir_all(path)?;
+    }
+    fs::write(a.join("original.txt"), b"original target witness")?;
+    fs::write(b.join("replacement.txt"), b"replacement target witness")?;
+    let link = root.join("A-junction");
+    let aside = root.join("saved-original-junction");
+    junction_at(&link, &a)?;
+    assert!(
+        crate::host::observe_file(&link).is_none(),
+        "Organizer must still reject reparse witnesses"
+    );
+    let original = EntryWitness::read(&link)?;
+    assert!(
+        original != EntryWitness::read(&a)?,
+        "outbound witness must identify the junction itself"
+    );
+    assert!(DisplayedSource::new(resolve(&link)?, link.clone(), None).is_err());
+    let plain = root.join("B-ordinary.txt");
+    fs::write(&plain, b"unchanged selected peer")?;
+    let store = output.join("layout.json");
+    let probe = Probe::new_in(
+        &[&link, &plain, &positive, &rejected],
+        true,
+        Some(store.clone()),
+    )?;
+    probe.state.bind_transfer(probe.hwnd)?;
+    let (pin, native_link, native_plain, positive_at, rejected_at) = {
+        let mut model = probe.state.model.borrow_mut();
+        let id_for = |path: &Path| {
+            model
+                .entries
+                .iter()
+                .find(|e| e.path == path)
+                .map(|e| (e.id, e.identity.clone()))
+                .unwrap()
+        };
+        let (link_render, item) = id_for(&link);
+        let plain_id = id_for(&plain).0;
+        let positive_id = id_for(&positive).0;
+        let rejected_id = id_for(&rejected).0;
+        model.commit_organizer(Command::AddBox {
+            title: "Owner".into(),
+            bounds: Bounds {
+                x: 315,
+                y: 75,
+                width: 290,
+                height: 225,
+            },
+        })?;
+        model.commit_organizer(Command::Place {
+            item: item.clone(),
+            home: Home::Box(BoxId(1)),
+        })?;
+        model.commit_organizer(Command::AddDock {
+            title: "Pins".into(),
+            bounds: Bounds::default(),
+            settings: DockSettings::default(),
+        })?;
+        model.commit_organizer(Command::PinItems {
+            id: BoxId(2),
+            items: vec![item],
+            sources: vec![],
+            before: None,
+        })?;
+        model.paint(probe.hwnd, &*probe.host)?;
+        let visual = |id| center(model.visuals.iter().find(|v| v.item.id == id).unwrap().icon);
+        (
+            center(read_rect(
+                &model.inspect_docks()["docks"][0]["tiles"][0]["hit"],
+            )),
+            visual(link_render),
+            visual(plain_id),
+            visual(positive_id),
+            visual(rejected_id),
+        )
+    };
+    let layout_bytes = fs::read(&store)?;
+    let original_files = fs::read(&plain)?;
+    let target = probe
+        .state
+        .transfer
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .registered_target_for_test();
+    let to_screen = |point| {
+        let point = screen(probe.hwnd, point);
+        POINTL {
+            x: point.x,
+            y: point.y,
+        }
+    };
+    let pos = to_screen(positive_at);
+    let destination = target.clone();
+    let mods = MK_CONTROL | MK_SHIFT;
+    with_drag_driver_for_test(
+        move |data, source, allowed| {
+            let mut hover = allowed;
+            unsafe {
+                destination.DragEnter(data, mods | MK_LBUTTON, pos, &mut hover)?;
+            }
+            let release = unsafe { source.QueryContinueDrag(false, mods) };
+            if hover != DROPEFFECT_LINK || release != DRAGDROP_S_DROP {
+                return Err("unchanged reparse entry did not negotiate a native link".into());
+            }
+            let mut result = allowed;
+            unsafe {
+                destination.Drop(data, mods, pos, &mut result)?;
+            }
+            Ok((release, result))
+        },
+        || gesture(&probe, pin, positive_at, mods),
+    );
+    assert_eq!(probe.state.model.borrow().last["effect"], "link");
+    let created = fs::read_dir(&positive)?
+        .next()
+        .ok_or("No native shortcut")??
+        .path();
+    let mut raw = [0u16; 1024];
+    unsafe {
+        let shortcut: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let persist: IPersistFile = shortcut.cast()?;
+        persist.Load(
+            PCWSTR(shell::wide(&created).as_ptr()),
+            windows::Win32::System::Com::STGM_READ,
+        )?;
+        shortcut.GetPath(&mut raw, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
+    }
+    let resolved = PathBuf::from(OsString::from_wide(
+        &raw[..raw.iter().position(|&word| word == 0).unwrap()],
+    ));
+    assert_eq!(resolved, link);
+
+    // Replace exactly the pressed junction name before entering OLE.
+    mouse(probe.hwnd, WM_LBUTTONDOWN, pin, MK_LBUTTON);
+    fs::rename(&link, &aside)?;
+    junction_at(&link, &b)?;
+    let reached = Rc::new(Cell::new(false));
+    let called = reached.clone();
+    with_drag_driver_for_test(
+        move |_, _, _| {
+            called.set(true);
+            Ok((DRAGDROP_S_CANCEL, DROPEFFECT_NONE))
+        },
+        || move_and_release(&probe, rejected_at, MK_CONTROL),
+    );
+    assert!(!reached.get());
+    let before = probe.state.model.borrow().last.clone();
+    assert!(before["error"].as_str().is_some_and(|e| e.contains("替换")));
+    assert!(EntryWitness::read(&link)? != original);
+    fs::remove_dir(&link)?; // this removes just the owned junction entry
+    fs::rename(&aside, &link)?;
+    assert!(EntryWitness::read(&link)? == original);
+
+    // A mixed real selection is atomic: one replaced junction at OLE final
+    // release refuses both the junction and the unchanged ordinary peer.
+    for (p, flags) in [
+        (native_plain, MODIFIERKEYS_FLAGS(0)),
+        (native_link, MK_CONTROL),
+    ] {
+        mouse(probe.hwnd, WM_LBUTTONDOWN, p, flags | MK_LBUTTON);
+        mouse(probe.hwnd, WM_LBUTTONUP, p, flags);
+    }
+    assert_eq!(probe.state.model.borrow().input.selected().len(), 2);
+    let loc = link.clone();
+    let moved = aside.clone();
+    let alternate = b.clone();
+    let pos = to_screen(rejected_at);
+    let checked = Rc::new(Cell::new(false));
+    let seen = checked.clone();
+    with_drag_driver_for_test(
+        move |data, source, allowed| {
+            let mut hover = allowed;
+            unsafe {
+                target.DragEnter(data, MK_LBUTTON | MK_CONTROL, pos, &mut hover)?;
+            }
+            if hover != DROPEFFECT_COPY {
+                return Err("mixed group did not reach the native directory target".into());
+            }
+            fs::rename(&loc, &moved)?;
+            junction_at(&loc, &alternate)?;
+            let release = unsafe { source.QueryContinueDrag(false, MK_CONTROL) };
+            unsafe {
+                target.DragLeave()?;
+            }
+            seen.set(release == DRAGDROP_S_CANCEL);
+            Ok((release, DROPEFFECT_NONE))
+        },
+        || gesture(&probe, native_link, rejected_at, MK_CONTROL),
+    );
+    assert!(
+        checked.get(),
+        "the mixed gesture must be cancelled by IDropSource"
+    );
+    let after = probe.state.model.borrow().last.clone();
+    assert!(
+        after["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("未提交投放"))
+    );
+    assert_eq!(fs::read(&plain)?, original_files);
+    assert_eq!(
+        fs::read(a.join("original.txt"))?,
+        b"original target witness"
+    );
+    assert_eq!(
+        fs::read(b.join("replacement.txt"))?,
+        b"replacement target witness"
+    );
+    for folder in [&a, &b, &positive] {
+        assert_eq!(fs::read_dir(folder)?.count(), 1);
+    }
+    assert_eq!(fs::read_dir(&rejected)?.count(), 0);
+    assert_eq!(fs::read(&store)?, layout_bytes);
+    assert_eq!(probe.state.model.borrow().open_dispatches, 0);
+    fs::remove_dir(&link)?;
+    fs::remove_dir(&aside)?;
+    let result = output.join("result.json");
+    fs::write(
+        &result,
+        serde_json::to_vec_pretty(
+            &json!({"activation":"private WndProc","native_shortcut":created,"shortcut_names_original_junction":resolved,
+        "same_name_replacement_before_ole":before,"mixed_group_replacement_before_final_release":after,"targets_and_home_preserved":true,"rejected_destination_empty":true}),
+        )?,
+    )?;
+    println!("{}", result.display());
+    Ok(())
 }
 
 fn center(r: Rect) -> Point {

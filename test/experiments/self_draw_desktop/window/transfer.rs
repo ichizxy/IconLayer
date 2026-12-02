@@ -1,7 +1,7 @@
 //! The only bridge between the organized window and native OLE transfers.
 use super::*;
 use organizer::{BoxId, Command, ContainerForm, ExternalSource, ItemId, TileKey};
-use shell::drag_drop::{self, Destination, Registration, ShellItem};
+use shell::drag_drop::{self, Destination, EntryWitness, PressWitness, Registration, ShellItem};
 
 pub(super) fn restore(
     host: &dyn Host,
@@ -87,6 +87,32 @@ impl Outbound {
 }
 
 impl Model {
+    pub(super) fn remember_outbound_press(&mut self) {
+        let capture = |entry: &Entry| {
+            if let Some(key) = self.ids.displayed_file_key(entry) {
+                Some((entry.id, PressWitness::Catalogue(key.clone())))
+            } else if entry.path.is_absolute() {
+                EntryWitness::read(&entry.path)
+                    .ok()
+                    .map(|witness| (entry.id, PressWitness::Entry(witness)))
+            } else {
+                // Namespace-only objects are still eligible for Shell LINK.
+                None
+            }
+        };
+        self.outbound_press = if let Some((_, entry)) = self.dock_pressed_source() {
+            capture(entry).into_iter().collect()
+        } else if let Some(selected) = self.input.pressed_drag_items() {
+            self.entries
+                .iter()
+                .filter(|entry| selected.contains(&entry.id))
+                .filter_map(capture)
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+    }
+
     fn managed_location(&self, point: Point) -> Option<Home> {
         self.organizer.as_ref()?;
         if !self.content_visible() {
@@ -467,7 +493,7 @@ impl Window {
             && receiver != window
             && !unsafe { IsChild(window, receiver) }.as_bool()
             // Our other monitor's desktop layer is not an Explorer target.
-            && !attached::is_own_layer(receiver);
+            && allow_outbound_release(window, receiver);
         let explicit_folder = (mods.ctrl || mods.shift)
             && model
                 .physical_folder_hit(point)
@@ -497,6 +523,7 @@ impl Window {
         }
         let displayed = {
             let mut model = self.model.borrow_mut();
+            let mut press = std::mem::take(&mut model.outbound_press);
             model.outbound_reference = match &source {
                 Outbound::Reference(item) => Some(item.clone()),
                 Outbound::Selection(_) => None,
@@ -510,10 +537,7 @@ impl Window {
                         .iter()
                         .find(|entry| entry.id == *id)
                         .ok_or("拖放源已不在当前桌面")?;
-                    Ok((
-                        entry.path.clone(),
-                        model.ids.displayed_file_key(entry).cloned(),
-                    ))
+                    Ok((entry.path.clone(), press.remove(id)))
                 })
                 .collect::<Result<Vec<_>>>();
             model.dock_input(Event::Cancel);
@@ -539,7 +563,13 @@ impl Window {
                     drag_drop::DisplayedSource::new(self.host.transfer_item(&path)?, path, witness)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            drag_drop::start_drag(&lease, &items)
+            drag_drop::start_drag(&lease, &items, move || {
+                let mut pointer = POINT::default();
+                unsafe {
+                    GetCursorPos(&mut pointer).is_err()
+                        || allow_outbound_release(window, WindowFromPoint(pointer))
+                }
+            })
         })();
         self.busy.set(false);
         let incomplete = result
@@ -583,4 +613,8 @@ impl Window {
             }
         }
     }
+}
+
+pub(super) fn allow_outbound_release(source: HWND, receiver: HWND) -> bool {
+    receiver == source || !attached::is_own_layer(receiver)
 }

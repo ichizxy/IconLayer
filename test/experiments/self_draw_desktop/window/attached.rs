@@ -42,6 +42,32 @@ pub(super) fn is_own_layer(window: HWND) -> bool {
     }
 }
 
+#[cfg(test)]
+pub(super) fn with_owned_layer_fixtures(check: impl FnOnce([HWND; 2]) -> Result<()>) -> Result<()> {
+    unsafe {
+        let class = Class::register(LAYER, Some(procedure))?;
+        let create = || {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                class.0,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                80,
+                80,
+                None,
+                None,
+                Some(class.1),
+                None,
+            )
+            .map(WindowHandle)
+        };
+        let [source, peer] = [create()?, create()?];
+        check([source.0, peer.0])
+    }
+}
+
 struct Class(PCWSTR, HINSTANCE);
 impl Class {
     unsafe fn register(name: PCWSTR, procedure: WNDPROC) -> Result<Self> {
