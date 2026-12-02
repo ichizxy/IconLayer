@@ -925,3 +925,6 @@ fn desktop_into_box() -> Result<()> {
     }
     Ok(())
 }
+
+#[path = "OrganizerOriginReturnCheck.rs"]
+mod origin_return;
