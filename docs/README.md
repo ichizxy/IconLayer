@@ -4,12 +4,12 @@
 
 ## 从这里开始
 
-[在用正式版 `a242f5d`](../target/desktop-drawing-box-move-reviewed/release/desktop-drawing.exe)已接管双屏。上一版 [`38c4cf2`](../target/desktop-drawing-organizer-outbound-reviewed/release/desktop-drawing.exe)已正常退出，EXE 仅作历史保留。以下命令从仓库根目录运行。
+[上次授权部署为 `a242f5d`](../target/desktop-drawing-box-move-reviewed/release/desktop-drawing.exe)。2026-12-02 15:25 UTC 的只读检查显示：原生图标与两只 Explorer 任务栏可见，桌面绘制主进程和守护均未运行。退出原因未记录；后续以 `--status-desktop` 的读回为准。以下命令从仓库根目录运行。
 
-打开独立样例预览，不读取个人布局或接管桌面：
+打开[摆放候选 `ff1cbdc`](../target/desktop-drawing-placement-final/release/desktop-drawing.exe)的独立样例，不读取个人布局或接管桌面：
 
 ```powershell
-& .\target\desktop-drawing-box-move-reviewed\release\desktop-drawing.exe --preview
+& .\target\desktop-drawing-placement-final\release\desktop-drawing.exe --preview
 ```
 
 查询当前接管状态：
@@ -18,15 +18,15 @@
 & .\target\desktop-drawing-box-move-reviewed\release\desktop-drawing.exe --status-desktop
 ```
 
-恢复原生桌面可用托盘「恢复原生桌面并退出」、**Ctrl+Alt+Shift+D**，或运行：
+如发现仍有接管会话，可用该会话的托盘「恢复原生桌面并退出」、**Ctrl+Alt+Shift+D**，或用启动它的 EXE 执行 `--restore-desktop`（上次部署版的例子如下）。若已回到原生，无需再恢复。
 
 ```powershell
 & .\target\desktop-drawing-box-move-reviewed\release\desktop-drawing.exe --restore-desktop
 ```
 
-直接双击 EXE 或裸 `cargo run` 会尝试接管真实桌面。换版前先恢复原生，确认图标恢复且主进程和守护退出；勿覆盖在用 EXE。[本次切换与验收记录](开发与验证.md#本次正式版实机验收)。
+直接双击 EXE 或裸 `cargo run` 会尝试接管真实桌面。取得本次换版授权后，先确认原生图标可见、旧主进程和守护均已退出；勿覆盖运行中的 EXE。如果还要退回旧应用，换版前另存旧布局 JSON 和对应 `.icons` 目录（若有）；回到 Windows 原生桌面不需要这份备份。[现场记录与布局回退](开发与验证.md#本次正式版实机验收)。
 
-**新版候选 · 桌面摆放。** [`ff1cbdc`](../target/desktop-drawing-placement-final/release/desktop-drawing.exe) 尚未替换在用版。用 `--preview` 试摆放：任意位置跟手可叠放；对齐网格时抓住的图标占目标位，挡路图标依次让位。两种内部摆放都不显示红框。正式会话从托盘「桌面摆放」切换；网格全满时，可点左下数字找到被压住的项目。[安全预览、Agent 命令与验收](开发与验证.md#验证桌面摆放与原位回拖)。
+**候选摆放尚未在实桌部署。** 任意位置跟手可叠放；对齐网格时抓住的图标占目标位，挡路图标依次让位。两种内部摆放都不显示红框。接管后可从托盘「桌面摆放」切换；网格全满时，点左下数字可找到被压住的项目。[预览切换、Agent 命令和测试](开发与验证.md#验证桌面摆放与原位回拖)。
 
 ## 桌面收纳与 Dock
 
@@ -48,7 +48,7 @@
 
 项目右键提供「更换图标…」「恢复默认图标」「打开所在位置」，与系统「删除」「重命名」分开。
 
-[外观和真实 OLE 复测](开发与验证.md#外来引用与实际文件拖放)使用本页的正式版，早期阶段的 EXE 仅用于历史复现。
+[外观和 OLE 隔离复测](开发与验证.md#外来引用与实际文件拖放)不需要接管实桌。实际 Explorer 跨窗拖放尚待授权后现场验证。
 
 ## 正式桌面双击打开
 
