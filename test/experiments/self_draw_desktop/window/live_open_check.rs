@@ -26,6 +26,8 @@ use windows_sys::Win32::System::{StationsAndDesktops::*, Threading::GetCurrentTh
 
 #[path = "../../self_draw_desktop_evidence/OrganizerBoxLayersCheck.rs"]
 mod box_layers_evidence;
+#[path = "../../self_draw_desktop_evidence/OrganizerControlPanelMoveCheck.rs"]
+mod control_panel_move_evidence;
 #[path = "dock/live_check.rs"]
 mod dock_m3;
 #[path = "../../self_draw_desktop_evidence/OrganizerDockOutboundCheck.rs"]
@@ -110,6 +112,18 @@ impl Probe {
     }
 
     fn new_in(paths: &[&Path], product: bool, state_path: Option<PathBuf>) -> Result<Self> {
+        Self::new_in_at(paths, product, state_path, |index| Point {
+            x: 50,
+            y: 50 + index as i32 * 100,
+        })
+    }
+
+    fn new_in_at(
+        paths: &[&Path],
+        product: bool,
+        state_path: Option<PathBuf>,
+        native_position: impl Fn(usize) -> Point,
+    ) -> Result<Self> {
         let work = RECT {
             left: 0,
             top: 0,
@@ -133,10 +147,7 @@ impl Probe {
                     name: path.file_name().unwrap().to_string_lossy().into_owned(),
                     item,
                     desktop_pidl: Rc::new(Pidl(std::ptr::null_mut())),
-                    position: Point {
-                        x: 50,
-                        y: 50 + index as i32 * 100,
-                    },
+                    position: native_position(index),
                     folder: flags.contains(SFGAO_FOLDER),
                     filesystem: flags.contains(SFGAO_FILESYSTEM),
                     renamed: None,
