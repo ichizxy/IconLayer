@@ -745,6 +745,14 @@ impl Model {
             .and_then(|at| self.physical_folder_hit(at))
             .map(|entry| entry.id);
         let box_hot = self.hovered_box_decoration();
+        let hidden_labels = {
+            let layout = self.hit_layout();
+            self.hits
+                .iter()
+                .filter(|hit| layout.suppresses_label(hit, self.input.raised()))
+                .map(|hit| hit.id)
+                .collect()
+        };
         let Self {
             profile,
             background,
@@ -790,6 +798,7 @@ impl Model {
                 expanded: input.raised(),
                 hot: if box_hot.is_some() { None } else { *hover },
                 box_hot: box_hot.as_ref(),
+                hidden_labels: &hidden_labels,
                 marquee: input.marquee(),
                 drag,
                 folder_highlight: ole_folder
@@ -901,11 +910,14 @@ impl Model {
             "items": self.visuals.iter().filter(|_| self.content_visible()).filter_map(|v| {
                 let hit = v.item;
                 let entry = self.entries.iter().find(|entry| entry.id == hit.id)?;
+                let label_visible = !hit_layout.suppresses_label(&hit, expanded);
+                let label_hit = hit.label_at(expanded);
                 Some(json!({
                     "id":hit.id, "organizer_id":entry.identity, "source":entry.path, "name":entry.name, "filename":entry.path.file_name().map(|v| v.to_string_lossy()),
                     "layer": if self.geometry.boxed(hit.id) { "box" } else { "desktop" }, "has_exposed_pixels": hit_layout.exposed(&hit, expanded),
                     "folder":hit.folder, "cell":pt(hit.cell), "icon":rect(v.icon), "label":rect(v.label_bounds(expanded)),
-                    "hit_icon":rect(hit.icon), "hit_label":rect(hit.label_at(expanded)),
+                    "hit_icon":rect(hit.icon), "label_visible":label_visible,
+                    "hit_label":rect(if label_visible { label_hit } else { Rect { right:label_hit.left, bottom:label_hit.top, ..label_hit } }),
                     "label_lines":v.lines(expanded), "artwork_rendered":self.artwork.raster(entry.id).is_some(), "icon_alpha_bounds": self.artwork.raster(entry.id).unwrap_or(&entry.icon).alpha_bounds().map(rect),
                 }))
             }).collect::<Vec<_>>(), "last_action":self.last,

@@ -66,6 +66,8 @@ pub struct Item {
     pub icon: Rect,
     pub label: Rect,
     pub expanded_label: Rect,
+    pub label_ink: Rect,
+    pub expanded_label_ink: Rect,
     pub cell: Point,
     pub folder: bool,
 }
@@ -81,6 +83,14 @@ impl Item {
 
     pub(crate) fn painted_regions(&self, expanded: Option<usize>) -> [Rect; 2] {
         [self.image, self.label_at(expanded)]
+    }
+
+    pub(crate) fn label_ink_at(&self, expanded: Option<usize>) -> Rect {
+        if expanded == Some(self.id) {
+            self.expanded_label_ink
+        } else {
+            self.label_ink
+        }
     }
 
     fn painted_at(&self, point: Point, expanded: Option<usize>) -> bool {
@@ -116,6 +126,7 @@ pub struct LayerMask {
     pub upper: BTreeSet<usize>,
     pub chrome: Vec<Rect>,
     pub lower_covers: Vec<Rect>,
+    pub decoration_labels: Vec<Rect>,
 }
 
 impl Layout<'_> {
@@ -147,7 +158,9 @@ impl Layout<'_> {
             if !accept(item) || (covered && !self.is_upper(item.id)) {
                 continue;
             }
-            if item.painted_at(p, raised) {
+            if item.image.contains(p)
+                || (item.painted_at(p, raised) && !self.suppresses_label(item, raised))
+            {
                 return Some(item);
             }
             // Native free positions can put one item's padded hit rect over
@@ -161,6 +174,27 @@ impl Layout<'_> {
 
     fn is_upper(&self, id: usize) -> bool {
         self.layers.is_some_and(|layers| layers.upper.contains(&id))
+    }
+
+    pub(crate) fn suppresses_label(&self, item: &Item, raised: Option<usize>) -> bool {
+        let Some(layers) = self.layers else {
+            return false;
+        };
+        if self.is_upper(item.id) {
+            return false;
+        }
+        let label = item.label_ink_at(raised);
+        layers
+            .decoration_labels
+            .iter()
+            .copied()
+            .chain(
+                self.items
+                    .iter()
+                    .filter(|upper| self.is_upper(upper.id))
+                    .map(|upper| upper.label_ink_at(raised)),
+            )
+            .any(|upper| upper.intersection(label).is_some())
     }
 
     fn covers(&self, raised: Option<usize>) -> impl Iterator<Item = Rect> + '_ {
@@ -188,38 +222,41 @@ impl Layout<'_> {
         } else {
             item.image
         };
-        let label = item.label_at(raised);
-        [image, label]
-            .into_iter()
-            .filter_map(|r| r.intersection(selection))
-            .any(|r| {
-                let Some(layers) = self.layers else {
-                    return true;
-                };
-                // Subtract only actual coverage. A partially exposed image
-                // never selects from the side that is concealed by the box.
-                let mut exposed = vec![r];
-                let upper = self.is_upper(item.id);
-                for cover in layers
-                    .chrome
-                    .iter()
-                    .copied()
-                    .filter(|_| upper)
-                    .chain(self.covers(raised).filter(|_| !upper))
-                {
-                    if !exposed.iter().any(|r| r.intersection(cover).is_some()) {
-                        continue;
-                    }
-                    exposed = exposed
-                        .into_iter()
-                        .flat_map(|r| subtract(r, cover))
-                        .collect();
-                    if exposed.is_empty() {
-                        return false;
-                    }
+        [
+            Some(image),
+            (!self.suppresses_label(item, raised)).then_some(item.label_at(raised)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.intersection(selection))
+        .any(|r| {
+            let Some(layers) = self.layers else {
+                return true;
+            };
+            // Subtract only actual coverage. A partially exposed image
+            // never selects from the side that is concealed by the box.
+            let mut exposed = vec![r];
+            let upper = self.is_upper(item.id);
+            for cover in layers
+                .chrome
+                .iter()
+                .copied()
+                .filter(|_| upper)
+                .chain(self.covers(raised).filter(|_| !upper))
+            {
+                if !exposed.iter().any(|r| r.intersection(cover).is_some()) {
+                    continue;
                 }
-                true
-            })
+                exposed = exposed
+                    .into_iter()
+                    .flat_map(|r| subtract(r, cover))
+                    .collect();
+                if exposed.is_empty() {
+                    return false;
+                }
+            }
+            true
+        })
     }
 
     pub(crate) fn exposed(&self, item: &Item, raised: Option<usize>) -> bool {
@@ -839,7 +876,11 @@ impl Input {
 
     fn keyboard_context(&mut self, layout: &Layout<'_>) -> Action {
         let point = if let Some(item) = self.selection.focus.and_then(|id| layout.item(id)) {
-            let label = item.label_at(self.raised());
+            let label = if layout.suppresses_label(item, self.raised()) {
+                item.image
+            } else {
+                item.label_at(self.raised())
+            };
             if !self.selection.ids.contains(&item.id) {
                 self.selection.single(item.id);
             }

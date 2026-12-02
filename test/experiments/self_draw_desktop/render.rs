@@ -323,6 +323,8 @@ impl Visual {
                 icon: icon_hit,
                 label: Self::hit_label(label_bounds, icon_hit),
                 expanded_label: Self::hit_label(expanded_bounds, icon_hit),
+                label_ink: label_bounds,
+                expanded_label_ink: expanded_bounds,
                 cell,
                 folder,
             },
@@ -360,6 +362,7 @@ impl Visual {
         };
         moved.label_bounds = self.label_bounds.translated(shift);
         moved.item.label = self.item.label.translated(shift);
+        moved.item.label_ink = moved.label_bounds;
         let lines = Self::expanded_limit(moved.origin.y, profile, text);
         if lines == self.expanded_lines {
             moved.expanded_bounds = self.expanded_bounds.translated(shift);
@@ -376,6 +379,7 @@ impl Visual {
             );
         }
         moved.item.expanded_label = Self::hit_label(moved.expanded_bounds, moved.item.icon);
+        moved.item.expanded_label_ink = moved.expanded_bounds;
         Ok(moved)
     }
     fn expanded_limit(label_y: i32, profile: &Profile, text: &Text) -> i32 {
@@ -406,6 +410,7 @@ impl Visual {
         self.expanded = self.normal.clone();
         self.expanded_bounds = self.label_bounds;
         self.item.expanded_label = self.item.label;
+        self.item.expanded_label_ink = self.item.label_ink;
     }
 
     pub fn label_bounds(&self, expanded: Option<usize>) -> Rect {
@@ -562,6 +567,7 @@ pub(crate) struct Scene<'a> {
     pub expanded: Option<usize>,
     pub hot: Option<usize>,
     pub box_hot: Option<&'a (organizer::BoxId, organizer::TileKey)>,
+    pub hidden_labels: &'a BTreeSet<usize>,
     pub marquee: Option<Rect>,
     pub drag: Option<&'a DragPreview>,
     pub folder_highlight: Option<usize>,
@@ -797,6 +803,7 @@ impl Device {
                     selected,
                     hot: scene.hot == Some(id),
                     folder_target: scene.folder_highlight == Some(id),
+                    hide_label: !boxed && scene.hidden_labels.contains(&id),
                     opacity: if scene.drag.is_some() && selected {
                         0.45
                     } else {
@@ -958,7 +965,12 @@ impl Device {
         }
     }
     fn item(&self, visual: &Visual, scene: &Scene<'_>, style: Appearance) {
-        let tile = Self::tile(visual, scene).translated(style.shift);
+        let tile = if style.hide_label {
+            visual.item.icon
+        } else {
+            Self::tile(visual, scene)
+        }
+        .translated(style.shift);
         if style.selected || style.hot || style.folder_target {
             let fill = if style.folder_target {
                 color(65, 152, 223, 105)
@@ -992,50 +1004,52 @@ impl Device {
                     None,
                 );
             }
-            let x = (origin.x + style.shift.x) as f32;
-            let y = (origin.y + style.shift.y) as f32;
-            let shadow = (scene.profile.dpi as f32 / 96.).max(1.);
-            self.target
-                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            if scene.profile.text_shadow || scene.organizer.boxed(visual.item.id) {
-                for (dx, dy, amount) in [
-                    (0., shadow, 112),
-                    (-1., shadow, 36),
-                    (1., shadow, 42),
-                    (0., shadow + 1., 62),
-                ] {
-                    self.ink
-                        .SetColor(&color(0, 0, 0, (amount as f32 * style.opacity) as u8));
-                    self.target.DrawTextLayout(
-                        Vector2 {
-                            X: x + dx,
-                            Y: y + dy,
-                        },
-                        &label.layout,
-                        &self.ink,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    );
-                }
-            }
-            let text = scene.profile.text_color.0;
-            // GDI on the native opaque desktop uses RGB subpixel coverage.
-            // Keep grayscale when the entire ghost is drawn translucently.
-            if self.opaque && alpha == 255 {
+            if !style.hide_label {
+                let x = (origin.x + style.shift.x) as f32;
+                let y = (origin.y + style.shift.y) as f32;
+                let shadow = (scene.profile.dpi as f32 / 96.).max(1.);
                 self.target
-                    .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+                    .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                if scene.profile.text_shadow || scene.organizer.boxed(visual.item.id) {
+                    for (dx, dy, amount) in [
+                        (0., shadow, 112),
+                        (-1., shadow, 36),
+                        (1., shadow, 42),
+                        (0., shadow + 1., 62),
+                    ] {
+                        self.ink
+                            .SetColor(&color(0, 0, 0, (amount as f32 * style.opacity) as u8));
+                        self.target.DrawTextLayout(
+                            Vector2 {
+                                X: x + dx,
+                                Y: y + dy,
+                            },
+                            &label.layout,
+                            &self.ink,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                }
+                let text = scene.profile.text_color.0;
+                // GDI on the native opaque desktop uses RGB subpixel coverage.
+                // Keep grayscale when the entire ghost is drawn translucently.
+                if self.opaque && alpha == 255 {
+                    self.target
+                        .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+                }
+                self.ink.SetColor(&color(
+                    text as u8,
+                    (text >> 8) as u8,
+                    (text >> 16) as u8,
+                    alpha,
+                ));
+                self.target.DrawTextLayout(
+                    Vector2 { X: x, Y: y },
+                    &label.layout,
+                    &self.ink,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
             }
-            self.ink.SetColor(&color(
-                text as u8,
-                (text >> 8) as u8,
-                (text >> 16) as u8,
-                alpha,
-            ));
-            self.target.DrawTextLayout(
-                Vector2 { X: x, Y: y },
-                &label.layout,
-                &self.ink,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            );
         }
         if (style.selected || style.hot)
             && style.opacity == 1.
@@ -1146,6 +1160,7 @@ impl Device {
 
 #[derive(Default)]
 struct Appearance {
+    hide_label: bool,
     selected: bool,
     hot: bool,
     folder_target: bool,

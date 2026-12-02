@@ -52,17 +52,22 @@ fn layer_coverage_controls_pointer_marquee_and_activation() {
     lower.icon = lower.image;
     lower.label = rect(32, 55, 80, 73);
     lower.expanded_label = lower.label;
+    lower.label_ink = lower.label;
+    lower.expanded_label_ink = lower.label;
     let mut upper = lower;
     upper.id = 41;
     upper.image = rect(32, 35, 57, 55);
     upper.icon = upper.image;
     upper.label = rect(32, 55, 57, 73);
     upper.expanded_label = upper.label;
+    upper.label_ink = upper.label;
+    upper.expanded_label_ink = upper.label;
     let items = [upper, lower]; // Lower deliberately sorts last.
     let layers = LayerMask {
         upper: BTreeSet::from([upper.id]),
         chrome: vec![rect(20, 12, 95, 34)],
         lower_covers: Vec::new(),
+        decoration_labels: Vec::new(),
     };
     let layout = Layout {
         items: &items,
@@ -97,6 +102,7 @@ fn layer_coverage_controls_pointer_marquee_and_activation() {
         lower_covers: vec![rect(20, 34, 95, 90)],
         upper: layers.upper.clone(),
         chrome: layers.chrome.clone(),
+        decoration_labels: Vec::new(),
     };
     let layout = Layout {
         layers: Some(&opaque),
@@ -104,6 +110,47 @@ fn layer_coverage_controls_pointer_marquee_and_activation() {
     };
     assert_eq!(driver.state.hit(&layout, exposed), None);
     assert!(!layout.exposed(&lower, None));
+}
+
+#[test]
+fn a_label_collision_never_leaves_a_hidden_text_hit_or_changes_its_icon() {
+    let driver = Driver::new();
+    let lower = driver.items[0];
+    let mut upper = driver.items[1];
+    upper.label = rect(65, lower.label.top, 107, lower.label.bottom);
+    upper.label_ink = upper.label;
+    let layers = LayerMask {
+        upper: BTreeSet::from([upper.id]),
+        ..Default::default()
+    };
+    let items = [upper, lower];
+    let layout = Layout {
+        items: &items,
+        grid: GRID,
+        padded_drop_targets: false,
+        layers: Some(&layers),
+    };
+    let former_text = pt(lower.label.left + 3, lower.label.top + 2);
+    assert!(layout.suppresses_label(&lower, None));
+    assert!(!layout.suppresses_label(&upper, None));
+    assert_eq!(driver.state.hit(&layout, former_text), None);
+    assert_eq!(driver.state.hit(&layout, A), Some(lower.id));
+    let band = rect(
+        former_text.x,
+        former_text.y,
+        former_text.x + 1,
+        former_text.y + 1,
+    );
+    assert!(!layout.exposed_in(&lower, band, None, true));
+    let restored = [driver.items[1], lower];
+    let layout = Layout {
+        items: &restored,
+        ..layout
+    };
+    assert!(!layout.suppresses_label(&lower, None));
+    assert_eq!(driver.state.hit(&layout, former_text), Some(lower.id));
+    assert!(layout.exposed_in(&lower, band, None, true));
+    assert_eq!(driver.state.hit(&layout, A), Some(lower.id));
 }
 
 struct Driver {
@@ -124,6 +171,8 @@ impl Driver {
                 icon: image,
                 label,
                 expanded_label: label,
+                label_ink: label,
+                expanded_label_ink: label,
                 cell: pt(x, y),
                 folder,
             }

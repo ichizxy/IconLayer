@@ -663,6 +663,12 @@ impl Geometry {
                     .iter()
                     .flat_map(|decoration| decoration.painted_regions(profile)),
             );
+            mask.decoration_labels.extend(
+                panel
+                    .decorations
+                    .iter()
+                    .filter_map(|decoration| decoration.visual.as_ref().map(|v| v.item.label_ink)),
+            );
         }
         mask
     }
