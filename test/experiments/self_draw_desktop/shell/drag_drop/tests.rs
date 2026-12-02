@@ -220,14 +220,14 @@ fn native_ole_private_reference_and_cancel() -> Result<()> {
     let win_dest = target_item.clone();
     let reg = Registration::new(
         window.0,
-        |point, _| match point.x {
+        |location| match location.point.x {
             x if x == REFERENCE.x => Some(Destination::Reference),
             _ => None,
         },
         {
             let observed = observed.clone();
-            move |point, local, items| {
-                if point != screen(REFERENCE) || local {
+            move |location, items| {
+                if location.point != screen(REFERENCE) || location.local {
                     return Err("unexpected reference route".into());
                 }
                 let mut paths = Vec::with_capacity(items.len());
@@ -247,7 +247,7 @@ fn native_ole_private_reference_and_cancel() -> Result<()> {
             move |feedback| {
                 reports
                     .borrow_mut()
-                    .push(feedback.map(|(_, effect)| effect.0))
+                    .push(feedback.map(|feedback| feedback.effect.0))
             }
         },
     )?;
@@ -298,12 +298,14 @@ fn native_ole_private_reference_and_cancel() -> Result<()> {
     assert!(!lease.valid());
     let active = Registration::new(
         window.0,
-        move |point, _| (point == screen(FOLDER)).then(|| Destination::Folder(win_dest.clone())),
-        |_, _, _| Err("directory drop must not modify managed references".into()),
+        move |location| {
+            (location.point == screen(FOLDER)).then(|| Destination::Folder(win_dest.clone()))
+        },
+        |_, _| Err("directory drop must not modify managed references".into()),
         |_| {},
     )?;
     assert!(active.lease().valid());
-    assert!(Registration::new(window.0, |_, _| None, |_, _, _| Ok(false), |_| {}).is_err());
+    assert!(Registration::new(window.0, |_| None, |_, _| Ok(false), |_| {}).is_err());
     assert!(
         active.lease().valid(),
         "failed replacement must keep the existing registration"
@@ -401,8 +403,10 @@ fn native_ole_directory_transfers() -> Result<()> {
     let item = resolve(&actual)?;
     let reg = Registration::new(
         window.0,
-        move |point, _| (point == screen(FOLDER)).then(|| Destination::Folder(item.clone())),
-        |_, _, _| Err("directory drop must not modify managed references".into()),
+        move |location| {
+            (location.point == screen(FOLDER)).then(|| Destination::Folder(item.clone()))
+        },
+        |_, _| Err("directory drop must not modify managed references".into()),
         |_| {},
     )?;
     let mut rows = Vec::new();

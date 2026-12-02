@@ -1424,7 +1424,7 @@ fn local_registered_drop_requires_current_physical_intent() {
 }
 
 fn check_local_physical_intent() -> Result<()> {
-    use organizer::{Bounds, BoxId, Command, Home};
+    use organizer::{Bounds, Command};
     use windows::Win32::{
         Foundation::POINTL,
         System::SystemServices::{MK_CONTROL, MK_LBUTTON, MODIFIERKEYS_FLAGS},
@@ -1588,32 +1588,17 @@ fn check_local_physical_intent() -> Result<()> {
         unsafe {
             registered.DragEnter(data, MK_LBUTTON, boxed, &mut effect)?;
         }
-        assert_eq!(effect, DROPEFFECT_LINK);
+        // The token helper owns no actual pressed gesture. An authenticated
+        // IDataObject alone cannot claim a managed return placement.
+        assert_eq!(effect, DROPEFFECT_NONE);
         effect = allowed;
         unsafe {
             registered.Drop(data, no_keys, boxed, &mut effect)?;
         }
-        assert_eq!(effect, DROPEFFECT_LINK);
+        assert_eq!(effect, DROPEFFECT_NONE);
         Ok(())
     })?;
-    let organized = probe
-        .state
-        .model
-        .borrow()
-        .organizer
-        .as_ref()
-        .unwrap()
-        .model
-        .snapshot();
-    let row = organized
-        .items
-        .iter()
-        .find(|row| row.item.source == source)
-        .unwrap();
-    assert_eq!(row.home, Home::Box(BoxId(1)));
-    assert!(!row.external_reference);
-    assert_eq!(fs::read(&source)?, bytes);
-    assert!(!copied.exists());
+    intact()?;
 
     shell::drag_drop::with_local_payload_for_test(&lease, &items, |data, allowed| {
         let mut effect = allowed;
@@ -1645,7 +1630,7 @@ fn check_local_physical_intent() -> Result<()> {
             .unwrap()
             .model
             .snapshot(),
-        organized
+        original_snapshot
     );
     let report = out.join("result.json");
     fs::write(
@@ -1655,7 +1640,7 @@ fn check_local_physical_intent() -> Result<()> {
             "physical_mouse_delivery":false, "source":source, "copied":copied,
             "release_ctrl_with_or_without_final_hover_disk_and_layout_unchanged":true,
             "reenter_after_external_leave_without_modifier_disk_and_layout_unchanged":true,
-            "reenter_box_only_modified_home":true,
+            "local_token_without_bound_source_cannot_organize":true,
             "hold_ctrl_explicit_copy_preserved_source_and_layout":true,
         }))?,
     )?;

@@ -47,7 +47,11 @@ pub(in crate::window) enum Intent {
     TileMenu(BoxId, TileKey, Point),
     Activate(BoxId, TileKey, Point),
     DockPage(BoxId, bool),
-    BoxPage(BoxId, bool),
+    BoxPage {
+        id: BoxId,
+        forward: bool,
+        drag_at: Option<Point>,
+    },
     Commit(Command),
 }
 
@@ -311,7 +315,11 @@ impl Model {
                     Target::Menu(id) | Target::Plate(id) => Some(Intent::Menu(id, at)),
                     Target::Reveal(id) if press.right => Some(Intent::Menu(id, at)),
                     Target::DockPage(id, next) if !press.right => Some(Intent::DockPage(id, next)),
-                    Target::BoxPage(id, next) if !press.right => Some(Intent::BoxPage(id, next)),
+                    Target::BoxPage(id, forward) if !press.right => Some(Intent::BoxPage {
+                        id,
+                        forward,
+                        drag_at: None,
+                    }),
                     _ => None,
                 })
             }

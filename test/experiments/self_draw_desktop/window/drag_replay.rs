@@ -1205,6 +1205,51 @@ fn a_full_box_page_inserts_before_the_next_page_and_reveals_the_arrival() -> Res
 }
 
 #[test]
+fn a_drag_retained_by_the_wheel_still_cancels_on_escape_or_source_refresh() -> Result<()> {
+    use organizer::{BoxId, Command};
+    let rows = [(p(45, 60), false), (p(45, 260), false), (p(45, 460), false)];
+    for refresh in [false, true] {
+        let mut model = organizer_replay(&rows, None)?;
+        model_box(&mut model, "换页时取消", 260, 50, 200, 180)?;
+        let box_id = BoxId(1);
+        for i in [2, 0, 1] {
+            model.commit_organizer(Command::Place {
+                item: model.entries[i].identity.clone(),
+                home: Home::Box(box_id),
+            })?;
+        }
+        let source = model.visuals.iter().find(|v| v.item.id == 2).unwrap().icon;
+        let from = p(
+            (source.left + source.right) / 2,
+            (source.top + source.bottom) / 2,
+        );
+        let to = p(from.x + 100, from.y + 4);
+        start(&mut model, from);
+        model.send(Event::Move(to, Modifiers::default()));
+        model.turn_box_page(box_id, true, Some(to))?;
+        assert_eq!(model.geometry.panels[0].page, 1);
+        assert!(!model.visuals.iter().any(|v| v.item.id == 2));
+        assert!(model.input.drag().is_some());
+        if refresh {
+            model.reload(&ReplayHost { seeds: &rows[..2] })?;
+        } else {
+            model.send(Event::Key(Key::Escape, Modifiers::default()));
+        }
+        assert!(!model.input.tracking());
+        assert!(model.page_drag.is_none());
+        assert!(!model.input.selected().contains(&2));
+        let before = model.organizer.as_ref().unwrap().model.snapshot();
+        assert!(
+            model
+                .organize_input(Event::LeftUp(to, Modifiers::default(), 100))
+                .is_none()
+        );
+        assert_eq!(model.organizer.as_ref().unwrap().model.snapshot(), before);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_pure_box_reference_uses_the_visible_insert_mark_without_changing_primary_home() -> Result<()> {
     use organizer::{BoxId, Command, TileKey};
     let seeds = [(p(45, 50), false), (p(45, 250), false), (p(45, 450), false)];

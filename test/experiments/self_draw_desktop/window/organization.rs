@@ -130,10 +130,10 @@ pub(crate) struct Geometry {
 #[derive(Default)]
 pub(super) struct DropPlan {
     pub(super) command: Option<Command>,
-    preview: PlacementPreview,
+    pub(super) preview: PlacementPreview,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct PlacementPreview {
     pub(crate) frames: Vec<Rect>,
     pub(crate) box_insertion: Option<BoxInsertion>,
@@ -141,10 +141,37 @@ pub(crate) struct PlacementPreview {
     pub(crate) rejection: Option<PlacementError>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct BoxInsertion {
     pub(crate) id: BoxId,
     pub(crate) before: Option<TileKey>,
     pub(crate) rect: Rect,
+}
+
+#[derive(Clone)]
+pub(super) struct DragGrip {
+    origin: Point,
+    items: Vec<GrabbedItem>,
+}
+
+#[derive(Clone)]
+struct GrabbedItem {
+    render: usize,
+    identity: ItemId,
+    home: Home,
+    cell: Point,
+}
+
+impl DragGrip {
+    pub(super) fn rendered_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.items.iter().map(|item| item.render)
+    }
+
+    pub(super) fn still_owned(&self, geometry: &Geometry) -> bool {
+        self.items.iter().all(|item| {
+            matches!(geometry.homes.get(&item.render), Some((identity, home)) if *identity == item.identity && *home == item.home)
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -951,6 +978,29 @@ impl Geometry {
     fn has_overflow(&self) -> bool {
         !self.overflow.is_empty() || !self.pending_boxes.is_empty()
     }
+    fn capture_grip(
+        &self,
+        visuals: &[Visual],
+        selected: &BTreeSet<usize>,
+        origin: Point,
+    ) -> Option<DragGrip> {
+        let items: Vec<_> = visuals
+            .iter()
+            .filter_map(|visual| {
+                let render = visual.item.id;
+                let (identity, home) = self.homes.get(&render)?;
+                selected.contains(&render).then(|| GrabbedItem {
+                    render,
+                    identity: identity.clone(),
+                    home: *home,
+                    cell: visual.item.cell,
+                })
+            })
+            .collect();
+        (!items.is_empty() && items.len() == selected.len()).then_some(DragGrip { origin, items })
+    }
+
+    #[cfg(test)]
     pub(super) fn plan_drop(
         &self,
         profile: &Profile,
@@ -958,6 +1008,26 @@ impl Geometry {
         selected: &BTreeSet<usize>,
         point: Point,
         delta: Point,
+    ) -> DropPlan {
+        let grip = self.capture_grip(
+            visuals,
+            selected,
+            Point {
+                x: point.x - delta.x,
+                y: point.y - delta.y,
+            },
+        );
+        grip.map_or_else(DropPlan::default, |grip| {
+            self.plan_grip(profile, visuals, &grip, point)
+        })
+    }
+
+    fn plan_grip(
+        &self,
+        profile: &Profile,
+        visuals: &[Visual],
+        grip: &DragGrip,
+        point: Point,
     ) -> DropPlan {
         if !profile.grid.bounds.contains(point)
             || self.layers.chrome.iter().any(|r| r.contains(point))
@@ -970,17 +1040,14 @@ impl Geometry {
             let slot = panel.insertion_at(profile, point);
             let resident_under_pointer = slot.hovered.is_some_and(|index| {
                 matches!(&panel.slots.order[index], TileKey::Item { item }
-                    if selected.iter().any(|id| self.homes.get(id).is_some_and(|(key, owner)| key == item && *owner == home)))
+                    if grip.items.iter().any(|grabbed| grabbed.identity == *item && grabbed.home == home))
             });
             // Do not disturb the resident part of a selection pointed at its
             // own slot. Arrivals can still join it on the chosen side.
-            let ordered: Vec<_> = visuals
+            let ordered: Vec<_> = grip
+                .items
                 .iter()
-                .filter_map(|v| {
-                    let (item, owner) = self.homes.get(&v.item.id)?;
-                    (selected.contains(&v.item.id) && (!resident_under_pointer || *owner != home))
-                        .then_some((item, *owner))
-                })
+                .filter(|item| !resident_under_pointer || item.home != home)
                 .collect();
             if ordered.is_empty() {
                 return DropPlan {
@@ -991,12 +1058,15 @@ impl Geometry {
                     ..DropPlan::default()
                 };
             }
-            let moving = ordered.iter().map(|&(item, _)| item).collect();
+            let moving = ordered.iter().map(|item| &item.identity).collect();
             let before = panel.insertion_before(slot.boundary, &moving);
             return DropPlan {
                 command: Some(Command::PlaceBoxItems {
                     id: panel.id,
-                    items: ordered.into_iter().map(|(item, _)| item.clone()).collect(),
+                    items: ordered
+                        .into_iter()
+                        .map(|item| item.identity.clone())
+                        .collect(),
                     before: before.clone(),
                 }),
                 preview: PlacementPreview {
@@ -1013,21 +1083,17 @@ impl Geometry {
         let step = profile.px(SNAP);
         let mut members = Vec::new();
         let mut moved = Vec::new();
-        let Some(first) = visuals.iter().find(|v| selected.contains(&v.item.id)) else {
-            return DropPlan::default();
-        };
+        let first = &grip.items[0];
         let alignment = Point {
-            x: snap(first.item.cell.x + delta.x, step) - first.item.cell.x,
-            y: snap(first.item.cell.y + delta.y, step) - first.item.cell.y,
+            x: snap(first.cell.x + (point.x - grip.origin.x), step) - first.cell.x,
+            y: snap(first.cell.y + (point.y - grip.origin.y), step) - first.cell.y,
         };
+        let selected: BTreeSet<_> = grip.rendered_ids().collect();
         let mut rejection = None;
-        for visual in visuals.iter().filter(|v| selected.contains(&v.item.id)) {
-            let Some((id, _)) = self.homes.get(&visual.item.id) else {
-                return DropPlan::default();
-            };
+        for grabbed in &grip.items {
             let cell = Point {
-                x: visual.item.cell.x + alignment.x,
-                y: visual.item.cell.y + alignment.y,
+                x: grabbed.cell.x + alignment.x,
+                y: grabbed.cell.y + alignment.y,
             };
             let position = logical(profile, cell);
             let tile = loose_footprint(profile, physical(profile, position));
@@ -1051,7 +1117,7 @@ impl Geometry {
             }
             moved.push(tile);
             members.push(ItemPlacement {
-                item: id.clone(),
+                item: grabbed.identity.clone(),
                 position: Some(position),
             });
         }
@@ -1436,8 +1502,48 @@ impl Model {
         Ok(commit)
     }
 
+    pub(super) fn drag_grip(&self, point: Point, delta: Point) -> Option<DragGrip> {
+        if let Some(grip) = &self.page_drag {
+            return grip.still_owned(&self.geometry).then(|| grip.clone());
+        }
+        self.geometry.capture_grip(
+            &self.visuals,
+            self.input.selected(),
+            Point {
+                x: point.x - delta.x,
+                y: point.y - delta.y,
+            },
+        )
+    }
+
+    pub(super) fn plan_primary_drop(&self, grip: &DragGrip, point: Point) -> DropPlan {
+        if !grip.still_owned(&self.geometry) {
+            return DropPlan::default();
+        }
+        if let Some((id, mut before)) = self.dock_destination(point) {
+            let items: Vec<_> = grip.items.iter().map(|row| row.identity.clone()).collect();
+            if matches!(&before, Some(TileKey::Item {item}) if items.contains(item)) {
+                before = None;
+            }
+            return DropPlan {
+                command: Some(Command::PinItems {
+                    id,
+                    items,
+                    sources: Vec::new(),
+                    before,
+                }),
+                ..DropPlan::default()
+            };
+        }
+        self.geometry
+            .plan_grip(&self.profile, &self.visuals, grip, point)
+    }
+
     pub(super) fn organizer_placement_preview(&self) -> Option<PlacementPreview> {
         self.organizer.as_ref()?;
+        if let Some(preview) = &self.ole_placement {
+            return Some(preview.clone());
+        }
         let at = self.pointer?;
         if let Some((from, item)) = self.box_reference_drag() {
             // References have no valid loose desktop destination. They can
@@ -1457,17 +1563,8 @@ impl Model {
         if self.use_shell_folder(at) {
             return None;
         }
-        Some(
-            self.geometry
-                .plan_drop(
-                    &self.profile,
-                    &self.visuals,
-                    self.input.selected(),
-                    at,
-                    drag.delta,
-                )
-                .preview,
-        )
+        let grip = self.drag_grip(at, drag.delta)?;
+        Some(self.plan_primary_drop(&grip, at).preview)
     }
 
     pub(super) fn use_shell_folder(&self, at: Point) -> bool {
@@ -1634,37 +1731,15 @@ impl Model {
                 if self.use_shell_folder(point) {
                     return None;
                 }
-                let intent = if let Some((id, mut before)) = self.dock_destination(point) {
-                    let items: Vec<_> = self
-                        .geometry
-                        .selected(&self.visuals, self.input.selected())
-                        .into_iter()
-                        .map(|row| row.item)
-                        .collect();
-                    if matches!(&before, Some(TileKey::Item {item}) if items.contains(item)) {
-                        before = None;
-                    }
-                    (!items.is_empty())
-                        .then_some(Command::PinItems {
-                            id,
-                            items,
-                            sources: Vec::new(),
-                            before,
-                        })
-                        .map(Intent::Commit)
+                let plan = self
+                    .drag_grip(point, delta)
+                    .map_or_else(DropPlan::default, |grip| {
+                        self.plan_primary_drop(&grip, point)
+                    });
+                let intent = if let Some(rejection) = plan.preview.rejection {
+                    Some(Intent::PlacementRejected(rejection))
                 } else {
-                    let plan = self.geometry.plan_drop(
-                        &self.profile,
-                        &self.visuals,
-                        self.input.selected(),
-                        point,
-                        delta,
-                    );
-                    if let Some(rejection) = plan.preview.rejection {
-                        Some(Intent::PlacementRejected(rejection))
-                    } else {
-                        plan.command.map(Intent::Commit)
-                    }
+                    plan.command.map(Intent::Commit)
                 };
                 self.send(Event::Cancel);
                 self.drag = None;

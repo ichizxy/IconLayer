@@ -54,6 +54,25 @@ pub(crate) enum Destination {
     Folder(IShellItem),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DropLocation {
+    pub(crate) point: POINT,
+    pub(crate) local: bool,
+    keys: MODIFIERKEYS_FLAGS,
+}
+
+impl DropLocation {
+    pub(crate) fn explicit_folder(self) -> bool {
+        self.keys.0 & (MK_CONTROL | MK_SHIFT).0 != 0
+    }
+}
+
+pub(crate) struct DropFeedback {
+    pub(crate) location: DropLocation,
+    pub(crate) effect: DROPEFFECT,
+    pub(crate) physical: bool,
+}
+
 /// Revoke before the live layer restores Explorer. WM_DESTROY must also call
 /// `window_destroying` for destruction not initiated by the owner.
 pub(crate) struct Registration {
@@ -85,9 +104,9 @@ impl Registration {
     /// messages. Return an owned folder object, not a borrow into the UI.
     pub(crate) fn new(
         window: HWND,
-        locate: impl Fn(POINT, bool) -> Option<Destination> + 'static,
-        reference: impl Fn(POINT, bool, Vec<ShellItem>) -> Result<bool> + 'static,
-        feedback: impl Fn(Option<(POINT, DROPEFFECT)>) + 'static,
+        locate: impl Fn(DropLocation) -> Option<Destination> + 'static,
+        reference: impl Fn(DropLocation, Vec<ShellItem>) -> Result<bool> + 'static,
+        feedback: impl Fn(Option<DropFeedback>) + 'static,
     ) -> Result<Self> {
         let lease = Lease {
             window,
@@ -217,9 +236,9 @@ impl Incoming {
     }
 }
 
-type Locate = dyn Fn(POINT, bool) -> Option<Destination>;
-type Reference = dyn Fn(POINT, bool, Vec<ShellItem>) -> Result<bool>;
-type Feedback = dyn Fn(Option<(POINT, DROPEFFECT)>);
+type Locate = dyn Fn(DropLocation) -> Option<Destination>;
+type Reference = dyn Fn(DropLocation, Vec<ShellItem>) -> Result<bool>;
+type Feedback = dyn Fn(Option<DropFeedback>);
 
 #[implement(IDropTarget)]
 struct Target {
@@ -245,8 +264,9 @@ impl Target {
         incoming: &mut Incoming,
         point: POINTL,
         keys: MODIFIERKEYS_FLAGS,
+        destination: Option<Destination>,
     ) -> Result<DROPEFFECT> {
-        match (self.locate)(screen(point), incoming.local) {
+        match destination {
             Some(Destination::Folder(item)) if self.lease.valid() => {
                 let allowed = incoming.folder_allowance(keys);
                 if allowed == DROPEFFECT_NONE {
@@ -276,13 +296,24 @@ impl Target {
         keys: MODIFIERKEYS_FLAGS,
         effect: &mut DROPEFFECT,
     ) {
-        let result = self.motion(&mut incoming, point, keys);
+        let location = DropLocation {
+            point: screen(point),
+            local: incoming.local,
+            keys,
+        };
+        let destination = (self.locate)(location);
+        let physical = matches!(destination, Some(Destination::Folder(_)));
+        let result = self.motion(&mut incoming, point, keys, destination);
         if result.is_err() {
             incoming.folder = None;
         }
         if self.lease.valid() {
             *effect = result.unwrap_or(DROPEFFECT_NONE);
-            (self.feedback)(Some((screen(point), *effect)));
+            (self.feedback)(Some(DropFeedback {
+                location,
+                effect: *effect,
+                physical,
+            }));
             if self.lease.valid() {
                 self.incoming.replace(Some(incoming));
             } else {
@@ -297,8 +328,12 @@ impl Target {
         point: POINTL,
         keys: MODIFIERKEYS_FLAGS,
     ) -> Result<DROPEFFECT> {
-        let position = screen(point);
-        match (self.locate)(position, incoming.local) {
+        let location = DropLocation {
+            point: screen(point),
+            local: incoming.local,
+            keys,
+        };
+        match (self.locate)(location) {
             Some(Destination::Folder(item)) if self.lease.valid() => {
                 // Recheck the final key state even if no DragOver was
                 // delivered after Ctrl or Shift was released.
@@ -328,7 +363,7 @@ impl Target {
                     return Ok(DROPEFFECT_NONE);
                 }
                 let items = incoming.references().read(&incoming.data)?;
-                if self.lease.valid() && (self.reference)(position, incoming.local, items)? {
+                if self.lease.valid() && (self.reference)(location, items)? {
                     // No file operation and no performed/paste receipt.
                     return Ok(effect);
                 }

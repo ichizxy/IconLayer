@@ -48,20 +48,14 @@ impl Window {
                 let crate::window::Model { dock, geometry, .. } = &mut *state;
                 dock.motion.page(id, advance, &geometry.docks);
             }
-            Intent::BoxPage(id, advance) => {
-                let mut state = self.model.borrow_mut();
-                if let Some(view) = state.geometry.panels.iter().find(|view| view.id == id) {
-                    let page = if advance {
-                        view.page.saturating_add(1).min(view.last_page)
-                    } else {
-                        view.page.saturating_sub(1)
-                    };
-                    if page != view.page {
-                        state.dock.box_pages.insert(id, page);
-                        state.layout()?;
-                    }
-                }
-            }
+            Intent::BoxPage {
+                id,
+                forward,
+                drag_at,
+            } => self
+                .model
+                .borrow_mut()
+                .turn_box_page(id, forward, drag_at)?,
             Intent::Manage(at) => self.dock_manager(hwnd, at)?,
             Intent::Pin(items, at) => self.dock_pin_menu(hwnd, at, items)?,
             Intent::Menu(id, at) => self.dock_menu(hwnd, id, at)?,

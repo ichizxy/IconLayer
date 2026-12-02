@@ -23,6 +23,345 @@ fn organizer_outbound_reference_reenters_without_changing_home() {
         .unwrap();
 }
 
+#[test]
+#[ignore = "private production HWND, local registered target and disposable Shell sources"]
+fn organizer_outbound_members_return_to_the_same_box_and_desktop_placement() {
+    std::thread::spawn(|| check_managed_return().map_err(|error| error.to_string()))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+fn check_managed_return() -> Result<()> {
+    use organizer::{Bounds, BoxId, Command, TileKey};
+    let isolated = IsolatedDesktop::enter()?;
+    assert_ne!(isolated.owned, isolated.input);
+    unsafe {
+        OleInitialize(None)?;
+    }
+    struct Ole;
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() };
+        }
+    }
+    let _ole = Ole;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let out = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+        .join("test/output/self-draw-desktop")
+        .join(format!(
+            "outbound-managed-return-{}-{stamp}",
+            std::process::id()
+        ));
+    fs::create_dir_all(&out)?;
+    let files = ["A.txt", "next-A.txt", "B.txt", "untouched-C.txt"].map(|name| out.join(name));
+    let original = files
+        .each_ref()
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned());
+    for (file, text) in files.iter().zip(&original) {
+        fs::write(file, text)?;
+    }
+    let folder = out.join("explicit native directory");
+    fs::create_dir(&folder)?;
+    let mut roster = files.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+    roster.push(&folder);
+    let store = out.join("layout.json");
+    let probe = Probe::new_in(&roster, true, Some(store.clone()))?;
+    probe.state.bind_transfer(probe.hwnd)?;
+    let owner = BoxId(1);
+    let target = BoxId(2);
+    let [a, next, b, c] = {
+        let mut model = probe.state.model.borrow_mut();
+        let identities = files.each_ref().map(|path| {
+            model
+                .entries
+                .iter()
+                .find(|entry| entry.path == *path)
+                .unwrap()
+                .identity
+                .clone()
+        });
+        for (x, name) in [(130, "Source"), (430, "Target")] {
+            model.commit_organizer(Command::AddBox {
+                title: name.into(),
+                bounds: Bounds {
+                    x,
+                    y: 75,
+                    width: 245,
+                    height: 220,
+                },
+            })?;
+        }
+        for (item, id) in [
+            (&identities[0], owner),
+            (&identities[1], owner),
+            (&identities[2], target),
+        ] {
+            model.commit_organizer(Command::Place {
+                item: item.clone(),
+                home: Home::Box(id),
+            })?;
+        }
+        model.paint(probe.hwnd, &*probe.host)?;
+        identities
+    };
+    // WindowFromPoint cannot reliably resolve a separate receiver on an
+    // inactive desktop. Arm native drag via the real explicit-folder gate;
+    // only its loop/return motion is driven, not the production targets.
+    let folder_at = center(
+        probe
+            .state
+            .model
+            .borrow()
+            .visuals
+            .iter()
+            .find(|visual| visual.item.folder)
+            .unwrap()
+            .icon,
+    );
+    assert_eq!(
+        probe
+            .state
+            .model
+            .borrow()
+            .physical_folder_hit(folder_at)
+            .unwrap()
+            .path,
+        folder
+    );
+    let snapshot = || {
+        probe
+            .state
+            .model
+            .borrow()
+            .organizer
+            .as_ref()
+            .unwrap()
+            .model
+            .snapshot()
+    };
+    let item = |id: &organizer::ItemId| {
+        let model = probe.state.model.borrow();
+        let entry = model.entries.iter().find(|e| e.identity == *id).unwrap();
+        model
+            .visuals
+            .iter()
+            .find(|v| v.item.id == entry.id)
+            .unwrap()
+            .item
+    };
+    let box_left = || {
+        let item = item(&b);
+        Point {
+            x: item.cell.x + 12,
+            y: item.image.top + 16,
+        }
+    };
+    let initial_c = item(&c).cell;
+    let initial_a = item(&a).cell;
+    let native = probe
+        .state
+        .transfer
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .registered_target_for_test();
+    let run = |from: Point,
+               to: Point,
+               expected: DROPEFFECT,
+               replacement: Option<PathBuf>|
+     -> Result<Value> {
+        let receiver = native.clone();
+        let hovered = Rc::new(RefCell::new(Value::Null));
+        let observed = hovered.clone();
+        let state = probe.state.clone();
+        let hwnd = probe.hwnd;
+        let at = screen(hwnd, to);
+        let dest = POINTL { x: at.x, y: at.y };
+        let left = screen(hwnd, Point { x: -45, y: -45 });
+        shell::drag_drop::with_drag_driver_for_test(
+            move |data, drop_source, offered| {
+                let no_keys = MODIFIERKEYS_FLAGS(0);
+                let mut effect = offered;
+                unsafe {
+                    receiver.DragEnter(
+                        data,
+                        MK_LBUTTON,
+                        POINTL {
+                            x: left.x,
+                            y: left.y,
+                        },
+                        &mut effect,
+                    )?;
+                }
+                assert_eq!(effect, DROPEFFECT_NONE);
+                unsafe {
+                    receiver.DragLeave()?;
+                }
+                effect = offered;
+                unsafe {
+                    receiver.DragEnter(data, MK_LBUTTON, dest, &mut effect)?;
+                }
+                assert_eq!(effect, expected);
+                {
+                    let mut model = state.model.borrow_mut();
+                    model.paint(hwnd, &*state.host)?;
+                    let inspected = model.inspect();
+                    if let Some(r) = inspected["drag"]["box_insertion"]["rect"].as_array() {
+                        let frame = read_rect(&json!(r));
+                        assert!(
+                            model
+                                .render
+                                .presented_rgba(frame)?
+                                .chunks_exact(4)
+                                .any(|rgba| rgba == [112, 190, 255, 255])
+                        );
+                    }
+                    *observed.borrow_mut() = inspected["drag"].clone();
+                }
+                let status = unsafe { drop_source.QueryContinueDrag(false, no_keys) };
+                assert_eq!(status, DRAGDROP_S_DROP);
+                let stale = replacement.is_some();
+                if let Some(path) = replacement {
+                    fs::rename(&path, path.with_extension("original"))?;
+                    fs::write(&path, b"new same-name fixture, not the dragged object")?;
+                }
+                effect = offered;
+                unsafe {
+                    receiver.Drop(data, no_keys, dest, &mut effect)?;
+                }
+                assert_eq!(effect, if stale { DROPEFFECT_NONE } else { expected });
+                Ok((status, effect))
+            },
+            || gesture(&probe, from, folder_at, MK_CONTROL),
+        );
+        let measured = hovered.borrow().clone();
+        assert!(
+            !measured.is_null(),
+            "no production outgoing drag reached the target: {:?}",
+            probe.state.model.borrow().last
+        );
+        Ok(measured)
+    };
+    let before = snapshot();
+    let boxed = run(center(item(&a).image), box_left(), DROPEFFECT_LINK, None)?;
+    assert_eq!(boxed["box_insertion"]["before"]["item"], b.as_str());
+    let after = snapshot();
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(after.boxes[0].members, std::slice::from_ref(&next));
+    assert_eq!(after.boxes[1].members, [a.clone(), b.clone()]);
+    assert_eq!(item(&next).cell, initial_a);
+    assert_eq!(item(&c).cell, initial_c);
+
+    let opened = item(&a);
+    let origin = center(opened.image);
+    let wanted = Point { x: 616, y: 368 };
+    let loose_at = Point {
+        x: origin.x + wanted.x - opened.cell.x,
+        y: origin.y + wanted.y - opened.cell.y,
+    };
+    let desktop = run(origin, loose_at, DROPEFFECT_LINK, None)?;
+    let footprint = read_rect(&desktop["desktop_preview"]["rects"][0]);
+    assert_eq!(
+        Point {
+            x: footprint.left,
+            y: footprint.top
+        },
+        wanted
+    );
+    assert_eq!(item(&a).cell, wanted);
+    assert_eq!(item(&c).cell, initial_c);
+
+    let layout = fs::read(&store)?;
+    let now = snapshot();
+    let blocked = run(
+        center(item(&a).image),
+        center(item(&c).image),
+        DROPEFFECT_NONE,
+        None,
+    )?;
+    assert_eq!(blocked["desktop_preview"]["state"], "blocked");
+    assert_eq!(snapshot(), now);
+    assert_eq!(fs::read(&store)?, layout);
+
+    let ref_icon = {
+        let mut model = probe.state.model.borrow_mut();
+        model.commit_organizer(Command::PinItems {
+            id: owner,
+            items: vec![a.clone()],
+            sources: Vec::new(),
+            before: None,
+        })?;
+        center(
+            model.geometry.panels[0].decorations[0]
+                .visual
+                .as_ref()
+                .unwrap()
+                .icon,
+        )
+    };
+    let reference = run(ref_icon, box_left(), DROPEFFECT_LINK, None)?;
+    assert_eq!(reference["reference"], true);
+    let after = snapshot();
+    assert!(
+        after.boxes[0]
+            .tiles
+            .iter()
+            .all(|tile| tile.item() != Some(&a))
+    );
+    assert_eq!(
+        after.boxes[1].tiles[0].key(),
+        TileKey::Item { item: a.clone() }
+    );
+    assert_eq!(after.boxes[1].members, std::slice::from_ref(&b));
+    assert_eq!(
+        after
+            .items
+            .iter()
+            .find(|row| row.item.id == a)
+            .unwrap()
+            .home,
+        Home::Desktop
+    );
+    assert_eq!(item(&a).cell, wanted);
+    assert_eq!(probe.state.model.borrow().open_dispatches, 0);
+    for (file, text) in files.iter().zip(&original) {
+        assert_eq!(fs::read_to_string(file)?, *text);
+    }
+    assert_eq!(fs::read_dir(&folder)?.count(), 0);
+
+    let previous = fs::read(&store)?;
+    run(
+        center(item(&a).image),
+        box_left(),
+        DROPEFFECT_LINK,
+        Some(files[0].clone()),
+    )?;
+    assert_eq!(fs::read(&store)?, previous);
+    assert_eq!(snapshot(), after);
+    assert_eq!(
+        fs::read_to_string(&files[0])?,
+        "new same-name fixture, not the dragged object"
+    );
+    assert_eq!(
+        fs::read_to_string(files[0].with_extension("original"))?,
+        original[0]
+    );
+    let record = out.join("result.json");
+    fs::write(
+        &record,
+        serde_json::to_vec_pretty(&json!({
+            "private_registered_target":true,"ole_leave_and_return_driven":true,
+            "native_source_started_through_explicit_directory_gate":true,"physical_mouse_delivery":false,"actual_marker_pixels":true,
+            "box_insertion":boxed,"desktop_placement":desktop,"blocked":blocked,"moved_reference":reference,
+            "loose_c_preserved":true,"exact_replacement_after_source_release_rejected":true,
+            "disk_unchanged_by_drop":true,"open_dispatches":0,
+        }))?,
+    )?;
+    println!("{}", record.display());
+    Ok(())
+}
+
 fn mouse(window: HWND, message: u32, point: Point, flags: MODIFIERKEYS_FLAGS) {
     let l = (point.x & 0xffff) as isize | (((point.y & 0xffff) as isize) << 16);
     unsafe {
@@ -136,12 +475,12 @@ fn check_sibling() -> Result<()> {
             }
         }
         let _outside = OwnWindow(outside);
-        let outgoing = Registration::new(main, |_, _| None, |_, _, _| Ok(false), |_| {})?;
+        let outgoing = Registration::new(main, |_| None, |_, _| Ok(false), |_| {})?;
         let resolved = resolve(&dest)?;
         let incoming = Registration::new(
             outside,
-            move |_, _| Some(Destination::Folder(resolved.clone())),
-            |_, _, _| Ok(false),
+            move |_| Some(Destination::Folder(resolved.clone())),
+            |_, _| Ok(false),
             |_| {},
         )?;
         assert!(allow_outbound_release(main, main));

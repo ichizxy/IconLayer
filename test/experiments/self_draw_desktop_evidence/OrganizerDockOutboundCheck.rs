@@ -100,14 +100,15 @@ impl Receiver {
         let flags = receiver.seen_as_local.clone();
         receiver.registration = Some(Registration::new(
             hwnd,
-            move |at, local| {
+            move |location| {
+                let at = location.point;
                 if at.x != point.x || at.y != point.y {
                     return None;
                 }
-                flags.borrow_mut().push(local);
+                flags.borrow_mut().push(location.local);
                 Some(Destination::Folder(shell_folder.clone()))
             },
-            |_, _, _| Err("A real external directory must not edit managed references".into()),
+            |_, _| Err("A real external directory must not edit managed references".into()),
             |_| {},
         )?);
         let actual = unsafe {

@@ -742,20 +742,20 @@ impl Device {
             self.fill(marquee, color(0, 120, 215, 48));
             self.border(marquee, color(0, 120, 215, 255));
         }
+        if let Some(preview) = scene.placement_preview {
+            for &r in &preview.frames {
+                if preview.rejection.is_some() {
+                    self.fill(r, color(216, 55, 55, 36));
+                    self.border(r, color(244, 86, 86, 255));
+                } else {
+                    self.border(r, color(190, 222, 246, 145));
+                }
+            }
+        }
         if let Some(drag) = drag {
             let inserting = scene
                 .placement_preview
                 .is_some_and(|preview| preview.over_box);
-            if let Some(preview) = scene.placement_preview {
-                for &r in &preview.frames {
-                    if preview.rejection.is_some() {
-                        self.fill(r, color(216, 55, 55, 36));
-                        self.border(r, color(244, 86, 86, 255));
-                    } else {
-                        self.border(r, color(190, 222, 246, 145));
-                    }
-                }
-            }
             for placement in drag
                 .placements
                 .iter()

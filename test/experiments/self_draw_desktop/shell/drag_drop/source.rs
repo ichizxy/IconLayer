@@ -127,6 +127,24 @@ impl DisplayedSource {
             file,
         })
     }
+
+    /// A returned local payload must still be the exact Shell source. The
+    /// native source's final release check precedes the target callback, so
+    /// verify the witnessed directory entry again before the logical commit.
+    pub(crate) fn matches_return(&self, item: &data::ShellItem) -> bool {
+        let same_shell =
+            unsafe { self.item.Compare(&item.item, SICHINT_CANONICAL.0 as u32) } == Ok(0);
+        same_shell
+            && match &self.file {
+                Some(file) => {
+                    item.filesystem
+                        && item.path == file.path
+                        && EntryWitness::read(&file.path)
+                            .is_ok_and(|current| current == file.witness)
+                }
+                None => !item.filesystem,
+            }
+    }
 }
 
 fn source_changed() -> Box<dyn std::error::Error> {

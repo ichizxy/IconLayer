@@ -85,8 +85,10 @@ struct Model {
     artwork: appearance::Cache,
     external_cache: BTreeMap<organizer::ItemId, Entry>,
     ole_feedback: Option<(Point, DROPEFFECT)>,
-    outbound_reference: Option<transfer::ReferenceSource>,
+    ole_placement: Option<organization::PlacementPreview>,
+    outbound_drag: Option<Rc<transfer::LocalDrag>>,
     outbound_press: BTreeMap<usize, shell::drag_drop::PressWitness>,
+    page_drag: Option<organization::DragGrip>,
     geometry: Geometry,
     dock: dock::Controller,
     organizer_press: Option<organization::Press>,
@@ -177,8 +179,10 @@ impl Model {
             artwork: appearance::Cache::default(),
             external_cache,
             ole_feedback: None,
-            outbound_reference: None,
+            ole_placement: None,
+            outbound_drag: None,
             outbound_press: BTreeMap::new(),
+            page_drag: None,
             geometry: Geometry::default(),
             dock: dock::Controller::default(),
             organizer_press: None,
@@ -212,6 +216,7 @@ impl Model {
             || self.organizer_press.is_some()
             || self.dock.tracking()
             || self.blank.tracking()
+            || self.outbound_drag.is_some()
     }
 
     fn layout(&mut self) -> Result<()> {
@@ -423,13 +428,17 @@ impl Model {
         }
         Ok(positions)
     }
-    fn install(
+    fn install(&mut self, projection: Projection) {
+        self.install_projection(projection, None);
+    }
+    fn install_projection(
         &mut self,
         Projection {
             positions,
             visuals,
             geometry,
         }: Projection,
+        keep_drag_at: Option<Point>,
     ) {
         let at = self.ole_feedback.map(|(point, _)| point).or(self.pointer);
         self.dock
@@ -442,16 +451,67 @@ impl Model {
         self.reordered.retain(|id| positions.contains_key(id));
         self.positions = positions;
         self.visuals = visuals;
-        self.sync_hit_layout();
+        if let Some(point) = keep_drag_at {
+            self.pointer = Some(point);
+            self.rebuild_hits();
+            self.send(Event::Move(point, self.modifiers));
+        } else {
+            self.sync_hit_layout();
+        }
     }
-    fn sync_hit_layout(&mut self) {
+    fn rebuild_hits(&mut self) {
         // Both consumers see the same row order, including after a reorder.
         self.visuals
             .sort_by_key(|visual| (visual.item.cell.y, visual.item.cell.x));
         self.hits.clear();
         self.hits
             .extend(self.visuals.iter().map(|visual| visual.item));
+    }
+    fn sync_hit_layout(&mut self) {
+        self.rebuild_hits();
         self.send(Event::LayoutChanged);
+    }
+
+    fn turn_box_page(
+        &mut self,
+        id: organizer::BoxId,
+        forward: bool,
+        drag_at: Option<Point>,
+    ) -> Result<()> {
+        let Some(view) = self.geometry.panels.iter().find(|view| view.id == id) else {
+            return Ok(());
+        };
+        let page = if forward {
+            view.page.saturating_add(1).min(view.last_page)
+        } else {
+            view.page.saturating_sub(1)
+        };
+        if page == view.page {
+            return Ok(());
+        }
+        let mut pages = self.dock.box_pages.clone();
+        pages.insert(id, page);
+        let projection = self.project_on_pages(
+            &self.entries,
+            self.organizer.as_ref().map(|o| &o.model),
+            &pages,
+        )?;
+        // Only an explicit wheel turn retains the press. A source may now
+        // be on another page, but its stable identity and owner must survive.
+        let keep = drag_at.and_then(|point| {
+            self.input.drag()?;
+            let delta = self.input.organized_drag(point, self.profile.limits)?;
+            let grip = self.drag_grip(point, delta)?;
+            grip.still_owned(&projection.geometry)
+                .then_some((point, grip))
+        });
+        let keep_at = keep.as_ref().map(|(point, _)| *point);
+        if let Some((_, grip)) = keep {
+            self.page_drag = Some(grip);
+        }
+        self.dock.box_pages = pages;
+        self.install_projection(projection, keep_at);
+        Ok(())
     }
     fn hit_layout(&self) -> Layout<'_> {
         Layout {
@@ -698,6 +758,15 @@ impl Model {
         Ok(true)
     }
     fn send(&mut self, event: Event) -> Option<Action> {
+        let reconcile_page_selection = matches!(
+            event,
+            Event::Cancel
+                | Event::Focus(false)
+                | Event::LeftUp(..)
+                | Event::Key(Key::Escape, _)
+                | Event::LayoutChanged
+        ) && self.page_drag.take().is_some()
+            && !matches!(event, Event::LayoutChanged);
         match event {
             Event::LeftDown(_, mods, _)
             | Event::LeftUp(_, mods, _)
@@ -730,6 +799,10 @@ impl Model {
             event => event,
         };
         let action = self.input.handle(&layout, self.profile.limits, event);
+        if reconcile_page_selection {
+            self.input
+                .handle(&layout, self.profile.limits, Event::LayoutChanged);
+        }
         self.hover = self
             .pointer
             .filter(|_| self.input.active() && self.input.drag().is_none())
@@ -749,11 +822,13 @@ impl Model {
         }
         let content_visible = self.content_visible();
         let placement_preview = self.organizer_placement_preview();
+        let logical_ole_placement = self.ole_placement.is_some();
         let ole_point = self
             .ole_feedback
             .filter(|(_, effect)| *effect != DROPEFFECT_NONE)
             .map(|(at, _)| at);
         let ole_folder = ole_point
+            .filter(|_| !logical_ole_placement)
             .and_then(|at| self.physical_folder_hit(at))
             .map(|entry| entry.id);
         let box_hot = self.hovered_box_decoration();
@@ -789,7 +864,7 @@ impl Model {
         let painted_effect = ole_feedback.map_or(*effect, |(_, value)| value);
         let drop_badge = if painted_effect.contains(DROPEFFECT_COPY) {
             Some(DropBadge::Copy)
-        } else if painted_effect.contains(DROPEFFECT_LINK) {
+        } else if painted_effect.contains(DROPEFFECT_LINK) && !logical_ole_placement {
             Some(DropBadge::Link)
         } else if target.is_some() && *effect == DROPEFFECT_NONE && placement_preview.is_none() {
             Some(DropBadge::Blocked)
@@ -907,6 +982,15 @@ impl Model {
                 "state": if preview.rejection.is_some() { "blocked" } else { "available" }}),
             )
         });
+        let desktop_preview = preview
+            .as_ref()
+            .filter(|preview| !preview.frames.is_empty())
+            .map(|preview| {
+                json!({
+                    "state": if preview.rejection.is_some() { "blocked" } else { "available" },
+                    "rects":preview.frames.iter().copied().map(rect).collect::<Vec<_>>()
+                })
+            });
         json!({
             "version": 1, "dpi": self.profile.dpi,
             "content_visible":self.content_visible(), "visibility_layers":self.visibility_layers(),
@@ -926,12 +1010,14 @@ impl Model {
             "drag": self.input.drag().map(|drag| json!({
                 "delta": pt(drag.delta), "target": drag.target, "effect": effect_name(self.effect),
                 "placements": drag.placements.iter().map(|p| json!({"id":p.id, "cell":pt(p.cell)})).collect::<Vec<_>>(),
-                "desktop_preview": preview.as_ref().filter(|preview| !preview.frames.is_empty()).map(|preview| json!({
-                    "state": if preview.rejection.is_some() { "blocked" } else { "available" },
-                    "rects":preview.frames.iter().copied().map(rect).collect::<Vec<_>>()
-                })),
+                "desktop_preview": desktop_preview,
                 "box_insertion":box_insertion
-            })).or_else(|| box_insertion.map(|slot| json!({"reference":true,"box_insertion":slot}))),
+            })).or_else(|| {
+                (desktop_preview.is_some() || box_insertion.is_some()).then(|| json!({
+                    "reference":self.outbound_drag.as_ref().is_none_or(|drag| drag.is_reference()),
+                    "desktop_preview":desktop_preview,"box_insertion":box_insertion
+                }))
+            }),
             "items": self.visuals.iter().filter(|_| self.content_visible()).filter_map(|v| {
                 let hit = v.item;
                 let entry = self.entries.iter().find(|entry| entry.id == hit.id)?;
@@ -1634,6 +1720,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
+                use windows::Win32::System::SystemServices::MK_LBUTTON;
                 if !state.model.borrow().content_visible() {
                     return DefWindowProcW(window, message, w, l);
                 }
@@ -1658,7 +1745,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                                     .geometry
                                     .panel_at(point)
                                     .filter(|panel| panel.pages.is_some())
-                                    .map(|panel| dock::Intent::BoxPage(panel.id, forward))
+                                    .map(|panel| dock::Intent::BoxPage {
+                                        id: panel.id,
+                                        forward,
+                                        drag_at: (w.0 & MK_LBUTTON.0 as usize != 0)
+                                            .then_some(point),
+                                    })
                             })
                     };
                     if let Some(intent) = changed {

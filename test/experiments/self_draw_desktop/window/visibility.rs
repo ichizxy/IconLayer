@@ -86,6 +86,7 @@ impl Session {
             model.drag = None;
             model.effect = DROPEFFECT_NONE;
             model.ole_feedback = None;
+            model.ole_placement = None;
             model.sync_dock(*hwnd);
             model.last = json!({"kind":"visibility","visible":visible});
         }

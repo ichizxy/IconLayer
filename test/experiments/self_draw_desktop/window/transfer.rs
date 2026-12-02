@@ -1,7 +1,11 @@
 //! The only bridge between the organized window and native OLE transfers.
+use super::organization::{DragGrip, DropPlan};
 use super::*;
 use organizer::{BoxId, Command, ContainerForm, ExternalSource, ItemId, TileKey};
-use shell::drag_drop::{self, Destination, EntryWitness, PressWitness, Registration, ShellItem};
+use shell::drag_drop::{
+    self, Destination, DisplayedSource, DropFeedback, DropLocation, EntryWitness, PressWitness,
+    Registration, ShellItem,
+};
 
 pub(super) fn restore(
     host: &dyn Host,
@@ -65,23 +69,107 @@ enum ReferenceDestination {
     Dock(BoxId, Option<TileKey>),
 }
 
-#[derive(Clone)]
 pub(super) struct ReferenceSource {
     container: BoxId,
     item: ItemId,
     render: usize,
+    form: ContainerForm,
 }
 
 pub(super) enum Outbound {
     Reference(ReferenceSource),
-    Selection(Vec<usize>),
+    Selection(DragGrip),
 }
 
 impl Outbound {
-    fn ids(&self) -> &[usize] {
+    fn ids(&self) -> Vec<usize> {
         match self {
-            Self::Reference(source) => std::slice::from_ref(&source.render),
-            Self::Selection(items) => items,
+            Self::Reference(source) => vec![source.render],
+            Self::Selection(grip) => grip.rendered_ids().collect(),
+        }
+    }
+}
+
+struct LocalItem {
+    render: usize,
+    stable: ItemId,
+    path: PathBuf,
+}
+
+pub(super) struct LocalDrag {
+    source: Outbound,
+    rows: Vec<LocalItem>,
+    displayed: Vec<DisplayedSource>,
+}
+
+impl LocalDrag {
+    pub(super) fn is_reference(&self) -> bool {
+        matches!(self.source, Outbound::Reference(_))
+    }
+
+    fn matches_payload(&self, items: &[ShellItem]) -> bool {
+        let by_path: BTreeMap<_, _> = items.iter().map(|item| (&item.path, item)).collect();
+        items.len() == self.rows.len()
+            && by_path.len() == items.len()
+            && self.rows.iter().zip(&self.displayed).all(|(row, source)| {
+                by_path
+                    .get(&row.path)
+                    .is_some_and(|returned| source.matches_return(returned))
+            })
+    }
+
+    fn plan(&self, model: &Model, point: Point) -> DropPlan {
+        if !self.rows.iter().all(|row| {
+            model.entries.iter().any(|entry| {
+                entry.id == row.render && entry.identity == row.stable && entry.path == row.path
+            })
+        }) {
+            return DropPlan::default();
+        }
+        match &self.source {
+            Outbound::Selection(grip) => model.plan_primary_drop(grip, point),
+            Outbound::Reference(reference) => {
+                let Some(view) = model
+                    .organizer
+                    .as_ref()
+                    .and_then(|ws| ws.model.container_view(reference.container))
+                else {
+                    return DropPlan::default();
+                };
+                if view.form != reference.form
+                    || !view
+                        .visible_tiles()
+                        .any(|tile| tile.item() == Some(&reference.item))
+                    || (reference.form == ContainerForm::Box
+                        && view.members.contains(&reference.item))
+                {
+                    return DropPlan::default();
+                }
+                if model.dock_destination(point).is_some() {
+                    return DropPlan {
+                        command: model.place_reference(
+                            reference.container,
+                            TileKey::Item {
+                                item: reference.item.clone(),
+                            },
+                            point,
+                        ),
+                        ..DropPlan::default()
+                    };
+                }
+                if reference.form == ContainerForm::Box {
+                    return model
+                        .geometry
+                        .plan_box_reference(
+                            &model.profile,
+                            reference.container,
+                            &reference.item,
+                            point,
+                        )
+                        .unwrap_or_default();
+                }
+                DropPlan::default()
+            }
         }
     }
 }
@@ -158,16 +246,12 @@ impl Window {
         let feedback = locate.clone();
         let registered = Registration::new(
             window,
-            move |screen, local| {
-                locate
-                    .upgrade()?
-                    .transfer_destination(window, screen, local)
-            },
-            move |screen, local, items| {
+            move |location| locate.upgrade()?.transfer_destination(window, location),
+            move |location, items| {
                 let Some(state) = reference.upgrade() else {
                     return Ok(false);
                 };
-                state.reference_drop(window, screen, local, items)
+                state.reference_drop(window, location, items)
             },
             move |screen| {
                 if let Some(state) = feedback.upgrade() {
@@ -187,49 +271,54 @@ impl Window {
         }
     }
 
-    fn transfer_destination(&self, window: HWND, at: POINT, local: bool) -> Option<Destination> {
-        if self.busy.get() && !local {
+    fn transfer_destination(&self, window: HWND, location: DropLocation) -> Option<Destination> {
+        if self.busy.get() && !location.local {
             return None;
         }
-        let point = to_client(window, at)?;
+        let point = to_client(window, location.point)?;
         let model = self.model.try_borrow().ok()?;
         if !model.content_visible() {
             return None;
         }
-        let returning_reference = local && model.outbound_reference.is_some();
-        if model.dock_destination(point).is_some() {
-            return Some(Destination::Reference);
+        let dock = model.dock_destination(point).is_some();
+        if !dock {
+            model.managed_location(point)?;
         }
-        model.managed_location(point)?;
-        let folder = model.physical_folder_hit(point).map(|row| row.path.clone());
+        let folder = (location.explicit_folder() || !location.local)
+            .then_some(())
+            .and_then(|_| model.physical_folder_hit(point))
+            .map(|row| row.path.clone())
+            .filter(|path| path.is_dir());
+        let managed = !location.local
+            || model
+                .outbound_drag
+                .as_ref()
+                .is_some_and(|drag| drag.plan(&model, point).command.is_some());
         drop(model);
-        if let Some(folder) = folder
-            && folder.is_dir()
-        {
+        if let Some(folder) = folder {
             return self
                 .host
                 .transfer_item(&folder)
                 .ok()
                 .map(Destination::Folder);
         }
-        (!returning_reference).then_some(Destination::Reference)
+        managed.then_some(Destination::Reference)
     }
 
     fn reference_drop(
         &self,
         window: HWND,
-        at: POINT,
-        local: bool,
+        location: DropLocation,
         items: Vec<ShellItem>,
     ) -> Result<bool> {
-        if self.busy.get() && !local {
+        if self.busy.get() && !location.local {
             return Ok(false);
         }
-        let Some(point) = to_client(window, at) else {
+        let Some(point) = to_client(window, location.point) else {
             return Ok(false);
         };
         if !matches!(
-            self.transfer_destination(window, at, local),
+            self.transfer_destination(window, location),
             Some(Destination::Reference)
         ) {
             return Ok(false);
@@ -241,23 +330,32 @@ impl Window {
             }
         }
         let _guard = DropGuard(&self.busy, self.busy.replace(true));
-        let returning = if local {
-            self.model.borrow().outbound_reference.clone()
-        } else {
-            None
-        };
-        let commit = if let Some(source) = returning {
-            let mut model = self.model.try_borrow_mut().map_err(|_| "桌面正忙")?;
-            // This is our own outgoing IDataObject, not an import. Use the
-            // original stable pin to reorder or add another pin, never Place.
-            if !matches!(items.as_slice(), [item] if model.entries.iter().any(|entry|
-                entry.id == source.render && entry.identity == source.item && entry.path == item.path))
+        let commit = if location.local {
+            let Some(source) = self.model.borrow().outbound_drag.clone() else {
+                return Ok(false);
+            };
+            // An exact-registration token is not enough: revalidate each
+            // bound Shell source without holding a model borrow across COM.
+            if !source.matches_payload(&items) {
+                return Ok(false);
+            }
+            if self
+                .transfer
+                .borrow()
+                .as_ref()
+                .is_none_or(|registration| !registration.lease().valid())
             {
                 return Ok(false);
             }
-            let Some(command) =
-                model.place_reference(source.container, TileKey::Item { item: source.item }, point)
-            else {
+            let mut model = self.model.try_borrow_mut().map_err(|_| "桌面正忙")?;
+            if model
+                .outbound_drag
+                .as_ref()
+                .is_none_or(|active| !Rc::ptr_eq(active, &source))
+            {
+                return Ok(false);
+            }
+            let Some(command) = source.plan(&model, point).command else {
                 return Ok(false);
             };
             model.commit_organizer(command)?
@@ -456,17 +554,37 @@ impl Window {
         Ok(commit)
     }
 
-    fn ole_motion(&self, window: HWND, feedback: Option<(POINT, DROPEFFECT)>) {
-        let new = feedback
-            .and_then(|(screen, effect)| to_client(window, screen).map(|point| (point, effect)));
-        if let Ok(mut model) = self.model.try_borrow_mut()
-            && model.ole_feedback != new
-        {
+    fn ole_motion(&self, window: HWND, feedback: Option<DropFeedback>) {
+        let motion = feedback.and_then(|feedback| {
+            to_client(window, feedback.location.point).map(|point| (point, feedback))
+        });
+        let Some(mut model) = self.model.try_borrow_mut().ok() else {
+            return;
+        };
+        let new = motion
+            .as_ref()
+            .map(|(point, feedback)| (*point, feedback.effect));
+        let placement = motion.and_then(|(point, feedback)| {
+            if !feedback.location.local || feedback.physical {
+                return None;
+            }
+            let plan = model.outbound_drag.as_ref()?.plan(&model, point);
+            let preview = plan.preview;
+            if feedback.effect == DROPEFFECT_NONE && preview.rejection.is_none() {
+                return None;
+            }
+            (!preview.frames.is_empty() || preview.over_box || preview.box_insertion.is_some())
+                .then_some(preview)
+        });
+        if model.ole_feedback != new || model.ole_placement != placement {
             model.ole_feedback = new;
+            model.ole_placement = placement;
             model.sync_dock(window);
+            drop(model);
             unsafe {
                 let _ = InvalidateRect(Some(window), None, false);
             }
+            self.report();
         }
     }
 
@@ -484,9 +602,11 @@ impl Window {
             return None;
         }
         let reference = model.dock_transfer_source();
-        if reference.is_none() {
-            model.input.organized_drag(point, model.profile.limits)?;
-        }
+        let delta = if reference.is_none() {
+            Some(model.input.organized_drag(point, model.profile.limits)?)
+        } else {
+            None
+        };
         let at = screen(window, point);
         let receiver = unsafe { WindowFromPoint(at) };
         let on_other_window = !receiver.is_invalid()
@@ -498,46 +618,49 @@ impl Window {
             && model
                 .physical_folder_hit(point)
                 .is_some_and(|entry| entry.path.is_dir());
-        (on_other_window || explicit_folder).then(|| {
-            if let Some((container, entry)) = reference {
-                return Outbound::Reference(ReferenceSource {
-                    container,
-                    item: entry.identity.clone(),
-                    render: entry.id,
-                });
-            }
-            Outbound::Selection(
-                model
-                    .visuals
-                    .iter()
-                    .filter(|row| model.input.selected().contains(&row.item.id))
-                    .map(|row| row.item.id)
-                    .collect(),
-            )
-        })
+        if !on_other_window && !explicit_folder {
+            return None;
+        }
+        if let Some((container, entry)) = reference {
+            return Some(Outbound::Reference(ReferenceSource {
+                container,
+                item: entry.identity.clone(),
+                render: entry.id,
+                form: model
+                    .organizer
+                    .as_ref()?
+                    .model
+                    .container_view(container)?
+                    .form,
+            }));
+        }
+        Some(Outbound::Selection(model.drag_grip(point, delta?)?))
     }
 
     pub(super) fn start_transfer(&self, window: HWND, source: Outbound) {
-        if source.ids().is_empty() || self.busy.replace(true) {
+        if self.busy.replace(true) {
             return;
         }
         let displayed = {
             let mut model = self.model.borrow_mut();
             let mut press = std::mem::take(&mut model.outbound_press);
-            model.outbound_reference = match &source {
-                Outbound::Reference(item) => Some(item.clone()),
-                Outbound::Selection(_) => None,
-            };
             let displayed = source
                 .ids()
-                .iter()
+                .into_iter()
                 .map(|id| {
                     let entry = model
                         .entries
                         .iter()
-                        .find(|entry| entry.id == *id)
+                        .find(|entry| entry.id == id)
                         .ok_or("拖放源已不在当前桌面")?;
-                    Ok((entry.path.clone(), press.remove(id)))
+                    Ok((
+                        LocalItem {
+                            render: id,
+                            stable: entry.identity.clone(),
+                            path: entry.path.clone(),
+                        },
+                        press.remove(&id),
+                    ))
                 })
                 .collect::<Result<Vec<_>>>();
             model.dock_input(Event::Cancel);
@@ -557,13 +680,23 @@ impl Window {
                 .as_ref()
                 .ok_or("桌面拖放已关闭")?
                 .lease();
-            let items = displayed?
-                .into_iter()
-                .map(|(path, witness)| {
-                    drag_drop::DisplayedSource::new(self.host.transfer_item(&path)?, path, witness)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            drag_drop::start_drag(&lease, &items, move || {
+            let mut rows = Vec::new();
+            let mut items = Vec::new();
+            for (row, witness) in displayed? {
+                items.push(DisplayedSource::new(
+                    self.host.transfer_item(&row.path)?,
+                    row.path.clone(),
+                    witness,
+                )?);
+                rows.push(row);
+            }
+            let local = Rc::new(LocalDrag {
+                source,
+                rows,
+                displayed: items,
+            });
+            self.model.borrow_mut().outbound_drag = Some(local.clone());
+            drag_drop::start_drag(&lease, &local.displayed, move || {
                 let mut pointer = POINT::default();
                 unsafe {
                     GetCursorPos(&mut pointer).is_err()
@@ -578,7 +711,8 @@ impl Window {
             .and_then(|error| error.downcast_ref::<drag_drop::MoveIncomplete>());
         if let Ok(mut model) = self.model.try_borrow_mut() {
             model.ole_feedback = None;
-            model.outbound_reference = None;
+            model.ole_placement = None;
+            model.outbound_drag = None;
             model.last = match &result {
                 Ok(effect) => json!({"kind":"external-drag","effect":effect_name(*effect)}),
                 Err(error) => {
