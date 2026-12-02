@@ -625,3 +625,142 @@ fn hidden_grid_item(isolated: &IsolatedDesktop) -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "verifies the grabbed group anchor in a real private WndProc and exact organizer IPC"]
+fn organizer_grid_group_uses_grabbed_not_first_layer_as_anchor() {
+    private_case(grid_group_anchor);
+}
+
+fn grid_group_anchor(isolated: &IsolatedDesktop) -> Result<()> {
+    let out = scoped_dir("grid-group-grabbed-anchor")?;
+    let paths = [
+        "A-first.txt",
+        "B-anchor.txt",
+        "C-target.txt",
+        "D-untouched.txt",
+    ]
+    .map(|name| out.join(name));
+    for file in &paths {
+        fs::write(file, file.file_name().unwrap().to_string_lossy().as_bytes())?;
+    }
+    let old = std::env::var_os("DESKTOP_GRID_ANCHOR_R2_BASELINE").is_some();
+    let refs = paths.each_ref().map(PathBuf::as_path);
+    let work = RECT {
+        left: 0,
+        top: 0,
+        right: 960,
+        bottom: 640,
+    };
+    let bounds = Rect {
+        left: 0,
+        top: 0,
+        right: 960,
+        bottom: 640,
+    };
+    let slots = [p(100, 120), p(305, 300), p(597, 300), p(277, 120)];
+    let layout = out.join("layout.json");
+    let probe = Probe::new_in_area(&refs, true, Some(layout.clone()), (work, 144), |i| {
+        p(slots[i].x + 21, slots[i].y)
+    })?;
+    // C's actual native start is also a grid anchor. D touches the correct
+    // destination of A at 392 exactly; a four-pixel error pushes D needlessly.
+    calibrate(
+        &probe,
+        144,
+        input::Grid {
+            bounds,
+            origin: p(22, 0),
+            step: p(115, 150),
+        },
+    )?;
+    let before = snapshot(&probe);
+    assert_eq!(before["organizer"]["desktop_placement_mode"], "grid");
+    for (path, position) in paths.iter().zip(slots) {
+        assert_eq!(cell(&before, path), position);
+    }
+    let ids = paths
+        .each_ref()
+        .map(|file| item(&before, file)["organizer_id"].clone());
+    let render = paths
+        .each_ref()
+        .map(|file| item(&before, file)["id"].clone());
+    let original_a = p(145, 160);
+    let original_b = p(370, 342);
+    let target = p(662, 342);
+    assert_eq!(hit(&probe, original_a)?, render[0]);
+    assert_eq!(hit(&probe, original_b)?, render[1]);
+    assert_eq!(hit(&probe, target)?, render[2]);
+    click(&probe, original_a, 0);
+    click(&probe, original_b, 8);
+    assert_eq!(snapshot(&probe)["selected"], json!([render[0], render[1]]));
+    let mouse_result = drive(isolated, &probe, original_b, target)?;
+    let held = &mouse_result["held"]["drag"]["desktop_preview"];
+    let mouse_after = &mouse_result["after"];
+    assert_eq!(mouse_result["release"]["modal"], Value::Null);
+    assert_eq!(revision(mouse_after), revision(&before) + 1);
+    let mouse_hits = paths
+        .iter()
+        .map(|file| visible_hit(&probe, mouse_after, file, bounds))
+        .collect::<Result<Vec<_>>>()?;
+    undo(&probe)?;
+    let restored = snapshot(&probe);
+    same_cells(&restored, &before, &paths);
+    assert_eq!(revision(&restored), revision(mouse_after) + 1);
+    let agent = organizer_ipc::exchange_for_test(
+        probe.hwnd,
+        &json!({
+            "version":1,"op":"commit","if_revision":revision(&restored),
+            "command":{"kind":"move_desktop_items","items":[ids[1],ids[0]],"position":{"x":398,"y":200}}
+        }),
+    )?;
+    assert_eq!(agent["ok"], true);
+    let agent_after = snapshot(&probe);
+    let agent_hits = paths
+        .iter()
+        .map(|file| visible_hit(&probe, &agent_after, file, bounds))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(revision(&agent_after), revision(&restored) + 1);
+    let placed = fs::read(&layout)?;
+    assert!(!placed.is_empty());
+    undo(&probe)?;
+    let agent_undo = snapshot(&probe);
+    same_cells(&agent_undo, &before, &paths);
+    assert_eq!(revision(&agent_undo), revision(&agent_after) + 1);
+    same_sources(&paths)?;
+    write_json(
+        &out.join("result.json"),
+        &json!({
+            "private_desktop":true,"physical_device_input":false,"baseline":old,"scale_dpi":144,
+            "native_footprint":[115,150],"before":before,"mouse":mouse_result,"mouse_real_hits":mouse_hits,
+            "mouse_undo":restored,"real_ipc_request_first_b":[ids[1],ids[0]],"agent":agent,
+            "agent_after":agent_after,"agent_real_hits":agent_hits,"agent_undo":agent_undo,
+        }),
+    )?;
+    println!(
+        "Private actual grabbed group anchor evidence: {}",
+        out.display()
+    );
+    assert_eq!(held["state"], "available");
+    assert_eq!(mouse_after["open_dispatches"], 0);
+    assert_eq!(agent_after["open_dispatches"], 0);
+    same_cells(mouse_after, &agent_after, &paths);
+    if old {
+        assert_eq!(cell(mouse_after, &paths[0]), p(388, 120));
+        assert_eq!(cell(mouse_after, &paths[1]), p(593, 300));
+        assert_ne!(cell(mouse_after, &paths[3]), slots[3]);
+        assert_eq!(held["displaced"].as_array().unwrap().len(), 2);
+    } else {
+        assert_eq!(cell(mouse_after, &paths[0]), p(392, 120));
+        assert_eq!(cell(mouse_after, &paths[1]), slots[2]);
+        assert_ne!(cell(mouse_after, &paths[2]), slots[2]);
+        assert_eq!(cell(mouse_after, &paths[3]), slots[3]);
+        assert_eq!(
+            held["rects"],
+            json!([[392, 120, 507, 270], [597, 300, 712, 450]])
+        );
+        assert_eq!(held["displaced"].as_array().unwrap().len(), 1);
+        assert_eq!(held["displaced"][0]["item"], ids[2]);
+    }
+    Ok(())
+}
