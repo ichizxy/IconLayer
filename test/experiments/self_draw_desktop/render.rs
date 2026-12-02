@@ -3,7 +3,7 @@ use crate::{
     Result,
     desktop::{Background, Profile, Raster},
     input::{DragPreview, Item, Point, Rect},
-    window::organization::Geometry,
+    window::organization::{Geometry, PlacementPreview},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use windows::{
@@ -576,7 +576,7 @@ pub(crate) struct Scene<'a> {
     pub docks: &'a [crate::window::dock::Frame<'a>],
     pub dock_target: Option<organizer::BoxId>,
     pub box_preview: Option<Rect>,
-    pub placement_preview: Option<&'a [Rect]>,
+    pub placement_preview: Option<&'a PlacementPreview>,
     pub box_target: Option<organizer::BoxId>,
 }
 
@@ -743,8 +743,15 @@ impl Device {
             self.border(marquee, color(0, 120, 215, 255));
         }
         if let Some(drag) = drag {
-            for r in scene.placement_preview.into_iter().flatten() {
-                self.border(*r, color(190, 222, 246, 145));
+            if let Some(preview) = scene.placement_preview {
+                for &r in &preview.frames {
+                    if preview.rejection.is_some() {
+                        self.fill(r, color(216, 55, 55, 36));
+                        self.border(r, color(244, 86, 86, 255));
+                    } else {
+                        self.border(r, color(190, 222, 246, 145));
+                    }
+                }
             }
             for placement in drag
                 .placements

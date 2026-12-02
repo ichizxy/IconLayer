@@ -625,13 +625,14 @@ fn an_own_cell_or_same_home_menu_does_not_reorder_but_body_end_does() -> Result<
         assert!(
             model
                 .geometry
-                .drop_command(
+                .plan_drop(
                     &model.profile,
                     &model.visuals,
                     &selected,
                     released,
                     p(20, 20)
                 )
+                .command
                 .is_none()
         );
         assert!(
@@ -645,13 +646,14 @@ fn an_own_cell_or_same_home_menu_does_not_reorder_but_body_end_does() -> Result<
     let body = model.geometry.panels[0].body;
     let command = model
         .geometry
-        .drop_command(
+        .plan_drop(
             &model.profile,
             &model.visuals,
             &BTreeSet::from([0]),
             p(body.left + 20, body.bottom - 10),
             p(20, 20),
         )
+        .command
         .ok_or("末尾没有接收拖动")?;
     model.commit_organizer(command)?;
     assert_eq!(
@@ -783,13 +785,14 @@ fn exact_agent_and_ui_placement_share_conflict_and_bounds_validation() -> Result
         assert!(
             model
                 .geometry
-                .drop_command(
+                .plan_drop(
                     &model.profile,
                     &model.visuals,
                     &BTreeSet::from([moving]),
                     target,
                     p(to.x - from.x, to.y - from.y)
                 )
+                .command
                 .is_none()
         );
         let item = model
@@ -830,6 +833,110 @@ fn exact_agent_and_ui_placement_share_conflict_and_bounds_validation() -> Result
     let saved = model.organizer.as_ref().unwrap().model.snapshot().boxes[0].bounds;
     assert_ne!(saved, outside);
     assert_eq!(saved, model.geometry.panels[0].logical);
+    Ok(())
+}
+
+#[test]
+fn taking_the_first_box_item_to_an_empty_desktop_cell_compacts_only_its_box() -> Result<()> {
+    use organization::{Intent, PlacementError};
+    use organizer::{BoxId, Command, ItemPlacement, Position};
+    let seeds = [(p(45, 60), false), (p(45, 160), false), (p(45, 300), false)];
+    let mut model = organizer_replay(&seeds, None)?;
+    model_box(&mut model, "移动回桌面", 200, 65, 420, 320)?;
+    let [a, b] = [0, 1].map(|row| model.entries[row].identity.clone());
+    for item in [&a, &b] {
+        model.commit_organizer(Command::Place {
+            item: item.clone(),
+            home: Home::Box(BoxId(1)),
+        })?;
+    }
+    let at = |model: &Model, id| model.visuals.iter().find(|v| v.item.id == id).unwrap().item;
+    let first = at(&model, 0);
+    let next = at(&model, 1).cell;
+    let neighbor = at(&model, 2).cell;
+    let initial = model.organizer.as_ref().unwrap().model.snapshot();
+    let target = p(720, 612);
+    let grab = p(
+        (first.image.left + first.image.right) / 2,
+        (first.image.top + first.image.bottom) / 2,
+    );
+    let move_to = |cell: Point| {
+        p(
+            grab.x + cell.x - first.cell.x,
+            grab.y + cell.y - first.cell.y,
+        )
+    };
+    let blocked = move_to(neighbor);
+    start(&mut model, grab);
+    model.pointer = Some(blocked);
+    model.send(Event::Move(blocked, Modifiers::default()));
+    let preview = model.organizer_placement_preview().unwrap();
+    assert_eq!(preview.rejection, Some(PlacementError::Occupied));
+    assert_eq!(preview.frames.len(), 1);
+    assert!(matches!(
+        model.organize_input(Event::LeftUp(blocked, Modifiers::default(), 150)),
+        Some(Some(Intent::PlacementRejected(PlacementError::Occupied)))
+    ));
+    let error = model
+        .commit_organizer(Command::PlaceItems {
+            items: vec![ItemPlacement {
+                item: a.clone(),
+                position: Some(Position {
+                    x: preview.frames[0].left * 2 / 3,
+                    y: preview.frames[0].top * 2 / 3,
+                }),
+            }],
+            home: Home::Desktop,
+            before: None,
+        })
+        .unwrap_err();
+    assert!(error.is::<PlacementError>());
+    assert_eq!(model.organizer.as_ref().unwrap().model.snapshot(), initial);
+    assert_eq!(at(&model, 2).cell, neighbor);
+
+    let release = move_to(target);
+    assert!(model.geometry.panel_at(release).is_none());
+    start(&mut model, grab);
+    model.pointer = Some(release);
+    model.send(Event::Move(release, Modifiers::default()));
+    let preview = model.organizer_placement_preview().unwrap();
+    assert_eq!(preview.rejection, None);
+    assert_eq!(preview.frames.len(), 1);
+    assert_eq!(p(preview.frames[0].left, preview.frames[0].top), target);
+
+    model.send(Event::Cancel);
+    assert!(model.organizer_placement_preview().is_none());
+    assert_eq!(model.organizer.as_ref().unwrap().model.snapshot(), initial);
+    start(&mut model, grab);
+    model.send(Event::Move(release, Modifiers::default()));
+    let Some(Some(Intent::Commit(command))) =
+        model.organize_input(Event::LeftUp(release, Modifiers::default(), 150))
+    else {
+        return Err("没有提交桌面落点".into());
+    };
+    model.commit_organizer(command)?;
+    let snapshot = model.organizer.as_ref().unwrap().model.snapshot();
+    assert_eq!(snapshot.boxes[0].members, [b]);
+    assert_eq!(
+        snapshot
+            .items
+            .iter()
+            .find(|row| row.item.id == a)
+            .unwrap()
+            .home,
+        Home::Desktop
+    );
+    assert_eq!(at(&model, 0).cell, target);
+    assert_eq!(at(&model, 1).cell, first.cell);
+    assert_ne!(at(&model, 1).cell, next);
+    assert_eq!(at(&model, 2).cell, neighbor);
+    model.commit_organizer(Command::Undo)?;
+    let undone = model.organizer.as_ref().unwrap().model.snapshot();
+    assert_eq!(undone.boxes, initial.boxes);
+    assert_eq!(undone.items, initial.items);
+    assert_eq!(at(&model, 0).cell, first.cell);
+    assert_eq!(at(&model, 1).cell, next);
+    assert_eq!(at(&model, 2).cell, neighbor);
     Ok(())
 }
 

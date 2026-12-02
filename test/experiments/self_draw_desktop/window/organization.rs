@@ -126,6 +126,35 @@ pub(crate) struct Geometry {
     pub(super) homes: BTreeMap<usize, (ItemId, Home)>,
 }
 
+#[derive(Default)]
+pub(super) struct DropPlan {
+    pub(super) command: Option<Command>,
+    pub(super) desktop: Option<PlacementPreview>,
+}
+
+#[derive(Default)]
+pub(crate) struct PlacementPreview {
+    pub(crate) frames: Vec<Rect>,
+    pub(crate) rejection: Option<PlacementError>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PlacementError {
+    Unavailable,
+    Occupied,
+}
+
+impl std::fmt::Display for PlacementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable => "目标位置被占用或超出桌面工作区",
+            Self::Occupied => "目标位置已被其他桌面项目占用",
+        })
+    }
+}
+
+impl std::error::Error for PlacementError {}
+
 pub(crate) struct Panel {
     pub(crate) id: BoxId,
     pub(crate) rect: Rect,
@@ -749,18 +778,18 @@ impl Geometry {
     fn has_overflow(&self) -> bool {
         !self.overflow.is_empty() || !self.pending_boxes.is_empty()
     }
-    pub(super) fn drop_command(
+    pub(super) fn plan_drop(
         &self,
         profile: &Profile,
         visuals: &[Visual],
         selected: &BTreeSet<usize>,
         point: Point,
         delta: Point,
-    ) -> Option<Command> {
+    ) -> DropPlan {
         if !profile.grid.bounds.contains(point)
             || self.layers.chrome.iter().any(|r| r.contains(point))
         {
-            return None;
+            return DropPlan::default();
         }
         // The rendered order is the order of a group added to a box.
         if let Some(panel) = self.drop_panel_at(point) {
@@ -782,52 +811,71 @@ impl Geometry {
             let before = hovered
                 .and_then(|v| self.homes.get(&v.item.id))
                 .map(|(id, _)| id.clone());
-            return (!items.is_empty()).then_some(Command::PlaceItems {
-                items,
-                home,
-                before,
-            });
+            return DropPlan {
+                command: (!items.is_empty()).then_some(Command::PlaceItems {
+                    items,
+                    home,
+                    before,
+                }),
+                desktop: None,
+            };
         }
         let step = profile.px(SNAP);
         let mut members = Vec::new();
         let mut moved = Vec::new();
-        let first = visuals.iter().find(|v| selected.contains(&v.item.id))?;
+        let Some(first) = visuals.iter().find(|v| selected.contains(&v.item.id)) else {
+            return DropPlan::default();
+        };
         let alignment = Point {
             x: snap(first.item.cell.x + delta.x, step) - first.item.cell.x,
             y: snap(first.item.cell.y + delta.y, step) - first.item.cell.y,
         };
+        let mut rejection = None;
         for visual in visuals.iter().filter(|v| selected.contains(&v.item.id)) {
-            let (id, _) = self.homes.get(&visual.item.id)?;
+            let Some((id, _)) = self.homes.get(&visual.item.id) else {
+                return DropPlan::default();
+            };
             let cell = Point {
                 x: visual.item.cell.x + alignment.x,
                 y: visual.item.cell.y + alignment.y,
             };
-            let tile = loose_footprint(profile, cell);
-            if tile.intersection(profile.grid.bounds) != Some(tile)
-                || visuals.iter().any(|other| {
-                    !selected.contains(&other.item.id)
-                        && !self.boxed(other.item.id)
-                        && tile
-                            .intersection(loose_footprint(profile, other.item.cell))
-                            .is_some()
-                })
+            let position = logical(profile, cell);
+            let tile = loose_footprint(profile, physical(profile, position));
+            let raw = loose_footprint(profile, cell);
+            if raw.intersection(profile.grid.bounds) != Some(raw)
+                || tile.intersection(profile.grid.bounds) != Some(tile)
                 || moved
                     .iter()
                     .any(|other| tile.intersection(*other).is_some())
             {
-                return None;
+                rejection = Some(PlacementError::Unavailable);
+            } else if visuals.iter().any(|other| {
+                !selected.contains(&other.item.id)
+                    && !self.boxed(other.item.id)
+                    && tile
+                        .intersection(loose_footprint(profile, other.item.cell))
+                        .is_some()
+            }) && rejection.is_none()
+            {
+                rejection = Some(PlacementError::Occupied);
             }
             moved.push(tile);
             members.push(ItemPlacement {
                 item: id.clone(),
-                position: Some(logical(profile, cell)),
+                position: Some(position),
             });
         }
-        Some(Command::PlaceItems {
-            items: members,
-            home: Home::Desktop,
-            before: None,
-        })
+        DropPlan {
+            command: rejection.is_none().then_some(Command::PlaceItems {
+                items: members,
+                home: Home::Desktop,
+                before: None,
+            }),
+            desktop: Some(PlacementPreview {
+                frames: moved,
+                rejection,
+            }),
+        }
     }
 
     pub(super) fn selected_moving_home(
@@ -927,6 +975,7 @@ pub(super) enum Press {
 
 pub(super) enum Intent {
     Commit(Command),
+    PlacementRejected(PlacementError),
     Create,
     BoxMenu(BoxId, Point),
     MoveMenu,
@@ -1073,24 +1122,25 @@ impl Model {
                             .is_some_and(|(id, _)| id == item)
                 })
             }) {
-                return Err("目标位置被占用或超出桌面工作区".into());
+                return Err(PlacementError::Unavailable.into());
             }
             if !exact_positions.is_empty()
                 && self.visuals.iter().any(|before| {
                     let id = before.item.id;
-                    let selected = self
-                        .geometry
-                        .homes
-                        .get(&id)
-                        .is_some_and(|(item, _)| moving.contains(item));
-                    !selected
+                    // A box compacts (and can change its last page) after a
+                    // member leaves. Those rows do not occupy desktop slots.
+                    let unmoved_desktop_item =
+                        self.geometry.homes.get(&id).is_some_and(|(item, home)| {
+                            *home == Home::Desktop && !moving.contains(item)
+                        });
+                    unmoved_desktop_item
                         && !projection
                             .visuals
                             .iter()
                             .any(|after| after.item.id == id && after.item.cell == before.item.cell)
                 })
             {
-                return Err("目标位置已被其他桌面项目占用".into());
+                return Err(PlacementError::Occupied.into());
             }
             // A single commit order for every caller: validate both model and
             // visible addresses, atomically save, then publish both consumers.
@@ -1112,37 +1162,28 @@ impl Model {
         Ok(commit)
     }
 
-    pub(super) fn organizer_placement_preview(&self) -> Option<Vec<Rect>> {
+    pub(super) fn organizer_placement_preview(&self) -> Option<PlacementPreview> {
         self.organizer.as_ref()?;
         let at = self.pointer?;
         let drag = self.input.drag()?;
         if self.dock_destination(at).is_some() {
-            return Some(Vec::new());
+            return Some(PlacementPreview::default());
         }
         if self.use_shell_folder(at) {
             return None;
         }
-        let frames = match self.geometry.drop_command(
-            &self.profile,
-            &self.visuals,
-            self.input.selected(),
-            at,
-            drag.delta,
-        ) {
-            Some(Command::PlaceItems {
-                items,
-                home: Home::Desktop,
-                ..
-            }) => items
-                .into_iter()
-                .filter_map(|row| {
-                    row.position
-                        .map(|point| loose_footprint(&self.profile, physical(&self.profile, point)))
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        Some(frames)
+        Some(
+            self.geometry
+                .plan_drop(
+                    &self.profile,
+                    &self.visuals,
+                    self.input.selected(),
+                    at,
+                    drag.delta,
+                )
+                .desktop
+                .unwrap_or_default(),
+        )
     }
 
     pub(super) fn use_shell_folder(&self, at: Point) -> bool {
@@ -1316,7 +1357,7 @@ impl Model {
                 if self.use_shell_folder(point) {
                     return None;
                 }
-                let command = if let Some((id, mut before)) = self.dock_destination(point) {
+                let intent = if let Some((id, mut before)) = self.dock_destination(point) {
                     let items: Vec<_> = self
                         .geometry
                         .selected(&self.visuals, self.input.selected())
@@ -1326,25 +1367,32 @@ impl Model {
                     if matches!(&before, Some(TileKey::Item {item}) if items.contains(item)) {
                         before = None;
                     }
-                    (!items.is_empty()).then_some(Command::PinItems {
-                        id,
-                        items,
-                        sources: Vec::new(),
-                        before,
-                    })
+                    (!items.is_empty())
+                        .then_some(Command::PinItems {
+                            id,
+                            items,
+                            sources: Vec::new(),
+                            before,
+                        })
+                        .map(Intent::Commit)
                 } else {
-                    self.geometry.drop_command(
+                    let plan = self.geometry.plan_drop(
                         &self.profile,
                         &self.visuals,
                         self.input.selected(),
                         point,
                         delta,
-                    )
+                    );
+                    if let Some(rejection) = plan.desktop.and_then(|preview| preview.rejection) {
+                        Some(Intent::PlacementRejected(rejection))
+                    } else {
+                        plan.command.map(Intent::Commit)
+                    }
                 };
                 self.send(Event::Cancel);
                 self.drag = None;
                 self.effect = DROPEFFECT_NONE;
-                Some(command.map(Intent::Commit))
+                Some(intent)
             }
             Event::RightUp(point) if self.organizer_press.is_some() => {
                 Some(match self.organizer_press.take() {
@@ -1380,15 +1428,19 @@ impl Window {
         self.host.install_external(&self.model.borrow().entries);
         self.busy.set(false);
         if let Err(error) = result {
-            self.model.borrow_mut().last = json!({"kind":"error","message":error.to_string()});
-            let message: Vec<_> = error.to_string().encode_utf16().chain([0]).collect();
-            unsafe {
-                MessageBoxW(
-                    Some(window),
-                    windows::core::PCWSTR(message.as_ptr()),
-                    w!("收纳"),
-                    MB_OK | MB_ICONERROR,
-                );
+            let placement_rejected = error.is::<PlacementError>();
+            let message = error.to_string();
+            self.model.borrow_mut().last = json!({"kind":if placement_rejected { "drop-blocked" } else { "error" },"message":message});
+            if !placement_rejected {
+                let message: Vec<_> = message.encode_utf16().chain([0]).collect();
+                unsafe {
+                    MessageBoxW(
+                        Some(window),
+                        windows::core::PCWSTR(message.as_ptr()),
+                        w!("收纳"),
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
             }
         }
         unsafe {
@@ -1403,6 +1455,7 @@ impl Window {
             Intent::Commit(command) => {
                 self.model.borrow_mut().commit_organizer(command)?;
             }
+            Intent::PlacementRejected(reason) => return Err(reason.into()),
             Intent::Create => {
                 let mut model = self.model.borrow_mut();
                 let state = model

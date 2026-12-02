@@ -814,7 +814,7 @@ impl Model {
                     .or_else(|| drag.and(*pointer))
                     .and_then(|p| dock.motion.hit(&geometry.docks, p).map(|row| row.id)),
                 box_preview: *organizer_aim,
-                placement_preview: placement_preview.as_deref(),
+                placement_preview: placement_preview.as_ref(),
                 box_target: ole_point
                     .filter(|_| ole_folder.is_none())
                     .or_else(|| drag.and(*pointer))
@@ -909,7 +909,11 @@ impl Model {
             "selected": self.input.selected(), "marquee": self.input.marquee().map(rect),
             "drag": self.input.drag().map(|drag| json!({
                 "delta": pt(drag.delta), "target": drag.target, "effect": effect_name(self.effect),
-                "placements": drag.placements.iter().map(|p| json!({"id":p.id, "cell":pt(p.cell)})).collect::<Vec<_>>()
+                "placements": drag.placements.iter().map(|p| json!({"id":p.id, "cell":pt(p.cell)})).collect::<Vec<_>>(),
+                "desktop_preview": self.organizer_placement_preview().filter(|preview| !preview.frames.is_empty()).map(|preview| json!({
+                    "state": if preview.rejection.is_some() { "blocked" } else { "available" },
+                    "rects":preview.frames.into_iter().map(rect).collect::<Vec<_>>()
+                }))
             })),
             "items": self.visuals.iter().filter(|_| self.content_visible()).filter_map(|v| {
                 let hit = v.item;
@@ -1556,6 +1560,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                         return None;
                     }
                     let point = model.pointer?;
+                    if let Some(preview) = model.organizer_placement_preview()
+                        && preview.rejection.is_some()
+                    {
+                        return Some(IDC_NO);
+                    }
                     if model.dock_furniture_at(point) {
                         return Some(IDC_HAND);
                     }
