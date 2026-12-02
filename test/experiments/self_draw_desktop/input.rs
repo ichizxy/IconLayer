@@ -78,6 +78,16 @@ impl Item {
             self.label
         }
     }
+
+    pub(crate) fn painted_regions(&self, expanded: Option<usize>) -> [Rect; 2] {
+        [self.image, self.label_at(expanded)]
+    }
+
+    fn painted_at(&self, point: Point, expanded: Option<usize>) -> bool {
+        self.painted_regions(expanded)
+            .into_iter()
+            .any(|rect| rect.contains(point))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -137,7 +147,7 @@ impl Layout<'_> {
             if !accept(item) || (covered && !self.is_upper(item.id)) {
                 continue;
             }
-            if item.image.contains(p) || item.label_at(raised).contains(p) {
+            if item.painted_at(p, raised) {
                 return Some(item);
             }
             // Native free positions can put one item's padded hit rect over
@@ -162,7 +172,7 @@ impl Layout<'_> {
             .items
             .iter()
             .filter(move |item| self.is_upper(item.id))
-            .flat_map(move |item| [item.image, item.label_at(raised)]);
+            .flat_map(move |item| item.painted_regions(raised));
         fixed.chain(items)
     }
 
@@ -443,6 +453,12 @@ impl Input {
 
     pub fn hit(&self, layout: &Layout<'_>, p: Point) -> Option<usize> {
         layout.hit(p, self.raised(), true, |_| true).map(|i| i.id)
+    }
+
+    pub(crate) fn painted_hit(&self, layout: &Layout<'_>, p: Point) -> Option<usize> {
+        layout
+            .hit(p, self.raised(), false, |_| true)
+            .map(|item| item.id)
     }
 
     pub fn raised(&self) -> Option<usize> {

@@ -157,6 +157,44 @@ fn check_box_separators() -> Result<()> {
         projected.rect,
         &model.render.presented_icon(projected.rect),
     )?;
+    drop(model);
+    // At the last row boundary the divider's actual stroke intersects the
+    // visible resize grip. The grip is painted last and must own both clicks.
+    commit(
+        &probe,
+        Command::AddSeparator {
+            id: container,
+            before: None,
+        },
+    )?;
+    let (grab, previous) = {
+        let model = probe.state.model.borrow();
+        let panel = &model.geometry.panels[0];
+        let overlap = panel
+            .decorations
+            .iter()
+            .filter(|tile| tile.visual.is_none())
+            .find_map(|tile| {
+                tile.separator_line(&model.profile)
+                    .intersection(panel.resize)
+            })
+            .expect("trailing divider must overlap a painted grip area");
+        (center(overlap), panel.rect)
+    };
+    mouse(&probe, WM_LBUTTONDOWN, grab, 1);
+    assert!(matches!(probe.state.model.borrow().organizer_press,
+        Some(crate::window::organization::Press::Shape { id, resize: true, .. }) if id == container));
+    let released = Point {
+        x: grab.x + 32,
+        y: grab.y + 24,
+    };
+    mouse(&probe, WM_MOUSEMOVE, released, 1);
+    mouse(&probe, WM_LBUTTONUP, released, 0);
+    let (after, _) = record(&probe, &out, "resize-over-separator", FRAME)?;
+    let new = rect_from(&after["organizer_ui"]["boxes"][0]["rect"]);
+    assert_eq!((new.left, new.top), (previous.left, previous.top));
+    assert!(new.right > previous.right && new.bottom > previous.bottom);
+    assert_eq!(probe.host.open_calls.get(), 0);
     println!("{}", out.join("converted-box.json").display());
     Ok(())
 }

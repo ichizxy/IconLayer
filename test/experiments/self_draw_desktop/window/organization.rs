@@ -156,11 +156,47 @@ pub(super) struct BaseGrid<'a> {
 }
 
 impl Decoration {
-    pub(super) fn contains(&self, point: Point) -> bool {
+    pub(super) fn padded_at(&self, point: Point) -> bool {
         self.visual.as_ref().map_or_else(
             || self.cell.contains(point),
             |visual| visual.item.icon.contains(point) || visual.item.label.contains(point),
         )
+    }
+
+    pub(super) fn painted_at(&self, point: Point, profile: &Profile) -> bool {
+        self.painted_regions(profile)
+            .any(|rect| rect.contains(point))
+    }
+
+    fn painted_regions(&self, profile: &Profile) -> impl Iterator<Item = Rect> {
+        self.visual
+            .as_ref()
+            .map_or_else(
+                || [Some(self.separator_line(profile)), None],
+                |visual| visual.item.painted_regions(None).map(Some),
+            )
+            .into_iter()
+            .flatten()
+    }
+
+    pub(crate) fn separator_line(&self, profile: &Profile) -> Rect {
+        let q = self.cell;
+        let stroke = profile.px(1).max(1);
+        if q.right - q.left >= q.bottom - q.top {
+            let y = (q.top + q.bottom - stroke) / 2;
+            Rect {
+                top: y,
+                bottom: y + stroke,
+                ..q
+            }
+        } else {
+            let x = (q.left + q.right - stroke) / 2;
+            Rect {
+                left: x,
+                right: x + stroke,
+                ..q
+            }
+        }
     }
 }
 
@@ -621,13 +657,12 @@ impl Geometry {
             if panel.background != BoxBackground::Transparent {
                 mask.lower_covers.push(panel.body);
             }
-            for decoration in &panel.decorations {
-                if let Some(v) = &decoration.visual {
-                    mask.lower_covers.extend([v.item.image, v.item.label]);
-                } else {
-                    mask.lower_covers.push(decoration.cell);
-                }
-            }
+            mask.lower_covers.extend(
+                panel
+                    .decorations
+                    .iter()
+                    .flat_map(|decoration| decoration.painted_regions(profile)),
+            );
         }
         mask
     }

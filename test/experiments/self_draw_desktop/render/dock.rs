@@ -86,24 +86,7 @@ impl Device {
                         color(138, 203, 255, 255),
                     );
                 } else {
-                    let q = decoration.cell;
-                    let stroke = p.px(1).max(1);
-                    let line = if q.right - q.left >= q.bottom - q.top {
-                        let y = (q.top + q.bottom - stroke) / 2;
-                        Rect {
-                            top: y,
-                            bottom: y + stroke,
-                            ..q
-                        }
-                    } else {
-                        let x = (q.left + q.right - stroke) / 2;
-                        Rect {
-                            left: x,
-                            right: x + stroke,
-                            ..q
-                        }
-                    };
-                    self.fill(line, color(211, 225, 241, 128));
+                    self.fill(decoration.separator_line(p), color(211, 225, 241, 128));
                 }
             }
         }

@@ -188,6 +188,14 @@ impl Model {
             });
         }
         let panel = self.geometry.panel_at(point)?;
+        if panel.resize.contains(point)
+            || self
+                .geometry
+                .overflow_control
+                .is_some_and(|rect| rect.contains(point))
+        {
+            return None;
+        }
         if let Some((back, next)) = panel.pages {
             if back.contains(point) {
                 return Some(Target::BoxPage(panel.id, false));
@@ -196,11 +204,39 @@ impl Model {
                 return Some(Target::BoxPage(panel.id, true));
             }
         }
-        panel
+        if self
+            .geometry
+            .layers
+            .chrome
+            .iter()
+            .any(|rect| rect.contains(point))
+        {
+            return None;
+        }
+        let painted = self.input.painted_hit(&self.hit_layout(), point);
+        // Normal box members are painted after references. Padding is not a
+        // layer: it is only a fallback when no real item is drawn here.
+        if painted.is_some_and(|id| self.geometry.boxed(id)) {
+            return None;
+        }
+        let tile = panel
             .decorations
             .iter()
-            .find(|tile| tile.contains(point))
-            .map(|tile| Target::Tile(panel.id, tile.key.clone()))
+            .rev()
+            .find(|tile| tile.painted_at(point, &self.profile))
+            .or_else(|| {
+                painted
+                    .is_none()
+                    .then(|| {
+                        panel
+                            .decorations
+                            .iter()
+                            .rev()
+                            .find(|tile| tile.padded_at(point))
+                    })
+                    .flatten()
+            });
+        tile.map(|tile| Target::Tile(panel.id, tile.key.clone()))
     }
 
     pub(in crate::window) fn dock_input(&mut self, event: Event) -> Option<Option<Intent>> {
