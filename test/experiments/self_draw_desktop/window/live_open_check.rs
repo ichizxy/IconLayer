@@ -130,6 +130,16 @@ impl Probe {
             right: if state_path.is_some() { 800 } else { 480 },
             bottom: if state_path.is_some() { 520 } else { 320 },
         };
+        Self::new_in_area(paths, product, state_path, (work, 96), native_position)
+    }
+
+    fn new_in_area(
+        paths: &[&Path],
+        product: bool,
+        state_path: Option<PathBuf>,
+        (work, dpi): (RECT, u32),
+        native_position: impl Fn(usize) -> Point,
+    ) -> Result<Self> {
         let area = Area {
             monitor: work,
             work,
@@ -159,7 +169,7 @@ impl Probe {
             LiveHost::for_open_check(Rc::new(RefCell::new(rows)), area, product)?
                 .with_organizer_identity(hosted_layout),
         );
-        let model = Model::with_organizer(&*host, area, 96, state_path.map(Some))?;
+        let model = Model::with_organizer(&*host, area, dpi, state_path.map(Some))?;
         let icon = model.hits[0].icon;
         let id = model.hits[0].id;
         let (x, y) = ((icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2);

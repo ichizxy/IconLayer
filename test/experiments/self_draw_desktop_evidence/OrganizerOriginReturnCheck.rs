@@ -2,6 +2,9 @@
 use super::*;
 use crate::input;
 
+#[path = "OrganizerOriginReturnR1Check.rs"]
+mod r1;
+
 fn placement_mode(probe: &Probe, name: &str) -> Result<Value> {
     let command = serde_json::from_value::<Command>(
         json!({"kind":"set_desktop_placement_mode","mode":name}),
