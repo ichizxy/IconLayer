@@ -169,6 +169,7 @@ pub struct Snapshot {
     pub revision: u64,
     pub desktop_placement_mode: DesktopPlacementMode,
     pub desktop_stack: Vec<ItemId>,
+    pub desktop_grid_stack: BTreeSet<ItemId>,
     pub boxes: Vec<BoxView>,
     pub items: Vec<ItemView>,
     /// Ordered references to the same items; pinning creates no second owner.
@@ -282,6 +283,7 @@ pub enum Command {
     #[serde(skip_deserializing)]
     PlaceDesktopItems {
         items: Vec<DesktopPlacement>,
+        grid_stack: BTreeSet<ItemId>,
     },
     PlaceBoxItems {
         id: BoxId,
@@ -446,6 +448,8 @@ pub struct LayoutState {
     desktop_pixels: BTreeMap<ItemId, DesktopPixels>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     desktop_stack: Vec<ItemId>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    desktop_grid_stack: BTreeSet<ItemId>,
     icons: BTreeMap<ItemId, PathBuf>,
     dock: Vec<ItemId>,
     origin_witnesses: BTreeMap<ItemId, OriginWitness>,
@@ -516,6 +520,10 @@ impl LayoutState {
                 .iter()
                 .any(|id| !self.desktop_pixels.contains_key(id))
             || self
+                .desktop_grid_stack
+                .iter()
+                .any(|id| !self.desktop_pixels.contains_key(id))
+            || self
                 .icons
                 .iter()
                 .any(|(id, icon)| id.0.is_empty() || icon.as_os_str().is_empty())
@@ -546,6 +554,9 @@ impl LayoutState {
         }
         if let Some(pixels) = self.desktop_pixels.remove(old) {
             self.desktop_pixels.insert(new.clone(), pixels);
+        }
+        if self.desktop_grid_stack.remove(old) {
+            self.desktop_grid_stack.insert(new.clone());
         }
         if let Some(icon) = self.icons.remove(old) {
             self.icons.insert(new.clone(), icon);
@@ -656,6 +667,7 @@ impl Organizer {
                 layout.positions.remove(new);
                 layout.desktop_pixels.remove(new);
                 layout.desktop_stack.retain(|item| item != new);
+                layout.desktop_grid_stack.remove(new);
                 layout.icons.remove(new);
                 layout.dock.retain(|item| item != new);
                 for view in layout.boxes.values_mut() {
@@ -757,6 +769,7 @@ impl Organizer {
             revision: self.layout.revision,
             desktop_placement_mode: self.layout.desktop_placement_mode,
             desktop_stack: self.layout.desktop_stack.clone(),
+            desktop_grid_stack: self.layout.desktop_grid_stack.clone(),
             boxes: self.layout.boxes.values().cloned().collect(),
             items: self
                 .catalogue
@@ -979,8 +992,12 @@ impl Organizer {
                 }
             }
             Command::MoveDesktopItems { .. } => return Err(ModelError::InvalidPlacement),
-            Command::PlaceDesktopItems { items } => {
-                if items.iter().any(|row| !row.pixels.valid()) {
+            Command::PlaceDesktopItems { items, grid_stack } => {
+                if items.iter().any(|row| !row.pixels.valid())
+                    || grid_stack
+                        .iter()
+                        .any(|id| !items.iter().any(|row| &row.item == id))
+                {
                     return Err(ModelError::InvalidPlacement);
                 }
                 self.place_items(
@@ -1000,6 +1017,7 @@ impl Organizer {
                     next.desktop_stack.retain(|id| id != &row.item);
                     next.desktop_stack.push(row.item.clone());
                 }
+                next.desktop_grid_stack.extend(grid_stack);
                 (*next != self.layout).then(|| Change::ItemsPlaced {
                     items: items.into_iter().map(|row| row.item).collect(),
                     home: Home::Desktop,
@@ -1110,6 +1128,7 @@ impl Organizer {
                 next.positions.remove(&item);
                 next.desktop_pixels.remove(&item);
                 next.desktop_stack.retain(|id| id != &item);
+                next.desktop_grid_stack.remove(&item);
                 if next.boxes.values().any(|view| view.uses_tile(&item))
                     || next.dock.contains(&item)
                 {
@@ -1166,6 +1185,7 @@ impl Organizer {
                     next.positions.insert(row.item.clone(), point);
                     next.desktop_pixels.remove(&row.item);
                     next.desktop_stack.retain(|id| id != &row.item);
+                    next.desktop_grid_stack.remove(&row.item);
                 }
             }
         }

@@ -104,16 +104,18 @@ impl Geometry {
         {
             return Self::unchanged_grip(p, grip);
         }
-        let frames: Vec<_> = landed
+        let order = grip.desktop_order();
+        let frames: Vec<_> = order
             .iter()
-            .map(|&cell| loose_footprint(p, cell))
+            .map(|&i| loose_footprint(p, landed[i]))
             .collect();
         let mut preview = PlacementPreview {
             frames,
-            dragged_ids: grip.rendered_ids().collect(),
+            dragged_ids: order.iter().map(|&i| grip.items[i].render).collect(),
             ..PlacementPreview::default()
         };
         let mut items = Vec::new();
+        let mut grid_stack = BTreeSet::new();
         if grid {
             let blocked: Vec<_> = stationary
                 .iter()
@@ -138,7 +140,29 @@ impl Geometry {
                 .filter(|item| item.home == Home::Desktop)
                 .map(|item| item.cell);
             let pushed = push_grid(p, &stationary, &preview.frames, &blocked, vacated);
-            preview.stacked = pushed.stacked;
+            let terminal = pushed.terminal;
+            preview.stacked = terminal.is_some();
+            if let Some(terminal) = terminal {
+                // Record every member of the forced stack, including any
+                // native occupant that didn't change cells. Unshifted ones
+                // stay below those actually previewed into that seat.
+                let final_cells: BTreeMap<_, _> = pushed.moves.iter().copied().collect();
+                for (id, row) in stationary.iter().enumerate() {
+                    if final_cells.get(&id).copied().unwrap_or(row.cell) == terminal {
+                        grid_stack.insert(row.item.clone());
+                        if row.cell == terminal {
+                            items.push(placement(row.item, terminal, p));
+                        }
+                    }
+                }
+                grid_stack.extend(
+                    grip.items
+                        .iter()
+                        .zip(&landed)
+                        .filter(|&(_, &cell)| cell == terminal)
+                        .map(|(row, _)| row.identity.clone()),
+                );
+            }
             for (id, cell) in pushed.moves {
                 let row = &stationary[id];
                 if row.cell != cell {
@@ -152,13 +176,12 @@ impl Geometry {
             }
         }
         items.extend(
-            grip.items
+            order
                 .iter()
-                .zip(landed)
-                .map(|(item, cell)| placement(&item.identity, cell, p)),
+                .map(|&i| placement(&grip.items[i].identity, landed[i], p)),
         );
         DropPlan {
-            command: Some(Command::PlaceDesktopItems { items }),
+            command: Some(Command::PlaceDesktopItems { items, grid_stack }),
             preview,
         }
     }
@@ -183,17 +206,42 @@ fn clamp_group(p: &Profile, grip: &DragGrip, shift: Point) -> Point {
             )
         },
     );
-    let limit = |delta: i32, lo: i32, hi: i32, area_start: i32, area_end: i32, span: i32| {
+    let limit = |delta: i32,
+                 lo: i32,
+                 hi: i32,
+                 area_start: i32,
+                 area_end: i32,
+                 span: i32,
+                 horizontal: bool| {
         let min = area_start - lo;
         let max = area_end - hi - span;
         if min <= max {
             delta.clamp(min, max)
         } else {
-            // A preexisting partially clipped group can still be carried as
-            // a unit inside its visible work area, without dropping rows.
-            let lower = area_start - hi;
-            let upper = area_end - lo - 1;
-            delta.clamp(lower, upper.max(lower))
+            // Even when the full grid footprints can't fit, preserve all
+            // each member's currently visible icon pixels along this axis.
+            // An already clipped edge member must not leave the canvas.
+            let (lower, upper) =
+                grip.items
+                    .iter()
+                    .fold((i32::MIN, i32::MAX), |(lower, upper), item| {
+                        let icon = Visual::icon_rect(item.cell, p);
+                        let (start, end) = if horizontal {
+                            (icon.left, icon.right)
+                        } else {
+                            (icon.top, icon.bottom)
+                        };
+                        let visible = (end.min(area_end) - start.max(area_start)).max(1);
+                        (
+                            lower.max(area_start + visible - end),
+                            upper.min(area_end - visible - start),
+                        )
+                    });
+            if lower <= upper {
+                delta.clamp(lower, upper)
+            } else {
+                0
+            }
         }
     };
     point(
@@ -204,6 +252,7 @@ fn clamp_group(p: &Profile, grip: &DragGrip, shift: Point) -> Point {
             p.grid.bounds.left,
             p.grid.bounds.right,
             p.grid.step.x,
+            true,
         ),
         limit(
             shift.y,
@@ -212,6 +261,7 @@ fn clamp_group(p: &Profile, grip: &DragGrip, shift: Point) -> Point {
             p.grid.bounds.top,
             p.grid.bounds.bottom,
             p.grid.step.y,
+            false,
         ),
     )
 }
@@ -219,7 +269,7 @@ fn clamp_group(p: &Profile, grip: &DragGrip, shift: Point) -> Point {
 #[derive(Default)]
 struct Push {
     moves: Vec<(usize, Point)>,
-    stacked: bool,
+    terminal: Option<Point>,
 }
 
 // As in the native roster projection, consume positions top-to-bottom,
@@ -334,7 +384,7 @@ fn push_grid(
     if !pending.is_empty() {
         // All eligible seats were visited. Keep a real terminal stack rather
         // than forgetting a row or inventing an invisible grid position.
-        result.stacked = true;
+        result.terminal = Some(last);
         result
             .moves
             .extend(pending.into_iter().map(|(_, id)| (id, last)));

@@ -871,29 +871,50 @@ impl Device {
         let Some(preview) = scene.placement_preview else {
             return;
         };
-        let ghost = |render, frame: Rect, outline| {
-            if let Some(source) = scene.visuals.iter().find(|row| row.item.id == render) {
-                let shift = Point {
-                    x: frame.left - source.item.cell.x,
-                    y: frame.top - source.item.cell.y,
-                };
+        let rows: Vec<_> = preview.changed_cells().collect();
+        let projected = |render, frame: Rect| {
+            scene
+                .visuals
+                .iter()
+                .find(|row| row.item.id == render)
+                .map(|source| {
+                    let shift = Point {
+                        x: frame.left - source.item.cell.x,
+                        y: frame.top - source.item.cell.y,
+                    };
+                    (
+                        source,
+                        shift,
+                        source.label_bounds(scene.expanded).translated(shift),
+                    )
+                })
+        };
+        let ghost = |index, render, frame: Rect, outline| {
+            if let Some((source, shift, label)) = projected(render, frame) {
+                let hide_label = rows.iter().skip(index + 1).any(|&(id, other)| {
+                    projected(id, other)
+                        .is_some_and(|(_, _, front)| front.intersection(label).is_some())
+                });
                 self.item(
                     source,
                     scene,
                     Appearance {
                         opacity: 0.88,
                         shift,
+                        hide_label,
                         ..Default::default()
                     },
                 );
             }
             self.border(frame, outline);
         };
-        for shift in &preview.displaced {
-            ghost(shift.render, shift.rect, color(152, 187, 213, 176));
-        }
-        for (&id, &frame) in preview.dragged_ids.iter().zip(&preview.frames) {
-            ghost(id, frame, color(190, 222, 246, 145));
+        for (index, &(id, frame)) in rows.iter().enumerate() {
+            let border = if index < preview.displaced.len() {
+                color(152, 187, 213, 176)
+            } else {
+                color(190, 222, 246, 145)
+            };
+            ghost(index, id, frame, border);
         }
     }
     fn organizer(&self, scene: &Scene<'_>) {

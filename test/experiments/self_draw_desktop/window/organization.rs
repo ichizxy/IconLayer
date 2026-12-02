@@ -128,6 +128,7 @@ pub(crate) struct Geometry {
     native_cells: BTreeMap<usize, Point>,
     pub(super) desktop_mode: DesktopPlacementMode,
     pub(crate) overflow: Vec<usize>,
+    grid_stack_hidden: Vec<usize>,
     pending_boxes: Vec<BoxId>,
     pub(crate) overflow_label: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
     pub(super) homes: BTreeMap<usize, (ItemId, Home)>,
@@ -189,6 +190,7 @@ struct GrabbedItem {
     identity: ItemId,
     home: Home,
     cell: Point,
+    desktop_rank: usize,
 }
 
 impl DragGrip {
@@ -200,6 +202,17 @@ impl DragGrip {
         self.items.iter().all(|item| {
             matches!(geometry.homes.get(&item.render), Some((identity, home)) if *identity == item.identity && *home == item.home)
         })
+    }
+
+    // The grab anchor determines the translation, not the relative paint or
+    // hit order of the rows carried together. Box insertion keeps its own order.
+    fn desktop_order(&self) -> Vec<usize> {
+        let mut order: Vec<_> = (0..self.items.len()).collect();
+        order.sort_by_key(|&i| {
+            let item = &self.items[i];
+            (matches!(item.home, Home::Box(_)), item.desktop_rank)
+        });
+        order
     }
 }
 
@@ -863,8 +876,49 @@ impl Geometry {
             }
             occupied.push(loose_footprint(p, best));
         }
+        geometry.layers = geometry.layer_mask(p);
+        geometry.layers.desktop_stack = snapshot
+            .desktop_stack
+            .iter()
+            .enumerate()
+            .filter_map(|(rank, item)| {
+                let entry = by_item.get(item)?;
+                (!geometry.boxed(entry.id)).then_some((entry.id, rank + 1))
+            })
+            .collect();
+        if !snapshot.desktop_grid_stack.is_empty() {
+            let mut marked = BTreeMap::new();
+            for item in &snapshot.desktop_grid_stack {
+                if let Some(entry) = by_item.get(item)
+                    && !geometry.boxed(entry.id)
+                    && let Some(cell) = positions.get(&entry.id)
+                {
+                    marked
+                        .entry((cell.x, cell.y))
+                        .or_insert_with(Vec::new)
+                        .push(entry.id);
+                }
+            }
+            for (cell, members) in marked {
+                if members.len() < 2 {
+                    continue;
+                }
+                let front = positions
+                    .iter()
+                    .filter(|&(&id, point)| !geometry.boxed(id) && (point.x, point.y) == cell)
+                    .max_by_key(|&(&id, _)| {
+                        geometry.layers.desktop_stack.get(&id).copied().unwrap_or(0)
+                    })
+                    .map(|(&id, _)| id);
+                geometry
+                    .grid_stack_hidden
+                    .extend(members.into_iter().filter(|id| Some(*id) != front));
+            }
+        }
         if geometry.has_overflow() {
-            let n = geometry.overflow.len() + geometry.pending_boxes.len();
+            let n = geometry.overflow.len()
+                + geometry.grid_stack_hidden.len()
+                + geometry.pending_boxes.len();
             let count = if n > 99 {
                 "99+".to_owned()
             } else {
@@ -877,17 +931,8 @@ impl Geometry {
                 head,
                 head,
             ));
+            geometry.layers.chrome.extend(geometry.overflow_control);
         }
-        geometry.layers = geometry.layer_mask(p);
-        geometry.layers.desktop_stack = snapshot
-            .desktop_stack
-            .iter()
-            .enumerate()
-            .filter_map(|(rank, item)| {
-                let entry = by_item.get(item)?;
-                (!geometry.boxed(entry.id)).then_some((entry.id, rank + 1))
-            })
-            .collect();
         Ok((geometry, positions))
     }
 
@@ -903,7 +948,6 @@ impl Geometry {
                 .filter_map(|(&id, (_, home))| matches!(home, Home::Box(_)).then_some(id)),
         );
         let edge = profile.px(2).max(1);
-        mask.chrome.extend(self.overflow_control);
         for panel in &self.panels {
             let r = panel.rect;
             mask.chrome.extend([
@@ -1038,7 +1082,9 @@ impl Geometry {
     }
 
     fn has_overflow(&self) -> bool {
-        !self.overflow.is_empty() || !self.pending_boxes.is_empty()
+        !self.overflow.is_empty()
+            || !self.grid_stack_hidden.is_empty()
+            || !self.pending_boxes.is_empty()
     }
     fn capture_grip(
         &self,
@@ -1056,6 +1102,7 @@ impl Geometry {
                     identity: identity.clone(),
                     home: *home,
                     cell: visual.item.cell,
+                    desktop_rank: self.layers.desktop_stack.get(&render).copied().unwrap_or(0),
                 })
             })
             .collect();
@@ -1157,14 +1204,14 @@ impl Geometry {
     }
 
     fn unchanged_grip(profile: &Profile, grip: &DragGrip) -> DropPlan {
+        let order = grip.desktop_order();
         DropPlan {
             preview: PlacementPreview {
-                frames: grip
-                    .items
+                frames: order
                     .iter()
-                    .map(|item| loose_footprint(profile, item.cell))
+                    .map(|&i| loose_footprint(profile, grip.items[i].cell))
                     .collect(),
-                dragged_ids: grip.rendered_ids().collect(),
+                dragged_ids: order.into_iter().map(|i| grip.items[i].render).collect(),
                 ..PlacementPreview::default()
             },
             ..DropPlan::default()
@@ -1270,7 +1317,7 @@ impl Geometry {
 
     pub(super) fn inspect(&self) -> Value {
         let r = |r: Rect| [r.left, r.top, r.right, r.bottom];
-        json!({"desktop_placement_mode": self.desktop_mode, "snap_dip": SNAP, "create": null, "overflow_control": self.overflow_control.map(r), "pending_boxes": self.pending_boxes, "overflow": self.overflow.iter().filter_map(|id| self.homes.get(id).map(|(key, _)| key)).collect::<Vec<_>>(), "boxes": self.panels.iter().map(|panel| json!({
+        json!({"desktop_placement_mode": self.desktop_mode, "snap_dip": SNAP, "create": null, "overflow_control": self.overflow_control.map(r), "pending_boxes": self.pending_boxes, "overflow": self.overflow.iter().filter_map(|id| self.homes.get(id).map(|(key, _)| key)).collect::<Vec<_>>(), "grid_stack_hidden": self.grid_stack_hidden.iter().filter_map(|id| self.homes.get(id).map(|(key, _)| key)).collect::<Vec<_>>(), "boxes": self.panels.iter().map(|panel| json!({
             "id": panel.id,"rect":r(panel.rect), "header":r(panel.header),"body":r(panel.body),
             "background":panel.background,
             "menu":r(panel.menu),"resize":r(panel.resize), "page":panel.page,
@@ -1372,22 +1419,20 @@ impl Model {
                 if selected.len() != items.len() {
                     return Err(organizer::ModelError::InvalidPlacement.into());
                 }
-                let mut grip = self
+                let grip = self
                     .geometry
                     .capture_grip(&self.visuals, &selected, Point::default())
                     .ok_or(PlacementError::Unavailable)?;
-                let first = grip
+                let anchor = grip
                     .items
                     .iter()
-                    .position(|item| item.identity == items[0])
+                    .find(|item| item.identity == items[0])
                     .unwrap();
-                let first = grip.items.remove(first);
                 let at = physical(&self.profile, position);
                 let delta = Point {
-                    x: at.x - first.cell.x,
-                    y: at.y - first.cell.y,
+                    x: at.x - anchor.cell.x,
+                    y: at.y - anchor.cell.y,
                 };
-                grip.items.insert(0, first);
                 let Some(command) = self
                     .geometry
                     .plan_desktop(&self.profile, &self.visuals, &grip, delta)
@@ -1458,7 +1503,7 @@ impl Model {
                 }
                 matches!(home, Home::Box(_))
             }
-            Command::PlaceDesktopItems { items } => {
+            Command::PlaceDesktopItems { items, .. } => {
                 for row in items {
                     moving.insert(row.item.clone());
                     exact_positions.push((row.item.clone(), measured(&self.profile, row.pixels)));
@@ -2057,7 +2102,10 @@ impl Window {
                     let rows: Vec<_> = model
                         .entries
                         .iter()
-                        .filter(|row| model.geometry.overflow.contains(&row.id))
+                        .filter(|row| {
+                            model.geometry.overflow.contains(&row.id)
+                                || model.geometry.grid_stack_hidden.contains(&row.id)
+                        })
                         .map(|row| (row.id, row.name.replace('&', "&&"), row.identity.clone()))
                         .collect();
                     let boxes = model
