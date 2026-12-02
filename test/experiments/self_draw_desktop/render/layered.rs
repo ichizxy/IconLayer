@@ -164,12 +164,10 @@ impl Layer {
             let width = (rect.right - rect.left) as usize;
             let mut rgba = Vec::with_capacity(width * (rect.bottom - rect.top) as usize * 4);
             for y in rect.top..rect.bottom {
-                let row = if dib.dsBmih.biHeight < 0 {
-                    y
-                } else {
-                    self.size.cy - y - 1
-                };
-                let start = row as usize * stride + rect.left as usize * 4;
+                // Layer::new always creates a top-down DIB (negative biHeight).
+                // GetObjectW can return the stored height as a positive size;
+                // that normalized dimension does not change the backing order.
+                let start = y as usize * stride + rect.left as usize * 4;
                 for pixel in std::slice::from_raw_parts(bits.add(start), width * 4).chunks_exact(4)
                 {
                     rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
