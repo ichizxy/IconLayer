@@ -4,20 +4,27 @@
 
 ## 从这里开始
 
-[在用盒子分层 Release](../target/desktop-drawing-box-layers/release/desktop-drawing.exe)（源码 `f130f73`）已接管当前双屏。[待上线的拖放候选](../target/desktop-drawing-organizer-outbound-reviewed/release/desktop-drawing.exe)（源码 `38c4cf2`）未替换在用版。从仓库根目录打开候选的安全预览：
+[在用正式版 `38c4cf2`](../target/desktop-drawing-organizer-outbound-reviewed/release/desktop-drawing.exe)已接管双屏。[盒子分层版 `f130f73`](../target/desktop-drawing-box-layers/release/desktop-drawing.exe)保留为上一版，不用于恢复当前会话。以下命令从仓库根目录运行。
+
+打开独立预览，不读取个人布局或接管桌面：
 
 ```powershell
 & .\target\desktop-drawing-organizer-outbound-reviewed\release\desktop-drawing.exe --preview
 ```
 
-预览用可丢弃样例，不读取个人布局或接管桌面。直接双击 EXE 或裸 `cargo run` 会尝试接管真实桌面。回到原生桌面可用托盘「恢复原生桌面并退出」、**Ctrl+Alt+Shift+D**，或从仓库根目录运行：
+查询当前接管状态：
 
 ```powershell
-& .\target\desktop-drawing-box-layers\release\desktop-drawing.exe --restore-desktop
-& .\target\desktop-drawing-box-layers\release\desktop-drawing.exe --status-desktop
+& .\target\desktop-drawing-organizer-outbound-reviewed\release\desktop-drawing.exe --status-desktop
 ```
 
-换版时先用实际接管会话的程序恢复原生，确认原生图标恢复且主进程和守护退出，再启动另一版；勿覆盖在用 EXE。[看本机验收与复测](开发与验证.md#本次正式版实机验收)。
+恢复原生桌面可用托盘「恢复原生桌面并退出」、**Ctrl+Alt+Shift+D**，或运行：
+
+```powershell
+& .\target\desktop-drawing-organizer-outbound-reviewed\release\desktop-drawing.exe --restore-desktop
+```
+
+直接双击 EXE 或裸 `cargo run` 会尝试接管真实桌面。换版前先恢复原生，确认图标恢复且主进程和守护退出；勿覆盖在用 EXE。[本次切换与验收记录](开发与验证.md#本次正式版实机验收)。
 
 ## 桌面收纳与 Dock
 
@@ -31,7 +38,7 @@
 
 ## 外来引用、实际拖放和图标外观 · M2
 
-主屏可从 Explorer 将项目拖入散放区或盒子，只添加引用；拖入 Dock 只固定。拖放候选可从散放、盒或 Dock 把源项目拖到 Explorer 窗口，复制、移动和创建快捷方式遵循 Windows 的规则。源是 `.lnk` 时拖的是快捷方式本身，不是它指向的程序或文档。
+主屏可从 Explorer 将项目拖入散放区或盒子，只添加引用；拖入 Dock 只固定。把源项目从散放、盒或 Dock 拖到 Explorer 窗口时，复制、移动和创建快捷方式遵循 Windows 的规则。源是 `.lnk` 时拖的是快捷方式本身，不是它指向的程序或文档。
 
 从应用拖到主屏的真实文件夹图标时，保持 **Ctrl**（复制）、**Shift**（移动）或 **Ctrl+Shift**（创建快捷方式）直到松鼠标；没有按键或提前松键不会操作磁盘。Dock 引用拖出后回到桌面，不会改变主归属；回到 Dock 仍只重排或固定。第三方应用无法确认移动完成时，会提示未完成，不自行删除源文件。
 
