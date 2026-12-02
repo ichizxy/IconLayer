@@ -26,6 +26,8 @@
 
 直接双击 EXE 或裸 `cargo run` 会尝试接管真实桌面。换版前先恢复原生，确认图标恢复且主进程和守护退出；勿覆盖在用 EXE。[本次切换与验收记录](开发与验证.md#本次正式版实机验收)。
 
+**新版候选 · 桌面摆放。** [`40856f1`](../target/desktop-drawing-origin-return-reviewed/release/desktop-drawing.exe) 尚未替换在用版。用 `--preview` 试摆放：任意位置跟手可叠放；对齐网格时拖动项占目标位，挡路图标依次让位。两种内部摆放都不显示红框。正式会话从托盘「桌面摆放」切换；[安全预览、Agent 命令与验收](开发与验证.md#验证桌面摆放与原位回拖)。
+
 ## 桌面收纳与 Dock
 
 从通知区「桌面绘制 → 新建盒子…」或按 **Ctrl+Shift+B** 新建，原 **Ctrl+Shift+N** 仍可用。拖标题移动，拖右下角缩放，**⋯ → 背景…** 可选透明、半透明或不透明。桌面内部拖入／拖出只改收纳；**Ctrl+M** 可换盒或移出，**Ctrl+Z** 撤销，解散不会删除原文件。副屏沿用原有桌面操作。
@@ -75,6 +77,7 @@
 | 正式入口与托盘 | [app/src/main.rs](../app/src/main.rs)、[application.rs](../test/experiments/self_draw_desktop/window/application.rs)：在托盘就绪后才允许接管，退出沿独立守护的恢复路径。 |
 | 桌面图标设置 | [settings.rs](../test/experiments/self_draw_desktop/window/settings.rs) 的左栏与页面映射、[badge_settings.rs](../test/experiments/self_draw_desktop/badge_settings.rs) 的角标规则和用户设置；[attached.rs](../test/experiments/self_draw_desktop/window/attached.rs) 将角标应用到各屏。 |
 | 归属、布局、Dock 引用、图标覆盖记录 | [organizer/src/lib.rs](../organizer/src/lib.rs)：`Command` 提交模型变更，返回带版本的 `Commit`；无变化不发增量。 |
+| 主屏图标摆放 | [desktop_arrangement.rs](../test/experiments/self_draw_desktop/window/organization/desktop_arrangement.rs)：从同一个抓取锚点生成预览、网格让位和提交。 |
 | Dock 的顺序、边缘、动效和菜单 | [模型](../organizer/src/dock.rs)、[窗口与布局](../test/experiments/self_draw_desktop/window/dock.rs)、[绘制](../test/experiments/self_draw_desktop/render/dock.rs)。 |
 | 真实项目投影 | [live.rs](../test/experiments/self_draw_desktop/live.rs)：Explorer 提供清单、名称和位置；模型快照提供可显示项目及身份，绘制会话分配临时编号。 |
 | 自绘窗口 | [window.rs](../test/experiments/self_draw_desktop/window.rs)：现有 Win32 输入、绘制、命中和窗口动作。 |
