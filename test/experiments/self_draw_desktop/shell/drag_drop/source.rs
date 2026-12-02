@@ -2,7 +2,7 @@
 //! The callback's receipts alone cannot authorize deleting a source.
 use super::{Lease, Result, TRANSFER, data};
 use crate::{desktop::Pidl, host::observe_file};
-use std::{cell::Cell, ffi::c_void, fmt, fs, io::ErrorKind, path::PathBuf};
+use std::{cell::Cell, ffi::c_void, fmt, fs, io::ErrorKind, path::PathBuf, rc::Rc};
 use windows::{
     Win32::{
         Foundation::{
@@ -87,28 +87,70 @@ pub(super) fn is_local(lease: &Lease, data: &IDataObject) -> bool {
     })
 }
 
+/// The displayed Shell object and the file identity seen by the primary layer.
+/// A shortcut remains the selected .lnk entry; its target is never resolved.
+pub(crate) struct DisplayedSource {
+    item: IShellItem,
+    file: Option<SourceEntry>,
+}
+
+impl DisplayedSource {
+    pub(crate) fn new(
+        item: IShellItem,
+        path: PathBuf,
+        expected: Option<organizer::ItemId>,
+    ) -> Result<Self> {
+        let binding = data::ShellItem::new(item)?;
+        if binding.path != path {
+            return Err("拖放源的 Shell 路径已变更".into());
+        }
+        let file = if binding.filesystem {
+            let present = observe_file(&path).map(|witness| witness.key);
+            if expected
+                .as_ref()
+                .is_some_and(|expected| present.as_ref() != Some(expected))
+                || fs::symlink_metadata(&path).is_err()
+            {
+                return Err(source_changed());
+            }
+            Some(SourceEntry { path, key: present })
+        } else {
+            None
+        };
+        Ok(Self {
+            item: binding.item,
+            file,
+        })
+    }
+}
+
+fn source_changed() -> Box<dyn std::error::Error> {
+    "拖放源已移走、替换或不可访问；未提交投放".into()
+}
+
 /// Run the native drag loop. Call with no window/model borrow or mouse capture.
 /// The registration lease invalidates even while the loop dispatches messages.
-pub(crate) fn start_drag(lease: &Lease, items: &[IShellItem]) -> Result<DROPEFFECT> {
+pub(crate) fn start_drag(lease: &Lease, items: &[DisplayedSource]) -> Result<DROPEFFECT> {
     if !lease.valid() || ACTIVE_SOURCE.get().is_some() {
         return Ok(DROPEFFECT_NONE);
     }
-    let (data, mut allowed) = payload(items)?;
-    let sources = if allowed.contains(DROPEFFECT_MOVE) {
-        match MoveSources::capture(items) {
-            Ok(sources) => Some(sources),
-            Err(_) => {
-                // Keep copy and links available when a provider doesn't
-                // expose source names we can verify around a move.
-                allowed &= DROPEFFECT_COPY | DROPEFFECT_LINK;
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let sources = Rc::new(MoveSources(
+        items
+            .iter()
+            .filter_map(|source| source.file.clone())
+            .collect(),
+    ));
+    let (data, allowed) = payload(
+        &items
+            .iter()
+            .map(|item| item.item.clone())
+            .collect::<Vec<_>>(),
+    )?;
     if !lease.valid() || ACTIVE_SOURCE.get().is_some() {
         return Ok(DROPEFFECT_NONE);
+    }
+    if !sources.still_present() {
+        return Err(source_changed());
     }
     let identity = data.cast::<IUnknown>()?;
     ACTIVE_SOURCE.set(Some(ActiveSource {
@@ -116,10 +158,67 @@ pub(crate) fn start_drag(lease: &Lease, items: &[IShellItem]) -> Result<DROPEFFE
         data_identity: identity.as_raw(),
     }));
     let _active = Active;
-    let source: IDropSource = Source(lease.clone()).into();
-    let mut immediate = DROPEFFECT_NONE;
-    let status = unsafe { DoDragDrop(&data, &source, allowed, &mut immediate) };
-    finish_drag(status, immediate, &data, allowed, sources)
+    let changed = Rc::new(Cell::new(false));
+    let source: IDropSource = Source {
+        lease: lease.clone(),
+        sources: sources.clone(),
+        changed: changed.clone(),
+    }
+    .into();
+    let (status, immediate) = drive(&data, &source, allowed)?;
+    if changed.get() {
+        return Err(source_changed());
+    }
+    finish_drag(
+        status,
+        immediate,
+        &data,
+        allowed,
+        allowed.contains(DROPEFFECT_MOVE).then_some(sources),
+    )
+}
+
+fn drive(
+    data: &IDataObject,
+    source: &IDropSource,
+    allowed: DROPEFFECT,
+) -> Result<(HRESULT, DROPEFFECT)> {
+    #[cfg(test)]
+    if let Some(driver) = TEST_DRIVER.take() {
+        return driver(data, source, allowed);
+    }
+    let mut effect = DROPEFFECT_NONE;
+    let status = unsafe { DoDragDrop(data, source, allowed, &mut effect) };
+    Ok((status, effect))
+}
+
+#[cfg(test)]
+type TestDriver =
+    Box<dyn FnOnce(&IDataObject, &IDropSource, DROPEFFECT) -> Result<(HRESULT, DROPEFFECT)>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DRIVER: Cell<Option<TestDriver>> = const { Cell::new(None) };
+}
+
+/// Replaces physical input to the OLE loop only. Source selection, real Shell
+/// data, local registration, IDropSource and completion all stay in use.
+#[cfg(test)]
+pub(crate) fn with_drag_driver_for_test<T>(
+    drive: impl FnOnce(&IDataObject, &IDropSource, DROPEFFECT) -> Result<(HRESULT, DROPEFFECT)>
+    + 'static,
+    action: impl FnOnce() -> T,
+) -> T {
+    assert!(TEST_DRIVER.take().is_none());
+    TEST_DRIVER.set(Some(Box::new(drive)));
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_DRIVER.take();
+        }
+    }
+    let _guard = Guard;
+    action()
 }
 
 /// OLE's successful HRESULT plus the Shell's completed-transfer receipts.
@@ -129,7 +228,7 @@ fn finish_drag(
     immediate: DROPEFFECT,
     data: &IDataObject,
     allowed: DROPEFFECT,
-    sources: Option<MoveSources>,
+    sources: Option<Rc<MoveSources>>,
 ) -> Result<DROPEFFECT> {
     status.ok()?;
     if status != DRAGDROP_S_DROP {
@@ -179,6 +278,7 @@ fn finish_drag(
 
 struct MoveSources(Vec<SourceEntry>);
 
+#[derive(Clone)]
 struct SourceEntry {
     path: PathBuf,
     key: Option<organizer::ItemId>,
@@ -208,7 +308,8 @@ impl SourceEntry {
 }
 
 impl MoveSources {
-    fn capture(items: &[IShellItem]) -> Result<Self> {
+    #[cfg(test)]
+    fn capture(items: &[IShellItem]) -> Result<Rc<Self>> {
         let paths = items
             .iter()
             .map(|item| -> Result<SourceEntry> {
@@ -225,10 +326,22 @@ impl MoveSources {
                 })
             })
             .collect::<Result<_>>()?;
-        Ok(Self(paths))
+        Ok(Rc::new(Self(paths)))
     }
 
-    fn incomplete(self, reason: &'static str) -> Box<dyn std::error::Error> {
+    fn still_present(&self) -> bool {
+        self.0.iter().all(|entry| {
+            // A provider without a local file ID keeps its previous Shell
+            // behavior; never reinterpret a known witness as merely a path.
+            if entry.key.is_some() {
+                entry.state() == SourceState::Original
+            } else {
+                fs::symlink_metadata(&entry.path).is_ok()
+            }
+        })
+    }
+
+    fn incomplete(&self, reason: &'static str) -> Box<dyn std::error::Error> {
         let all_originals_present = self
             .0
             .iter()
@@ -236,7 +349,7 @@ impl MoveSources {
         self.error(reason, all_originals_present)
     }
 
-    fn confirm_vacated(self) -> Result<DROPEFFECT> {
+    fn confirm_vacated(&self) -> Result<DROPEFFECT> {
         let states: Vec<_> = self.0.iter().map(SourceEntry::state).collect();
         if states.iter().all(|state| *state == SourceState::Vacated) {
             Ok(DROPEFFECT_MOVE)
@@ -249,14 +362,14 @@ impl MoveSources {
     }
 
     fn error(
-        self,
+        &self,
         reason: &'static str,
         all_originals_present: bool,
     ) -> Box<dyn std::error::Error> {
         MoveIncomplete {
             reason,
             all_originals_present,
-            sources: self.0.into_iter().map(|entry| entry.path).collect(),
+            sources: self.0.iter().map(|entry| entry.path.clone()).collect(),
         }
         .into()
     }
@@ -291,16 +404,23 @@ impl fmt::Display for MoveIncomplete {
 impl std::error::Error for MoveIncomplete {}
 
 #[implement(IDropSource)]
-struct Source(Lease);
+struct Source {
+    lease: Lease,
+    sources: Rc<MoveSources>,
+    changed: Rc<Cell<bool>>,
+}
 
 impl IDropSource_Impl for Source_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-        if escape.as_bool() || !self.0.valid() {
+        if escape.as_bool() || !self.lease.valid() {
             DRAGDROP_S_CANCEL
         } else if keys.contains(MK_LBUTTON) {
             S_OK
-        } else {
+        } else if self.sources.still_present() {
             DRAGDROP_S_DROP
+        } else {
+            self.changed.set(true);
+            DRAGDROP_S_CANCEL
         }
     }
 

@@ -1048,7 +1048,7 @@ fn check() -> Result<()> {
     Ok(())
 }
 
-fn canary(out: &Path, stamp: u128) -> Result<(PathBuf, PathBuf, String)> {
+pub(super) fn canary(out: &Path, stamp: u128) -> Result<(PathBuf, PathBuf, String)> {
     let token = format!("{stamp:032x}");
     let dir = out.join(format!("m1-shell-canary-{token}"));
     fs::create_dir(&dir)?;

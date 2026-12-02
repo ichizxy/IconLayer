@@ -29,6 +29,19 @@ const STATUS: u32 = WM_APP + 71;
 const CHECK: usize = 25;
 const PRODUCT_TRAY: usize = 1 << 29;
 
+pub(super) fn is_own_layer(window: HWND) -> bool {
+    let mut pid = 0;
+    let mut class = [0u16; 64];
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        if pid != std::process::id() {
+            return false;
+        }
+        let len = GetClassNameW(window, &mut class).max(0) as usize;
+        &class[..len] == LAYER.as_wide()
+    }
+}
+
 struct Class(PCWSTR, HINSTANCE);
 impl Class {
     unsafe fn register(name: PCWSTR, procedure: WNDPROC) -> Result<Self> {

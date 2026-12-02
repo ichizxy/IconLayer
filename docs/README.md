@@ -4,24 +4,24 @@
 
 ## 从这里开始
 
-[在用正式 Release：desktop-drawing.exe](../target/desktop-drawing-organizer/release/desktop-drawing.exe)（生产源码 `923033a`）已接管当前双屏。[盒子分层候选](../target/desktop-drawing-box-layers/release/desktop-drawing.exe) 未替换在用版。从仓库根目录打开候选的安全预览：
+[在用盒子分层 Release](../target/desktop-drawing-box-layers/release/desktop-drawing.exe)（源码 `f130f73`）已接管当前双屏。[拖放候选](../target/desktop-drawing-organizer-outbound/release/desktop-drawing.exe) 未替换在用版。从仓库根目录打开候选的安全预览：
 
 ```powershell
-& .\target\desktop-drawing-box-layers\release\desktop-drawing.exe --preview
+& .\target\desktop-drawing-organizer-outbound\release\desktop-drawing.exe --preview
 ```
 
 预览用可丢弃样例，不读取个人布局或接管桌面。直接双击 EXE 或裸 `cargo run` 会尝试接管真实桌面。回到原生桌面可用托盘「恢复原生桌面并退出」、**Ctrl+Alt+Shift+D**，或从仓库根目录运行：
 
 ```powershell
-& .\target\desktop-drawing-organizer\release\desktop-drawing.exe --restore-desktop
-& .\target\desktop-drawing-organizer\release\desktop-drawing.exe --status-desktop
+& .\target\desktop-drawing-box-layers\release\desktop-drawing.exe --restore-desktop
+& .\target\desktop-drawing-box-layers\release\desktop-drawing.exe --status-desktop
 ```
 
 换版时先用实际接管会话的程序恢复原生，确认原生图标恢复且主进程和守护退出，再启动另一版；勿覆盖在用 EXE。[看本机验收与复测](开发与验证.md#本次正式版实机验收)。
 
 ## 桌面收纳与 Dock
 
-在盒子分层候选中，从通知区「桌面绘制 → 新建盒子…」或按 **Ctrl+Shift+B** 新建，原 **Ctrl+Shift+N** 仍可用。拖标题移动，拖右下角缩放，**⋯ → 背景…** 可选透明、半透明或不透明。候选移除了右上角旧入口。拖入／拖出只改归属；**Ctrl+M** 可换盒或移出，**Ctrl+Z** 撤销，解散不会删除原文件。副屏沿用原有桌面操作。
+从通知区「桌面绘制 → 新建盒子…」或按 **Ctrl+Shift+B** 新建，原 **Ctrl+Shift+N** 仍可用。拖标题移动，拖右下角缩放，**⋯ → 背景…** 可选透明、半透明或不透明。桌面内部拖入／拖出只改收纳；**Ctrl+M** 可换盒或移出，**Ctrl+Z** 撤销，解散不会删除原文件。副屏沿用原有桌面操作。
 
 盒子移动或缩放时，散放图标留在原处。透明盒内可点到未被遮挡的散放图标；两个文件名重叠时只显示前景名称，移开盒子后恢复。盒里无图标的地方仍属于盒子，可收纳投放，不当作空白壁纸。投放不会穿过盒体写入下层真实文件夹。
 
@@ -31,7 +31,9 @@
 
 ## 外来引用、实际拖放和图标外观 · M2
 
-主屏可从 Explorer 将项目拖入散放区或盒子，只添加引用；从 Explorer 拖到真实文件夹图标仍按 Windows 的跨目录规则处理。若从本工具拖到本屏真实文件夹，必须保持 **Ctrl**（复制）、**Shift**（移动）或 **Ctrl+Shift**（创建快捷方式）直到松鼠标。提前松键不会变成移动。第三方应用无法确认移动完成时，会提示未完成，不自行删除源文件。
+主屏可从 Explorer 将项目拖入散放区或盒子，只添加引用；拖入 Dock 只固定。拖放候选可从散放、盒或 Dock 把源项目拖到 Explorer 窗口，复制、移动和创建快捷方式遵循 Windows 的规则。源是 `.lnk` 时拖的是快捷方式本身，不是它指向的程序或文档。
+
+从应用拖到主屏的真实文件夹图标时，保持 **Ctrl**（复制）、**Shift**（移动）或 **Ctrl+Shift**（创建快捷方式）直到松鼠标；没有按键或提前松键不会操作磁盘。Dock 引用拖出后回到桌面，不会改变主归属；回到 Dock 仍只重排或固定。第三方应用无法确认移动完成时，会提示未完成，不自行删除源文件。
 
 项目右键提供「更换图标…」「恢复默认图标」「打开所在位置」，与系统「删除」「重命名」分开。
 

@@ -9,10 +9,10 @@ mod tests;
 
 pub(crate) use data::ShellItem;
 pub(crate) use folder::FolderDrag;
-pub(crate) use source::start_drag;
 pub(crate) use source::MoveIncomplete;
+pub(crate) use source::{DisplayedSource, start_drag};
 #[cfg(test)]
-pub(crate) use source::with_local_payload_for_test;
+pub(crate) use source::{with_drag_driver_for_test, with_local_payload_for_test};
 
 use crate::Result;
 use std::{

@@ -65,6 +65,27 @@ enum ReferenceDestination {
     Dock(BoxId, Option<TileKey>),
 }
 
+#[derive(Clone)]
+pub(super) struct ReferenceSource {
+    container: BoxId,
+    item: ItemId,
+    render: usize,
+}
+
+pub(super) enum Outbound {
+    Reference(ReferenceSource),
+    Selection(Vec<usize>),
+}
+
+impl Outbound {
+    fn ids(&self) -> &[usize] {
+        match self {
+            Self::Reference(source) => std::slice::from_ref(&source.render),
+            Self::Selection(items) => items,
+        }
+    }
+}
+
 impl Model {
     fn managed_location(&self, point: Point) -> Option<Home> {
         self.organizer.as_ref()?;
@@ -149,6 +170,7 @@ impl Window {
         if !model.content_visible() {
             return None;
         }
+        let returning_reference = local && model.outbound_reference.is_some();
         if model.dock_destination(point).is_some() {
             return Some(Destination::Reference);
         }
@@ -164,7 +186,7 @@ impl Window {
                 .ok()
                 .map(Destination::Folder);
         }
-        Some(Destination::Reference)
+        (!returning_reference).then_some(Destination::Reference)
     }
 
     fn reference_drop(
@@ -193,15 +215,37 @@ impl Window {
             }
         }
         let _guard = DropGuard(&self.busy, self.busy.replace(true));
-        let commit = self.commit_references(items, |model| {
-            if let Some((id, before)) = model.dock_destination(point) {
-                return Ok(ReferenceDestination::Dock(id, before));
+        let returning = if local {
+            self.model.borrow().outbound_reference.clone()
+        } else {
+            None
+        };
+        let commit = if let Some(source) = returning {
+            let mut model = self.model.try_borrow_mut().map_err(|_| "桌面正忙")?;
+            // This is our own outgoing IDataObject, not an import. Use the
+            // original stable pin to reorder or add another pin, never Place.
+            if !matches!(items.as_slice(), [item] if model.entries.iter().any(|entry|
+                entry.id == source.render && entry.identity == source.item && entry.path == item.path))
+            {
+                return Ok(false);
             }
-            model
-                .managed_location(point)
-                .map(ReferenceDestination::Home)
-                .ok_or_else(|| "投放位置已改变".into())
-        })?;
+            let Some(command) =
+                model.place_reference(source.container, TileKey::Item { item: source.item }, point)
+            else {
+                return Ok(false);
+            };
+            model.commit_organizer(command)?
+        } else {
+            self.commit_references(items, |model| {
+                if let Some((id, before)) = model.dock_destination(point) {
+                    return Ok(ReferenceDestination::Dock(id, before));
+                }
+                model
+                    .managed_location(point)
+                    .map(ReferenceDestination::Home)
+                    .ok_or_else(|| "投放位置已改变".into())
+            })?
+        };
         let published = commit.change.is_some();
         if published {
             unsafe {
@@ -406,36 +450,81 @@ impl Window {
         model: &Model,
         point: Point,
         mods: Modifiers,
-    ) -> Option<Vec<usize>> {
+    ) -> Option<Outbound> {
         if self.transfer.borrow().is_none()
             || self.busy.get()
             || unsafe { keys::GetKeyState(keys::VK_LBUTTON as i32) } >= 0
         {
             return None;
         }
-        model.input.organized_drag(point, model.profile.limits)?;
+        let reference = model.dock_transfer_source();
+        if reference.is_none() {
+            model.input.organized_drag(point, model.profile.limits)?;
+        }
         let at = screen(window, point);
         let receiver = unsafe { WindowFromPoint(at) };
         let on_other_window = !receiver.is_invalid()
             && receiver != window
-            && !unsafe { IsChild(window, receiver) }.as_bool();
+            && !unsafe { IsChild(window, receiver) }.as_bool()
+            // Our other monitor's desktop layer is not an Explorer target.
+            && !attached::is_own_layer(receiver);
         let explicit_folder = (mods.ctrl || mods.shift)
             && model
                 .physical_folder_hit(point)
                 .is_some_and(|entry| entry.path.is_dir());
         (on_other_window || explicit_folder).then(|| {
-            model
-                .visuals
-                .iter()
-                .filter(|row| model.input.selected().contains(&row.item.id))
-                .map(|row| row.item.id)
-                .collect()
+            if let Some((container, entry)) = reference {
+                return Outbound::Reference(ReferenceSource {
+                    container,
+                    item: entry.identity.clone(),
+                    render: entry.id,
+                });
+            }
+            Outbound::Selection(
+                model
+                    .visuals
+                    .iter()
+                    .filter(|row| model.input.selected().contains(&row.item.id))
+                    .map(|row| row.item.id)
+                    .collect(),
+            )
         })
     }
 
-    pub(super) fn start_transfer(&self, window: HWND, ids: Vec<usize>) {
-        if ids.is_empty() || self.busy.replace(true) {
+    pub(super) fn start_transfer(&self, window: HWND, source: Outbound) {
+        if source.ids().is_empty() || self.busy.replace(true) {
             return;
+        }
+        let displayed = {
+            let mut model = self.model.borrow_mut();
+            model.outbound_reference = match &source {
+                Outbound::Reference(item) => Some(item.clone()),
+                Outbound::Selection(_) => None,
+            };
+            let displayed = source
+                .ids()
+                .iter()
+                .map(|id| {
+                    let entry = model
+                        .entries
+                        .iter()
+                        .find(|entry| entry.id == *id)
+                        .ok_or("拖放源已不在当前桌面")?;
+                    Ok((
+                        entry.path.clone(),
+                        model.ids.displayed_file_key(entry).cloned(),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>();
+            model.dock_input(Event::Cancel);
+            model.send(Event::Cancel);
+            displayed
+        };
+        unsafe {
+            if keys::GetCapture() == window.0 {
+                keys::ReleaseCapture();
+            }
+            let _ = InvalidateRect(Some(window), None, false);
         }
         let result = (|| -> Result<DROPEFFECT> {
             let lease = self
@@ -444,21 +533,12 @@ impl Window {
                 .as_ref()
                 .ok_or("桌面拖放已关闭")?
                 .lease();
-            let sources = self.model.borrow().paths(&ids)?;
-            let items = sources
-                .iter()
-                .map(|path| self.host.transfer_item(path))
+            let items = displayed?
+                .into_iter()
+                .map(|(path, witness)| {
+                    drag_drop::DisplayedSource::new(self.host.transfer_item(&path)?, path, witness)
+                })
                 .collect::<Result<Vec<_>>>()?;
-            if let Ok(mut model) = self.model.try_borrow_mut() {
-                model.dock_input(Event::Cancel);
-                model.send(Event::Cancel);
-            }
-            unsafe {
-                if keys::GetCapture() == window.0 {
-                    keys::ReleaseCapture();
-                }
-                let _ = InvalidateRect(Some(window), None, false);
-            }
             drag_drop::start_drag(&lease, &items)
         })();
         self.busy.set(false);
@@ -468,6 +548,7 @@ impl Window {
             .and_then(|error| error.downcast_ref::<drag_drop::MoveIncomplete>());
         if let Ok(mut model) = self.model.try_borrow_mut() {
             model.ole_feedback = None;
+            model.outbound_reference = None;
             model.last = match &result {
                 Ok(effect) => json!({"kind":"external-drag","effect":effect_name(*effect)}),
                 Err(error) => {

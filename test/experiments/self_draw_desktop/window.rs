@@ -85,6 +85,7 @@ struct Model {
     artwork: appearance::Cache,
     external_cache: BTreeMap<organizer::ItemId, Entry>,
     ole_feedback: Option<(Point, DROPEFFECT)>,
+    outbound_reference: Option<transfer::ReferenceSource>,
     geometry: Geometry,
     dock: dock::Controller,
     organizer_press: Option<organization::Press>,
@@ -175,6 +176,7 @@ impl Model {
             artwork: appearance::Cache::default(),
             external_cache,
             ole_feedback: None,
+            outbound_reference: None,
             geometry: Geometry::default(),
             dock: dock::Controller::default(),
             organizer_press: None,
@@ -1081,9 +1083,7 @@ impl Window {
                 state.set_drag(window, &*self.host);
             }
             let native_drag = match event {
-                Event::Move(point, mods) => self
-                    .dock_should_transfer(window, &state, point)
-                    .or_else(|| self.should_transfer(window, &state, point, mods)),
+                Event::Move(point, mods) => self.should_transfer(window, &state, point, mods),
                 _ => None,
             };
             let tracking = state.tracking();

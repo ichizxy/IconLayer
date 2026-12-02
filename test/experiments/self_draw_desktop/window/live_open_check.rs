@@ -28,6 +28,10 @@ use windows_sys::Win32::System::{StationsAndDesktops::*, Threading::GetCurrentTh
 mod box_layers_evidence;
 #[path = "dock/live_check.rs"]
 mod dock_m3;
+#[path = "../../self_draw_desktop_evidence/OrganizerDockOutboundCheck.rs"]
+mod dock_outbound_evidence;
+#[path = "dock/outbound_identity_check.rs"]
+mod outbound_identity_check;
 
 pub(super) struct IsolatedDesktop {
     owned: HDESK,

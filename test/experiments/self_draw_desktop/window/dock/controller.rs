@@ -1,14 +1,14 @@
 use super::*;
 use crate::{
     input::Event,
-    window::{Model, Window, keys},
+    window::{Model, Window},
 };
 use organizer::{Command, ItemId};
 use serde_json::{Value, json};
 use windows::Win32::{
     Foundation::HWND,
     Graphics::Gdi::InvalidateRect,
-    UI::WindowsAndMessaging::{IsChild, KillTimer, SetTimer, WindowFromPoint},
+    UI::WindowsAndMessaging::{KillTimer, SetTimer},
 };
 
 pub(crate) const TIMER: usize = 0x444F_434B;
@@ -292,32 +292,15 @@ impl Model {
                     return Some(None);
                 }
                 let target = self.dock_target(at);
-                if press.dragged {
+                if press.dragged
+                    || (!press.right
+                        && matches!(press.target, Target::Tile(_, _))
+                        && self.profile.limits.dragged(press.at, at))
+                {
                     let Target::Tile(id, key) = press.target else {
                         return Some(None);
                     };
-                    let Some((destination, mut before)) = self.dock_destination(at) else {
-                        return Some(None);
-                    };
-                    if before.as_ref() == Some(&key) {
-                        before = None;
-                        if id == destination {
-                            return Some(None);
-                        }
-                    }
-                    let command = if id == destination {
-                        Command::MoveContainerTile { id, key, before }
-                    } else if let TileKey::Item { item } = key {
-                        Command::PinItems {
-                            id: destination,
-                            items: vec![item],
-                            sources: Vec::new(),
-                            before,
-                        }
-                    } else {
-                        return Some(None);
-                    };
-                    return Some(Some(Intent::Commit(command)));
+                    return Some(self.place_reference(id, key, at).map(Intent::Commit));
                 }
                 if target.as_ref() != Some(&press.target) {
                     return Some(None);
@@ -344,19 +327,46 @@ impl Model {
         }
     }
 
-    pub(in crate::window) fn dock_transfer_source(&self) -> Option<usize> {
+    pub(in crate::window) fn place_reference(
+        &self,
+        id: BoxId,
+        key: TileKey,
+        at: Point,
+    ) -> Option<Command> {
+        let (destination, mut before) = self.dock_destination(at)?;
+        if before.as_ref() == Some(&key) {
+            before = None;
+            if id == destination {
+                return None;
+            }
+        }
+        if id == destination {
+            Some(Command::MoveContainerTile { id, key, before })
+        } else if let TileKey::Item { item } = key {
+            Some(Command::PinItems {
+                id: destination,
+                items: vec![item],
+                sources: Vec::new(),
+                before,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::window) fn dock_transfer_source(&self) -> Option<(BoxId, &Entry)> {
         let press = self
             .dock
             .press
             .as_ref()
             .filter(|press| press.dragged && !press.right)?;
-        let Target::Tile(_, TileKey::Item { item }) = &press.target else {
+        let Target::Tile(id, TileKey::Item { item }) = &press.target else {
             return None;
         };
         self.entries
             .iter()
             .find(|entry| entry.identity == *item)
-            .map(|entry| entry.id)
+            .map(|entry| (*id, entry))
     }
 }
 
@@ -389,23 +399,5 @@ impl Window {
         if settled {
             self.report();
         }
-    }
-
-    pub(in crate::window) fn dock_should_transfer(
-        &self,
-        window: HWND,
-        model: &Model,
-        at: Point,
-    ) -> Option<Vec<usize>> {
-        if self.transfer.borrow().is_none()
-            || self.busy.get()
-            || unsafe { keys::GetKeyState(keys::VK_LBUTTON as i32) } >= 0
-        {
-            return None;
-        }
-        let id = model.dock_transfer_source()?;
-        let over = unsafe { WindowFromPoint(crate::window::screen(window, at)) };
-        (!over.is_invalid() && over != window && !unsafe { IsChild(window, over) }.as_bool())
-            .then_some(vec![id])
     }
 }
