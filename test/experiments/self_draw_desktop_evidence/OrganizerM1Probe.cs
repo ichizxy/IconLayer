@@ -188,14 +188,24 @@ public static partial class FixtureProbe {
             var body=Bounds(BoxUI(state).GetProperty("body"));
             Check(Contains(body,Center(DrawnItem(state,a))),"The boxed icon isn't drawn inside the box.");
         }
-        var bodyBox=Bounds(BoxUI(state).GetProperty("body"));
-        Check(!Contains(bodyBox,Center(DrawnItem(state,b))),"Loose B is covered by the box.");
+        // A foreground box may cover B without changing B's logical home or cell.
+        // These are checked independently of the overlay in the round trip.
         foreach(string path in new[]{a,b}) {
             var row=DrawnItem(state,path);
             var icon=Bounds(row.GetProperty("icon")); var hit=Bounds(row.GetProperty("hit_icon"));
             Check(Contains(hit,new Point(icon.L,icon.T))&&Contains(hit,new Point(icon.R-1,icon.B-1)),"The hit area does not cover the drawn icon: "+path);
             Check(Same(row.GetProperty("organizer_id"),ModelItem(state,path).GetProperty("id")),"Drawn row is not sourced from the organizer item: "+path);
         }
+    }
+
+    static JsonElement CreateFixtureBox(Candidate candidate,string report,JsonElement before,string reason) {
+        Func<JsonElement> created=()=>Observe(report,s=>Data(s).GetProperty("boxes").GetArrayLength()==1,reason);
+        var control=before.GetProperty("organizer_ui").GetProperty("create");
+        if(control.ValueKind==JsonValueKind.Array) { // historical Releases
+            candidate.Click(Middle(Bounds(control)));
+            return created();
+        }
+        return candidate.Shortcut(0x4e,created,shift:true);
     }
 
     static JsonElement MenuMove(IntPtr desktop,Candidate candidate,string report,JsonElement before,string path,string expected) {
@@ -253,8 +263,7 @@ public static partial class FixtureProbe {
                     Check(Home(ModelItem(start,a))=="desktop"&&Home(ModelItem(start,b))=="desktop","New fixture A/B must be loose.");
                     Check(Data(start).GetProperty("boxes").GetArrayLength()==0,"New run must start with no box.");
                     Write(Path.Combine(output,"01-initial.json"),start);
-                    candidate.Click(Middle(Bounds(start.GetProperty("organizer_ui").GetProperty("create"))));
-                    var created=Observe(report,s=>Data(s).GetProperty("boxes").GetArrayLength()==1,"created box");
+                    var created=CreateFixtureBox(candidate,report,start,"created box");
                     LayoutState(created,a,b,"desktop");
                     var body=Bounds(BoxUI(created).GetProperty("body"));
                     var originalA=Center(DrawnItem(created,a));

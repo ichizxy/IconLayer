@@ -242,6 +242,7 @@ impl Scene {
                 restrictions.extend([&dock["trigger"], &dock["rest_rect"], &dock["rect"]]);
             }
             restrictions.push(&ui["create"]);
+            restrictions.push(&ui["overflow_control"]);
         }
         let mut protected = restrictions
             .into_iter()

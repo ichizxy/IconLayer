@@ -239,7 +239,10 @@ public static partial class FixtureProbe {
                         &&decor[1].GetProperty("key").GetProperty("item").GetString()==idC&&decor[2].GetProperty("key").GetProperty("item").GetString()==idB,
                         "The converted-back box lost or reordered the separator and reference decorations.");
                     var ui=returned.GetProperty("organizer_ui");
-                    Check(ui.GetProperty("docks").GetArrayLength()==0&&!Contains(Bounds(ui.GetProperty("create")),neutral)
+                    var legacyCreate=ui.GetProperty("create");
+                    Check(ui.GetProperty("docks").GetArrayLength()==0
+                        &&(legacyCreate.ValueKind!=JsonValueKind.Array||!Contains(Bounds(legacyCreate),neutral))
+                        &&(!ui.TryGetProperty("overflow_control",out var overflow)||overflow.ValueKind!=JsonValueKind.Array||!Contains(Bounds(overflow),neutral))
                         &&ui.GetProperty("boxes").EnumerateArray().All(row=>!Contains(Bounds(row.GetProperty("rect")),neutral))
                         &&returned.GetProperty("items").EnumerateArray().All(row=>!Contains(Bounds(row.GetProperty("hit_icon")),neutral)
                             &&!Contains(Bounds(row.GetProperty("hit_label")),neutral)),"The reserved M4 replay point was not actually blank.");

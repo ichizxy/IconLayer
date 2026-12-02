@@ -4,10 +4,10 @@
 
 ## 从这里开始
 
-[在用正式 Release：desktop-drawing.exe](../target/desktop-drawing-organizer/release/desktop-drawing.exe)（生产源码 `923033a`）已接管当前双屏。它包含散放、盒、图标外观、外部拖放、Dock 和桌面显隐。从仓库根目录打开安全预览：
+[在用正式 Release：desktop-drawing.exe](../target/desktop-drawing-organizer/release/desktop-drawing.exe)（生产源码 `923033a`）已接管当前双屏。[盒子分层候选](../target/desktop-drawing-box-layers/release/desktop-drawing.exe) 未替换在用版。从仓库根目录打开候选的安全预览：
 
 ```powershell
-& .\target\desktop-drawing-organizer\release\desktop-drawing.exe --preview
+& .\target\desktop-drawing-box-layers\release\desktop-drawing.exe --preview
 ```
 
 预览用可丢弃样例，不读取个人布局或接管桌面。直接双击 EXE 或裸 `cargo run` 会尝试接管真实桌面。回到原生桌面可用托盘「恢复原生桌面并退出」、**Ctrl+Alt+Shift+D**，或从仓库根目录运行：
@@ -21,7 +21,9 @@
 
 ## 桌面收纳与 Dock
 
-主显示器支持散放和多个盒子。右上角 **＋** 新建盒子，拖标题移动，拖右下角缩放，**⋯** 可改名或解散。拖入／拖出只改变归属；选中项目按 **Ctrl+M** 也可换盒或移出，**Ctrl+Z** 撤销本次会话中的整理。解散盒子保留原文件。副屏沿用原有桌面操作。
+在盒子分层候选中，从通知区「桌面绘制 → 新建盒子…」或按 **Ctrl+Shift+N** 新建。拖标题移动，拖右下角缩放，**⋯ → 背景…** 可选透明、半透明或不透明。候选移除了右上角旧入口。拖入／拖出只改归属；**Ctrl+M** 可换盒或移出，**Ctrl+Z** 撤销，解散不会删除原文件。副屏沿用原有桌面操作。
+
+盒子移动或缩放时，散放图标留在原处。透明盒内可点到未被盒成员或控件遮挡的散放图标；盒里无图标的地方仍属于盒子，可以收纳投放，不当作空白壁纸。投放不会穿过盒体写入下层真实文件夹。
 
 盒菜单 **⋯ → 转为 Dock**；Dock 菜单 **⋯ → 转为盒子**。两个形态共用顺序、分隔线和图标，回到盒子时恢复原矩形。**Ctrl+Shift+D** 可新建 Dock 或固定所选项目，也可以从桌面或 Explorer 拖入。Dock 只固定引用：文件留在原处，另一盒对该项目的归属不变。点文件夹浏览内容；右键可取消固定、更换图标或选择 Windows 项目操作。
 
@@ -69,6 +71,6 @@
 | Explorer 空白右键与同步 | [explorer.rs](../test/experiments/self_draw_desktop/shell/background/explorer.rs) 绑定真实 DefView 并等待菜单会话结束；[attached.rs](../test/experiments/self_draw_desktop/window/attached.rs) 保留旧帧直至各屏准备完毕。 |
 | 跨目录项目菜单 | [selection.rs](../test/experiments/self_draw_desktop/shell/selection.rs)：保留源 PIDL，验证完整的 Windows 项目数组和删除完成回执。 |
 
-盒、Dock、散放和图标覆盖在同一主屏窗口中绘制和持久保存。副屏仍按原桌面方式处理。见[产品与架构](产品与架构.md)。
+主屏窗口分别合成散放、盒和 Dock。布局和外观独立保存。副屏仍按原桌面方式处理。见[产品与架构](产品与架构.md)。
 
 原型的 `cargo run --example self_draw_desktop` 仍默认打开夹具；它只有在显式传入 `--takeover-desktop` 时才接管。正式程序和原型都保留 `--status-desktop`、`--restore-desktop`，恢复时选用实际启动会话的程序。

@@ -15,7 +15,7 @@ public static partial class FixtureProbe {
     static bool At(JsonElement r,Point p)=>r.ValueKind==JsonValueKind.Array&&Contains(Bounds(r),p);
     static bool BlankAt(JsonElement state,Point p) {
         var ui=state.GetProperty("organizer_ui");
-        return !At(ui.GetProperty("create"),p)
+        return !At(ui.GetProperty("create"),p) && (!ui.TryGetProperty("overflow_control",out var overflow)||!At(overflow,p))
             && !ui.GetProperty("boxes").EnumerateArray().Any(row=>At(row.GetProperty("rect"),p))
             && !ui.GetProperty("docks").EnumerateArray().Any(row=>At(row.GetProperty("rect"),p)||At(row.GetProperty("trigger"),p))
             && !state.GetProperty("items").EnumerateArray().Any(row=>At(row.GetProperty("hit_icon"),p)||At(row.GetProperty("hit_label"),p));

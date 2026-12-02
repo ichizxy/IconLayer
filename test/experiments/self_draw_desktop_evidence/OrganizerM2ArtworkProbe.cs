@@ -164,8 +164,7 @@ public static partial class FixtureProbe {
                     firstAsset=CheckImportedAsset(layout,loose,a,warmBytes);
                     Write(Path.Combine(output,"02-loose-art.json"),loose);
 
-                    candidate.Click(Middle(Bounds(loose.GetProperty("organizer_ui").GetProperty("create"))));
-                    var box=Observe(report,s=>Data(s).GetProperty("boxes").GetArrayLength()==1,"box for A");
+                    var box=CreateFixtureBox(candidate,report,loose,"box for A");
                     candidate.Drag(Center(DrawnItem(box,a)),Middle(Bounds(BoxUI(box).GetProperty("body"))));
                     var boxed=Observe(report,s=>Home(ModelItem(s,a))=="box","A entered the box");
                     Check(Same(Art(boxed,a),Art(loose,a)),"Moving A lost its artwork.");
