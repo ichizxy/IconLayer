@@ -4,12 +4,12 @@
 
 ## 从这里开始
 
-[在用正式版 `38c4cf2`](../target/desktop-drawing-organizer-outbound-reviewed/release/desktop-drawing.exe)已接管双屏。[盒子分层版 `f130f73`](../target/desktop-drawing-box-layers/release/desktop-drawing.exe)保留为上一版，不用于恢复当前会话。以下命令从仓库根目录运行。
+[在用正式版 `38c4cf2`](../target/desktop-drawing-organizer-outbound-reviewed/release/desktop-drawing.exe)已接管双屏。[移动修复候选 `a242f5d`](../target/desktop-drawing-box-move-reviewed/release/desktop-drawing.exe)只供预览，未替换在用版。[盒子分层版 `f130f73`](../target/desktop-drawing-box-layers/release/desktop-drawing.exe)保留为上一版，不用于恢复当前会话。以下命令从仓库根目录运行。
 
-打开独立预览，不读取个人布局或接管桌面：
+打开候选预览，不读取个人布局或接管桌面：
 
 ```powershell
-& .\target\desktop-drawing-organizer-outbound-reviewed\release\desktop-drawing.exe --preview
+& .\target\desktop-drawing-box-move-reviewed\release\desktop-drawing.exe --preview
 ```
 
 查询当前接管状态：
@@ -29,6 +29,8 @@
 ## 桌面收纳与 Dock
 
 从通知区「桌面绘制 → 新建盒子…」或按 **Ctrl+Shift+B** 新建，原 **Ctrl+Shift+N** 仍可用。拖标题移动，拖右下角缩放，**⋯ → 背景…** 可选透明、半透明或不透明。桌面内部拖入／拖出只改收纳；**Ctrl+M** 可换盒或移出，**Ctrl+Z** 撤销，解散不会删除原文件。副屏沿用原有桌面操作。
+
+在移动修复候选中，拖动时可在目标盒上滚轮翻页，按新短线插入，同盒跨页也可用。拖经外部窗口再回主屏，普通成员仍按短线或桌面格框放置；盒内纯引用只移动引用，Dock 的引用不改变主归属。仍在用 `38c4cf2` 时，可选中盒内「控制面板」，按 **Ctrl+M → 移出盒子**。[操作与复测](开发与验证.md#在盒内盒间和桌面移动)。
 
 盒子移动或缩放时，散放图标留在原处。透明盒内可点到未被遮挡的散放图标；两个文件名重叠时只显示前景名称，移开盒子后恢复。盒里无图标的地方仍属于盒子，可收纳投放，不当作空白壁纸。投放不会穿过盒体写入下层真实文件夹。
 
