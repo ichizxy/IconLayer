@@ -561,6 +561,7 @@ pub(crate) struct Scene<'a> {
     pub focus: Option<usize>,
     pub expanded: Option<usize>,
     pub hot: Option<usize>,
+    pub box_hot: Option<&'a (organizer::BoxId, organizer::TileKey)>,
     pub marquee: Option<Rect>,
     pub drag: Option<&'a DragPreview>,
     pub folder_highlight: Option<usize>,

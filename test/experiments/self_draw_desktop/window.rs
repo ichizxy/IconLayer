@@ -744,6 +744,7 @@ impl Model {
         let ole_folder = ole_point
             .and_then(|at| self.physical_folder_hit(at))
             .map(|entry| entry.id);
+        let box_hot = self.hovered_box_decoration();
         let Self {
             profile,
             background,
@@ -787,7 +788,8 @@ impl Model {
                 selected: input.selected(),
                 focus: input.focus(),
                 expanded: input.raised(),
-                hot: *hover,
+                hot: if box_hot.is_some() { None } else { *hover },
+                box_hot: box_hot.as_ref(),
                 marquee: input.marquee(),
                 drag,
                 folder_highlight: ole_folder
@@ -875,6 +877,7 @@ impl Model {
         let color = self.background.color.0;
         let expanded = self.input.raised();
         let hit_layout = self.hit_layout();
+        let box_hot = self.hovered_box_decoration();
         json!({
             "version": 1, "dpi": self.profile.dpi,
             "content_visible":self.content_visible(), "visibility_layers":self.visibility_layers(),
@@ -887,7 +890,9 @@ impl Model {
             "background": { "wallpaper": self.background.image.is_some(), "color": [color & 255, (color >> 8) & 255, (color >> 16) & 255] },
             "single_click": self.profile.limits.single_click, "checkboxes": self.profile.checkboxes, "active": self.input.active(),
             "captured": !unsafe { keys::GetCapture() }.is_null(),
-            "hover": self.hover, "focus": self.input.focus(), "anchor": self.input.anchor(),
+            "hover": if box_hot.is_some() { None } else { self.hover },
+            "box_hover": box_hot.map(|(id, key)| json!({ "id":id, "key":key })),
+            "focus": self.input.focus(), "anchor": self.input.anchor(),
             "selected": self.input.selected(), "marquee": self.input.marquee().map(rect),
             "drag": self.input.drag().map(|drag| json!({
                 "delta": pt(drag.delta), "target": drag.target, "effect": effect_name(self.effect),

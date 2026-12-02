@@ -50,9 +50,9 @@ impl Device {
             }
             for decoration in &panel.decorations {
                 if let Some(visual) = &decoration.visual {
-                    let hot = scene.pointer.is_some_and(|pt| {
-                        visual.item.icon.contains(pt) || visual.item.label.contains(pt)
-                    });
+                    let hot = scene
+                        .box_hot
+                        .is_some_and(|(id, key)| *id == panel.id && key == &decoration.key);
                     self.item(
                         visual,
                         scene,

@@ -239,6 +239,20 @@ impl Model {
         tile.map(|tile| Target::Tile(panel.id, tile.key.clone()))
     }
 
+    pub(in crate::window) fn hovered_box_decoration(&self) -> Option<(BoxId, TileKey)> {
+        if !self.content_visible() || self.input.drag().is_some() {
+            return None;
+        }
+        let Target::Tile(id, key) = self.dock_target(self.pointer?)? else {
+            return None;
+        };
+        self.geometry
+            .panels
+            .iter()
+            .any(|panel| panel.id == id)
+            .then_some((id, key))
+    }
+
     pub(in crate::window) fn dock_input(&mut self, event: Event) -> Option<Option<Intent>> {
         self.organizer.as_ref()?;
         match event {
