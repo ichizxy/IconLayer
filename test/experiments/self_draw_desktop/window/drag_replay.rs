@@ -1077,6 +1077,70 @@ fn a_new_desktop_item_keeps_its_alternate_cell_after_release_undo_and_restart() 
 }
 
 #[test]
+fn placing_a_loose_item_in_a_box_does_not_return_its_neighbor_to_the_vacated_native_cell()
+-> Result<()> {
+    use organizer::{BoxId, Command, ItemPlacement, Position};
+    let seeds = [(p(45, 60), false), (p(260, 300), false)];
+    let mut model = organizer_replay(&seeds[..1], None)?;
+    model_box(&mut model, "移入目标", 370, 45, 220, 220)?;
+    let a = model.entries[0].identity.clone();
+    model.commit_organizer(Command::PlaceItems {
+        items: vec![ItemPlacement {
+            item: a,
+            position: Some(Position { x: 160, y: 200 }),
+        }],
+        home: Home::Desktop,
+        before: None,
+    })?;
+    model.reload(&ReplayHost { seeds: &seeds })?;
+    let cell = |model: &Model, id| {
+        model
+            .visuals
+            .iter()
+            .find(|v| v.item.id == id)
+            .unwrap()
+            .item
+            .cell
+    };
+    let prior = cell(&model, 1);
+    assert_ne!(prior, p(240, 300));
+    let source = model.visuals.iter().find(|v| v.item.id == 0).unwrap().icon;
+    let start_point = p(
+        (source.left + source.right) / 2,
+        (source.top + source.bottom) / 2,
+    );
+    let body = model.geometry.panels[0].body;
+    let dest = p(body.left + 30, body.top + 30);
+    start(&mut model, start_point);
+    model.pointer = Some(dest);
+    model.send(Event::Move(dest, Modifiers::default()));
+    assert_eq!(
+        model
+            .organizer_placement_preview()
+            .unwrap()
+            .box_insertion
+            .unwrap()
+            .id,
+        BoxId(1)
+    );
+    let Some(Some(organization::Intent::Commit(command))) =
+        model.organize_input(Event::LeftUp(dest, Modifiers::default(), 150))
+    else {
+        return Err("未提交移入盒子".into());
+    };
+    model.commit_organizer(command)?;
+    assert_eq!(cell(&model, 1), prior);
+    assert_eq!(
+        model.organizer.as_ref().unwrap().model.snapshot().boxes[0].members,
+        [model.entries[0].identity.clone()]
+    );
+    model.commit_organizer(Command::Undo)?;
+    assert_eq!(cell(&model, 0), p(240, 300));
+    assert_eq!(cell(&model, 1), prior);
+    Ok(())
+}
+
+#[test]
 fn a_full_box_page_inserts_before_the_next_page_and_reveals_the_arrival() -> Result<()> {
     use organizer::{BoxId, Command, TileKey};
     let seeds = [

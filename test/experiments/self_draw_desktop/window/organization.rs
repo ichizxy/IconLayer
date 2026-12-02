@@ -1261,20 +1261,42 @@ impl Model {
             command => command,
         };
         let mut moving = BTreeSet::new();
-        let exact_positions: Vec<_> = match &command {
-            Command::PlaceItems {
+        let mut exact_positions = Vec::new();
+        let into_box = match &command {
+            Command::PlaceItems { items, home, .. } => {
+                moving.extend(items.iter().map(|row| row.item.clone()));
+                if *home == Home::Desktop {
+                    exact_positions.extend(items.iter().filter_map(|row| {
+                        row.position.map(|position| (row.item.clone(), position))
+                    }));
+                }
+                matches!(home, Home::Box(_))
+            }
+            Command::PlaceBoxItems { items, .. }
+            | Command::AttachExternal {
                 items,
-                home: Home::Desktop,
+                home: Home::Box(_),
                 ..
-            } => items
-                .iter()
-                .inspect(|row| {
-                    moving.insert(row.item.clone());
-                })
-                .filter_map(|row| row.position.map(|position| (row.item.clone(), position)))
-                .collect(),
-            _ => Vec::new(),
+            } => {
+                moving.extend(items.iter().cloned());
+                true
+            }
+            Command::Place {
+                item,
+                home: Home::Box(_),
+            } => {
+                moving.insert(item.clone());
+                true
+            }
+            _ => false,
         };
+        let preserve_desktop = !exact_positions.is_empty()
+            || (into_box
+                && self
+                    .geometry
+                    .homes
+                    .values()
+                    .any(|(item, home)| *home == Home::Desktop && moving.contains(item)));
         let mut candidate = workspace.model.clone();
         let reveal_items = match &command {
             Command::PlaceBoxItems { id, items, .. } => Some((*id, items.clone())),
@@ -1340,7 +1362,7 @@ impl Model {
                     .then_some((id, item))
                 })
             };
-            if !exact_positions.is_empty() {
+            if preserve_desktop {
                 let anchors: Vec<_> = displaced_by_change(&projection)
                     .filter_map(|(id, item)| {
                         self.geometry
@@ -1377,7 +1399,7 @@ impl Model {
             }
             // A box compacts after a member leaves. Only untouched loose
             // items claim cells in the desktop layer.
-            if !exact_positions.is_empty() && displaced_by_change(&projection).next().is_some() {
+            if preserve_desktop && displaced_by_change(&projection).next().is_some() {
                 return Err(PlacementError::Occupied.into());
             }
             let revealed = reveal_items.and_then(|(id, items)| {
