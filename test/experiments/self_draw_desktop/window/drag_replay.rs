@@ -704,14 +704,16 @@ fn a_pending_catalogue_waits_for_box_move_and_resize_then_includes_arrival() -> 
 
 #[test]
 fn a_saturated_primary_retains_every_project_through_refresh_and_restart() -> Result<()> {
-    use organizer::{BoxId, Command};
+    use organizer::BoxId;
     use std::time::{SystemTime, UNIX_EPOCH};
     let name = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let store = std::env::temp_dir().join(format!(
         "desktop-saturation-{}-{name}.json",
         std::process::id()
     ));
-    let seeds: Vec<_> = (0..12).map(|i| (p(45, 60 + i * 80), false)).collect();
+    // Saturate the desktop layer itself. A large independent box is no
+    // longer allowed to manufacture a shortage in the lower layer.
+    let seeds = [(p(45, 60), false); 120];
     let mut model = organizer_replay(&seeds[..3], Some(store.clone()))?;
     model_box(&mut model, "大盒", 0, 0, 720, 480)?;
     model.reload(&ReplayHost { seeds: &seeds })?;
@@ -746,9 +748,10 @@ fn a_saturated_primary_retains_every_project_through_refresh_and_restart() -> Re
         restarted.organizer.as_ref().unwrap().model.snapshot(),
         current
     );
-    restarted.commit_organizer(Command::DissolveBox { id: BoxId(1) })?;
+    restarted.reload(&ReplayHost { seeds: &seeds[..3] })?;
     assert!(restarted.geometry.overflow.is_empty());
-    assert_eq!(restarted.visuals.len(), seeds.len());
+    assert_eq!(restarted.visuals.len(), 3);
+    assert_eq!(restarted.geometry.panels[0].id, BoxId(1));
     drop(restarted);
     fs::remove_file(store.with_extension("lock"))?;
     fs::remove_file(store)?;

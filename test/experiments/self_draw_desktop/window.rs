@@ -446,6 +446,7 @@ impl Model {
             items: &self.hits,
             grid: self.profile.grid,
             padded_drop_targets: !self.live,
+            layers: self.organizer.as_ref().map(|_| &self.geometry.layers),
         }
     }
     fn reorder(&mut self, placements: &[Placement]) -> Result<()> {
@@ -697,6 +698,7 @@ impl Model {
             items: &self.hits,
             grid: self.profile.grid,
             padded_drop_targets: !self.live,
+            layers: self.organizer.as_ref().map(|_| &self.geometry.layers),
         };
         let event = match event {
             Event::LeftDown(point, mut mods, time)
@@ -740,13 +742,8 @@ impl Model {
             .filter(|(_, effect)| *effect != DROPEFFECT_NONE)
             .map(|(at, _)| at);
         let ole_folder = ole_point
-            .filter(|&at| self.dock_destination(at).is_none())
-            .and_then(|at| self.input.hit(&self.hit_layout(), at))
-            .filter(|id| {
-                self.entries
-                    .iter()
-                    .any(|entry| entry.id == *id && entry.folder)
-            });
+            .and_then(|at| self.physical_folder_hit(at))
+            .map(|entry| entry.id);
         let Self {
             profile,
             background,
@@ -806,7 +803,7 @@ impl Model {
                 box_target: ole_point
                     .filter(|_| ole_folder.is_none())
                     .or_else(|| drag.and(*pointer))
-                    .and_then(|p| geometry.panel_at(p).map(|panel| panel.id)),
+                    .and_then(|p| geometry.drop_panel_at(p).map(|panel| panel.id)),
             },
             *live,
             entries
@@ -877,6 +874,7 @@ impl Model {
         let work = self.area.work;
         let color = self.background.color.0;
         let expanded = self.input.raised();
+        let hit_layout = self.hit_layout();
         json!({
             "version": 1, "dpi": self.profile.dpi,
             "content_visible":self.content_visible(), "visibility_layers":self.visibility_layers(),
@@ -900,6 +898,7 @@ impl Model {
                 let entry = self.entries.iter().find(|entry| entry.id == hit.id)?;
                 Some(json!({
                     "id":hit.id, "organizer_id":entry.identity, "source":entry.path, "name":entry.name, "filename":entry.path.file_name().map(|v| v.to_string_lossy()),
+                    "layer": if self.geometry.boxed(hit.id) { "box" } else { "desktop" }, "has_exposed_pixels": hit_layout.exposed(&hit, expanded),
                     "folder":hit.folder, "cell":pt(hit.cell), "icon":rect(v.icon), "label":rect(v.label_bounds(expanded)),
                     "hit_icon":rect(hit.icon), "hit_label":rect(hit.label_at(expanded)),
                     "label_lines":v.lines(expanded), "artwork_rendered":self.artwork.raster(entry.id).is_some(), "icon_alpha_bounds": self.artwork.raster(entry.id).unwrap_or(&entry.icon).alpha_bounds().map(rect),
@@ -1154,9 +1153,9 @@ impl Window {
                             .map(|panel| organization::Intent::BoxMenu(panel.id, point))
                             .or_else(|| {
                                 geometry
-                                    .create
+                                    .overflow_control
                                     .filter(|r| r.contains(point))
-                                    .map(|_| organization::Intent::FurnitureMenu(point))
+                                    .map(|_| organization::Intent::Overflow(point))
                             })
                     };
                     if let Some(intent) = intent {

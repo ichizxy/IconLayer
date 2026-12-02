@@ -14,10 +14,12 @@ pub(crate) const MESSAGE: u32 = WM_APP + 0x51;
 pub(crate) const ICON_ID: u32 = 1;
 const RESTORE_ID: usize = 1;
 const SETTINGS_ID: usize = 2;
+const NEW_BOX_ID: usize = 3;
 const KEY_SELECT: u32 = NIN_SELECT | NINF_KEY;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrayAction {
+    NewBox,
     OpenSettings,
     RestoreAndExit,
     Unavailable,
@@ -171,9 +173,7 @@ impl Tray {
         };
         unsafe {
             let menu = Popup(CreatePopupMenu().ok()?);
-            AppendMenuW(menu.0, MF_STRING, SETTINGS_ID, w!("设置")).ok()?;
-            AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null()).ok()?;
-            AppendMenuW(menu.0, MF_STRING, RESTORE_ID, w!("恢复原生桌面并退出")).ok()?;
+            populate_menu(menu.0).ok()?;
             let anchor = Shell_NotifyIconGetRect(&id).ok();
             let anchor = anchor.map(|rect| TPMPARAMS {
                 cbSize: size_of::<TPMPARAMS>() as u32,
@@ -234,9 +234,20 @@ fn invokes_menu(event: LPARAM) -> bool {
     event >> 16 == ICON_ID && matches!(event & 0xffff, NIN_SELECT | KEY_SELECT | WM_CONTEXTMENU)
 }
 
-fn menu_action(choice: i32) -> Option<TrayAction> {
+pub(super) fn populate_menu(menu: HMENU) -> Result<()> {
+    unsafe {
+        AppendMenuW(menu, MF_STRING, NEW_BOX_ID, w!("新建盒子…"))?;
+        AppendMenuW(menu, MF_STRING, SETTINGS_ID, w!("设置"))?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+        AppendMenuW(menu, MF_STRING, RESTORE_ID, w!("恢复原生桌面并退出"))?;
+    }
+    Ok(())
+}
+
+pub(super) fn menu_action(choice: i32) -> Option<TrayAction> {
     match choice as usize {
         SETTINGS_ID => Some(TrayAction::OpenSettings),
+        NEW_BOX_ID => Some(TrayAction::NewBox),
         RESTORE_ID => Some(TrayAction::RestoreAndExit),
         _ => None,
     }
@@ -301,7 +312,8 @@ mod tests {
         }
         assert_eq!(menu_action(0), None);
         assert_eq!(menu_action(2), Some(TrayAction::OpenSettings));
-        assert_eq!(menu_action(3), None);
+        assert_eq!(menu_action(3), Some(TrayAction::NewBox));
+        assert_eq!(menu_action(7), None);
         assert_eq!(menu_action(1), Some(TrayAction::RestoreAndExit));
     }
 

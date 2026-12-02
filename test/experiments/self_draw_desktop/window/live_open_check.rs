@@ -1305,6 +1305,79 @@ fn check_organizer_transfer() -> Result<()> {
         actual_shell_path(&restarted.host.transfer_item(&agent)?)?,
         agent
     );
+    let overlay_id = BoxId(2);
+    {
+        let mut model = restarted.state.model.borrow_mut();
+        let folder_id = model
+            .entries
+            .iter()
+            .find(|row| row.path == native_folder)
+            .unwrap()
+            .id;
+        model.commit_organizer(Command::AddBox {
+            title: "透明覆盖".into(),
+            bounds: Bounds {
+                x: 0,
+                y: 0,
+                width: 240,
+                height: 240,
+            },
+        })?;
+        model.commit_organizer(Command::SetBoxBackground {
+            id: overlay_id,
+            background: organizer::BoxBackground::Transparent,
+        })?;
+        assert_eq!(
+            model.geometry.drop_panel_at(native).map(|panel| panel.id),
+            Some(overlay_id)
+        );
+        assert_eq!(
+            model.input.hit(&model.hit_layout(), native),
+            Some(folder_id)
+        );
+        assert!(model.physical_folder_hit(native).is_none());
+    }
+    let overlay_input = incoming.join("overlay-source.txt");
+    fs::write(
+        &overlay_input,
+        b"the transparent body accepts a reference, never a disk copy",
+    )?;
+    let screen = screen(restarted.hwnd, native);
+    let at = POINTL {
+        x: screen.x,
+        y: screen.y,
+    };
+    let target = restarted
+        .state
+        .transfer
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .registered_target_for_test();
+    let data = shell::drag_drop::explorer_file_data_for_test(restarted.hwnd, &overlay_input)?;
+    let mut hover = allowed;
+    let mut dropped = allowed;
+    unsafe {
+        target.DragEnter(&data, MK_CONTROL | MK_LBUTTON, at, &mut hover)?;
+        target.Drop(&data, MK_CONTROL, at, &mut dropped)?;
+    }
+    assert_eq!((hover, dropped), (DROPEFFECT_LINK, DROPEFFECT_LINK));
+    assert!(!native_folder.join("overlay-source.txt").try_exists()?);
+    assert!(overlay_input.try_exists()?);
+    assert!(
+        restarted
+            .state
+            .model
+            .borrow()
+            .organizer
+            .as_ref()
+            .unwrap()
+            .model
+            .snapshot()
+            .items
+            .iter()
+            .any(|row| row.item.source == overlay_input && row.home == Home::Box(overlay_id))
+    );
     let result = out.join("result.json");
     fs::write(
         &result,
@@ -1315,6 +1388,7 @@ fn check_organizer_transfer() -> Result<()> {
             "restart_restored_reference":true,"undo_restored_removed_reference":true,"agent_link_and_stale_revision":true,
             "shortcut_shell_object_is_source":shell_link,
             "reference_effect":"link","move_only_rejected":true,"cancel_without_ghost":true,
+            "transparent_box_over_visible_folder_returns_link_and_no_disk_copy":true,
             "explicit_directory_effect":"copy","copied_path":destination,"original_copy_source_retained":copied.is_file(),
             "link_bytes_unchanged":fs::read(&boxed_link)? == source_bytes,
         }))?,

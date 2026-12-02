@@ -1,4 +1,7 @@
-use organizer::{BoxId, CatalogItem, Change, Command, Home, ItemId, ModelError, Organizer};
+use organizer::{
+    BoxBackground, BoxId, CatalogItem, Change, Command, ContainerForm, Home, ItemId, ModelError,
+    Organizer,
+};
 use serde_json::Value;
 use std::{fs, path::PathBuf, process, slice::from_ref, time::SystemTime};
 
@@ -158,6 +161,62 @@ fn invalid_and_idempotent_commands_do_not_publish_a_new_revision() {
     assert_eq!(repeated.change, None);
     assert_eq!(repeated.revision, 1);
     assert_eq!(model.snapshot().dock, [id]);
+}
+
+#[test]
+fn box_background_defaults_for_legacy_layout_and_survives_dock_and_undo()
+-> Result<(), Box<dyn std::error::Error>> {
+    let id = BoxId(1);
+    let mut model = Organizer::from_catalog([])?;
+    model.apply(Command::CreateBox {
+        id,
+        title: "项目".into(),
+    })?;
+    let mut old = serde_json::to_value(model.layout())?;
+    assert!(
+        old["boxes"]["1"]
+            .as_object_mut()
+            .unwrap()
+            .remove("background")
+            .is_some()
+    );
+    let mut model = Organizer::from_layout([], serde_json::from_value(old)?)?;
+    let original = model.snapshot();
+    assert_eq!(original.boxes[0].background, BoxBackground::Opaque);
+    let command =
+        serde_json::from_str(r#"{"kind":"set_box_background","id":1,"background":"transparent"}"#)?;
+    model.apply(command)?;
+    model.apply(Command::SetContainerForm {
+        id,
+        form: ContainerForm::Dock,
+        first_box_bounds: None,
+    })?;
+    let mut model = Organizer::from_layout(
+        [],
+        serde_json::from_value(serde_json::to_value(model.layout())?)?,
+    )?;
+    model.apply(Command::SetContainerForm {
+        id,
+        form: ContainerForm::Box,
+        first_box_bounds: None,
+    })?;
+    assert_eq!(model.snapshot().boxes[0].bounds, original.boxes[0].bounds);
+    assert_eq!(
+        model.snapshot().boxes[0].background,
+        BoxBackground::Transparent
+    );
+    let change = Command::SetBoxBackground {
+        id,
+        background: BoxBackground::Translucent,
+    };
+    model.apply(change.clone())?;
+    assert!(model.apply(change)?.change.is_none());
+    model.apply(Command::Undo)?;
+    assert_eq!(
+        model.snapshot().boxes[0].background,
+        BoxBackground::Transparent
+    );
+    Ok(())
 }
 
 #[test]

@@ -229,7 +229,7 @@ impl Model {
                     && self.geometry.panel_at(at).is_none()
                     && self
                         .geometry
-                        .create
+                        .overflow_control
                         .is_none_or(|button| !button.contains(at))
                     && !self.dock_furniture_at(at))
     }

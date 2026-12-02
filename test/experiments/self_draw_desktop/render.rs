@@ -476,6 +476,14 @@ impl Render {
     pub(crate) fn presented_icon(&self, rect: Rect) -> Vec<u32> {
         self.layered.as_ref().unwrap().pixels(rect)
     }
+
+    #[cfg(test)]
+    pub(crate) fn presented_rgba(&self, rect: Rect) -> Result<Vec<u8>> {
+        self.layered
+            .as_ref()
+            .ok_or("没有已提交的分层帧")?
+            .premultiplied_rgba(rect)
+    }
     pub fn draw<'a>(
         &mut self,
         window: HWND,
@@ -715,33 +723,14 @@ impl Device {
         if !scene.content_visible {
             return unsafe { self.target.EndDraw(None, None) };
         }
+        let drag = scene.drag;
+        // Desktop -> box fills/chrome -> box content -> transient gestures
+        // -> Dock. Expanded labels rise within their own item layer only.
+        self.draw_items(scene, false);
         self.organizer(scene);
         self.draw_box_decorations(scene);
-        let drag = scene.drag;
-        // The expanded selected label belongs in front of neighboring icons.
-        let expanded = scene.expanded;
-        for visual in scene
-            .visuals
-            .iter()
-            .filter(|v| expanded != Some(v.item.id))
-            .chain(scene.visuals.iter().filter(|v| expanded == Some(v.item.id)))
-        {
-            let id = visual.item.id;
-            let selected = scene.selected.contains(&id);
-            let folder_target = scene.folder_highlight == Some(id);
-            let hot = scene.hot == Some(id);
-            self.item(
-                visual,
-                scene,
-                Appearance {
-                    selected,
-                    hot,
-                    folder_target,
-                    opacity: if drag.is_some() && selected { 0.45 } else { 1. },
-                    ..Default::default()
-                },
-            );
-        }
+        self.draw_items(scene, true);
+        self.draw_box_controls(scene);
         if let Some(marquee) = scene.marquee {
             self.fill(marquee, color(0, 120, 215, 48));
             self.border(marquee, color(0, 120, 215, 255));
@@ -789,71 +778,69 @@ impl Device {
         }
         unsafe { self.target.EndDraw(None, None) }
     }
+    fn draw_items(&self, scene: &Scene<'_>, boxed: bool) {
+        let expanded = scene.expanded;
+        for visual in scene
+            .visuals
+            .iter()
+            .filter(|v| expanded != Some(v.item.id))
+            .chain(scene.visuals.iter().filter(|v| expanded == Some(v.item.id)))
+            .filter(|v| scene.organizer.boxed(v.item.id) == boxed)
+        {
+            let id = visual.item.id;
+            let selected = scene.selected.contains(&id);
+            self.item(
+                visual,
+                scene,
+                Appearance {
+                    selected,
+                    hot: scene.hot == Some(id),
+                    folder_target: scene.folder_highlight == Some(id),
+                    opacity: if scene.drag.is_some() && selected {
+                        0.45
+                    } else {
+                        1.
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+    }
     fn organizer(&self, scene: &Scene<'_>) {
         let p = scene.profile;
-        let face = color(32, 34, 38, 246);
         let ink = color(245, 246, 248, 255);
         let stroke = color(255, 255, 255, 65);
         let accent = color(125, 195, 255, 255);
         let dot = p.px(1).max(1);
-        let fill_rounded = |bounds, tint, edge| unsafe {
-            let r = D2D1_ROUNDED_RECT {
-                rect: rect(bounds),
+        for panel in &scene.organizer.panels {
+            let active = scene.box_target == Some(panel.id);
+            let alpha = match panel.background {
+                organizer::BoxBackground::Opaque => 255,
+                organizer::BoxBackground::Translucent => 144,
+                organizer::BoxBackground::Transparent => 0,
+            };
+            let shape = D2D1_ROUNDED_RECT {
+                rect: rect(panel.rect),
                 radiusX: p.px(8) as f32,
                 radiusY: p.px(8) as f32,
             };
-            self.ink.SetColor(&tint);
-            self.target.FillRoundedRectangle(&r, &self.ink);
-            self.ink.SetColor(&edge);
-            self.target.DrawRoundedRectangle(&r, &self.ink, 1., None);
-        };
-        if let Some(button) = scene.organizer.create {
-            let hot = scene.pointer.is_some_and(|at| button.contains(at));
-            fill_rounded(
-                button,
-                if hot { color(55, 60, 70, 255) } else { face },
-                stroke,
-            );
-            if let Some(label) = &scene.organizer.overflow_label {
-                unsafe {
-                    self.ink.SetColor(&accent);
-                    self.target.DrawTextLayout(
-                        Vector2 {
-                            X: (button.left + p.px(8)) as f32,
-                            Y: button.top as f32,
-                        },
-                        label,
-                        &self.ink,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    );
+            unsafe {
+                if alpha != 0 {
+                    self.ink.SetColor(&color(32, 34, 38, alpha));
+                    self.target.FillRoundedRectangle(&shape, &self.ink);
                 }
-            } else {
-                let x = (button.left + button.right) / 2;
-                let y = (button.top + button.bottom) / 2;
-                let arm = p.px(7);
-                self.fill(
-                    Rect {
-                        left: x - arm,
-                        top: y,
-                        right: x + arm + dot,
-                        bottom: y + dot,
-                    },
-                    ink,
-                );
-                self.fill(
-                    Rect {
-                        left: x,
-                        top: y - arm,
-                        right: x + dot,
-                        bottom: y + arm + dot,
-                    },
-                    ink,
-                );
+                self.target
+                    .PushAxisAlignedClip(&rect(panel.header), D2D1_ANTIALIAS_MODE_ALIASED);
+                self.ink.SetColor(&color(32, 34, 38, 255));
+                self.target.FillRoundedRectangle(&shape, &self.ink);
+                self.target.PopAxisAlignedClip();
+                self.ink.SetColor(&color(13, 16, 22, 162));
+                self.target
+                    .DrawRoundedRectangle(&shape, &self.ink, 2., None);
+                self.ink.SetColor(&if active { accent } else { stroke });
+                self.target
+                    .DrawRoundedRectangle(&shape, &self.ink, 1., None);
             }
-        }
-        for panel in &scene.organizer.panels {
-            let active = scene.box_target == Some(panel.id);
-            fill_rounded(panel.rect, face, if active { accent } else { stroke });
             self.fill(
                 Rect {
                     left: panel.header.left + p.px(1),
@@ -900,6 +887,13 @@ impl Device {
                     ink,
                 );
             }
+        }
+    }
+
+    fn draw_box_controls(&self, scene: &Scene<'_>) {
+        let p = scene.profile;
+        let accent = color(125, 195, 255, 255);
+        for panel in &scene.organizer.panels {
             let lines = if scene.pointer.is_some_and(|at| panel.resize.contains(at)) {
                 accent
             } else {
@@ -915,9 +909,43 @@ impl Device {
                     Y: (panel.rect.bottom - p.px(offset + 4)) as f32,
                 };
                 unsafe {
+                    self.ink.SetColor(&color(13, 16, 22, 220));
+                    self.target.DrawLine(from, to, &self.ink, 2.5, None);
                     self.ink.SetColor(&lines);
                     self.target.DrawLine(from, to, &self.ink, 1., None);
                 }
+            }
+        }
+        if let (Some(button), Some(label)) = (
+            scene.organizer.overflow_control,
+            &scene.organizer.overflow_label,
+        ) {
+            let hot = scene.pointer.is_some_and(|at| button.contains(at));
+            let outline = D2D1_ROUNDED_RECT {
+                rect: rect(button),
+                radiusX: p.px(8) as f32,
+                radiusY: p.px(8) as f32,
+            };
+            unsafe {
+                self.ink.SetColor(&if hot {
+                    color(55, 60, 70, 255)
+                } else {
+                    color(32, 34, 38, 246)
+                });
+                self.target.FillRoundedRectangle(&outline, &self.ink);
+                self.ink.SetColor(&color(255, 255, 255, 65));
+                self.target
+                    .DrawRoundedRectangle(&outline, &self.ink, 1., None);
+                self.ink.SetColor(&accent);
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        X: (button.left + p.px(8)) as f32,
+                        Y: button.top as f32,
+                    },
+                    label,
+                    &self.ink,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
             }
         }
     }
@@ -968,7 +996,7 @@ impl Device {
             let shadow = (scene.profile.dpi as f32 / 96.).max(1.);
             self.target
                 .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            if scene.profile.text_shadow {
+            if scene.profile.text_shadow || scene.organizer.boxed(visual.item.id) {
                 for (dx, dy, amount) in [
                     (0., shadow, 112),
                     (-1., shadow, 36),

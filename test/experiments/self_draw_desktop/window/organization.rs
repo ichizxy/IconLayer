@@ -1,7 +1,7 @@
 use super::*;
 use organizer::{
-    Bounds, BoxId, CatalogItem, Command, ContainerForm, Home, ItemId, ItemPlacement, LayoutState,
-    Organizer, Position, Snapshot, TileKey,
+    Bounds, BoxBackground, BoxId, CatalogItem, Command, ContainerForm, Home, ItemId, ItemPlacement,
+    LayoutState, Organizer, Position, Snapshot, TileKey,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -115,7 +115,8 @@ pub(super) fn catalogue<'a>(
 
 #[derive(Default)]
 pub(crate) struct Geometry {
-    pub(crate) create: Option<Rect>,
+    pub(crate) overflow_control: Option<Rect>,
+    pub(crate) layers: crate::input::LayerMask,
     pub(crate) panels: Vec<Panel>,
     pub(crate) docks: dock::Layout,
     reserved_boxes: Vec<Rect>,
@@ -130,6 +131,7 @@ pub(crate) struct Panel {
     pub(crate) rect: Rect,
     pub(crate) header: Rect,
     pub(crate) body: Rect,
+    pub(crate) background: BoxBackground,
     pub(crate) menu: Rect,
     pub(crate) resize: Rect,
     pub(crate) title: windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
@@ -308,10 +310,8 @@ impl Geometry {
         let usable = p.grid.bounds;
         let pad = p.px(8);
         let head = p.px(36);
-        let create = rect(usable.right - p.px(44), usable.top + pad, head, head);
-        let mut reserved = vec![create];
+        let mut reserved = Vec::new();
         let mut geometry = Self {
-            create: Some(create),
             docks: dock::Layout::arrange(profile, snapshot, entries),
             ..Self::default()
         };
@@ -465,6 +465,7 @@ impl Geometry {
                 rect: frame,
                 header,
                 body,
+                background: view.background,
                 menu,
                 resize,
                 title: text.panel_title(
@@ -487,7 +488,6 @@ impl Geometry {
                 },
             });
         }
-        let conflicts = |tile: Rect| reserved.iter().any(|r| tile.intersection(*r).is_some());
         let mut occupied = Vec::new();
         let mut explicit = Vec::new();
         let mut deferred = Vec::new();
@@ -519,8 +519,7 @@ impl Geometry {
                 .iter()
                 .any(|existing: &Rect| existing.intersection(tile).is_some());
             let wholly_visible = tile.intersection(usable) == Some(tile);
-            if !conflicts(tile)
-                && fits
+            if fits
                 && (old.is_some() || item.position.is_some())
                 && (item.position.is_none() || wholly_visible)
             {
@@ -537,7 +536,6 @@ impl Geometry {
             let available = |cell| {
                 let tile = loose_footprint(p, cell);
                 tile.intersection(usable) == Some(tile)
-                    && !conflicts(tile)
                     && !occupied
                         .iter()
                         .any(|existing| existing.intersection(tile).is_some())
@@ -578,13 +576,71 @@ impl Geometry {
                 n.to_string()
             };
             geometry.overflow_label = Some(text.panel_title(&count, p.px(28), p)?);
+            geometry.overflow_control = Some(rect(
+                usable.left + pad,
+                usable.bottom - pad - head,
+                head,
+                head,
+            ));
         }
+        geometry.layers = geometry.layer_mask(p);
         Ok((geometry, positions))
+    }
+
+    pub(crate) fn boxed(&self, id: usize) -> bool {
+        self.layers.upper.contains(&id)
+    }
+
+    fn layer_mask(&self, profile: &Profile) -> crate::input::LayerMask {
+        let mut mask = crate::input::LayerMask::default();
+        mask.upper.extend(
+            self.homes
+                .iter()
+                .filter_map(|(&id, (_, home))| matches!(home, Home::Box(_)).then_some(id)),
+        );
+        let edge = profile.px(2).max(1);
+        mask.chrome.extend(self.overflow_control);
+        for panel in &self.panels {
+            let r = panel.rect;
+            mask.chrome.extend([
+                panel.header,
+                panel.resize,
+                Rect {
+                    right: r.left + edge,
+                    ..r
+                },
+                Rect {
+                    left: r.right - edge,
+                    ..r
+                },
+                Rect {
+                    top: r.bottom - edge,
+                    ..r
+                },
+            ]);
+            if panel.background != BoxBackground::Transparent {
+                mask.lower_covers.push(panel.body);
+            }
+            for decoration in &panel.decorations {
+                if let Some(v) = &decoration.visual {
+                    mask.lower_covers.extend([v.item.image, v.item.label]);
+                } else {
+                    mask.lower_covers.push(decoration.cell);
+                }
+            }
+        }
+        mask
+    }
+
+    pub(super) fn drop_panel_at(&self, at: Point) -> Option<&Panel> {
+        self.panel_at(at)
+            .filter(|panel| panel.body.contains(at))
+            .filter(|_| !self.layers.chrome.iter().any(|r| r.contains(at)))
     }
 
     pub(super) fn furniture_hot(&self, at: Option<Point>) -> Option<(Option<BoxId>, bool)> {
         let at = at?;
-        if self.create.is_some_and(|r| r.contains(at)) {
+        if self.overflow_control.is_some_and(|r| r.contains(at)) {
             return Some((None, false));
         }
         let panel = self.panel_at(at)?;
@@ -633,12 +689,9 @@ impl Geometry {
                         break;
                     };
                     if self
-                        .create
-                        .is_none_or(|button| button.intersection(frame).is_none())
-                        && self
-                            .panels
-                            .iter()
-                            .all(|other| other.rect.intersection(frame).is_none())
+                        .panels
+                        .iter()
+                        .all(|other| other.rect.intersection(frame).is_none())
                         && self
                             .reserved_boxes
                             .iter()
@@ -663,11 +716,13 @@ impl Geometry {
         point: Point,
         delta: Point,
     ) -> Option<Command> {
-        if !profile.grid.bounds.contains(point) || self.create.is_some_and(|r| r.contains(point)) {
+        if !profile.grid.bounds.contains(point)
+            || self.layers.chrome.iter().any(|r| r.contains(point))
+        {
             return None;
         }
         // The rendered order is the order of a group added to a box.
-        if let Some(panel) = self.panel_at(point) {
+        if let Some(panel) = self.drop_panel_at(point) {
             let home = Home::Box(panel.id);
             let hovered = visuals.iter().find(|v| {
                 self.homes
@@ -708,15 +763,9 @@ impl Geometry {
             };
             let tile = loose_footprint(profile, cell);
             if tile.intersection(profile.grid.bounds) != Some(tile)
-                || self
-                    .panels
-                    .iter()
-                    .any(|panel| tile.intersection(panel.rect).is_some())
-                || self
-                    .create
-                    .is_some_and(|button| tile.intersection(button).is_some())
                 || visuals.iter().any(|other| {
                     !selected.contains(&other.item.id)
+                        && !self.boxed(other.item.id)
                         && tile
                             .intersection(loose_footprint(profile, other.item.cell))
                             .is_some()
@@ -776,8 +825,9 @@ impl Geometry {
 
     pub(super) fn inspect(&self) -> Value {
         let r = |r: Rect| [r.left, r.top, r.right, r.bottom];
-        json!({"snap_dip": SNAP, "create": self.create.map(r), "pending_boxes": self.pending_boxes, "overflow": self.overflow.iter().filter_map(|id| self.homes.get(id).map(|(key, _)| key)).collect::<Vec<_>>(), "boxes": self.panels.iter().map(|panel| json!({
+        json!({"snap_dip": SNAP, "create": null, "overflow_control": self.overflow_control.map(r), "pending_boxes": self.pending_boxes, "overflow": self.overflow.iter().filter_map(|id| self.homes.get(id).map(|(key, _)| key)).collect::<Vec<_>>(), "boxes": self.panels.iter().map(|panel| json!({
             "id": panel.id,"rect":r(panel.rect), "header":r(panel.header),"body":r(panel.body),
+            "background":panel.background,
             "menu":r(panel.menu),"resize":r(panel.resize), "page":panel.page,
             "last_page":panel.last_page, "item_count":panel.item_count, "page_capacity":panel.page_capacity, "pages":panel.pages.map(|(back, next)| json!({"back":r(back),"next":r(next)})),
             "decorations": panel.decorations.iter().map(|tile| json!({"key":tile.key,"cell":r(tile.cell),"icon":tile.visual.as_ref().map(|v|r(v.icon)),"hit_icon":tile.visual.as_ref().map(|v|r(v.item.icon)),"hit_label":tile.visual.as_ref().map(|v|r(v.item.label))})).collect::<Vec<_>>()
@@ -820,7 +870,7 @@ pub(super) fn gesture_bounds(
 
 #[derive(Clone, Copy)]
 pub(super) enum Press {
-    Create,
+    Overflow,
     Shape {
         id: BoxId,
         origin: Point,
@@ -838,7 +888,6 @@ pub(super) enum Intent {
     Commit(Command),
     Create,
     BoxMenu(BoxId, Point),
-    FurnitureMenu(Point),
     MoveMenu,
     Overflow(Point),
     Dock(dock::Intent),
@@ -970,7 +1019,7 @@ impl Model {
                 .iter()
                 .any(|id| !self.geometry.pending_boxes.contains(id))
             {
-                return Err("盒子空间不足，或覆盖其他盒子或新建按钮".into());
+                return Err("盒子空间不足，或覆盖其他盒子".into());
             }
             if exact_positions.iter().any(|(item, wanted)| {
                 let wanted = physical(&self.profile, *wanted);
@@ -1085,8 +1134,12 @@ impl Model {
             Event::LeftDown(point, _, _) if !self.input.tracking() => {
                 self.organizer_aim = None;
                 let hit = self.input.hit(&self.hit_layout(), point);
-                self.organizer_press = if self.geometry.create.is_some_and(|r| r.contains(point)) {
-                    Some(Press::Create)
+                self.organizer_press = if self
+                    .geometry
+                    .overflow_control
+                    .is_some_and(|r| r.contains(point))
+                {
+                    Some(Press::Overflow)
                 } else if let Some(panel) = self.geometry.panel_at(point) {
                     if panel.menu.contains(point) {
                         Some(Press::Menu {
@@ -1116,8 +1169,12 @@ impl Model {
                 None
             }
             Event::RightDown(point) if !self.input.tracking() => {
-                if self.geometry.create.is_some_and(|r| r.contains(point)) {
-                    self.organizer_press = Some(Press::Create);
+                if self
+                    .geometry
+                    .overflow_control
+                    .is_some_and(|r| r.contains(point))
+                {
+                    self.organizer_press = Some(Press::Overflow);
                     return Some(None);
                 }
                 if let Some(panel) = self.geometry.panel_at(point)
@@ -1161,17 +1218,13 @@ impl Model {
                         .unwrap_or(0);
                     self.organizer_aim =
                         panel_rect(&self.profile, size, count).ok().filter(|frame| {
-                            self.geometry
-                                .create
-                                .is_none_or(|r| frame.intersection(r).is_none())
-                                && self.geometry.panels.iter().all(|other| {
-                                    other.id == id || frame.intersection(other.rect).is_none()
-                                })
-                                && self
-                                    .geometry
-                                    .reserved_boxes
-                                    .iter()
-                                    .all(|other| frame.intersection(*other).is_none())
+                            self.geometry.panels.iter().all(|other| {
+                                other.id == id || frame.intersection(other.rect).is_none()
+                            }) && self
+                                .geometry
+                                .reserved_boxes
+                                .iter()
+                                .all(|other| frame.intersection(*other).is_none())
                         });
                 }
                 Some(None)
@@ -1180,14 +1233,13 @@ impl Model {
                 self.organizer_aim = None;
                 if let Some(press) = self.organizer_press.take() {
                     return Some(match press {
-                        Press::Create
-                            if self.geometry.create.is_some_and(|r| r.contains(point)) =>
+                        Press::Overflow
+                            if self
+                                .geometry
+                                .overflow_control
+                                .is_some_and(|r| r.contains(point)) =>
                         {
-                            Some(if !self.geometry.has_overflow() {
-                                Intent::Create
-                            } else {
-                                Intent::Overflow(point)
-                            })
+                            Some(Intent::Overflow(point))
                         }
                         Press::Shape {
                             id,
@@ -1255,10 +1307,13 @@ impl Model {
             }
             Event::RightUp(point) if self.organizer_press.is_some() => {
                 Some(match self.organizer_press.take() {
-                    Some(Press::Create)
-                        if self.geometry.create.is_some_and(|r| r.contains(point)) =>
+                    Some(Press::Overflow)
+                        if self
+                            .geometry
+                            .overflow_control
+                            .is_some_and(|r| r.contains(point)) =>
                     {
-                        Some(Intent::FurnitureMenu(point))
+                        Some(Intent::Overflow(point))
                     }
                     Some(Press::Menu {
                         id,
@@ -1323,7 +1378,7 @@ impl Window {
                 model.commit_organizer(command)?;
             }
             Intent::BoxMenu(id, point) => {
-                let (title, selected, from_here) = {
+                let (title, background, selected, from_here) = {
                     let model = self.model.borrow();
                     let snapshot = model
                         .organizer
@@ -1331,12 +1386,11 @@ impl Window {
                         .ok_or("收纳不可用")?
                         .model
                         .snapshot();
-                    let title = snapshot
+                    let view = snapshot
                         .boxes
                         .into_iter()
                         .find(|view| view.id == id)
-                        .ok_or("盒子已不存在")?
-                        .title;
+                        .ok_or("盒子已不存在")?;
                     let items = model.geometry.selected_moving_home(
                         &model.visuals,
                         model.input.selected(),
@@ -1352,10 +1406,20 @@ impl Window {
                             })
                         })
                         .collect::<Vec<_>>();
-                    (title, items, from_here)
+                    (view.title, view.background, items, from_here)
                 };
                 let menu = Menu::new()?;
                 menu.add(1, "重命名…", true)?;
+                let backgrounds = Menu::new()?;
+                for (index, label, value) in [
+                    (7, "透明", BoxBackground::Transparent),
+                    (8, "半透明", BoxBackground::Translucent),
+                    (9, "不透明", BoxBackground::Opaque),
+                ] {
+                    backgrounds.add(index, label, true)?;
+                    backgrounds.check(index, background == value);
+                }
+                menu.add_submenu("背景…", backgrounds)?;
                 menu.add(2, "将选中项目移入此盒\tCtrl+M", !selected.is_empty())?;
                 menu.add(3, "从盒子移出所选项目", !from_here.is_empty())?;
                 menu.add(4, "解散盒子（保留文件）", true)?;
@@ -1381,36 +1445,23 @@ impl Window {
                         first_box_bounds: None,
                     }),
                     6 => Some(Command::AddSeparator { id, before: None }),
+                    7 => Some(Command::SetBoxBackground {
+                        id,
+                        background: BoxBackground::Transparent,
+                    }),
+                    8 => Some(Command::SetBoxBackground {
+                        id,
+                        background: BoxBackground::Translucent,
+                    }),
+                    9 => Some(Command::SetBoxBackground {
+                        id,
+                        background: BoxBackground::Opaque,
+                    }),
                     _ => None,
                 };
                 if let Some(command) = command {
                     self.model.borrow_mut().commit_organizer(command)?;
                 }
-            }
-            Intent::FurnitureMenu(point) => {
-                let (selected, can_undo) = {
-                    let model = self.model.borrow();
-                    (
-                        !model.input.selected().is_empty(),
-                        model
-                            .organizer
-                            .as_ref()
-                            .is_some_and(|ws| ws.model.can_undo()),
-                    )
-                };
-                let menu = Menu::new()?;
-                menu.add(1, "新建盒子\tCtrl+Shift+N", true)?;
-                menu.add(2, "移至盒子…\tCtrl+M", selected)?;
-                menu.add(3, "撤销收纳\tCtrl+Z", can_undo)?;
-                menu.add(4, "Dock…\tCtrl+Shift+D", true)?;
-                let next = match menu.open(window, point)? {
-                    1 => Intent::Create,
-                    2 => Intent::MoveMenu,
-                    3 => Intent::Commit(Command::Undo),
-                    4 => Intent::Dock(dock::Intent::Manage(point)),
-                    _ => return Ok(()),
-                };
-                self.execute_organizer(window, next)?;
             }
             Intent::Overflow(point) => {
                 let (rows, boxes, hidden) = {
@@ -1582,24 +1633,14 @@ impl Window {
             return false;
         }
         let intent = match (virtual_key, mods.shift) {
-            (0x4e, true) => Intent::Create,
-            (0x44, true) => {
-                let model = self.model.borrow();
-                let at = model
-                    .geometry
-                    .create
-                    .map_or(Point { x: 12, y: 12 }, |button| Point {
-                        x: button.left,
-                        y: button.bottom,
-                    });
-                Intent::Dock(dock::Intent::Manage(at))
-            }
+            (0x4e | 0x42, true) => Intent::Create,
+            (0x44, true) => Intent::Dock(dock::Intent::Manage(Point { x: 12, y: 12 })),
             (0x4d, false) => Intent::MoveMenu,
             (0x4d, true) => {
                 let model = self.model.borrow();
                 let Some(button) = model
                     .geometry
-                    .create
+                    .overflow_control
                     .filter(|_| model.geometry.has_overflow())
                 else {
                     return false;
@@ -1634,6 +1675,21 @@ impl Menu {
                 windows::core::PCWSTR(units.as_ptr()),
             )?;
         }
+        Ok(())
+    }
+
+    fn add_submenu(&self, title: &str, submenu: Self) -> Result<()> {
+        let title: Vec<_> = title.encode_utf16().chain([0]).collect();
+        unsafe {
+            AppendMenuW(
+                self.0,
+                MF_POPUP | MF_STRING,
+                submenu.0.0 as usize,
+                windows::core::PCWSTR(title.as_ptr()),
+            )?;
+        }
+        // Windows now owns the submenu with the containing HMENU.
+        std::mem::forget(submenu);
         Ok(())
     }
 

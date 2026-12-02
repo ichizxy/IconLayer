@@ -129,6 +129,55 @@ impl Layer {
             })
             .collect()
     }
+
+    #[cfg(test)]
+    pub(super) fn premultiplied_rgba(&self, rect: crate::input::Rect) -> Result<Vec<u8>> {
+        if rect.left < 0
+            || rect.top < 0
+            || rect.right > self.size.cx
+            || rect.bottom > self.size.cy
+            || rect.left >= rect.right
+            || rect.top >= rect.bottom
+        {
+            return Err("样例裁切不在已提交的 DIB 内".into());
+        }
+        let mut dib = DIBSECTION::default();
+        let expected = std::mem::size_of::<DIBSECTION>() as i32;
+        unsafe {
+            let _ = GdiFlush();
+            let bytes = GetObjectW(
+                self.bitmap.into(),
+                expected,
+                Some((&mut dib as *mut DIBSECTION).cast()),
+            );
+            if bytes != expected
+                || dib.dsBm.bmBits.is_null()
+                || dib.dsBm.bmBitsPixel != 32
+                || dib.dsBm.bmWidth != self.size.cx
+                || dib.dsBmih.biHeight.unsigned_abs() != self.size.cy as u32
+                || dib.dsBm.bmWidthBytes < 4 * self.size.cx
+            {
+                return Err("不能读取当前 32 位分层 DIB".into());
+            }
+            let stride = dib.dsBm.bmWidthBytes as usize;
+            let bits = dib.dsBm.bmBits.cast::<u8>();
+            let width = (rect.right - rect.left) as usize;
+            let mut rgba = Vec::with_capacity(width * (rect.bottom - rect.top) as usize * 4);
+            for y in rect.top..rect.bottom {
+                let row = if dib.dsBmih.biHeight < 0 {
+                    y
+                } else {
+                    self.size.cy - y - 1
+                };
+                let start = row as usize * stride + rect.left as usize * 4;
+                for pixel in std::slice::from_raw_parts(bits.add(start), width * 4).chunks_exact(4)
+                {
+                    rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+                }
+            }
+            Ok(rgba)
+        }
+    }
 }
 impl Drop for Layer {
     fn drop(&mut self) {

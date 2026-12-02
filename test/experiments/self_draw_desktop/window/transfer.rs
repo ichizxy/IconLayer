@@ -74,27 +74,33 @@ impl Model {
         if !self.profile.grid.bounds.contains(point)
             || self
                 .geometry
-                .create
-                .is_some_and(|control| control.contains(point))
+                .layers
+                .chrome
+                .iter()
+                .any(|r| r.contains(point))
         {
             return None;
         }
         Some(
             self.geometry
-                .panel_at(point)
+                .drop_panel_at(point)
                 .map_or(Home::Desktop, |panel| Home::Box(panel.id)),
         )
     }
 
-    fn physical_folder_at(&self, point: Point) -> Option<&Path> {
+    pub(super) fn physical_folder_hit(&self, point: Point) -> Option<&Entry> {
         if self.dock_furniture_at(point) {
             return None;
         }
         let id = self.input.hit(&self.hit_layout(), point)?;
+        if self.geometry.panel_at(point).is_some() && !self.geometry.boxed(id) {
+            // Transparent body may expose the lower file to clicking, but
+            // the upper box owns its drop surface. Do not write through it.
+            return None;
+        }
         self.entries
             .iter()
             .find(|entry| entry.id == id && entry.folder && entry.path.is_absolute())
-            .map(|row| row.path.as_path())
     }
 }
 
@@ -147,7 +153,7 @@ impl Window {
             return Some(Destination::Reference);
         }
         model.managed_location(point)?;
-        let folder = model.physical_folder_at(point).map(Path::to_owned);
+        let folder = model.physical_folder_hit(point).map(|row| row.path.clone());
         drop(model);
         if let Some(folder) = folder
             && folder.is_dir()
@@ -413,8 +419,10 @@ impl Window {
         let on_other_window = !receiver.is_invalid()
             && receiver != window
             && !unsafe { IsChild(window, receiver) }.as_bool();
-        let explicit_folder =
-            (mods.ctrl || mods.shift) && model.physical_folder_at(point).is_some_and(Path::is_dir);
+        let explicit_folder = (mods.ctrl || mods.shift)
+            && model
+                .physical_folder_hit(point)
+                .is_some_and(|entry| entry.path.is_dir());
         (on_other_window || explicit_folder).then(|| {
             model
                 .visuals

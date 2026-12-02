@@ -206,30 +206,23 @@ impl DesktopLayer {
         let mut points: Vec<_> = model
             .visuals
             .iter()
-            .map(|v| {
+            .filter_map(|v| {
                 let r = v.icon;
-                (
-                    to_screen(Point {
-                        x: (r.left + r.right) / 2,
-                        y: (r.top + r.bottom) / 2,
-                    }),
-                    true,
-                )
+                let point = Point {
+                    x: (r.left + r.right) / 2,
+                    y: (r.top + r.bottom) / 2,
+                };
+                (!model.dock_furniture_at(point)
+                    && model.input.hit(&model.hit_layout(), point) == Some(v.item.id))
+                .then_some((to_screen(point), true))
             })
             .filter(|(p, _)| point_in(self.area.work, *p))
             .collect();
         let bound = model.profile.grid.bounds;
-        let layout = model.hit_layout();
         for y in (12..bound.bottom).step_by(91) {
             for x in (12..bound.right).step_by(81) {
                 let p = Point { x, y };
-                if model.input.hit(&layout, p).is_none()
-                    && model.geometry.panel_at(p).is_none()
-                    && model
-                        .geometry
-                        .create
-                        .is_none_or(|button| !button.contains(p))
-                {
+                if model.truly_blank(p) {
                     points.push((to_screen(p), false));
                 }
             }
@@ -952,8 +945,8 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                         as isize,
                 );
             };
-            if let Some((index, _)) = primary_organizer {
-                organizer_ipc::set_route(controller.0, layers[index].window.0)?;
+            if let Some((index, _)) = &primary_organizer {
+                organizer_ipc::set_route(controller.0, layers[*index].window.0)?;
             }
             report_count(item_count);
             if SetTimer(Some(controller.0), CHECK, 750, None) == 0 {
@@ -983,6 +976,13 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
                             && let (Some(tray), Some((store, choices))) = (&tray, &mut settings)
                         {
                             match message.message {
+                                application::NEW_BOX => {
+                                    if let Some((primary, _)) = &primary_organizer {
+                                        let layer = &layers[*primary];
+                                        application::create_box(layer.window.0, &layer.state);
+                                    }
+                                    continue;
+                                }
                                 settings::OPEN => {
                                     if let Err(error) = settings_window.show(
                                         tray.window(),

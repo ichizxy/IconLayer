@@ -249,7 +249,8 @@ pub(crate) fn help() {
   读取: {"version":1,"op":"snapshot"}
   会话显隐: {"version":1,"op":"set_visibility","visible":false}；true 恢复，不保存到布局。
   写入: {"version":1,"op":"commit","if_revision":7,"command":{"kind":"undo"}}
-  command: add_box(title,bounds), rename_box(id,title), set_box_bounds(id,bounds), dissolve_box(id),
+  command: add_box(title,bounds), rename_box(id,title), set_box_bounds(id,bounds), set_box_background(id,background), dissolve_box(id),
+  background: "opaque"、"translucent" 或 "transparent"；不改变归属或位置。
            place_items(items,home,before?), set_icon(item,icon), forget_external(item), undo
            add_dock(title,bounds,settings?), set_container_form(id,form,first_box_bounds?),
            set_dock_settings(id,settings), pin_items(id,items,before?), unpin_item(id,item),

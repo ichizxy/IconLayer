@@ -83,6 +83,8 @@ pub struct BoxView {
     pub id: BoxId,
     pub title: String,
     pub bounds: Bounds,
+    #[serde(default)]
+    pub background: BoxBackground,
     /// Ordered ownership, never a second copy of the project.
     pub members: Vec<ItemId>,
     #[serde(default)]
@@ -95,6 +97,15 @@ pub struct BoxView {
     pub has_box_home: bool,
     #[serde(default)]
     hidden_in_dock: BTreeSet<ItemId>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoxBackground {
+    #[default]
+    Opaque,
+    Translucent,
+    Transparent,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -196,6 +207,10 @@ pub enum Command {
     SetBoxBounds {
         id: BoxId,
         bounds: Bounds,
+    },
+    SetBoxBackground {
+        id: BoxId,
+        background: BoxBackground,
     },
     DissolveBox {
         id: BoxId,
@@ -784,6 +799,13 @@ impl Organizer {
                     Change::BoxReshaped { id, bounds }
                 })
             }
+            Command::SetBoxBackground { id, background } => {
+                let view = Self::container(next, id)?;
+                (view.background != background).then(|| {
+                    view.background = background;
+                    Change::ContainerChanged { id }
+                })
+            }
             Command::DissolveBox { id } => {
                 next.boxes.remove(&id).ok_or(ModelError::MissingBox(id))?;
                 Some(Change::BoxDissolved { id })
@@ -1009,6 +1031,7 @@ impl Organizer {
                 id,
                 title: title.clone(),
                 bounds,
+                background: BoxBackground::default(),
                 members: Vec::new(),
                 form: ContainerForm::Box,
                 dock_settings: DockSettings::default(),

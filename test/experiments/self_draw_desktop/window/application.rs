@@ -9,6 +9,11 @@ use super::{
 use windows::core::PCWSTR;
 
 const CLASS: PCWSTR = w!("DesktopOrganizer.DesktopDrawing.Control.v1");
+pub(super) const NEW_BOX: u32 = WM_APP + 0x59;
+
+pub(super) fn create_box(hwnd: HWND, layer: &Window) {
+    layer.organize(hwnd, organization::Intent::Create);
+}
 
 pub(super) fn set_window_icon(window: HWND, icons: &AppIcons) {
     unsafe {
@@ -147,6 +152,9 @@ unsafe extern "system" fn control(window: HWND, message: u32, w: WPARAM, l: LPAR
 pub(super) fn dispatch_action(controller: HWND, action: TrayAction) {
     unsafe {
         match action {
+            TrayAction::NewBox => {
+                let _ = PostMessageW(Some(controller), NEW_BOX, WPARAM(0), LPARAM(0));
+            }
             TrayAction::OpenSettings => {
                 let _ = PostMessageW(Some(controller), settings::OPEN, WPARAM(0), LPARAM(0));
             }

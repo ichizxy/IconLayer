@@ -44,6 +44,68 @@ const GRID: Grid = Grid {
     step: pt(100, 100),
 };
 
+#[test]
+fn layer_coverage_controls_pointer_marquee_and_activation() {
+    let mut driver = Driver::new();
+    let mut lower = driver.items[0];
+    lower.image = rect(32, 35, 80, 55);
+    lower.icon = lower.image;
+    lower.label = rect(32, 55, 80, 73);
+    lower.expanded_label = lower.label;
+    let mut upper = lower;
+    upper.id = 41;
+    upper.image = rect(32, 35, 57, 55);
+    upper.icon = upper.image;
+    upper.label = rect(32, 55, 57, 73);
+    upper.expanded_label = upper.label;
+    let items = [upper, lower]; // Lower deliberately sorts last.
+    let layers = LayerMask {
+        upper: BTreeSet::from([upper.id]),
+        chrome: vec![rect(20, 12, 95, 34)],
+        lower_covers: Vec::new(),
+    };
+    let layout = Layout {
+        items: &items,
+        grid: GRID,
+        padded_drop_targets: false,
+        layers: Some(&layers),
+    };
+    let covered = pt(43, 45);
+    let exposed = pt(70, 45);
+    assert_eq!(driver.state.hit(&layout, covered), Some(upper.id));
+    assert_eq!(driver.state.hit(&layout, exposed), Some(lower.id));
+    assert_eq!(driver.state.hit(&layout, pt(43, 28)), None);
+    let mut send = |event| driver.state.handle(&layout, driver.limits, event);
+    send(Event::LeftDown(exposed, PLAIN, 10));
+    assert!(send(Event::LeftUp(exposed, PLAIN, 11)).is_none());
+    // The expanded/focused lower item still cannot rise above the box.
+    send(Event::LeftDown(covered, PLAIN, 20));
+    assert!(send(Event::LeftUp(covered, PLAIN, 21)).is_none());
+    send(Event::LeftDown(covered, PLAIN, 30));
+    assert!(
+        matches!(send(Event::LeftUp(covered, PLAIN, 31)), Some(Action::Open(ids)) if ids == [upper.id])
+    );
+    send(Event::RightDown(exposed));
+    assert!(
+        matches!(send(Event::RightUp(exposed)), Some(Action::Context {target:ContextTarget::Items(ids),..}) if ids == [lower.id])
+    );
+    send(Event::LeftDown(pt(25, 35), PLAIN, 500));
+    send(Event::Move(pt(52, 65), PLAIN));
+    send(Event::LeftUp(pt(52, 65), PLAIN, 520));
+    assert_eq!(driver.state.selected(), &BTreeSet::from([upper.id]));
+    let opaque = LayerMask {
+        lower_covers: vec![rect(20, 34, 95, 90)],
+        upper: layers.upper.clone(),
+        chrome: layers.chrome.clone(),
+    };
+    let layout = Layout {
+        layers: Some(&opaque),
+        ..layout
+    };
+    assert_eq!(driver.state.hit(&layout, exposed), None);
+    assert!(!layout.exposed(&lower, None));
+}
+
 struct Driver {
     state: Input,
     limits: Limits,
@@ -94,6 +156,7 @@ impl Driver {
                 items: &self.items,
                 grid: GRID,
                 padded_drop_targets: true,
+                layers: None,
             },
             self.limits,
             event,
@@ -416,6 +479,7 @@ fn occupied_destinations_use_the_nearest_vacated_grid_cell_with_a_stable_tie() {
                 items,
                 grid,
                 padded_drop_targets: true,
+                layers: None,
             },
             &BTreeSet::from([10, 20]),
         )?;
@@ -511,6 +575,7 @@ fn new_projection_prunes_disappeared_items_and_resets_pending_gestures() {
                 items: &without_c,
                 grid: GRID,
                 padded_drop_targets: true,
+                layers: None,
             },
             d.limits,
             Event::LayoutChanged

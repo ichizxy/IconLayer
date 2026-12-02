@@ -95,6 +95,17 @@ pub struct Layout<'a> {
     pub grid: Grid,
     /// A fixture Shell drop can use the list's padded hit area.
     pub padded_drop_targets: bool,
+    pub layers: Option<&'a LayerMask>,
+}
+
+/// The fixed strata shared with the compositor. Box chrome and opaque
+/// bodies cover desktop items; transparent bodies only cover where an
+/// actual member or decoration is drawn. Chrome itself is not an item.
+#[derive(Default)]
+pub struct LayerMask {
+    pub upper: BTreeSet<usize>,
+    pub chrome: Vec<Rect>,
+    pub lower_covers: Vec<Rect>,
 }
 
 impl Layout<'_> {
@@ -108,6 +119,13 @@ impl Layout<'_> {
         if !self.grid.bounds.contains(p) {
             return None;
         }
+        if self
+            .layers
+            .is_some_and(|layers| layers.chrome.iter().any(|r| r.contains(p)))
+        {
+            return None;
+        }
+        let covered = self.covers(raised).any(|area| area.contains(p));
         let top = raised.and_then(|id| self.item(id));
         let mut padding = None;
         for item in top.into_iter().chain(
@@ -116,7 +134,7 @@ impl Layout<'_> {
                 .rev()
                 .filter(|item| raised != Some(item.id)),
         ) {
-            if !accept(item) {
+            if !accept(item) || (covered && !self.is_upper(item.id)) {
                 continue;
             }
             if item.image.contains(p) || item.label_at(raised).contains(p) {
@@ -131,6 +149,73 @@ impl Layout<'_> {
         padding
     }
 
+    fn is_upper(&self, id: usize) -> bool {
+        self.layers.is_some_and(|layers| layers.upper.contains(&id))
+    }
+
+    fn covers(&self, raised: Option<usize>) -> impl Iterator<Item = Rect> + '_ {
+        let fixed = self
+            .layers
+            .into_iter()
+            .flat_map(|layers| layers.chrome.iter().chain(&layers.lower_covers).copied());
+        let items = self
+            .items
+            .iter()
+            .filter(move |item| self.is_upper(item.id))
+            .flat_map(move |item| [item.image, item.label_at(raised)]);
+        fixed.chain(items)
+    }
+
+    fn exposed_in(
+        &self,
+        item: &Item,
+        selection: Rect,
+        raised: Option<usize>,
+        marquee: bool,
+    ) -> bool {
+        let image = if marquee && (self.layers.is_none() || self.is_upper(item.id)) {
+            item.icon
+        } else {
+            item.image
+        };
+        let label = item.label_at(raised);
+        [image, label]
+            .into_iter()
+            .filter_map(|r| r.intersection(selection))
+            .any(|r| {
+                let Some(layers) = self.layers else {
+                    return true;
+                };
+                // Subtract only actual coverage. A partially exposed image
+                // never selects from the side that is concealed by the box.
+                let mut exposed = vec![r];
+                let upper = self.is_upper(item.id);
+                for cover in layers
+                    .chrome
+                    .iter()
+                    .copied()
+                    .filter(|_| upper)
+                    .chain(self.covers(raised).filter(|_| !upper))
+                {
+                    if !exposed.iter().any(|r| r.intersection(cover).is_some()) {
+                        continue;
+                    }
+                    exposed = exposed
+                        .into_iter()
+                        .flat_map(|r| subtract(r, cover))
+                        .collect();
+                    if exposed.is_empty() {
+                        return false;
+                    }
+                }
+                true
+            })
+    }
+
+    pub(crate) fn exposed(&self, item: &Item, raised: Option<usize>) -> bool {
+        self.exposed_in(item, self.grid.bounds, raised, false)
+    }
+
     fn drop_hit(&self, p: Point, accept: impl Fn(&Item) -> bool) -> Option<&Item> {
         self.hit(p, None, self.padded_drop_targets, accept)
     }
@@ -142,10 +227,36 @@ impl Layout<'_> {
     fn ids(&self, selected: &BTreeSet<usize>) -> Vec<usize> {
         self.items
             .iter()
-            .filter(|item| selected.contains(&item.id))
+            .filter(|item| {
+                selected.contains(&item.id) && self.exposed_in(item, self.grid.bounds, None, false)
+            })
             .map(|item| item.id)
             .collect()
     }
+}
+
+fn subtract(r: Rect, cover: Rect) -> impl Iterator<Item = Rect> {
+    let Some(i) = r.intersection(cover) else {
+        return [Some(r), None, None, None].into_iter().flatten();
+    };
+    [
+        (i.top > r.top).then_some(Rect { bottom: i.top, ..r }),
+        (i.bottom < r.bottom).then_some(Rect { top: i.bottom, ..r }),
+        (i.left > r.left).then_some(Rect {
+            left: r.left,
+            right: i.left,
+            top: i.top,
+            bottom: i.bottom,
+        }),
+        (i.right < r.right).then_some(Rect {
+            left: i.right,
+            right: r.right,
+            top: i.top,
+            bottom: i.bottom,
+        }),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -397,7 +508,7 @@ impl Input {
                     self.range_base = None;
                 }
                 if let Some(Gesture::Marquee(m)) = self.gesture.as_mut() {
-                    update_marquee(m, layout.items, &mut self.selection, mods);
+                    update_marquee(m, layout, &mut self.selection, mods);
                 }
             }
             Event::Focus(active) => {
@@ -408,7 +519,12 @@ impl Input {
             }
             Event::LayoutChanged => {
                 self.cancel();
-                let visible: BTreeSet<_> = layout.items.iter().map(|item| item.id).collect();
+                let visible: BTreeSet<_> = layout
+                    .items
+                    .iter()
+                    .filter(|item| layout.exposed_in(item, layout.grid.bounds, None, false))
+                    .map(|item| item.id)
+                    .collect();
                 self.selection.ids.retain(|id| visible.contains(id));
                 self.selection.focus = self
                     .selection
@@ -596,7 +712,7 @@ impl Input {
                 if m.rect.is_some() || limits.dragged(m.origin, p) {
                     m.rect = Rect::covering(m.origin, p).intersection(layout.grid.bounds);
                 }
-                update_marquee(m, layout.items, &mut self.selection, mods);
+                update_marquee(m, layout, &mut self.selection, mods);
             }
             Some(Gesture::Right(press)) => {
                 press.dragged |= limits.dragged(press.origin, p);
@@ -625,10 +741,12 @@ impl Input {
             return;
         };
         let bounds = a.min(b)..=a.max(b);
-        let range = layout
-            .items
-            .iter()
-            .filter_map(|item| bounds.contains(&rank(item)).then_some(item.id));
+        let raised = self.raised();
+        let range = layout.items.iter().filter_map(|item| {
+            (bounds.contains(&rank(item))
+                && layout.exposed_in(item, layout.grid.bounds, raised, false))
+            .then_some(item.id)
+        });
         self.selection.ids = if add {
             let base = self
                 .range_base
@@ -672,9 +790,20 @@ impl Input {
                 }
             }
             Key::A if mods.ctrl => {
-                self.selection.ids = layout.items.iter().map(|item| item.id).collect();
+                self.selection.ids = layout
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        layout.exposed_in(item, layout.grid.bounds, self.raised(), false)
+                    })
+                    .map(|item| item.id)
+                    .collect();
                 if self.selection.focus.is_none() {
-                    self.selection.focus = layout.items.first().map(|item| item.id);
+                    self.selection.focus = layout
+                        .items
+                        .iter()
+                        .find(|item| self.selection.ids.contains(&item.id))
+                        .map(|item| item.id);
                 }
                 if self.selection.anchor.is_none() {
                     self.selection.anchor = self.selection.focus;
@@ -720,7 +849,12 @@ impl Input {
     }
 }
 
-fn update_marquee(marquee: &Marquee, items: &[Item], selected: &mut Selection, mods: Modifiers) {
+fn update_marquee(
+    marquee: &Marquee,
+    layout: &Layout<'_>,
+    selected: &mut Selection,
+    mods: Modifiers,
+) {
     let baseline = &marquee.baseline;
     let Some(rect) = marquee.rect else {
         if mods.ctrl || mods.shift {
@@ -730,10 +864,10 @@ fn update_marquee(marquee: &Marquee, items: &[Item], selected: &mut Selection, m
         }
         return;
     };
-    let inside = items.iter().filter(|item| {
-        rect.intersection(item.icon).is_some()
-            || rect.intersection(item.label_at(marquee.expanded)).is_some()
-    });
+    let inside = layout
+        .items
+        .iter()
+        .filter(|item| layout.exposed_in(item, rect, marquee.expanded, true));
     selected.ids = if mods.ctrl || mods.shift {
         baseline.ids.clone()
     } else {
@@ -748,7 +882,8 @@ fn update_marquee(marquee: &Marquee, items: &[Item], selected: &mut Selection, m
         .focus
         .filter(|id| selected.ids.contains(id))
         .or_else(|| {
-            items
+            layout
+                .items
                 .iter()
                 .find(|item| selected.ids.contains(&item.id))
                 .map(|item| item.id)
@@ -767,8 +902,9 @@ fn update_marquee(marquee: &Marquee, items: &[Item], selected: &mut Selection, m
 }
 
 fn next_focus(layout: &Layout<'_>, current: Option<usize>, key: Key) -> Option<usize> {
+    let visible = |item: &&Item| layout.exposed_in(item, layout.grid.bounds, current, false);
     let Some(item) = current.and_then(|id| layout.item(id)) else {
-        return layout.items.first().map(|item| item.id);
+        return layout.items.iter().find(visible).map(|item| item.id);
     };
     let horizontal = matches!(key, Key::Left | Key::Right);
     let direction = if matches!(key, Key::Left | Key::Up) {
@@ -779,6 +915,7 @@ fn next_focus(layout: &Layout<'_>, current: Option<usize>, key: Key) -> Option<u
     layout
         .items
         .iter()
+        .filter(visible)
         .filter_map(|other| {
             let x = i64::from(other.cell.x) - i64::from(item.cell.x);
             let y = i64::from(other.cell.y) - i64::from(item.cell.y);
