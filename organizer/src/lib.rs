@@ -595,6 +595,29 @@ impl Organizer {
         }
     }
 
+    /// Settle host-derived fallback cells as part of the pending placement.
+    /// The fallback was already on screen before that placement, so undoing
+    /// it restores the moved items without relocating these untouched rows.
+    pub fn retain_placement_anchors(
+        &mut self,
+        anchors: &[(ItemId, Position)],
+    ) -> Result<(), ModelError> {
+        for (item, position) in anchors {
+            self.require(item)?;
+            if !valid_position(*position) {
+                return Err(ModelError::InvalidPlacement);
+            }
+        }
+        for (item, position) in anchors {
+            for layout in self.undo.last_mut().into_iter().chain([&mut self.layout]) {
+                if layout.home(item) == Home::Desktop && !layout.reference_only.contains(item) {
+                    layout.positions.entry(item.clone()).or_insert(*position);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn retire_tentative(&mut self, item: &ItemId) {
         for layout in self.undo.iter_mut().chain([&mut self.layout]) {
             if let Some(witness) = layout.origin_witnesses.get_mut(item)

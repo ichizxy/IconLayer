@@ -120,6 +120,7 @@ pub(crate) struct Geometry {
     pub(crate) panels: Vec<Panel>,
     pub(crate) docks: dock::Layout,
     reserved_boxes: Vec<Rect>,
+    displaced_native: BTreeMap<usize, Position>,
     pub(crate) overflow: Vec<usize>,
     pending_boxes: Vec<BoxId>,
     pub(crate) overflow_label: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
@@ -594,10 +595,23 @@ impl Geometry {
                     explicit.push(tile);
                 }
             } else {
-                deferred.push((id, preferred));
+                // Only remember a native anchor that actually lost to an
+                // explicit desktop placement; overflow and clipped saved
+                // positions do not become permanent preferences.
+                let displaced = !fits && old.is_some() && item.position.is_none();
+                deferred.push((id, preferred, displaced));
             }
         }
-        for (id, preferred) in deferred {
+        for (id, preferred, displaced) in deferred {
+            let representable = |cell| {
+                // First show the same pixel that can be durably represented
+                // as a 96-DPI anchor, not a neighboring pixel after restart.
+                if displaced {
+                    physical(p, logical(p, cell))
+                } else {
+                    cell
+                }
+            };
             let available = |cell| {
                 let tile = loose_footprint(p, cell);
                 tile.intersection(usable) == Some(tile)
@@ -609,6 +623,7 @@ impl Geometry {
                 .slots
                 .iter()
                 .copied()
+                .map(representable)
                 .filter(|&cell| available(cell))
                 .min_by_key(|cell| {
                     let x = i64::from(cell.x - preferred.x);
@@ -624,6 +639,7 @@ impl Geometry {
                                 .step_by(step)
                                 .map(move |x| Point { x, y })
                         })
+                        .map(representable)
                         .find(|&cell| available(cell))
                 });
             let Some(best) = best else {
@@ -631,6 +647,9 @@ impl Geometry {
                 continue;
             };
             positions.insert(id, best);
+            if displaced {
+                geometry.displaced_native.insert(id, logical(p, best));
+            }
             occupied.push(loose_footprint(p, best));
         }
         if geometry.has_overflow() {
@@ -1102,7 +1121,39 @@ impl Model {
                     None
                 };
             let entries = new_entries.as_deref().unwrap_or(&self.entries);
-            let projection = self.project(entries, Some(&candidate))?;
+            let mut projection = self.project(entries, Some(&candidate))?;
+            let moving = &moving;
+            let geometry = &self.geometry;
+            let visible = &self.visuals;
+            let displaced_by_change = |projection: &Projection| {
+                let after: BTreeMap<_, _> = projection
+                    .visuals
+                    .iter()
+                    .map(|v| (v.item.id, v.item.cell))
+                    .collect();
+                visible.iter().filter_map(move |before| {
+                    let id = before.item.id;
+                    let (item, home) = geometry.homes.get(&id)?;
+                    (*home == Home::Desktop
+                        && !moving.contains(item)
+                        && after.get(&id) != Some(&before.item.cell))
+                    .then_some((id, item))
+                })
+            };
+            if !exact_positions.is_empty() {
+                let anchors: Vec<_> = displaced_by_change(&projection)
+                    .filter_map(|(id, item)| {
+                        self.geometry
+                            .displaced_native
+                            .get(&id)
+                            .map(|&cell| (item.clone(), cell))
+                    })
+                    .collect();
+                if !anchors.is_empty() {
+                    candidate.retain_placement_anchors(&anchors)?;
+                    projection = self.project(entries, Some(&candidate))?;
+                }
+            }
             if projection
                 .geometry
                 .pending_boxes
@@ -1124,22 +1175,9 @@ impl Model {
             }) {
                 return Err(PlacementError::Unavailable.into());
             }
-            if !exact_positions.is_empty()
-                && self.visuals.iter().any(|before| {
-                    let id = before.item.id;
-                    // A box compacts (and can change its last page) after a
-                    // member leaves. Those rows do not occupy desktop slots.
-                    let unmoved_desktop_item =
-                        self.geometry.homes.get(&id).is_some_and(|(item, home)| {
-                            *home == Home::Desktop && !moving.contains(item)
-                        });
-                    unmoved_desktop_item
-                        && !projection
-                            .visuals
-                            .iter()
-                            .any(|after| after.item.id == id && after.item.cell == before.item.cell)
-                })
-            {
+            // A box compacts after a member leaves. Only untouched loose
+            // items claim cells in the desktop layer.
+            if !exact_positions.is_empty() && displaced_by_change(&projection).next().is_some() {
                 return Err(PlacementError::Occupied.into());
             }
             // A single commit order for every caller: validate both model and

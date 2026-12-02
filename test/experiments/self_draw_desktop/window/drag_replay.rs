@@ -941,6 +941,142 @@ fn taking_the_first_box_item_to_an_empty_desktop_cell_compacts_only_its_box() ->
 }
 
 #[test]
+fn a_new_desktop_item_keeps_its_alternate_cell_after_release_undo_and_restart() -> Result<()> {
+    use organizer::{BoxId, Command, ItemPlacement, Position};
+    let seeds = [
+        (p(45, 60), false),
+        (p(260, 300), false),
+        (p(45, 500), false),
+        (p(90, 680), false),
+    ];
+    let at = |model: &Model, id| model.visuals.iter().find(|v| v.item.id == id).unwrap().item;
+    let center = |image: Rect| {
+        p(
+            (image.left + image.right) / 2,
+            (image.top + image.bottom) / 2,
+        )
+    };
+    for mixed in [false, true] {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let store = std::env::temp_dir().join(format!(
+            "desktop-displaced-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let mut model = organizer_replay(&seeds[..1], Some(store.clone()))?;
+        let a = model.entries[0].identity.clone();
+        model.commit_organizer(Command::PlaceItems {
+            items: vec![ItemPlacement {
+                item: a,
+                position: Some(Position { x: 160, y: 200 }),
+            }],
+            home: Home::Desktop,
+            before: None,
+        })?;
+        model.reload(&ReplayHost { seeds: &seeds })?;
+        let other = model.entries[2].identity.clone();
+        let ordinary = model.entries[3].identity.clone();
+        if mixed {
+            model_box(&mut model, "混合拖动", 390, 10, 240, 220)?;
+            model.commit_organizer(Command::Place {
+                item: other.clone(),
+                home: Home::Box(BoxId(1)),
+            })?;
+        }
+        let previous = model.organizer.as_ref().unwrap().model.revision();
+        assert_eq!(at(&model, 0).cell, p(240, 300));
+        let displaced = at(&model, 1).cell;
+        let unrelated = at(&model, 3).cell;
+        assert_ne!(displaced, p(240, 300));
+        let grab = center(at(&model, 0).image);
+        let first = if mixed { at(&model, 2) } else { at(&model, 0) };
+        let target = if mixed { p(720, 408) } else { p(720, 612) };
+        let end = p(
+            grab.x + target.x - first.cell.x,
+            grab.y + target.y - first.cell.y,
+        );
+        if mixed {
+            let ctrl = Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            };
+            let boxed = center(first.image);
+            model.send(Event::LeftDown(boxed, ctrl, 30));
+            model.send(Event::LeftUp(boxed, ctrl, 31));
+            model.send(Event::LeftDown(grab, ctrl, 100));
+        } else {
+            start(&mut model, grab);
+        }
+        model.pointer = Some(end);
+        model.send(Event::Move(end, Modifiers::default()));
+        let preview = model.organizer_placement_preview().unwrap();
+        assert_eq!(preview.rejection, None);
+        assert_eq!(preview.frames.len(), if mixed { 2 } else { 1 });
+        let promised: Vec<_> = preview.frames.iter().map(|r| p(r.left, r.top)).collect();
+        let Some(Some(organization::Intent::Commit(command))) =
+            model.organize_input(Event::LeftUp(end, Modifiers::default(), 150))
+        else {
+            return Err("未生成预览的空白格命令".into());
+        };
+        let commit = model.commit_organizer(command)?;
+        assert_eq!(commit.revision, previous + 1);
+        assert!(
+            matches!(commit.change, Some(organizer::Change::ItemsPlaced { items, .. }) if items.len() == promised.len())
+        );
+        assert_eq!(at(&model, 1).cell, displaced);
+        assert_eq!(at(&model, 3).cell, unrelated);
+        assert!(promised.contains(&at(&model, 0).cell));
+        if mixed {
+            assert!(promised.contains(&at(&model, 2).cell));
+        }
+        let snapshot = model.organizer.as_ref().unwrap().model.snapshot();
+        assert_eq!(
+            snapshot
+                .items
+                .iter()
+                .find(|v| v.item.id == ordinary)
+                .unwrap()
+                .position,
+            None
+        );
+        model.reload(&ReplayHost { seeds: &seeds })?;
+        assert_eq!(at(&model, 1).cell, displaced);
+        assert_eq!(at(&model, 3).cell, unrelated);
+        let published = store.with_extension("moved.json");
+        fs::copy(&store, &published)?;
+        let cold = organizer_replay(&seeds, Some(published.clone()))?;
+        assert!(promised.contains(&at(&cold, 0).cell));
+        assert_eq!(at(&cold, 1).cell, displaced);
+        assert_eq!(at(&cold, 3).cell, unrelated);
+        if mixed {
+            assert!(promised.contains(&at(&cold, 2).cell));
+        }
+        drop(cold);
+        fs::remove_file(published.with_extension("lock"))?;
+        fs::remove_file(published)?;
+        model.commit_organizer(Command::Undo)?;
+        assert_eq!(at(&model, 0).cell, p(240, 300));
+        assert_eq!(at(&model, 1).cell, displaced);
+        if mixed {
+            assert_eq!(
+                model.organizer.as_ref().unwrap().model.snapshot().boxes[0].members,
+                [other]
+            );
+        }
+        drop(model);
+        let cold = organizer_replay(&seeds, Some(store.clone()))?;
+        assert_eq!(at(&cold, 0).cell, p(240, 300));
+        assert_eq!(at(&cold, 1).cell, displaced);
+        assert_eq!(at(&cold, 3).cell, unrelated);
+        drop(cold);
+        fs::remove_file(store.with_extension("lock"))?;
+        fs::remove_file(store)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn a_transient_rename_roster_keeps_selection_and_rebinds_only_after_converging() -> Result<()> {
     use organizer::{BoxId, Command, ModelError};
     let seeds = [(p(45, 60), false)];
