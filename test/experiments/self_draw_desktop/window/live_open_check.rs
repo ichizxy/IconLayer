@@ -24,6 +24,8 @@ use windows::{
 };
 use windows_sys::Win32::System::{StationsAndDesktops::*, Threading::GetCurrentThreadId};
 
+#[path = "../../self_draw_desktop_evidence/OrganizerBoxLayersCheck.rs"]
+mod box_layers_evidence;
 #[path = "dock/live_check.rs"]
 mod dock_m3;
 
