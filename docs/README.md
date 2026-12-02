@@ -4,7 +4,7 @@
 
 ## 从这里开始
 
-[在用盒子分层 Release](../target/desktop-drawing-box-layers/release/desktop-drawing.exe)（源码 `f130f73`）已接管当前双屏。[拖放候选](../target/desktop-drawing-organizer-outbound-reviewed/release/desktop-drawing.exe) 未替换在用版。从仓库根目录打开候选的安全预览：
+[在用盒子分层 Release](../target/desktop-drawing-box-layers/release/desktop-drawing.exe)（源码 `f130f73`）已接管当前双屏。[待上线的拖放候选](../target/desktop-drawing-organizer-outbound-reviewed/release/desktop-drawing.exe)（源码 `38c4cf2`）未替换在用版。从仓库根目录打开候选的安全预览：
 
 ```powershell
 & .\target\desktop-drawing-organizer-outbound-reviewed\release\desktop-drawing.exe --preview
