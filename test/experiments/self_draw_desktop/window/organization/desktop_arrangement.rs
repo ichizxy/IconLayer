@@ -64,11 +64,11 @@ impl Geometry {
         } else {
             None
         };
-        let first = grip.items[0].cell;
+        let anchor = grip.anchor().cell;
         let step = p.px(SNAP);
         let desired = point(
-            first.x.saturating_add(delta.x),
-            first.y.saturating_add(delta.y),
+            anchor.x.saturating_add(delta.x),
+            anchor.y.saturating_add(delta.y),
         );
         let shift = if !grid {
             delta
@@ -80,13 +80,13 @@ impl Geometry {
             })
             .min_by_key(|cell| (distance(*cell, desired), order(*cell)))
         {
-            point(seat.x - first.x, seat.y - first.y)
+            point(seat.x - anchor.x, seat.y - anchor.y)
         } else if all_loose {
             point(snap(delta.x, step), snap(delta.y, step))
         } else {
             point(
-                snap(desired.x, step) - first.x,
-                snap(desired.y, step) - first.y,
+                snap(desired.x, step) - anchor.x,
+                snap(desired.y, step) - anchor.y,
             )
         };
         let shift = clamp_group(p, grip, shift);

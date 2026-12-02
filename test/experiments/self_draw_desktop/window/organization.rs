@@ -182,6 +182,7 @@ pub(crate) struct BoxInsertion {
 pub(super) struct DragGrip {
     origin: Point,
     items: Vec<GrabbedItem>,
+    anchor: usize,
 }
 
 #[derive(Clone)]
@@ -194,6 +195,10 @@ struct GrabbedItem {
 }
 
 impl DragGrip {
+    fn anchor(&self) -> &GrabbedItem {
+        &self.items[self.anchor]
+    }
+
     pub(super) fn rendered_ids(&self) -> impl Iterator<Item = usize> + '_ {
         self.items.iter().map(|item| item.render)
     }
@@ -1090,6 +1095,7 @@ impl Geometry {
         &self,
         visuals: &[Visual],
         selected: &BTreeSet<usize>,
+        anchor_render: usize,
         origin: Point,
     ) -> Option<DragGrip> {
         let items: Vec<_> = visuals
@@ -1106,7 +1112,12 @@ impl Geometry {
                 })
             })
             .collect();
-        (!items.is_empty() && items.len() == selected.len()).then_some(DragGrip { origin, items })
+        let anchor = items.iter().position(|item| item.render == anchor_render)?;
+        (items.len() == selected.len()).then_some(DragGrip {
+            origin,
+            items,
+            anchor,
+        })
     }
 
     #[cfg(test)]
@@ -1118,14 +1129,20 @@ impl Geometry {
         point: Point,
         delta: Point,
     ) -> DropPlan {
-        let grip = self.capture_grip(
-            visuals,
-            selected,
-            Point {
-                x: point.x - delta.x,
-                y: point.y - delta.y,
-            },
-        );
+        let grip = visuals
+            .iter()
+            .find(|visual| selected.contains(&visual.item.id))
+            .and_then(|anchor| {
+                self.capture_grip(
+                    visuals,
+                    selected,
+                    anchor.item.id,
+                    Point {
+                        x: point.x - delta.x,
+                        y: point.y - delta.y,
+                    },
+                )
+            });
         grip.map_or_else(DropPlan::default, |grip| {
             self.plan_grip(profile, visuals, &grip, point)
         })
@@ -1224,11 +1241,11 @@ impl Geometry {
         delta: Point,
         profile: &Profile,
     ) -> Option<Vec<Point>> {
-        let first = &grip.items[0];
-        let native = self.native_cells.get(&first.render)?;
+        let anchor = grip.anchor();
+        let native = self.native_cells.get(&anchor.render)?;
         let shift = Point {
-            x: native.x - first.cell.x,
-            y: native.y - first.cell.y,
+            x: native.x - anchor.cell.x,
+            y: native.y - anchor.cell.y,
         };
         let reach = profile.px(SNAP) / 2;
         if (shift.x - delta.x).abs() > reach || (shift.y - delta.y).abs() > reach {
@@ -1419,19 +1436,20 @@ impl Model {
                 if selected.len() != items.len() {
                     return Err(organizer::ModelError::InvalidPlacement.into());
                 }
+                let anchor = self
+                    .entries
+                    .iter()
+                    .find(|entry| entry.identity == items[0])
+                    .ok_or(organizer::ModelError::InvalidPlacement)?;
                 let grip = self
                     .geometry
-                    .capture_grip(&self.visuals, &selected, Point::default())
+                    .capture_grip(&self.visuals, &selected, anchor.id, Point::default())
                     .ok_or(PlacementError::Unavailable)?;
-                let anchor = grip
-                    .items
-                    .iter()
-                    .find(|item| item.identity == items[0])
-                    .unwrap();
+                let from = grip.anchor().cell;
                 let at = physical(&self.profile, position);
                 let delta = Point {
-                    x: at.x - anchor.cell.x,
-                    y: at.y - anchor.cell.y,
+                    x: at.x - from.x,
+                    y: at.y - from.y,
                 };
                 let Some(command) = self
                     .geometry
@@ -1701,6 +1719,7 @@ impl Model {
         self.geometry.capture_grip(
             &self.visuals,
             self.input.selected(),
+            self.input.pressed_drag_item()?,
             Point {
                 x: point.x - delta.x,
                 y: point.y - delta.y,

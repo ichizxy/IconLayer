@@ -571,13 +571,18 @@ impl Input {
 
     #[cfg(windows)]
     pub(crate) fn pressed_drag_items(&self) -> Option<&BTreeSet<usize>> {
+        self.pressed_drag_item().map(|_| &self.selection.ids)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn pressed_drag_item(&self) -> Option<usize> {
         let Some(Gesture::Item(press)) = self.gesture.as_ref() else {
             return None;
         };
         self.selection
             .ids
             .contains(&press.click.id)
-            .then_some(&self.selection.ids)
+            .then_some(press.click.id)
     }
 
     pub fn tracking(&self) -> bool {

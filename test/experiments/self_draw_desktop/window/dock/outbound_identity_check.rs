@@ -32,6 +32,216 @@ fn organizer_outbound_members_return_to_the_same_box_and_desktop_placement() {
         .unwrap();
 }
 
+#[test]
+#[ignore = "private production HWND, registered local OLE return and disposable Shell sources"]
+fn organizer_outbound_grid_group_keeps_its_pressed_anchor() {
+    std::thread::spawn(|| check_grid_anchor_return().map_err(|error| error.to_string()))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+fn check_grid_anchor_return() -> Result<()> {
+    let isolated = IsolatedDesktop::enter()?;
+    assert_ne!(isolated.owned, isolated.input);
+    unsafe { OleInitialize(None)? };
+    struct Ole;
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() };
+        }
+    }
+    let _ole = Ole;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let out = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
+        .join("test/output/self-draw-desktop")
+        .join(format!(
+            "grid-placement-anchor-ole-{}-{stamp}",
+            std::process::id()
+        ));
+    fs::create_dir_all(&out)?;
+    let files = ["A.txt", "B.txt", "C.txt", "D.txt"].map(|name| out.join(name));
+    for file in &files {
+        fs::write(file, file.file_name().unwrap().to_string_lossy().as_bytes())?;
+    }
+    let gate = out.join("explicit folder gate");
+    fs::create_dir(&gate)?;
+    let roster = [&files[0], &files[1], &files[2], &files[3], &gate].map(PathBuf::as_path);
+    let work = RECT {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 620,
+    };
+    let point = |x, y| Point { x, y };
+    let cells = [
+        point(100, 120),
+        point(305, 300),
+        point(597, 300),
+        point(277, 120),
+        point(20, 450), // OLE entry gate, deliberately outside C's shift chain.
+    ];
+    let inset = (115
+        - Profile::standalone(
+            Area {
+                monitor: work,
+                work,
+            },
+            144,
+        )
+        .icon)
+        / 2;
+    let probe = Probe::new_in_area(
+        &roster,
+        true,
+        Some(out.join("layout.json")),
+        (work, 144),
+        |i| point(cells[i].x + inset, cells[i].y),
+    )?;
+    let (render_ids, stable_ids) = {
+        let mut model = probe.state.model.borrow_mut();
+        let mut profile = Profile::standalone(model.area, 144);
+        profile.grid.step = point(115, 150);
+        profile.inset.x = inset;
+        profile.limits.single_click = false;
+        model.text = Text::new(&profile)?;
+        model.profile = profile;
+        model.positions.clear();
+        model.reload(&*probe.host)?;
+        (
+            roster.map(|path| {
+                model
+                    .entries
+                    .iter()
+                    .find(|row| row.path == path)
+                    .unwrap()
+                    .id
+            }),
+            roster.map(|path| {
+                model
+                    .entries
+                    .iter()
+                    .find(|row| row.path == path)
+                    .unwrap()
+                    .identity
+                    .clone()
+            }),
+        )
+    };
+    probe.state.bind_transfer(probe.hwnd)?;
+    let visible = |id| {
+        probe
+            .state
+            .model
+            .borrow()
+            .visuals
+            .iter()
+            .find(|row| row.item.id == id)
+            .unwrap()
+            .item
+    };
+    assert_eq!(render_ids.map(|id| visible(id).cell), cells);
+    let first = center(visible(render_ids[0]).image);
+    let grab = center(visible(render_ids[1]).image);
+    let gate_at = center(visible(render_ids[4]).image);
+    mouse(probe.hwnd, WM_LBUTTONDOWN, first, MK_LBUTTON);
+    mouse(probe.hwnd, WM_LBUTTONUP, first, MODIFIERKEYS_FLAGS(0));
+    mouse(probe.hwnd, WM_LBUTTONDOWN, grab, MK_LBUTTON | MK_CONTROL);
+    mouse(probe.hwnd, WM_LBUTTONUP, grab, MK_CONTROL);
+    assert_eq!(
+        probe.state.model.borrow().input.selected(),
+        &BTreeSet::from([render_ids[0], render_ids[1]])
+    );
+    let registered = probe
+        .state
+        .transfer
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .registered_target_for_test();
+    let ret = screen(probe.hwnd, point(grab.x + 292, grab.y));
+    let dest = POINTL { x: ret.x, y: ret.y };
+    let leave = screen(probe.hwnd, point(-45, -45));
+    let preview = Rc::new(RefCell::new(Value::Null));
+    let observed = preview.clone();
+    let state = probe.state.clone();
+    let hwnd = probe.hwnd;
+    let inspect = || probe.state.model.borrow().inspect();
+    let revision = inspect()["organizer"]["revision"].as_u64().unwrap();
+    shell::drag_drop::with_drag_driver_for_test(
+        move |data, source, offered| {
+            let mut effect = offered;
+            unsafe {
+                registered.DragEnter(
+                    data,
+                    MK_LBUTTON,
+                    POINTL {
+                        x: leave.x,
+                        y: leave.y,
+                    },
+                    &mut effect,
+                )?;
+                assert_eq!(effect, DROPEFFECT_NONE);
+                registered.DragLeave()?;
+                effect = offered;
+                registered.DragEnter(data, MK_LBUTTON, dest, &mut effect)?;
+                assert_eq!(effect, DROPEFFECT_LINK);
+                let mut model = state.model.borrow_mut();
+                model.paint(hwnd, &*state.host)?;
+                *observed.borrow_mut() = model.inspect()["drag"]["desktop_preview"].clone();
+            }
+            let keys = MODIFIERKEYS_FLAGS(0);
+            let status = unsafe { source.QueryContinueDrag(false, keys) };
+            assert_eq!(status, DRAGDROP_S_DROP);
+            effect = offered;
+            unsafe { registered.Drop(data, keys, dest, &mut effect)? };
+            assert_eq!(effect, DROPEFFECT_LINK);
+            Ok((status, effect))
+        },
+        || gesture(&probe, grab, gate_at, MK_CONTROL),
+    );
+    let preview = preview.borrow();
+    assert_eq!(
+        preview["rects"],
+        json!([[392, 120, 507, 270], [597, 300, 712, 450]])
+    );
+    assert_eq!(preview["displaced"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["displaced"][0]["item"], stable_ids[2].as_str());
+    let after = render_ids.map(|id| visible(id).cell);
+    assert_eq!(
+        [after[0], after[1], after[3], after[4]],
+        [point(392, 120), point(597, 300), cells[3], cells[4]]
+    );
+    let c = read_rect(&preview["displaced"][0]["rect"]);
+    assert_eq!(after[2], point(c.left, c.top));
+    assert_eq!(inspect()["organizer"]["revision"], revision + 1);
+    assert_eq!(probe.state.model.borrow().open_dispatches, 0);
+    probe
+        .state
+        .model
+        .borrow_mut()
+        .commit_organizer(organizer::Command::Undo)?;
+    assert_eq!(render_ids.map(|id| visible(id).cell), cells);
+    assert_eq!(fs::read_dir(&gate)?.count(), 0);
+    for file in &files {
+        assert_eq!(
+            fs::read(file)?,
+            file.file_name().unwrap().to_string_lossy().as_bytes()
+        );
+    }
+    let path = out.join("result.json");
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&json!({
+            "private_registered_target": true, "dpi": 144, "physical_mouse_delivery": false,
+            "grid_step": [115, 150], "anchor": "B", "preview": *preview, "after": after.map(|p| [p.x, p.y]),
+            "only_c_gave_way": true, "undo_restored_all": true, "disk_unchanged": true
+        }))?,
+    )?;
+    println!("{}", path.display());
+    Ok(())
+}
+
 fn check_managed_return() -> Result<()> {
     use organizer::{Bounds, BoxId, Command, TileKey};
     let isolated = IsolatedDesktop::enter()?;

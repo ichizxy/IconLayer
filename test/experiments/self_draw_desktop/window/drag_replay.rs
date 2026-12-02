@@ -1127,6 +1127,99 @@ fn at_opposite_edges_a_drag_cannot_hide_a_clipped_member() -> Result<()> {
 }
 
 #[test]
+fn a_grid_group_snaps_the_grabbed_icon_not_the_first_painted_one() -> Result<()> {
+    use organizer::{Command, Position};
+    let seeds = [
+        (p(120, 120), false), // A: painted first, not the placement anchor.
+        (p(325, 300), false), // B: grabbed / first Agent item.
+        (p(617, 300), false), // C: occupied target for B.
+        (p(297, 120), false), // D: A should only meet its edge.
+    ];
+    let cell = |model: &Model, id| {
+        model
+            .visuals
+            .iter()
+            .find(|v| v.item.id == id)
+            .unwrap()
+            .item
+            .cell
+    };
+    for mouse in [false, true] {
+        let mut model = organizer_replay(&seeds, None)?;
+        let ids = [0, 1, 2, 3].map(|i| model.entries[i].identity.clone());
+        let before = model.organizer.as_ref().unwrap().model.snapshot();
+        let command = if mouse {
+            model.send(Event::Focus(true));
+            let plain = Modifiers::default();
+            let ctrl = Modifiers {
+                ctrl: true,
+                ..plain
+            };
+            start(&mut model, p(130, 155));
+            model.send(Event::LeftUp(p(130, 155), plain, 150));
+            let grab = p(335, 335);
+            model.send(Event::LeftDown(grab, ctrl, 300));
+            model.send(Event::LeftUp(grab, ctrl, 350));
+            assert_eq!(model.input.selected(), &BTreeSet::from([0, 1]));
+            let drop = p(grab.x + 292, grab.y);
+            start(&mut model, grab);
+            model.pointer = Some(drop);
+            model.send(Event::Move(drop, plain));
+            let preview = model.organizer_placement_preview().unwrap();
+            assert_eq!(preview.dragged_ids, [0, 1]);
+            assert_eq!(
+                preview
+                    .frames
+                    .iter()
+                    .map(|r| p(r.left, r.top))
+                    .collect::<Vec<_>>(),
+                [p(392, 120), p(597, 300)]
+            );
+            assert_eq!(
+                preview
+                    .displaced
+                    .iter()
+                    .map(|s| &s.item)
+                    .collect::<Vec<_>>(),
+                [&ids[2]]
+            );
+            let Some(Some(organization::Intent::Commit(command))) =
+                model.organize_input(Event::LeftUp(drop, plain, 450))
+            else {
+                return Err("网格组合拖动未提交".into());
+            };
+            command
+        } else {
+            Command::MoveDesktopItems {
+                items: vec![ids[1].clone(), ids[0].clone()],
+                position: Position { x: 398, y: 200 },
+            }
+        };
+        assert_eq!(
+            model.commit_organizer(command)?.revision,
+            before.revision + 1
+        );
+        assert_eq!(
+            [cell(&model, 0), cell(&model, 1), cell(&model, 3)],
+            [p(392, 120), p(597, 300), p(277, 120)],
+            "mouse={mouse}, C should be the only shifted neighbor"
+        );
+        assert_ne!(cell(&model, 2), p(597, 300));
+        model.commit_organizer(Command::Undo)?;
+        assert_eq!(
+            [
+                cell(&model, 0),
+                cell(&model, 1),
+                cell(&model, 2),
+                cell(&model, 3)
+            ],
+            [p(100, 120), p(305, 300), p(597, 300), p(277, 120)]
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn an_overlapped_group_keeps_its_front_icon_for_every_grip_and_agent_anchor() -> Result<()> {
     use organizer::{Command, DesktopPlacementMode, Position};
     let seeds = [(p(45, 152), false), (p(125, 300), false)];
