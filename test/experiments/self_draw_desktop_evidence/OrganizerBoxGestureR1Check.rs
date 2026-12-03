@@ -243,6 +243,100 @@ fn foreign_cursor(desk: &IsolatedDesktop) -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "reads real HCURSOR during an ordinary private title/resize cycle"]
+fn organizer_normal_box_cycle_restores_and_reenters_the_correct_cursor() {
+    private(normal_box_cursor);
+}
+
+fn normal_box_cursor(desk: &IsolatedDesktop) -> Result<()> {
+    let out = evidence("normal-ownership-cursor")?;
+    let file = out.join("A-owned.txt");
+    fs::write(&file, b"only my cursor fixture")?;
+    let probe = Probe::new_in(&[&file], true, Some(out.join("layout.json")))?;
+    seed_box(
+        &probe,
+        "正常松手",
+        Bounds {
+            x: 222,
+            y: 81,
+            width: 307,
+            height: 247,
+        },
+        &[&file],
+        1,
+    )?;
+    unsafe {
+        let _ = InvalidateRect(Some(probe.hwnd), None, false);
+    }
+    frame_pixels(&probe, &out.join("00-initial.bmp"))?;
+    let observe_motion = |point: Point| -> Result<Value> {
+        let actual_owner = window_at(&probe, point)?;
+        let used_site = actual_owner != probe.hwnd;
+        if used_site {
+            assert!(actual_owner.0.is_null());
+            assert!(CANVAS.contains(point));
+            with_cursor_site_for_test(screen_point(&probe, point)?, probe.hwnd, || {
+                mouse(probe.hwnd, WM_MOUSEMOVE, point, 0)
+            });
+        } else {
+            mouse(probe.hwnd, WM_MOUSEMOVE, point, 0);
+        }
+        Ok(
+            json!({"cursor":held_cursor()?,"point":[point.x,point.y],"site_query_substituted":used_site}),
+        )
+    };
+    let mut cases = Vec::new();
+    for (key, expected) in [("header", "sizeall"), ("resize", "sizenwse")] {
+        let before = state(&probe);
+        let grip = bounds(&ui_box(&before, 0)[key]);
+        let handle = at(grip.left + 6, grip.top + 7);
+        let entering = observe_motion(handle)?;
+        assert_eq!(entering["cursor"], expected);
+        let depart = at(handle.x + 36, handle.y + 23);
+        mouse(probe.hwnd, WM_LBUTTONDOWN, handle, 1);
+        move_path(&probe, handle, depart, 1);
+        assert_eq!(state(&probe)["captured"], true);
+        let predicted = aim(&probe);
+        assert!(!predicted.is_null());
+        let held = held_cursor()?;
+        assert_eq!(held, expected);
+        let release = release_on_private_desktop(desk, &probe, depart)?;
+        let dropped = state(&probe);
+        assert!(release["modal"].is_null());
+        assert_eq!(dropped["captured"], false);
+        assert_eq!(ui_box(&dropped, 0)["rect"], predicted);
+        assert_eq!(rev(&dropped), rev(&before) + 1);
+        let body = bounds(&ui_box(&dropped, 0)["body"]);
+        let empty = at(body.left + 34, body.bottom - 56);
+        assert!(hit_at(&probe, empty).is_null());
+        let body_cursor = observe_motion(empty)?;
+        let wallpaper = observe_motion(at(748, 460))?;
+        assert_eq!(body_cursor["cursor"], "arrow");
+        assert_eq!(wallpaper["cursor"], "arrow");
+        let now = bounds(&ui_box(&dropped, 0)[key]);
+        let returned = observe_motion(at(now.left + 6, now.top + 7))?;
+        assert_eq!(returned["cursor"], expected);
+        let idle = state(&probe);
+        assert_eq!(idle["organizer"], dropped["organizer"]);
+        let visual = frame_pixels(&probe, &out.join(format!("{key}-normal-idle.bmp")))?;
+        assert_eq!(visual["shape_blue_pixels"], 0);
+        cases.push(json!({"kind":key,"before":entering,"during_capture":held,"released_position":predicted,"body":body_cursor,
+            "wallpaper":wallpaper,"returned_to_grip":returned,"actual_idle_frame":visual}));
+    }
+    assert_eq!(state(&probe)["open_dispatches"], 0);
+    assert_eq!(fs::read(file)?, b"only my cursor fixture");
+    write_json(
+        &out.join("result.json"),
+        &json!({"private_desktop":true,"physical_input_used":false,"cases":cases}),
+    )?;
+    println!(
+        "Normal private box cursor cycle evidence: {}",
+        out.display()
+    );
+    Ok(())
+}
+
 fn dismiss_key_popup(
     desk: &IsolatedDesktop,
     probe: &Probe,
