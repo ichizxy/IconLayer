@@ -1,6 +1,9 @@
 //! Cursor and rubber-band behavior through the actual owned Win32 window.
 use super::*;
 
+#[path = "OrganizerBoxGestureR1Check.rs"]
+mod r1;
+
 fn at(x: i32, y: i32) -> Point {
     Point { x, y }
 }
@@ -100,6 +103,8 @@ fn held_cursor() -> Result<&'static str> {
         "sizeall"
     } else if installed == unsafe { LoadCursorW(None, IDC_SIZENWSE)? } {
         "sizenwse"
+    } else if installed == unsafe { LoadCursorW(None, IDC_IBEAM)? } {
+        "ibeam"
     } else if installed.0.is_null() {
         "unobserved"
     } else {
