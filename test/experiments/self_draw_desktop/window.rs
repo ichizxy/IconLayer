@@ -41,6 +41,9 @@ pub(crate) mod dock;
 pub(crate) mod organization;
 #[path = "window/organizer_ipc.rs"]
 pub(crate) mod organizer_ipc;
+#[cfg(test)]
+#[path = "window/placement_startup_tests.rs"]
+mod placement_startup_tests;
 #[path = "window/transfer.rs"]
 mod transfer;
 #[path = "window/visibility.rs"]
@@ -144,7 +147,9 @@ impl Model {
         let profile = host
             .profile(area, dpi)
             .map_err(|error| format!("读取桌面几何：{error}"))?;
-        let mut organizer = store.map(|store| Workspace::load(&[], store)).transpose()?;
+        let mut organizer = store
+            .map(|store| Workspace::load(&[], store, host.native_placement()))
+            .transpose()?;
         let mut ids = Ids::default();
         if let Some(workspace) = &organizer {
             ids.restore_origins(workspace.model.layout());

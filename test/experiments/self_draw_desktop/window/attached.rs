@@ -908,10 +908,12 @@ pub(crate) fn run_live(preflight: bool, product: bool, overrides: Overrides) -> 
             })
             .collect();
         if preflight {
+            let placement = native.placement();
             println!(
                 "{}",
                 json!({"ready":true,"native_icons_visible":true,"monitors":areas.len(),"items":item_count,
                 "work_areas":areas.iter().map(|(area,dpi)| json!({"bounds":[area.work.left,area.work.top,area.work.right,area.work.bottom],"dpi":dpi})).collect::<Vec<_>>(),
+                "explorer_placement":{"auto_arrange":placement.auto_arrange,"align_to_grid":placement.align_to_grid},
                 "exposed_samples":candidates.iter().map(Vec::len).collect::<Vec<_>>()})
             );
             return Ok(());

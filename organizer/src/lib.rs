@@ -478,6 +478,14 @@ fn default_grid(mode: &DesktopPlacementMode) -> bool {
 }
 
 impl LayoutState {
+    /// Empty workspace with the host's initial mode and no editing history.
+    pub fn empty_with_desktop_mode(desktop_placement_mode: DesktopPlacementMode) -> Self {
+        Self {
+            desktop_placement_mode,
+            ..Self::default()
+        }
+    }
+
     pub fn external(&self) -> &BTreeMap<ItemId, ExternalSource> {
         &self.external
     }

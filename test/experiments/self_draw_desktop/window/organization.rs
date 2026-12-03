@@ -30,7 +30,11 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
-    pub(super) fn load(entries: &[Entry], store: Option<PathBuf>) -> Result<Self> {
+    pub(super) fn load(
+        entries: &[Entry],
+        store: Option<PathBuf>,
+        native_placement: crate::desktop::NativePlacement,
+    ) -> Result<Self> {
         let lock = store
             .as_ref()
             .map(|file| -> Result<File> {
@@ -63,7 +67,7 @@ impl Workspace {
                 file.layout
             }
             Ok(None) => LayoutState::default(),
-            Err(error) if error.kind() == ErrorKind::NotFound => LayoutState::default(),
+            Err(error) if error.kind() == ErrorKind::NotFound => native_placement.initial_layout(),
             Err(error) => return Err(format!("读取收纳布局：{error}").into()),
         };
         let art = super::appearance::Store::new(store.as_deref());
@@ -102,6 +106,15 @@ impl Workspace {
         if let Err(error) = flushed.and_then(|()| fs::rename(&temporary, target)) {
             let _ = fs::remove_file(&temporary);
             return Err(format!("保存收纳布局：{error}").into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_mode_if_new(&self, candidate: &Organizer) -> Result<()> {
+        if let Some(target) = &self.store
+            && !target.try_exists()?
+        {
+            self.save(candidate)?;
         }
         Ok(())
     }
@@ -1715,6 +1728,7 @@ impl Model {
             }));
             candidate.update_catalog(rows)?;
         }
+        let selects_desktop_mode = matches!(&command, Command::SetDesktopPlacementMode { .. });
         let commit = candidate.apply(command)?;
         if commit.change.is_some() {
             if legacy_exact
@@ -1872,6 +1886,10 @@ impl Model {
                 self.input.rebind_selection(&remapped);
             }
             self.install(projection);
+        } else if selects_desktop_mode {
+            // Choosing the inherited mode explicitly should survive a later
+            // change to Explorer, without adding a layout revision.
+            workspace.save_mode_if_new(&candidate)?;
         }
         self.last = json!({"kind":"organizer","commit":commit});
         Ok(commit)

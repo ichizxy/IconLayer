@@ -3,12 +3,19 @@ use crate::{
     Result,
     input::{Grid, Limits, Point, Rect},
 };
+use organizer::{DesktopPlacementMode, LayoutState};
 use std::{
-    collections::BTreeMap, os::windows::ffi::OsStringExt, path::PathBuf, rc::Rc, time::Instant,
+    collections::{BTreeMap, BTreeSet},
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
+    rc::Rc,
+    time::Instant,
 };
 use windows::{
     Win32::{
-        Foundation::{COLORREF, GENERIC_READ, HWND, LPARAM, POINT, RECT, SIZE, WPARAM},
+        Foundation::{
+            COLORREF, GENERIC_READ, HWND, LPARAM, POINT, RECT, S_FALSE, S_OK, SIZE, WPARAM,
+        },
         Graphics::{Gdi::*, Imaging::*},
         System::{
             Com::*,
@@ -18,7 +25,7 @@ use windows::{
         UI::{
             Controls::{
                 LVM_GETEXTENDEDLISTVIEWSTYLE, LVM_GETITEMSPACING, LVM_GETTEXTCOLOR,
-                LVS_EX_CHECKBOXES, LVS_EX_TRANSPARENTSHADOWTEXT,
+                LVS_EX_CHECKBOXES, LVS_EX_SNAPTOGRID, LVS_EX_TRANSPARENTSHADOWTEXT,
             },
             Shell::{Common::ITEMIDLIST, *},
             WindowsAndMessaging::*,
@@ -33,6 +40,115 @@ use windows_sys::Win32::UI::HiDpi::{
 pub(crate) struct NativeView {
     list: HWND,
     folder: IFolderView2,
+}
+
+/// Effective options for the connected Explorer desktop, independent of the app layout.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NativePlacement {
+    pub(crate) auto_arrange: Option<bool>,
+    pub(crate) align_to_grid: Option<bool>,
+}
+
+impl NativePlacement {
+    pub(crate) fn initial_layout(self) -> LayoutState {
+        // Keep Explorer's observed positions at startup. With Auto Arrange on,
+        // use the app's aligned manual placement, not unsnapped free movement.
+        // We don't emulate Explorer's sort or write back any desktop settings.
+        let mode = match (self.auto_arrange, self.align_to_grid) {
+            (None | Some(false), Some(false)) => DesktopPlacementMode::Free,
+            _ => DesktopPlacementMode::Grid,
+        };
+        LayoutState::empty_with_desktop_mode(mode)
+    }
+}
+
+fn auto_arrange_from_hresult(value: windows::core::HRESULT) -> Option<bool> {
+    match value {
+        S_OK => Some(true),
+        S_FALSE => Some(false),
+        _ => None,
+    }
+}
+
+fn grid_phase(
+    positions: impl IntoIterator<Item = Point>,
+    step: Point,
+    list_origin: Point,
+    aligned: bool,
+) -> Point {
+    let phase = |p: Point| Point {
+        x: p.x.rem_euclid(step.x),
+        y: p.y.rem_euclid(step.y),
+    };
+    let positions: BTreeSet<_> = positions.into_iter().collect();
+    let mut counts = BTreeMap::<_, usize>::new();
+    for &p in &positions {
+        *counts.entry(phase(p)).or_default() += 1;
+    }
+    let support = counts.values().copied().max().unwrap_or(0);
+    if support >= 2 || (aligned && positions.len() == 1) {
+        let mut best = counts.into_iter().filter(|&(_, count)| count == support);
+        if let Some((p, _)) = best.next()
+            && best.next().is_none()
+        {
+            return p;
+        }
+    }
+    // No coherent lattice was observed. Use the control's coordinate origin,
+    // not an arbitrary free icon (or a synthetic combination of different icons).
+    phase(list_origin)
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn native_placement_keeps_unknown_distinct_from_false() {
+        let read = |auto_arrange, align_to_grid| {
+            let state = NativePlacement {
+                auto_arrange,
+                align_to_grid,
+            };
+            let model = organizer::Organizer::from_layout([], state.initial_layout()).unwrap();
+            assert_eq!(model.revision(), 0);
+            assert!(!model.can_undo());
+            model.snapshot().desktop_placement_mode
+        };
+        assert_eq!(auto_arrange_from_hresult(S_OK), Some(true));
+        assert_eq!(auto_arrange_from_hresult(S_FALSE), Some(false));
+        assert_eq!(auto_arrange_from_hresult(windows::core::HRESULT(-1)), None);
+        assert_eq!(read(Some(false), Some(true)), DesktopPlacementMode::Grid);
+        assert_eq!(read(Some(false), Some(false)), DesktopPlacementMode::Free);
+        assert_eq!(read(None, Some(false)), DesktopPlacementMode::Free);
+        assert_eq!(read(Some(true), Some(false)), DesktopPlacementMode::Grid);
+        assert_eq!(read(None, None), DesktopPlacementMode::Grid);
+    }
+
+    #[test]
+    fn native_grid_phase_uses_joint_cells_not_free_or_duplicate_positions() {
+        let p = |x, y| Point { x, y };
+        let step = p(115, 150);
+        let base = p(7, 2);
+        // Historical physical cells, after subtracting the 20 px icon inset.
+        let samples = [p(1035, 1052), p(1150, 1052), p(1265, 1052)];
+        assert_eq!(grid_phase(samples, step, base, false), p(0, 2));
+        assert_eq!(
+            grid_phase(
+                [p(25, 10), p(140, 10), p(25, 160), p(255, 160), p(42, 44)],
+                step,
+                base,
+                false
+            ),
+            p(25, 10)
+        );
+        // X and Y can each have a modal remainder without defining a lattice.
+        let mixed = [p(25, 10), p(140, 40), p(255, 60), p(50, 160), p(75, 310)];
+        assert_eq!(grid_phase(mixed, step, base, false), base);
+        assert_eq!(grid_phase([p(25, 10); 3], step, base, false), base);
+        assert_eq!(grid_phase([p(25, 10)], step, base, true), p(25, 10));
+        assert_eq!(grid_phase([], step, p(-2, -1), false), p(113, 149));
+    }
 }
 
 /// Hidden/protected item settings from the Shell, not an app preference.
@@ -372,6 +488,34 @@ impl NativeView {
         self.count("ItemCount/health")
     }
 
+    fn extended_list_style(&self) -> Option<u32> {
+        let mut style = 0;
+        let delivered = unsafe {
+            SendMessageTimeoutW(
+                self.list,
+                LVM_GETEXTENDEDLISTVIEWSTYLE,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                300,
+                Some(&mut style),
+            )
+        };
+        (delivered.0 != 0).then_some(style as u32)
+    }
+
+    pub(crate) fn placement(&self) -> NativePlacement {
+        let folder: &IFolderView = &self.folder;
+        // GetAutoArrange's S_FALSE is an explicit "off", not a COM error.
+        let result = unsafe { (folder.vtable().GetAutoArrange)(folder.as_raw()) };
+        NativePlacement {
+            auto_arrange: auto_arrange_from_hresult(result),
+            align_to_grid: self
+                .extended_list_style()
+                .map(|style| style & LVS_EX_SNAPTOGRID != 0),
+        }
+    }
+
     pub fn profile(&self, area: Area, dpi: u32) -> Result<Profile> {
         unsafe {
             let mut native_mode = FOLDERVIEWMODE::default();
@@ -420,12 +564,16 @@ impl NativeView {
                 x: (step.x - icon) / 2,
                 y: px(3),
             };
-            let (mut offsets_x, mut offsets_y) = (BTreeMap::new(), BTreeMap::new());
+            let grid_origin = Point {
+                x: origin.x - area.work.left,
+                y: origin.y - area.work.top,
+            };
+            let mut positions = Vec::new();
             for index in 0..self.folder.ItemCount(SVGIO_ALLVIEW)?.min(256) {
                 let item = Pidl(self.folder.Item(index)?);
                 let p = self.folder.GetItemPosition(item.0)?;
-                let x = p.x + origin.x - area.work.left;
-                let y = p.y + origin.y - area.work.top;
+                let x = p.x + grid_origin.x;
+                let y = p.y + grid_origin.y;
                 if x < 0
                     || x >= area.work.right - area.work.left
                     || y < 0
@@ -433,20 +581,8 @@ impl NativeView {
                 {
                     continue;
                 }
-                *offsets_x
-                    .entry((x - inset.x).rem_euclid(step.x))
-                    .or_insert(0) += 1;
-                *offsets_y.entry(y.rem_euclid(step.y)).or_insert(0) += 1;
+                positions.push(Point { x: x - inset.x, y });
             }
-            let offset = |samples: &BTreeMap<i32, i32>, step: i32| {
-                let v = samples
-                    .iter()
-                    .max_by_key(|&(_, n)| n)
-                    .map_or(0, |(&v, _)| v);
-                // A small negative margin is no margin: keep the first hit cell
-                // in the work area instead of skipping an entire slot.
-                if v >= step - px(8) { 0 } else { v }
-            };
             let mut flags = SHELLFLAGSTATE::default();
             SHGetSettings(&mut flags, SSF_DOUBLECLICKINWEBVIEW.0);
             let single_click = flags._bitfield & (1 << 5) == 0;
@@ -479,17 +615,8 @@ impl NativeView {
             } else {
                 font.lfHeight = physical(font.lfHeight);
             }
-            let mut style = 0;
+            let style = self.extended_list_style().unwrap_or_default();
             let mut text_color = 0x00ff_ffff;
-            SendMessageTimeoutW(
-                self.list,
-                LVM_GETEXTENDEDLISTVIEWSTYLE,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                300,
-                Some(&mut style),
-            );
             SendMessageTimeoutW(
                 self.list,
                 LVM_GETTEXTCOLOR,
@@ -514,13 +641,15 @@ impl NativeView {
                 limits,
                 font,
                 text_color: COLORREF(text_color as u32),
-                text_shadow: style as u32 & LVS_EX_TRANSPARENTSHADOWTEXT != 0,
-                checkboxes: style as u32 & LVS_EX_CHECKBOXES != 0,
+                text_shadow: style & LVS_EX_TRANSPARENTSHADOWTEXT != 0,
+                checkboxes: style & LVS_EX_CHECKBOXES != 0,
                 grid: Grid {
-                    origin: Point {
-                        x: offset(&offsets_x, step.x),
-                        y: offset(&offsets_y, step.y),
-                    },
+                    origin: grid_phase(
+                        positions,
+                        step,
+                        grid_origin,
+                        style & LVS_EX_SNAPTOGRID != 0,
+                    ),
                     bounds: Rect {
                         left: 0,
                         top: 0,

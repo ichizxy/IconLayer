@@ -1,7 +1,7 @@
 //! Data and Shell permissions supplied by the preview or Explorer host.
 use crate::{
     Result,
-    desktop::{Area, Background, Profile, Raster},
+    desktop::{Area, Background, NativePlacement, Profile, Raster},
     input::Point,
     shell::{FolderDrag, MenuAccess, MenuContext, MenuPolicy, PropertiesCommand, Rename},
 };
@@ -121,6 +121,9 @@ pub(crate) trait Host {
     }
     fn is_live(&self) -> bool {
         false
+    }
+    fn native_placement(&self) -> NativePlacement {
+        NativePlacement::default()
     }
     fn profile(&self, area: Area, dpi: u32) -> Result<Profile>;
     fn background(&self, area: Area) -> Result<Background>;

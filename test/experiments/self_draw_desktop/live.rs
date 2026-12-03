@@ -4,8 +4,8 @@ use crate::{
     Result,
     badge_settings::Appearances,
     desktop::{
-        Area, Background, CatalogueError, ConfirmedRename, NativeEntry, NativeView, Pidl, Profile,
-        Raster,
+        Area, Background, CatalogueError, ConfirmedRename, NativeEntry, NativePlacement,
+        NativeView, Pidl, Profile, Raster,
     },
     host::{Entry, ExternalBinding, Host, Ids, observe_file, shell_identity},
     shell::{
@@ -477,6 +477,13 @@ impl Host for LiveHost {
     }
     fn is_live(&self) -> bool {
         true
+    }
+    fn native_placement(&self) -> NativePlacement {
+        match &self.profile {
+            ProfileSource::Explorer(native) => native.placement(),
+            #[cfg(test)]
+            ProfileSource::Fixture => NativePlacement::default(),
+        }
     }
     fn profile(&self, area: Area, dpi: u32) -> Result<Profile> {
         match &self.profile {
