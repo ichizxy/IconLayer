@@ -69,6 +69,7 @@ fn layer_coverage_controls_pointer_marquee_and_activation() {
         chrome: vec![rect(20, 12, 95, 34)],
         lower_covers: Vec::new(),
         decoration_labels: Vec::new(),
+        references: BTreeSet::new(),
     };
     let layout = Layout {
         items: &items,
@@ -105,6 +106,7 @@ fn layer_coverage_controls_pointer_marquee_and_activation() {
         upper: layers.upper.clone(),
         chrome: layers.chrome.clone(),
         decoration_labels: Vec::new(),
+        references: BTreeSet::new(),
     };
     let layout = Layout {
         layers: Some(&opaque),

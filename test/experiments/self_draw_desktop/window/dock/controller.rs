@@ -220,7 +220,9 @@ impl Model {
         let painted = self.input.painted_hit(&self.hit_layout(), point);
         // Normal box members are painted after references. Padding is not a
         // layer: it is only a fallback when no real item is drawn here.
-        if painted.is_some_and(|id| self.geometry.boxed(id)) {
+        if painted.is_some_and(|id| {
+            self.geometry.boxed(id) && !self.geometry.references.contains_key(&id)
+        }) {
             return None;
         }
         let tile = panel
@@ -274,6 +276,20 @@ impl Model {
                     return Some(None);
                 }
                 let target = self.dock_target(at)?;
+                if let Target::Tile(id, key) = &target
+                    && self.geometry.panels.iter().find(|panel| panel.id == *id)
+                        .and_then(|panel| panel.decorations.iter().find(|tile| tile.key == *key))
+                        .and_then(|tile| tile.instance)
+                        .is_some_and(|instance| {
+                            self.input.selected().contains(&instance) && self.input.selected().len() > 1
+                                || matches!(event, Event::LeftDown(_, mods, _) if mods.ctrl || mods.shift)
+                        })
+                {
+                    // A grouped reference uses the same press/select route
+                    // as a grouped member. Ordinary single-pin gestures keep
+                    // their existing quick-open, menu and outbound contract.
+                    return None;
+                }
                 self.input.reset_click_pair();
                 self.dock.press = Some(Press {
                     target,

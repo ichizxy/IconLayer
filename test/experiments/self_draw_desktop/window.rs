@@ -89,6 +89,7 @@ struct Model {
     outbound_drag: Option<Rc<transfer::LocalDrag>>,
     outbound_press: BTreeMap<usize, shell::drag_drop::PressWitness>,
     page_drag: Option<organization::DragGrip>,
+    reference_ids: RefCell<BTreeMap<(organizer::BoxId, organizer::ItemId), usize>>,
     tray_placement: Option<Rc<Cell<organizer::DesktopPlacementMode>>>,
     geometry: Geometry,
     dock: dock::Controller,
@@ -184,6 +185,7 @@ impl Model {
             outbound_drag: None,
             outbound_press: BTreeMap::new(),
             page_drag: None,
+            reference_ids: RefCell::default(),
             tray_placement: None,
             geometry: Geometry::default(),
             dock: dock::Controller::default(),
@@ -315,7 +317,7 @@ impl Model {
             positions
         };
         let base = positions;
-        let (geometry, positions) = if let Some(organizer) = organizer {
+        let (mut geometry, positions) = if let Some(organizer) = organizer {
             Geometry::arrange(
                 &self.profile,
                 &self.text,
@@ -331,6 +333,7 @@ impl Model {
         } else {
             (Geometry::default(), base.clone())
         };
+        geometry.bind_references(&mut self.reference_ids.borrow_mut());
         let visuals = entries
             .iter()
             .filter_map(|entry| positions.get(&entry.id).map(|&cell| (entry, cell)))
@@ -503,6 +506,12 @@ impl Model {
         self.hits.clear();
         self.hits
             .extend(self.visuals.iter().map(|visual| visual.item));
+        self.hits.extend(
+            self.geometry
+                .references
+                .values()
+                .map(|instance| instance.hit),
+        );
         if !self.geometry.layers.desktop_stack.is_empty() {
             self.hits.sort_by_key(|item| {
                 (
@@ -981,12 +990,26 @@ impl Model {
                 .map(|entry| (entry.id, artwork.raster(entry.id).unwrap_or(&entry.icon))),
         )
     }
-    fn paths(&self, ids: &[usize]) -> Result<Vec<PathBuf>> {
+    fn source_ids(&self, ids: &[usize]) -> Vec<usize> {
+        let mut seen = BTreeSet::new();
         ids.iter()
+            .map(|id| {
+                self.geometry
+                    .references
+                    .get(id)
+                    .map_or(*id, |reference| reference.source)
+            })
+            .filter(|id| seen.insert(*id))
+            .collect()
+    }
+
+    fn paths(&self, ids: &[usize]) -> Result<Vec<PathBuf>> {
+        self.source_ids(ids)
+            .into_iter()
             .map(|id| {
                 self.entries
                     .iter()
-                    .find(|entry| entry.id == *id)
+                    .find(|entry| entry.id == id)
                     .map(|entry| entry.path.clone())
                     .ok_or_else(|| "选择的夹具项目已不存在".into())
             })
@@ -1145,15 +1168,34 @@ impl Window {
             .is_ok_and(|model| model.box_gesture_tracking())
     }
 
-    fn set_client_cursor(&self, point: Option<Point>) -> bool {
-        let id = point
-            .and_then(|at| {
-                self.model
-                    .try_borrow()
-                    .ok()
-                    .map(|model| model.client_cursor(at))
-            })
-            .unwrap_or(IDC_ARROW);
+    fn set_client_cursor(&self, window: HWND, client_event: Option<Point>) -> bool {
+        if self.busy.get() {
+            return false;
+        }
+        let capture = unsafe { keys::GetCapture() };
+        let at = if capture == window.0 {
+            client_event.or_else(|| cursor_site().and_then(|(p, _)| point_in_window(window, p)))
+        } else if capture.is_null() {
+            match cursor_site() {
+                Some((point, owner)) if owner == window => point_in_window(window, point),
+                Some(_) => None,
+                // No device position on an inactive desktop, but a motion
+                // or release still carries an exact point we can hit-test.
+                None => client_event.filter(|&p| {
+                    in_client(window, p) && unsafe { WindowFromPoint(screen(window, p)) == window }
+                }),
+            }
+        } else {
+            None
+        };
+        let Some(id) = at.and_then(|at| {
+            self.model
+                .try_borrow()
+                .ok()
+                .map(|model| model.client_cursor(at))
+        }) else {
+            return false;
+        };
         if let Ok(cursor) = unsafe { LoadCursorW(None, id) } {
             unsafe { SetCursor(Some(cursor)) };
             true
@@ -1419,10 +1461,16 @@ impl Window {
                     ContextTarget::Items(ids) => Some(ids),
                     ContextTarget::Background => None,
                 };
-                let paths = ids
-                    .as_ref()
-                    .map(|ids| self.model.borrow().paths(ids))
-                    .transpose()?;
+                let (paths, sources, has_references) = {
+                    let model = self.model.borrow();
+                    let paths = ids.as_deref().map(|ids| model.paths(ids)).transpose()?;
+                    let sources = ids.as_deref().map(|ids| model.source_ids(ids));
+                    let has_references = ids.as_ref().is_some_and(|ids| {
+                        ids.iter()
+                            .any(|id| model.geometry.references.contains_key(id))
+                    });
+                    (paths, sources, has_references)
+                };
                 let kind = if ids.is_some() {
                     "item-menu"
                 } else {
@@ -1445,7 +1493,7 @@ impl Window {
                 }
                 let mut context = self.host.menu(window, paths.as_deref())?;
                 if let (shell::MenuContext::AcrossFolders(selection), Some(ids)) =
-                    (&mut context, &ids)
+                    (&mut context, &sources)
                 {
                     let model = self.model.borrow();
                     selection.set_delete_sources(ids.iter().map(|id| {
@@ -1460,6 +1508,7 @@ impl Window {
                 }
                 let choice = if let Some(ids) = &ids
                     && app_menu
+                    && !has_references
                 {
                     let mut app = self.app_actions(ids);
                     if self.model.borrow().organizer.as_ref().is_some_and(|work| {
@@ -1565,7 +1614,8 @@ impl Window {
                         )
                     }
                     shell::MenuChoice::Rename => {
-                        let (Some([id]), Some([path])) = (ids.as_deref(), paths.as_deref()) else {
+                        let (Some([id]), Some([path])) = (sources.as_deref(), paths.as_deref())
+                        else {
                             return Err("重命名需要选择一个项目".into());
                         };
                         native_result(self.host.rename_item(window, path).and_then(|renamed| {
@@ -1718,13 +1768,38 @@ fn in_client(window: HWND, point: Point) -> bool {
         && (area.top..area.bottom).contains(&point.y)
 }
 
-fn current_client_pointer(window: HWND, require_target: bool) -> Option<Point> {
-    let mut point = POINT::default();
+#[cfg(test)]
+thread_local! {
+    static CURSOR_SITE_FOR_TEST: Cell<Option<(POINT, HWND)>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn with_cursor_site_for_test<T>(point: POINT, owner: HWND, operation: impl FnOnce() -> T) -> T {
+    struct Reset(Option<(POINT, HWND)>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CURSOR_SITE_FOR_TEST.set(self.0.take());
+        }
+    }
+    let _reset = Reset(CURSOR_SITE_FOR_TEST.replace(Some((point, owner))));
+    operation()
+}
+
+fn cursor_site() -> Option<(POINT, HWND)> {
+    #[cfg(test)]
+    if let Some(site) = CURSOR_SITE_FOR_TEST.get() {
+        return Some(site);
+    }
     unsafe {
+        let mut point = POINT::default();
         GetCursorPos(&mut point).ok()?;
-        if (require_target && WindowFromPoint(point) != window)
-            || !ScreenToClient(window, &mut point).as_bool()
-        {
+        Some((point, WindowFromPoint(point)))
+    }
+}
+
+fn point_in_window(window: HWND, mut point: POINT) -> Option<Point> {
+    unsafe {
+        if !ScreenToClient(window, &mut point).as_bool() {
             return None;
         }
     }
@@ -1803,14 +1878,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 };
                 state.dispatch(window, event, Some(inside.then_some(p)));
                 if finishing_box && inside {
-                    state.set_client_cursor(Some(p));
+                    state.set_client_cursor(window, Some(p));
                 }
                 LRESULT(0)
             }
-            WM_SETCURSOR if l.0 & 0xffff == HTCLIENT as isize => {
+            WM_SETCURSOR if l.0 & 0xffff == HTCLIENT as isize && w.0 == window.0 as usize => {
                 // This can precede WM_MOUSEMOVE, and the live class has no
                 // default cursor. Own the client arrow as well as the grips.
-                if state.set_client_cursor(current_client_pointer(window, false)) {
+                if state.set_client_cursor(window, None) {
                     LRESULT(1)
                 } else {
                     DefWindowProcW(window, message, w, l)
@@ -1832,13 +1907,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 if state.box_gesture_tracking() && (!held || !captured) {
                     state.dispatch(window, Event::Cancel, Some(inside.then_some(p)));
                     if inside {
-                        state.set_client_cursor(Some(p));
+                        state.set_client_cursor(window, Some(p));
                     }
                 } else {
                     // During a capture Windows doesn't send WM_SETCURSOR.
                     // Use the coordinates of this motion before OLE can take over.
                     if captured || inside {
-                        state.set_client_cursor(Some(p));
+                        state.set_client_cursor(window, Some(p));
                     }
                     state.dispatch(
                         window,
@@ -1916,22 +1991,15 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 if message == WM_CANCELMODE && keys::GetCapture() == window.0 {
                     keys::ReleaseCapture();
                 }
-                if keys::GetCapture().is_null()
-                    && let Some(at) = current_client_pointer(window, true)
-                {
-                    state.set_client_cursor(Some(at));
-                }
+                state.set_client_cursor(window, None);
                 LRESULT(0)
             }
             WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
                 // A native WM_SYSCOMMAND move/size loop owns its own capture.
                 // Clear only the canvas gesture; don't release native capture.
                 state.cancel_client_gestures(window, true);
-                if message == WM_EXITSIZEMOVE
-                    && keys::GetCapture().is_null()
-                    && let Some(at) = current_client_pointer(window, true)
-                {
-                    state.set_client_cursor(Some(at));
+                if message == WM_EXITSIZEMOVE {
+                    state.set_client_cursor(window, None);
                 }
                 LRESULT(0)
             }

@@ -720,6 +720,10 @@ fn box_marquee_is_clipped_and_routes_the_same_selection_to_keyboard_and_menu() -
         assert!(model.input.hit(&model.hit_layout(), origin).is_none());
         let before = model.organizer.as_ref().unwrap().model.snapshot();
         model.send(Event::Focus(true));
+        let previous = inside(&model, 4);
+        route(&mut model, Event::LeftDown(previous, plain, 50));
+        route(&mut model, Event::LeftUp(previous, plain, 60));
+        assert_eq!(model.input.focus(), Some(4));
         assert_eq!(route(&mut model, Event::LeftDown(origin, plain, 100)), None);
         assert!(model.input.box_marquee());
         route(&mut model, Event::Move(outside, plain));
@@ -731,6 +735,9 @@ fn box_marquee_is_clipped_and_routes_the_same_selection_to_keyboard_and_menu() -
         assert_eq!(model.input.selected(), &BTreeSet::from([0, 1]));
         assert_eq!(route(&mut model, Event::LeftUp(outside, plain, 130)), None);
         assert!(model.input.marquee().is_none());
+        assert!(
+            matches!(route(&mut model, Event::Key(Key::Menu, plain)), Some(Action::Context { target: ContextTarget::Items(ids), .. }) if ids == [0, 1])
+        );
         assert_eq!(model.organizer.as_ref().unwrap().model.snapshot(), before);
         assert_eq!(
             route(&mut model, Event::Key(Key::Enter, plain)),
@@ -773,6 +780,168 @@ fn box_marquee_is_clipped_and_routes_the_same_selection_to_keyboard_and_menu() -
             [2, 0, 1].map(|i| model.entries[i].identity.clone())
         );
         assert_eq!(after.revision, before.revision + 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn box_marquee_moves_reference_instances_but_not_their_primary_owners() -> Result<()> {
+    use organizer::{BoxId, Command, ContainerForm};
+    let seeds = [
+        (p(45, 60), false),
+        (p(45, 160), false),
+        (p(45, 260), false),
+        (p(45, 430), false),
+    ];
+    for mixed in [false, true] {
+        let mut model = organizer_replay(&seeds, None)?;
+        model_box(&mut model, "来源", 72, 44, 300, 262)?;
+        model_box(&mut model, "目标", 425, 44, 270, 262)?;
+        model_box(&mut model, "主归属", 72, 360, 310, 140)?;
+        let [member, other_box, desktop, target] =
+            [0, 1, 2, 3].map(|i| model.entries[i].identity.clone());
+        model.commit_organizer(Command::Place {
+            item: other_box.clone(),
+            home: Home::Box(BoxId(3)),
+        })?;
+        model.commit_organizer(Command::Place {
+            item: target.clone(),
+            home: Home::Box(BoxId(2)),
+        })?;
+        if mixed {
+            model.commit_organizer(Command::Place {
+                item: member.clone(),
+                home: Home::Box(BoxId(1)),
+            })?;
+        }
+        model.commit_organizer(Command::SetContainerForm {
+            id: BoxId(1),
+            form: ContainerForm::Dock,
+            first_box_bounds: None,
+        })?;
+        model.commit_organizer(Command::PinItems {
+            id: BoxId(1),
+            items: vec![other_box.clone(), desktop.clone()],
+            sources: Vec::new(),
+            before: None,
+        })?;
+        model.commit_organizer(Command::SetContainerForm {
+            id: BoxId(1),
+            form: ContainerForm::Box,
+            first_box_bounds: None,
+        })?;
+        let panel = &model.geometry.panels[0];
+        let refs: Vec<_> = panel
+            .decorations
+            .iter()
+            .filter_map(|d| d.instance)
+            .collect();
+        assert_eq!(refs.len(), 2);
+        let mut wanted: BTreeSet<_> = refs.iter().copied().collect();
+        if mixed {
+            wanted.insert(0);
+        }
+        let origin = p(panel.body.left + 4, panel.body.top + 2);
+        let end = p(panel.body.right - 5, panel.body.bottom - 6);
+        let plain = Modifiers::default();
+        model.send(Event::Focus(true));
+        assert!(
+            model
+                .dock_input(Event::LeftDown(origin, plain, 100))
+                .is_none()
+        );
+        assert!(matches!(
+            model.organize_input(Event::LeftDown(origin, plain, 100)),
+            Some(None)
+        ));
+        model.send(Event::Move(end, plain));
+        model.send(Event::LeftUp(end, plain, 150));
+        assert_eq!(model.input.selected(), &wanted);
+        let expected_sources = if mixed { vec![0, 1, 2] } else { vec![1, 2] };
+        assert!(
+            matches!(model.send(Event::Key(Key::Menu, plain)), Some(Action::Context { target: ContextTarget::Items(ids), .. }) if model.source_ids(&ids) == expected_sources)
+        );
+        let pin = model.geometry.references[&refs[0]].hit.image;
+        let grab = p((pin.left + pin.right) / 2, (pin.top + pin.bottom) / 2);
+        assert!(model.dock_input(Event::RightDown(grab)).is_none());
+        assert!(model.organize_input(Event::RightDown(grab)).is_none());
+        model.send(Event::RightDown(grab));
+        assert!(
+            matches!(model.send(Event::RightUp(grab)), Some(Action::Context { target: ContextTarget::Items(ids), .. }) if model.source_ids(&ids) == expected_sources)
+        );
+        let before = model.organizer.as_ref().unwrap().model.snapshot();
+        let old_loose = model
+            .visuals
+            .iter()
+            .find(|v| v.item.id == 2)
+            .unwrap()
+            .item
+            .cell;
+        assert!(
+            model
+                .dock_input(Event::LeftDown(grab, plain, 250))
+                .is_none()
+        );
+        model.send(Event::LeftDown(grab, plain, 250));
+        let target_box = model.geometry.panels[1].body;
+        let drop = p(target_box.right - 28, target_box.bottom - 28);
+        model.send(Event::Move(drop, plain));
+        let Some(Some(organization::Intent::Commit(command))) =
+            model.organize_input(Event::LeftUp(drop, plain, 300))
+        else {
+            return Err("没有提交所选引用组".into());
+        };
+        model.commit_organizer(command)?;
+        let after = model.organizer.as_ref().unwrap().model.snapshot();
+        assert_eq!(after.revision, before.revision + 1);
+        assert!(after.boxes[0].tiles.is_empty());
+        let mut expected = vec![target];
+        if mixed {
+            expected.push(member);
+        }
+        assert_eq!(after.boxes[1].members, expected);
+        assert_eq!(
+            model
+                .source_ids(&model.input.selected().iter().copied().collect::<Vec<_>>())
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            expected_sources.into_iter().collect()
+        );
+        expected.extend([other_box.clone(), desktop.clone()]);
+        assert_eq!(
+            after.boxes[1]
+                .tiles
+                .iter()
+                .filter_map(organizer::ContainerTile::item)
+                .cloned()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(after.boxes[2].members, [other_box]);
+        assert_eq!(
+            after
+                .items
+                .iter()
+                .find(|row| row.item.id == desktop)
+                .unwrap()
+                .home,
+            Home::Desktop
+        );
+        assert_eq!(
+            model
+                .visuals
+                .iter()
+                .find(|v| v.item.id == 2)
+                .unwrap()
+                .item
+                .cell,
+            old_loose
+        );
+        model.commit_organizer(Command::Undo)?;
+        assert_eq!(
+            model.organizer.as_ref().unwrap().model.snapshot().boxes,
+            before.boxes
+        );
     }
     Ok(())
 }

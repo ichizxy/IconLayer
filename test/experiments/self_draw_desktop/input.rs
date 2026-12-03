@@ -124,6 +124,7 @@ pub struct Layout<'a> {
 #[derive(Default)]
 pub struct LayerMask {
     pub upper: BTreeSet<usize>,
+    pub references: BTreeSet<usize>,
     pub desktop_stack: BTreeMap<usize, usize>,
     pub chrome: Vec<Rect>,
     pub lower_covers: Vec<Rect>,
@@ -131,6 +132,10 @@ pub struct LayerMask {
 }
 
 impl Layout<'_> {
+    fn is_reference(&self, id: usize) -> bool {
+        self.layers
+            .is_some_and(|layers| layers.references.contains(&id))
+    }
     fn hit(
         &self,
         p: Point,
@@ -572,6 +577,14 @@ impl Input {
         self.cancel();
         self.selection = selection;
     }
+
+    #[cfg(windows)]
+    pub(crate) fn rebind_selection(&mut self, moved: &BTreeMap<usize, usize>) {
+        let id = |old| moved.get(&old).copied().unwrap_or(old);
+        self.selection.ids = self.selection.ids.iter().copied().map(id).collect();
+        self.selection.focus = self.selection.focus.map(id);
+        self.selection.anchor = self.selection.anchor.map(id);
+    }
     #[cfg(windows)]
     pub fn reset_click_pair(&mut self) {
         self.last_click = None;
@@ -889,6 +902,7 @@ impl Input {
         let raised = self.raised();
         let range = layout.items.iter().filter_map(|item| {
             (bounds.contains(&rank(item))
+                && (!layout.is_reference(item.id) || layout.is_reference(to))
                 && layout.exposed_in(item, layout.grid.bounds, raised, false))
             .then_some(item.id)
         });
@@ -939,7 +953,8 @@ impl Input {
                     .items
                     .iter()
                     .filter(|item| {
-                        layout.exposed_in(item, layout.grid.bounds, self.raised(), false)
+                        !layout.is_reference(item.id)
+                            && layout.exposed_in(item, layout.grid.bounds, self.raised(), false)
                     })
                     .map(|item| item.id)
                     .collect();
@@ -1029,13 +1044,12 @@ fn update_marquee(
         });
     let exposed = exposed.as_deref().unwrap_or(std::slice::from_ref(&rect));
     let inside = layout.items.iter().filter(|item| {
-        marquee
-            .scope
-            .as_ref()
-            .is_none_or(|scope| scope.members.contains(&item.id))
-            && exposed
-                .iter()
-                .any(|&area| layout.exposed_in(item, area, marquee.expanded, true))
+        marquee.scope.as_ref().map_or_else(
+            || !layout.is_reference(item.id),
+            |scope| scope.members.contains(&item.id),
+        ) && exposed
+            .iter()
+            .any(|&area| layout.exposed_in(item, area, marquee.expanded, true))
     });
     selected.ids = if mods.ctrl || mods.shift {
         baseline.ids.clone()
@@ -1059,7 +1073,7 @@ fn update_marquee(
         });
     // A plain rubber band changes the selection and range anchor without
     // moving an existing keyboard focus, even when that item leaves the band.
-    selected.focus = if mods.plain() {
+    selected.focus = if mods.plain() && marquee.scope.is_none() {
         baseline.focus.or(selected_focus)
     } else {
         selected_focus

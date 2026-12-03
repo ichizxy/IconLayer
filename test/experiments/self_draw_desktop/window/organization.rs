@@ -1,8 +1,8 @@
 use super::*;
 use organizer::{
-    Bounds, BoxBackground, BoxId, CatalogItem, Command, ContainerForm, DesktopPixels,
-    DesktopPlacement, DesktopPlacementMode, Home, ItemId, ItemPlacement, LayoutState, Organizer,
-    Position, Snapshot, TileKey,
+    Bounds, BoxBackground, BoxId, BoxSelectionItem, CatalogItem, Command, ContainerForm,
+    DesktopPixels, DesktopPlacement, DesktopPlacementMode, Home, ItemId, ItemPlacement,
+    LayoutState, Organizer, Position, Snapshot, TileKey,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -132,6 +132,15 @@ pub(crate) struct Geometry {
     pending_boxes: Vec<BoxId>,
     pub(crate) overflow_label: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
     pub(super) homes: BTreeMap<usize, (ItemId, Home)>,
+    pub(super) references: BTreeMap<usize, BoxReference>,
+    reference_homes: BTreeSet<(BoxId, ItemId)>,
+}
+
+pub(super) struct BoxReference {
+    pub(super) source: usize,
+    pub(super) item: ItemId,
+    box_id: BoxId,
+    pub(super) hit: crate::input::Item,
 }
 
 #[derive(Default)]
@@ -192,9 +201,42 @@ struct GrabbedItem {
     home: Home,
     cell: Point,
     desktop_rank: usize,
+    reference_from: Option<BoxId>,
 }
 
 impl DragGrip {
+    fn box_command(id: BoxId, rows: Vec<&GrabbedItem>, before: Option<TileKey>) -> Option<Command> {
+        if rows.is_empty()
+            || rows
+                .iter()
+                .map(|row| &row.identity)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != rows.len()
+        {
+            return None;
+        }
+        if rows.iter().any(|row| row.reference_from.is_some()) {
+            Some(Command::PlaceBoxSelection {
+                id,
+                items: rows
+                    .into_iter()
+                    .map(|row| BoxSelectionItem {
+                        item: row.identity.clone(),
+                        reference_from: row.reference_from,
+                    })
+                    .collect(),
+                before,
+            })
+        } else {
+            Some(Command::PlaceBoxItems {
+                id,
+                items: rows.into_iter().map(|row| row.identity.clone()).collect(),
+                before,
+            })
+        }
+    }
+
     fn anchor(&self) -> &GrabbedItem {
         &self.items[self.anchor]
     }
@@ -205,8 +247,16 @@ impl DragGrip {
 
     pub(super) fn still_owned(&self, geometry: &Geometry) -> bool {
         self.items.iter().all(|item| {
-            matches!(geometry.homes.get(&item.render), Some((identity, home)) if *identity == item.identity && *home == item.home)
+            if let Some(from) = item.reference_from {
+                geometry.reference_homes.contains(&(from, item.identity.clone()))
+            } else {
+                matches!(geometry.homes.get(&item.render), Some((identity, home)) if *identity == item.identity && *home == item.home)
+            }
         })
+    }
+
+    pub(super) fn has_references(&self) -> bool {
+        self.items.iter().any(|row| row.reference_from.is_some())
     }
 
     // The grab anchor determines the translation, not the relative paint or
@@ -385,6 +435,7 @@ pub(crate) struct Decoration {
     pub(crate) key: TileKey,
     pub(crate) cell: Rect,
     pub(crate) visual: Option<Visual>,
+    pub(crate) instance: Option<usize>,
 }
 
 pub(super) struct BaseGrid<'a> {
@@ -718,6 +769,7 @@ impl Geometry {
                             key: tile.key(),
                             cell: loose_footprint(p, cell),
                             visual: Some(visual),
+                            instance: None,
                         },
                     ));
                 }
@@ -732,6 +784,7 @@ impl Geometry {
                             key,
                             cell,
                             visual: None,
+                            instance: None,
                         },
                     )
                 }));
@@ -892,6 +945,18 @@ impl Geometry {
             occupied.push(loose_footprint(p, best));
         }
         geometry.layers = geometry.layer_mask(p);
+        geometry.reference_homes = snapshot
+            .boxes
+            .iter()
+            .filter(|view| view.form == ContainerForm::Box)
+            .flat_map(|view| {
+                view.visible_tiles().filter_map(|tile| {
+                    let item = tile.item()?;
+                    (by_item.contains_key(item) && !view.members.contains(item))
+                        .then(|| (view.id, item.clone()))
+                })
+            })
+            .collect();
         geometry.layers.desktop_stack = snapshot
             .desktop_stack
             .iter()
@@ -949,6 +1014,34 @@ impl Geometry {
             geometry.layers.chrome.extend(geometry.overflow_control);
         }
         Ok((geometry, positions))
+    }
+
+    pub(super) fn bind_references(&mut self, ids: &mut BTreeMap<(BoxId, ItemId), usize>) {
+        for panel in &mut self.panels {
+            for decoration in &mut panel.decorations {
+                let (TileKey::Item { item }, Some(visual)) = (&decoration.key, &decoration.visual)
+                else {
+                    continue;
+                };
+                // Entry IDs ascend from zero. Keep references in a distinct,
+                // JSON-safe range so the owner can never be selected by alias.
+                let next = (1 << 30) + ids.len();
+                let id = *ids.entry((panel.id, item.clone())).or_insert(next);
+                decoration.instance = Some(id);
+                let hit = crate::input::Item { id, ..visual.item };
+                self.layers.upper.insert(id);
+                self.layers.references.insert(id);
+                self.references.insert(
+                    id,
+                    BoxReference {
+                        source: visual.item.id,
+                        item: item.clone(),
+                        box_id: panel.id,
+                        hit,
+                    },
+                );
+            }
+        }
     }
 
     pub(crate) fn boxed(&self, id: usize) -> bool {
@@ -1108,7 +1201,7 @@ impl Geometry {
         anchor_render: usize,
         origin: Point,
     ) -> Option<DragGrip> {
-        let items: Vec<_> = visuals
+        let mut items: Vec<_> = visuals
             .iter()
             .filter_map(|visual| {
                 let render = visual.item.id;
@@ -1119,9 +1212,24 @@ impl Geometry {
                     home: *home,
                     cell: visual.item.cell,
                     desktop_rank: self.layers.desktop_stack.get(&render).copied().unwrap_or(0),
+                    reference_from: None,
                 })
             })
             .collect();
+        items.extend(
+            self.references
+                .iter()
+                .filter(|&(&id, _)| selected.contains(&id))
+                .map(|(&render, reference)| GrabbedItem {
+                    render,
+                    identity: reference.item.clone(),
+                    home: Home::Box(reference.box_id),
+                    cell: reference.hit.cell,
+                    desktop_rank: 0,
+                    reference_from: Some(reference.box_id),
+                }),
+        );
+        items.sort_by_key(|item| (item.cell.y, item.cell.x));
         let anchor = items.iter().position(|item| item.render == anchor_render)?;
         (items.len() == selected.len()).then_some(DragGrip {
             origin,
@@ -1205,17 +1313,20 @@ impl Geometry {
                     ..DropPlan::default()
                 };
             }
-            let moving = ordered.iter().map(|item| &item.identity).collect();
+            let moving: BTreeSet<_> = ordered.iter().map(|item| &item.identity).collect();
+            if moving.len() != ordered.len() {
+                return DropPlan {
+                    preview: PlacementPreview {
+                        over_box: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+            }
             let before = panel.insertion_before(slot.boundary, &moving);
+            let command = DragGrip::box_command(panel.id, ordered, before.clone());
             return DropPlan {
-                command: Some(Command::PlaceBoxItems {
-                    id: panel.id,
-                    items: ordered
-                        .into_iter()
-                        .map(|item| item.identity.clone())
-                        .collect(),
-                    before: before.clone(),
-                }),
+                command,
                 preview: PlacementPreview {
                     over_box: true,
                     box_insertion: Some(BoxInsertion {
@@ -1226,6 +1337,9 @@ impl Geometry {
                     ..PlacementPreview::default()
                 },
             };
+        }
+        if grip.has_references() {
+            return DropPlan::default();
         }
         self.plan_desktop(profile, visuals, grip, delta)
     }
@@ -1349,7 +1463,7 @@ impl Geometry {
             "background":panel.background,
             "menu":r(panel.menu),"resize":r(panel.resize), "page":panel.page,
             "last_page":panel.last_page, "item_count":panel.item_count, "page_capacity":panel.page_capacity, "pages":panel.pages.map(|(back, next)| json!({"back":r(back),"next":r(next)})),
-            "decorations": panel.decorations.iter().map(|tile| json!({"key":tile.key,"cell":r(tile.cell),"icon":tile.visual.as_ref().map(|v|r(v.icon)),"hit_icon":tile.visual.as_ref().map(|v|r(v.item.icon)),"hit_label":tile.visual.as_ref().map(|v|r(v.item.label))})).collect::<Vec<_>>()
+            "decorations": panel.decorations.iter().map(|tile| json!({"key":tile.key,"render_id":tile.instance,"cell":r(tile.cell),"icon":tile.visual.as_ref().map(|v|r(v.icon)),"hit_icon":tile.visual.as_ref().map(|v|r(v.item.icon)),"hit_label":tile.visual.as_ref().map(|v|r(v.item.label))})).collect::<Vec<_>>()
         })).collect::<Vec<_>>()})
     }
 }
@@ -1547,6 +1661,15 @@ impl Model {
                 moving.extend(items.iter().cloned());
                 true
             }
+            Command::PlaceBoxSelection { items, .. } => {
+                moving.extend(
+                    items
+                        .iter()
+                        .filter(|row| row.reference_from.is_none())
+                        .map(|row| row.item.clone()),
+                );
+                true
+            }
             Command::Place {
                 item,
                 home: Home::Box(_),
@@ -1566,7 +1689,20 @@ impl Model {
         let mut candidate = workspace.model.clone();
         let reveal_items = match &command {
             Command::PlaceBoxItems { id, items, .. } => Some((*id, items.clone())),
+            Command::PlaceBoxSelection { id, items, .. } => {
+                Some((*id, items.iter().map(|row| row.item.clone()).collect()))
+            }
             Command::MoveBoxReference { to, item, .. } => Some((*to, vec![item.clone()])),
+            _ => None,
+        };
+        let moved_references = match &command {
+            Command::PlaceBoxSelection { id, items, .. } => Some((
+                *id,
+                items
+                    .iter()
+                    .filter_map(|row| row.reference_from.map(|from| (from, row.item.clone())))
+                    .collect::<BTreeSet<_>>(),
+            )),
             _ => None,
         };
         if let Some((_, staged)) = &staged {
@@ -1716,6 +1852,25 @@ impl Model {
                 self.dock.box_pages.insert(id, page);
             }
             self.organizer.as_mut().unwrap().model = candidate;
+            if let Some((destination, moved)) = moved_references {
+                let remapped = self
+                    .geometry
+                    .references
+                    .iter()
+                    .filter_map(|(&old, row)| {
+                        if !moved.contains(&(row.box_id, row.item.clone())) {
+                            return None;
+                        }
+                        projection
+                            .geometry
+                            .references
+                            .iter()
+                            .find(|(_, new)| new.box_id == destination && new.item == row.item)
+                            .map(|(&new, _)| (old, new))
+                    })
+                    .collect();
+                self.input.rebind_selection(&remapped);
+            }
             self.install(projection);
         }
         self.last = json!({"kind":"organizer","commit":commit});
@@ -1853,14 +2008,17 @@ impl Model {
                 {
                     let bounds = panel.marquee_bounds(&self.profile);
                     if bounds.contains(point) && !self.dock_furniture_at(point) {
-                        let members = self
-                            .geometry
-                            .homes
-                            .iter()
-                            .filter_map(|(&id, (_, home))| {
-                                (*home == Home::Box(panel.id)).then_some(id)
-                            })
-                            .collect();
+                        let members =
+                            self.geometry
+                                .homes
+                                .iter()
+                                .filter_map(|(&id, (_, home))| {
+                                    (*home == Home::Box(panel.id)).then_some(id)
+                                })
+                                .chain(self.geometry.references.iter().filter_map(|(&id, row)| {
+                                    (row.box_id == panel.id).then_some(id)
+                                }))
+                                .collect();
                         self.input.begin_box_marquee(point, mods, bounds, members);
                         self.modifiers = mods;
                         self.hover = None;
@@ -2251,13 +2409,19 @@ impl Window {
                 }
             }
             Intent::MoveMenu => {
-                let (has_selection, inside, boxes, at) = {
+                let (has_selection, has_references, inside, boxes, at) = {
                     let model = self.model.borrow();
                     let workspace = model.organizer.as_ref().ok_or("收纳不可用")?;
                     let has_selection = !model.input.selected().is_empty();
-                    let inside = model.geometry.homes.iter().any(|(id, (_, home))| {
-                        model.input.selected().contains(id) && matches!(home, Home::Box(_))
-                    });
+                    let has_references = model
+                        .input
+                        .selected()
+                        .iter()
+                        .any(|id| model.geometry.references.contains_key(id));
+                    let inside = !has_references
+                        && model.geometry.homes.iter().any(|(id, (_, home))| {
+                            model.input.selected().contains(id) && matches!(home, Home::Box(_))
+                        });
                     let at = model
                         .input
                         .focus()
@@ -2268,6 +2432,7 @@ impl Window {
                         });
                     (
                         has_selection,
+                        has_references,
                         inside,
                         workspace
                             .model
@@ -2295,6 +2460,27 @@ impl Window {
                     n => Home::Box(boxes.get(n.saturating_sub(2)).ok_or("盒子已不存在")?.id),
                 };
                 let mut model = self.model.borrow_mut();
+                if has_references {
+                    let Home::Box(id) = home else {
+                        return Ok(());
+                    };
+                    if let Some(&first) = model.input.selected().first()
+                        && let Some(grip) = model.geometry.capture_grip(
+                            &model.visuals,
+                            model.input.selected(),
+                            first,
+                            Point::default(),
+                        )
+                        && let Some(command) = DragGrip::box_command(
+                            id,
+                            grip.items.iter().filter(|row| row.home != home).collect(),
+                            None,
+                        )
+                    {
+                        model.commit_organizer(command)?;
+                    }
+                    return Ok(());
+                }
                 let items = model.geometry.selected_moving_home(
                     &model.visuals,
                     model.input.selected(),

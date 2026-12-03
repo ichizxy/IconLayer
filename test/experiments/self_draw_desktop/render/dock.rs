@@ -58,6 +58,9 @@ impl Device {
                         scene,
                         Appearance {
                             hot,
+                            selected: decoration
+                                .instance
+                                .is_some_and(|id| scene.selected.contains(&id)),
                             opacity: 1.0,
                             ..Default::default()
                         },

@@ -150,6 +150,12 @@ pub struct DesktopPlacement {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct BoxSelectionItem {
+    pub item: ItemId,
+    pub reference_from: Option<BoxId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ItemView {
     #[serde(flatten)]
     pub item: CatalogItem,
@@ -298,6 +304,12 @@ pub enum Command {
         #[serde(default)]
         before: Option<TileKey>,
     },
+    #[serde(skip_deserializing)]
+    PlaceBoxSelection {
+        id: BoxId,
+        items: Vec<BoxSelectionItem>,
+        before: Option<TileKey>,
+    },
     SetPinned {
         item: ItemId,
         pinned: bool,
@@ -320,6 +332,10 @@ pub enum Command {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
+    BoxSelectionPlaced {
+        id: BoxId,
+        items: Vec<BoxSelectionItem>,
+    },
     DesktopPlacementModeChanged {
         mode: DesktopPlacementMode,
     },
@@ -1041,24 +1057,41 @@ impl Organizer {
                 item,
                 before,
             } => {
-                self.require(&item)?;
-                Self::require_box(next, Home::Box(from))?;
-                Self::require_box(next, Home::Box(to))?;
-                if next.home(&item) == Home::Box(from) || !next.boxes[&from].has_pin(&item) {
+                self.move_box_reference(next, from, to, &item, before)?;
+                (*next != self.layout).then_some(Change::BoxReferenceMoved { item, from, to })
+            }
+            Command::PlaceBoxSelection { id, items, before } => {
+                let keys: BTreeSet<_> = items.iter().map(|row| &row.item).collect();
+                if keys.len() != items.len() || items.is_empty() {
                     return Err(ModelError::InvalidPlacement);
                 }
-                let key = TileKey::Item { item: item.clone() };
-                if from == to {
-                    Self::container(next, to)?.move_tile(key, before)?;
-                } else {
-                    let destination = Self::container(next, to)?;
-                    destination.pin(vec![item.clone()], before.clone())?;
-                    if before.is_none() {
-                        destination.move_tile(key, None)?;
-                    }
-                    Self::container(next, from)?.unpin(&item);
+                let owners: Vec<_> = items
+                    .iter()
+                    .filter(|row| row.reference_from.is_none())
+                    .map(|row| ItemPlacement {
+                        item: row.item.clone(),
+                        position: None,
+                    })
+                    .collect();
+                if !owners.is_empty() {
+                    self.place_items(next, owners, Home::Box(id), before.clone())?;
                 }
-                (*next != self.layout).then_some(Change::BoxReferenceMoved { item, from, to })
+                // Apply the same global insertion anchor in picked order.
+                // This places pins and owners in one transaction, not one
+                // move (and one undo record) per displayed instance.
+                for row in &items {
+                    if let Some(from) = row.reference_from {
+                        self.move_box_reference(next, from, id, &row.item, before.clone())?;
+                    } else {
+                        Self::container(next, id)?.move_tile(
+                            TileKey::Item {
+                                item: row.item.clone(),
+                            },
+                            before.clone(),
+                        )?;
+                    }
+                }
+                (*next != self.layout).then_some(Change::BoxSelectionPlaced { id, items })
             }
             Command::SetPinned { item, pinned } => {
                 self.require(&item)?;
@@ -1141,6 +1174,34 @@ impl Organizer {
             }
             Command::Undo => unreachable!(),
         })
+    }
+
+    fn move_box_reference(
+        &self,
+        next: &mut LayoutState,
+        from: BoxId,
+        to: BoxId,
+        item: &ItemId,
+        before: Option<TileKey>,
+    ) -> Result<(), ModelError> {
+        self.require(item)?;
+        Self::require_box(next, Home::Box(from))?;
+        Self::require_box(next, Home::Box(to))?;
+        if next.home(item) == Home::Box(from) || !next.boxes[&from].has_pin(item) {
+            return Err(ModelError::InvalidPlacement);
+        }
+        let key = TileKey::Item { item: item.clone() };
+        if from == to {
+            Self::container(next, to)?.move_tile(key, before)?;
+        } else {
+            let destination = Self::container(next, to)?;
+            destination.pin(vec![item.clone()], before.clone())?;
+            if before.is_none() {
+                destination.move_tile(key, None)?;
+            }
+            Self::container(next, from)?.unpin(item);
+        }
+        Ok(())
     }
 
     fn place_items(

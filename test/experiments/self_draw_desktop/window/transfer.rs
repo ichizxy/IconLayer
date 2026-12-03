@@ -634,7 +634,8 @@ impl Window {
                     .form,
             }));
         }
-        Some(Outbound::Selection(model.drag_grip(point, delta?)?))
+        let grip = model.drag_grip(point, delta?)?;
+        (!grip.has_references()).then_some(Outbound::Selection(grip))
     }
 
     pub(super) fn start_transfer(&self, window: HWND, source: Outbound) {
