@@ -926,5 +926,7 @@ fn desktop_into_box() -> Result<()> {
     Ok(())
 }
 
+#[path = "OrganizerBoxGestureCheck.rs"]
+mod box_gesture;
 #[path = "OrganizerOriginReturnCheck.rs"]
 mod origin_return;
