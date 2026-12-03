@@ -1944,20 +1944,46 @@ impl Model {
     }
 
     pub(super) fn use_shell_folder(&self, at: Point) -> bool {
+        self.shell_folder_at(at, self.input.selected()).is_some()
+    }
+
+    // The preview may give a loose fixture source to Shell. A contained
+    // owner or a displayed reference makes the *whole* group logical.
+    // Check this before translating instance IDs to their source paths.
+    pub(super) fn shell_folder_at(&self, at: Point, sources: &BTreeSet<usize>) -> Option<usize> {
         if self.live
+            || sources.is_empty()
             || self.dock_destination(at).is_some()
             || self.geometry.panel_at(at).is_some()
-            || self.geometry.homes.iter().any(|(id, (_, home))| {
-                matches!(home, Home::Box(_)) && self.input.selected().contains(id)
+            || sources.iter().any(|id| {
+                self.geometry.references.contains_key(id)
+                    || matches!(self.geometry.homes.get(id), Some((_, Home::Box(_))))
             })
         {
-            return false;
+            return None;
         }
         let layout = self.hit_layout();
-        self.input.hit(&layout, at).is_some_and(|id| {
-            !self.input.selected().contains(&id)
-                && self.hits.iter().any(|item| item.id == id && item.folder)
+        self.input.hit(&layout, at).filter(|id| {
+            !sources.contains(id) && self.hits.iter().any(|item| item.id == *id && item.folder)
         })
+    }
+
+    pub(super) fn selection_into_box(&self, id: BoxId) -> Option<Command> {
+        let selected = self.input.selected();
+        let grip = self.geometry.capture_grip(
+            &self.visuals,
+            selected,
+            *selected.first()?,
+            Point::default(),
+        )?;
+        DragGrip::box_command(
+            id,
+            grip.items
+                .iter()
+                .filter(|row| row.home != Home::Box(id))
+                .collect(),
+            None,
+        )
     }
 
     /// Some means the furniture owns this input; an empty intent still
@@ -2217,7 +2243,7 @@ impl Window {
                 model.commit_organizer(command)?;
             }
             Intent::BoxMenu(id, point) => {
-                let (title, background, selected, from_here) = {
+                let (title, background, move_in, from_here) = {
                     let model = self.model.borrow();
                     let snapshot = model
                         .organizer
@@ -2230,11 +2256,7 @@ impl Window {
                         .into_iter()
                         .find(|view| view.id == id)
                         .ok_or("盒子已不存在")?;
-                    let items = model.geometry.selected_moving_home(
-                        &model.visuals,
-                        model.input.selected(),
-                        Home::Box(id),
-                    );
+                    let items = model.selection_into_box(id);
                     let from_here = model
                         .geometry
                         .selected(&model.visuals, model.input.selected())
@@ -2259,7 +2281,7 @@ impl Window {
                     backgrounds.check(index, background == value);
                 }
                 menu.add_submenu("背景…", backgrounds)?;
-                menu.add(2, "将选中项目移入此盒\tCtrl+M", !selected.is_empty())?;
+                menu.add(2, "将选中项目移入此盒\tCtrl+M", move_in.is_some())?;
                 menu.add(3, "从盒子移出所选项目", !from_here.is_empty())?;
                 menu.add(4, "解散盒子（保留文件）", true)?;
                 menu.add(5, "转为 Dock", true)?;
@@ -2267,11 +2289,7 @@ impl Window {
                 let command = match menu.open(window, point)? {
                     1 => shell::prompt_box_title(window, &title)?
                         .map(|title| Command::RenameBox { id, title }),
-                    2 => Some(Command::PlaceItems {
-                        items: selected,
-                        home: Home::Box(id),
-                        before: None,
-                    }),
+                    2 => move_in,
                     3 => Some(Command::PlaceItems {
                         items: from_here,
                         home: Home::Desktop,
@@ -2409,19 +2427,23 @@ impl Window {
                 }
             }
             Intent::MoveMenu => {
-                let (has_selection, has_references, inside, boxes, at) = {
+                let (move_out, boxes, at) = {
                     let model = self.model.borrow();
                     let workspace = model.organizer.as_ref().ok_or("收纳不可用")?;
-                    let has_selection = !model.input.selected().is_empty();
                     let has_references = model
                         .input
                         .selected()
                         .iter()
                         .any(|id| model.geometry.references.contains_key(id));
-                    let inside = !has_references
-                        && model.geometry.homes.iter().any(|(id, (_, home))| {
-                            model.input.selected().contains(id) && matches!(home, Home::Box(_))
-                        });
+                    let move_out = if has_references {
+                        Vec::new()
+                    } else {
+                        model.geometry.selected_moving_home(
+                            &model.visuals,
+                            model.input.selected(),
+                            Home::Desktop,
+                        )
+                    };
                     let at = model
                         .input
                         .focus()
@@ -2431,74 +2453,39 @@ impl Window {
                             y: v.icon.bottom,
                         });
                     (
-                        has_selection,
-                        has_references,
-                        inside,
+                        move_out,
                         workspace
                             .model
                             .containers()
                             .filter(|view| view.form == ContainerForm::Box)
-                            .cloned()
+                            .map(|view| (view.title.clone(), model.selection_into_box(view.id)))
                             .collect::<Vec<_>>(),
                         at,
                     )
                 };
-                if !has_selection || boxes.is_empty() {
+                if move_out.is_empty() && boxes.iter().all(|(_, plan)| plan.is_none()) {
                     return Ok(());
                 }
                 let menu = Menu::new()?;
-                if inside {
+                if !move_out.is_empty() {
                     menu.add(1, "移出盒子", true)?;
                 }
-                for (index, view) in boxes.iter().enumerate() {
-                    menu.add(index + 2, &view.title.replace('&', "&&"), true)?;
+                for (index, (title, plan)) in boxes.iter().enumerate() {
+                    menu.add(index + 2, &title.replace('&', "&&"), plan.is_some())?;
                 }
                 let picked = menu.open(window, at)? as usize;
-                let home = match picked {
-                    0 => return Ok(()),
-                    1 if inside => Home::Desktop,
-                    n => Home::Box(boxes.get(n.saturating_sub(2)).ok_or("盒子已不存在")?.id),
+                let command = match picked {
+                    0 => None,
+                    1 if !move_out.is_empty() => Some(Command::PlaceItems {
+                        items: move_out,
+                        home: Home::Desktop,
+                        before: None,
+                    }),
+                    n if n >= 2 => boxes.into_iter().nth(n - 2).and_then(|(_, plan)| plan),
+                    _ => None,
                 };
-                let mut model = self.model.borrow_mut();
-                if has_references {
-                    let Home::Box(id) = home else {
-                        return Ok(());
-                    };
-                    if let Some(&first) = model.input.selected().first()
-                        && let Some(grip) = model.geometry.capture_grip(
-                            &model.visuals,
-                            model.input.selected(),
-                            first,
-                            Point::default(),
-                        )
-                        && let Some(command) = DragGrip::box_command(
-                            id,
-                            grip.items.iter().filter(|row| row.home != home).collect(),
-                            None,
-                        )
-                    {
-                        model.commit_organizer(command)?;
-                    }
-                    return Ok(());
-                }
-                let items = model.geometry.selected_moving_home(
-                    &model.visuals,
-                    model.input.selected(),
-                    home,
-                );
-                if !items.is_empty() {
-                    model.commit_organizer(match home {
-                        Home::Box(id) => Command::PlaceBoxItems {
-                            id,
-                            items: items.into_iter().map(|row| row.item).collect(),
-                            before: None,
-                        },
-                        Home::Desktop => Command::PlaceItems {
-                            items,
-                            home,
-                            before: None,
-                        },
-                    })?;
+                if let Some(command) = command {
+                    self.model.borrow_mut().commit_organizer(command)?;
                 }
             }
         }

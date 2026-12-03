@@ -1019,17 +1019,19 @@ impl Model {
         if self.live {
             return;
         }
-        if self.organizer.is_some() && !self.pointer.is_some_and(|p| self.use_shell_folder(p)) {
-            self.drag = None;
-            self.effect = DROPEFFECT_NONE;
-            return;
-        }
         let target = self.input.drag().and_then(|d| d.target);
         let Some((id, point)) = target.zip(self.pointer) else {
             self.drag = None;
             self.effect = DROPEFFECT_NONE;
             return;
         };
+        if self.organizer.is_some()
+            && self.shell_folder_at(point, self.input.selected()) != Some(id)
+        {
+            self.drag = None;
+            self.effect = DROPEFFECT_NONE;
+            return;
+        }
         if self.drag.as_ref().is_none_or(|(current, _)| *current != id) {
             self.drag = None;
             let ids: Vec<_> = self.input.selected().iter().copied().collect();
@@ -1660,9 +1662,19 @@ impl Window {
                 let (drag, point, paths, folder, modifiers) = {
                     let mut model = self.model.borrow_mut();
                     model.effect = DROPEFFECT_NONE;
+                    let drag = model.drag.take();
+                    let point = model.pointer.ok_or("拖放缺少指针位置")?;
+                    if model.organizer.is_some()
+                        && model.shell_folder_at(point, &items.iter().copied().collect())
+                            != Some(target)
+                    {
+                        drop(model);
+                        drop(drag);
+                        return Ok(());
+                    }
                     (
-                        model.drag.take(),
-                        model.pointer.ok_or("拖放缺少指针位置")?,
+                        drag,
+                        point,
                         model.paths(&items)?,
                         model.paths(&[target])?.remove(0),
                         model.modifiers,

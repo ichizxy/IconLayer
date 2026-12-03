@@ -792,6 +792,7 @@ fn box_marquee_moves_reference_instances_but_not_their_primary_owners() -> Resul
         (p(45, 160), false),
         (p(45, 260), false),
         (p(45, 430), false),
+        (p(1030, 560), true),
     ];
     for mixed in [false, true] {
         let mut model = organizer_replay(&seeds, None)?;
@@ -863,6 +864,32 @@ fn box_marquee_moves_reference_instances_but_not_their_primary_owners() -> Resul
         );
         let pin = model.geometry.references[&refs[0]].hit.image;
         let grab = p((pin.left + pin.right) / 2, (pin.top + pin.bottom) / 2);
+        if !mixed {
+            // Only the normal fixture PreviewHost has this Shell drop path.
+            model.live = false;
+            let f = model
+                .visuals
+                .iter()
+                .find(|v| v.item.id == 4)
+                .unwrap()
+                .item
+                .image;
+            let folder = p((f.left + f.right) / 2, (f.top + f.bottom) / 2);
+            assert_eq!(model.input.hit(&model.hit_layout(), folder), Some(4));
+            assert!(
+                !model.use_shell_folder(folder),
+                "pure references must not negotiate a physical folder drop"
+            );
+            assert_eq!(model.shell_folder_at(folder, &BTreeSet::from([0])), Some(4));
+            model.send(Event::LeftDown(grab, plain, 200));
+            model.send(Event::Move(folder, plain));
+            assert_eq!(model.input.drag().unwrap().target, Some(4));
+            assert!(matches!(
+                model.organize_input(Event::LeftUp(folder, plain, 220)),
+                Some(None)
+            ));
+            model.live = true;
+        }
         assert!(model.dock_input(Event::RightDown(grab)).is_none());
         assert!(model.organize_input(Event::RightDown(grab)).is_none());
         model.send(Event::RightDown(grab));
@@ -870,6 +897,10 @@ fn box_marquee_moves_reference_instances_but_not_their_primary_owners() -> Resul
             matches!(model.send(Event::RightUp(grab)), Some(Action::Context { target: ContextTarget::Items(ids), .. }) if model.source_ids(&ids) == expected_sources)
         );
         let before = model.organizer.as_ref().unwrap().model.snapshot();
+        assert!(model.selection_into_box(BoxId(1)).is_none());
+        let menu_plan = model
+            .selection_into_box(BoxId(2))
+            .expect("enable whole box selection");
         let old_loose = model
             .visuals
             .iter()
@@ -891,6 +922,7 @@ fn box_marquee_moves_reference_instances_but_not_their_primary_owners() -> Resul
         else {
             return Err("没有提交所选引用组".into());
         };
+        assert_eq!(command, menu_plan);
         model.commit_organizer(command)?;
         let after = model.organizer.as_ref().unwrap().model.snapshot();
         assert_eq!(after.revision, before.revision + 1);
