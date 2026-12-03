@@ -664,6 +664,120 @@ fn an_own_cell_or_same_home_menu_does_not_reorder_but_body_end_does() -> Result<
 }
 
 #[test]
+fn box_marquee_is_clipped_and_routes_the_same_selection_to_keyboard_and_menu() -> Result<()> {
+    use organizer::{BoxBackground, BoxId, Command};
+    let seeds = [
+        (p(45, 60), false),
+        (p(45, 160), false),
+        (p(45, 260), false),
+        (p(520, 420), false),
+        (p(716, 560), false),
+    ];
+    let route = |model: &mut Model, event| {
+        if model.organize_input(event).is_some() {
+            None
+        } else {
+            model.send(event)
+        }
+    };
+    for background in [BoxBackground::Opaque, BoxBackground::Transparent] {
+        let mut model = organizer_replay(&seeds, None)?;
+        model_box(&mut model, "框选", 45, 65, 350, 320)?;
+        model_box(&mut model, "邻盒", 430, 65, 320, 280)?;
+        model.commit_organizer(Command::SetBoxBackground {
+            id: BoxId(1),
+            background,
+        })?;
+        for (i, id) in [(0, 1), (1, 1), (2, 2)] {
+            model.commit_organizer(Command::Place {
+                item: model.entries[i].identity.clone(),
+                home: Home::Box(BoxId(id)),
+            })?;
+        }
+        model.commit_organizer(Command::AddSeparator {
+            id: BoxId(1),
+            before: None,
+        })?;
+        let body = model.geometry.panels[0].body;
+        let origin = p(body.left + 4, body.top + 2);
+        let outside = p(790, 618);
+        let plain = Modifiers::default();
+        let inside = |model: &Model, id| {
+            let icon = model
+                .visuals
+                .iter()
+                .find(|v| v.item.id == id)
+                .unwrap()
+                .item
+                .image;
+            p((icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2)
+        };
+        if background == BoxBackground::Transparent {
+            let loose = inside(&model, 3);
+            assert!(body.contains(loose));
+            assert_eq!(model.input.hit(&model.hit_layout(), loose), Some(3));
+        }
+        assert!(model.input.hit(&model.hit_layout(), origin).is_none());
+        let before = model.organizer.as_ref().unwrap().model.snapshot();
+        model.send(Event::Focus(true));
+        assert_eq!(route(&mut model, Event::LeftDown(origin, plain, 100)), None);
+        assert!(model.input.box_marquee());
+        route(&mut model, Event::Move(outside, plain));
+        let frame = model.input.marquee().unwrap();
+        assert_eq!(frame.left, origin.x);
+        assert_eq!(frame.top, origin.y);
+        assert_eq!(frame.right, body.right - model.profile.px(2));
+        assert_eq!(frame.bottom, body.bottom - model.profile.px(2));
+        assert_eq!(model.input.selected(), &BTreeSet::from([0, 1]));
+        assert_eq!(route(&mut model, Event::LeftUp(outside, plain, 130)), None);
+        assert!(model.input.marquee().is_none());
+        assert_eq!(model.organizer.as_ref().unwrap().model.snapshot(), before);
+        assert_eq!(
+            route(&mut model, Event::Key(Key::Enter, plain)),
+            Some(Action::Open(vec![0, 1]))
+        );
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..plain
+        };
+        route(&mut model, Event::LeftDown(origin, ctrl, 200));
+        route(&mut model, Event::Move(outside, ctrl));
+        assert!(model.input.selected().is_empty());
+        route(&mut model, Event::Key(Key::Escape, plain));
+        assert!(model.input.marquee().is_none());
+        assert_eq!(model.input.selected(), &BTreeSet::from([0, 1]));
+        let a = inside(&model, 0);
+        assert_eq!(route(&mut model, Event::RightDown(a)), None);
+        assert_eq!(
+            route(&mut model, Event::RightUp(a)),
+            Some(Action::Context {
+                target: ContextTarget::Items(vec![0, 1]),
+                point: a,
+            })
+        );
+        route(&mut model, Event::LeftDown(a, plain, 500));
+        let other_body = model.geometry.panels[1].body;
+        let drop = p(other_body.right - 32, other_body.bottom - 28);
+        route(&mut model, Event::Move(drop, plain));
+        let Some(Some(organization::Intent::Commit(command))) =
+            model.organize_input(Event::LeftUp(drop, plain, 550))
+        else {
+            return Err("框选组未进入常规盒拖动".into());
+        };
+        model.commit_organizer(command)?;
+        let after = model.organizer.as_ref().unwrap().model.snapshot();
+        assert!(after.boxes[0].members.is_empty());
+        assert_eq!(
+            after.boxes[1].members,
+            [2, 0, 1].map(|i| model.entries[i].identity.clone())
+        );
+        assert_eq!(after.revision, before.revision + 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_pending_catalogue_waits_for_box_move_and_resize_then_includes_arrival() -> Result<()> {
     use organization::Intent;
     let before = [(p(45, 60), false)];

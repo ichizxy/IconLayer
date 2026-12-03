@@ -473,6 +473,13 @@ struct Marquee {
     // change the selection footprint midway through this rubber band.
     expanded: Option<usize>,
     rect: Option<Rect>,
+    scope: Option<MarqueeScope>,
+}
+
+struct MarqueeScope {
+    bounds: Rect,
+    members: BTreeSet<usize>,
+    covers: Vec<Rect>,
 }
 
 struct RightPress {
@@ -531,6 +538,20 @@ impl Input {
         match self.gesture.as_ref() {
             Some(Gesture::Marquee(m)) => m.rect,
             _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn box_marquee(&self) -> bool {
+        matches!(&self.gesture, Some(Gesture::Marquee(m)) if m.scope.is_some())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_marquee_covers(&mut self, covers: Vec<Rect>) {
+        if let Some(Gesture::Marquee(m)) = &mut self.gesture
+            && let Some(scope) = &mut m.scope
+        {
+            scope.covers = covers;
         }
     }
 
@@ -680,20 +701,46 @@ impl Input {
                 drag: None,
             }));
         } else {
-            self.range_base = None;
-            self.last_click = None;
-            let baseline = self.selection.clone();
-            let expanded = self.raised();
-            if !mods.ctrl && !mods.shift {
-                self.selection.clear();
-            }
-            self.gesture = Some(Gesture::Marquee(Marquee {
-                origin: p,
-                baseline,
-                expanded,
-                rect: None,
-            }));
+            self.start_marquee(p, mods, None);
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn begin_box_marquee(
+        &mut self,
+        p: Point,
+        mods: Modifiers,
+        bounds: Rect,
+        members: BTreeSet<usize>,
+    ) {
+        self.start_marquee(
+            p,
+            mods,
+            Some(MarqueeScope {
+                bounds,
+                members,
+                covers: Vec::new(),
+            }),
+        );
+    }
+
+    fn start_marquee(&mut self, p: Point, mods: Modifiers, scope: Option<MarqueeScope>) {
+        self.range_base = None;
+        self.last_click = None;
+        let baseline = self.selection.clone();
+        let expanded = self.raised();
+        // A click in box empty space was not a selection change. Wait until
+        // the drag threshold before changing its selection as well.
+        if scope.is_none() && !mods.ctrl && !mods.shift {
+            self.selection.clear();
+        }
+        self.gesture = Some(Gesture::Marquee(Marquee {
+            origin: p,
+            baseline,
+            expanded,
+            rect: None,
+            scope,
+        }));
     }
 
     fn left_up(
@@ -804,7 +851,11 @@ impl Input {
             }
             Some(Gesture::Marquee(m)) => {
                 if m.rect.is_some() || limits.dragged(m.origin, p) {
-                    m.rect = Rect::covering(m.origin, p).intersection(layout.grid.bounds);
+                    let bounds = m
+                        .scope
+                        .as_ref()
+                        .map_or(layout.grid.bounds, |scope| scope.bounds);
+                    m.rect = Rect::covering(m.origin, p).intersection(bounds);
                 }
                 update_marquee(m, layout, &mut self.selection, mods);
             }
@@ -955,17 +1006,37 @@ fn update_marquee(
 ) {
     let baseline = &marquee.baseline;
     let Some(rect) = marquee.rect else {
-        if mods.ctrl || mods.shift {
+        if marquee.scope.is_some() || mods.ctrl || mods.shift {
             *selected = baseline.clone();
         } else {
             selected.clear();
         }
         return;
     };
-    let inside = layout
-        .items
-        .iter()
-        .filter(|item| layout.exposed_in(item, rect, marquee.expanded, true));
+    let exposed = marquee
+        .scope
+        .as_ref()
+        .filter(|scope| !scope.covers.is_empty())
+        .map(|scope| {
+            let mut exposed = vec![rect];
+            for &cover in &scope.covers {
+                exposed = exposed
+                    .into_iter()
+                    .flat_map(|r| subtract(r, cover))
+                    .collect();
+            }
+            exposed
+        });
+    let exposed = exposed.as_deref().unwrap_or(std::slice::from_ref(&rect));
+    let inside = layout.items.iter().filter(|item| {
+        marquee
+            .scope
+            .as_ref()
+            .is_none_or(|scope| scope.members.contains(&item.id))
+            && exposed
+                .iter()
+                .any(|&area| layout.exposed_in(item, area, marquee.expanded, true))
+    });
     selected.ids = if mods.ctrl || mods.shift {
         baseline.ids.clone()
     } else {

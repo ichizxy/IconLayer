@@ -273,6 +273,16 @@ struct InsertionAt {
 }
 
 impl Panel {
+    fn marquee_bounds(&self, p: &Profile) -> Rect {
+        let edge = p.px(2).max(1);
+        Rect {
+            left: self.body.left + edge,
+            right: self.body.right - edge,
+            bottom: self.body.bottom - edge,
+            ..self.body
+        }
+    }
+
     fn insertion_at(&self, p: &Profile, point: Point) -> InsertionAt {
         let slots = &self.slots;
         let step = p.grid.step;
@@ -1805,7 +1815,7 @@ impl Model {
                 self.organizer_aim = None;
                 None
             }
-            Event::LeftDown(point, _, _) if !self.input.tracking() => {
+            Event::LeftDown(point, mods, _) if !self.input.tracking() => {
                 self.organizer_aim = None;
                 let hit = self.input.hit(&self.hit_layout(), point);
                 self.organizer_press = if self
@@ -1834,10 +1844,29 @@ impl Model {
                 } else {
                     None
                 };
-                if self.organizer_press.is_some()
-                    || (hit.is_none() && self.geometry.panel_at(point).is_some())
-                {
+                if self.organizer_press.is_some() {
                     self.input.reset_click_pair();
+                    return Some(None);
+                }
+                if hit.is_none()
+                    && let Some(panel) = self.geometry.panel_at(point)
+                {
+                    let bounds = panel.marquee_bounds(&self.profile);
+                    if bounds.contains(point) && !self.dock_furniture_at(point) {
+                        let members = self
+                            .geometry
+                            .homes
+                            .iter()
+                            .filter_map(|(&id, (_, home))| {
+                                (*home == Home::Box(panel.id)).then_some(id)
+                            })
+                            .collect();
+                        self.input.begin_box_marquee(point, mods, bounds, members);
+                        self.modifiers = mods;
+                        self.hover = None;
+                    } else {
+                        self.input.reset_click_pair();
+                    }
                     return Some(None);
                 }
                 None

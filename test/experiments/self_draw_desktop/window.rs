@@ -25,7 +25,7 @@ use windows::{
         System::Ole::*,
         UI::WindowsAndMessaging::*,
     },
-    core::w,
+    core::{PCWSTR, w},
 };
 use windows_sys::Win32::UI::{
     Controls::WM_MOUSELEAVE, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse as keys,
@@ -219,6 +219,38 @@ impl Model {
             || self.dock.tracking()
             || self.blank.tracking()
             || self.outbound_drag.is_some()
+    }
+
+    fn box_gesture_tracking(&self) -> bool {
+        matches!(
+            self.organizer_press,
+            Some(organization::Press::Shape { .. })
+        ) || self.input.box_marquee()
+    }
+
+    fn client_cursor(&self, point: Point) -> PCWSTR {
+        use organization::Press;
+        if !self.content_visible() {
+            return IDC_ARROW;
+        }
+        if let Some(Press::Shape { resize, .. }) = self.organizer_press {
+            return if resize { IDC_SIZENWSE } else { IDC_SIZEALL };
+        }
+        if self.input.tracking() {
+            return IDC_ARROW;
+        }
+        if self.dock_furniture_at(point) {
+            return IDC_HAND;
+        }
+        if let Some(panel) = self.geometry.panel_at(point) {
+            if panel.resize.contains(point) {
+                return IDC_SIZENWSE;
+            }
+            if panel.header.contains(point) && !panel.menu.contains(point) {
+                return IDC_SIZEALL;
+            }
+        }
+        IDC_ARROW
     }
 
     fn layout(&mut self) -> Result<()> {
@@ -793,6 +825,27 @@ impl Model {
             | Event::Modifiers(mods) => self.modifiers = mods,
             _ => {}
         }
+        if self.input.box_marquee()
+            && matches!(
+                event,
+                Event::Move(..) | Event::LeftUp(..) | Event::Modifiers(..)
+            )
+        {
+            let covers = self
+                .dock
+                .motion
+                .frames(&self.geometry.docks)
+                .flat_map(|frame| {
+                    [
+                        (frame.opacity > 0.0).then_some(frame.plate),
+                        frame.dock.settings.auto_hide.then_some(frame.handle),
+                    ]
+                    .into_iter()
+                    .flatten()
+                })
+                .collect();
+            self.input.set_marquee_covers(covers);
+        }
         let layout = Layout {
             items: &self.hits,
             grid: self.profile.grid,
@@ -904,7 +957,8 @@ impl Model {
                 hot: if box_hot.is_some() { None } else { *hover },
                 box_hot: box_hot.as_ref(),
                 hidden_labels: &hidden_labels,
-                marquee: input.marquee(),
+                // A box outline must not tint loose icons visible through it.
+                marquee: input.marquee().map(|rect| (rect, !input.box_marquee())),
                 drag,
                 folder_highlight: ole_folder
                     .or_else(|| target.filter(|_| *effect != DROPEFFECT_NONE)),
@@ -1025,6 +1079,7 @@ impl Model {
             "box_hover": box_hot.map(|(id, key)| json!({ "id":id, "key":key })),
             "focus": self.input.focus(), "anchor": self.input.anchor(),
             "selected": self.input.selected(), "marquee": self.input.marquee().map(rect),
+            "box_preview": self.organizer_aim.map(rect),
             "drag": self.input.drag().map(|drag| json!({
                 "delta": pt(drag.delta), "target": drag.target, "effect": effect_name(self.effect),
                 "placements": drag.placements.iter().map(|p| json!({"id":p.id, "cell":pt(p.cell)})).collect::<Vec<_>>(),
@@ -1084,6 +1139,48 @@ fn effect_name(effect: DROPEFFECT) -> &'static str {
 }
 
 impl Window {
+    fn box_gesture_tracking(&self) -> bool {
+        self.model
+            .try_borrow()
+            .is_ok_and(|model| model.box_gesture_tracking())
+    }
+
+    fn set_client_cursor(&self, point: Option<Point>) -> bool {
+        let id = point
+            .and_then(|at| {
+                self.model
+                    .try_borrow()
+                    .ok()
+                    .map(|model| model.client_cursor(at))
+            })
+            .unwrap_or(IDC_ARROW);
+        if let Ok(cursor) = unsafe { LoadCursorW(None, id) } {
+            unsafe { SetCursor(Some(cursor)) };
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel_client_gestures(&self, window: HWND, force: bool) {
+        if let Ok(mut model) = self.model.try_borrow_mut() {
+            if force || model.tracking() {
+                model.blank.cancel();
+                model.drag = None;
+                model.effect = DROPEFFECT_NONE;
+                model.outbound_press.clear();
+                model.pointer = None;
+            }
+            model.dock_input(Event::Cancel);
+            model.organize_input(Event::Cancel);
+            model.send(Event::Cancel);
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(window), None, false);
+        }
+        self.report();
+    }
+
     fn install_badge_rasters(&self, window: HWND, updates: Vec<(usize, Raster)>) {
         let mut model = self.model.borrow_mut();
         let mut has_custom = false;
@@ -1237,6 +1334,10 @@ impl Window {
                 && keys::GetCapture() != window.0
             {
                 keys::SetCapture(window.0);
+                if keys::GetCapture() != window.0 && self.box_gesture_tracking() {
+                    self.cancel_client_gestures(window, true);
+                    return;
+                }
             } else if !capture && keys::GetCapture() == window.0 {
                 keys::ReleaseCapture();
             }
@@ -1609,6 +1710,30 @@ fn client(long: LPARAM) -> Point {
         y: (long.0 >> 16) as i16 as i32,
     }
 }
+
+fn in_client(window: HWND, point: Point) -> bool {
+    let mut area = windows::Win32::Foundation::RECT::default();
+    unsafe { GetClientRect(window, &mut area) }.is_ok()
+        && (area.left..area.right).contains(&point.x)
+        && (area.top..area.bottom).contains(&point.y)
+}
+
+fn current_client_pointer(window: HWND, require_target: bool) -> Option<Point> {
+    let mut point = POINT::default();
+    unsafe {
+        GetCursorPos(&mut point).ok()?;
+        if (require_target && WindowFromPoint(point) != window)
+            || !ScreenToClient(window, &mut point).as_bool()
+        {
+            return None;
+        }
+    }
+    let at = Point {
+        x: point.x,
+        y: point.y,
+    };
+    in_client(window, at).then_some(at)
+}
 fn modifiers() -> Modifiers {
     let down = |v: u16| unsafe { keys::GetKeyState(v as i32) < 0 };
     Modifiers {
@@ -1667,43 +1792,35 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
                 let p = client(l);
-                let event = if message == WM_RBUTTONUP {
+                let inside = in_client(window, p);
+                let finishing_box = message == WM_LBUTTONUP && state.box_gesture_tracking();
+                let event = if finishing_box && !inside {
+                    Event::Cancel
+                } else if message == WM_RBUTTONUP {
                     Event::RightUp(p)
                 } else {
                     Event::LeftUp(p, mouse_modifiers(w), GetMessageTime() as u32)
                 };
-                state.dispatch(window, event, Some(Some(p)));
+                state.dispatch(window, event, Some(inside.then_some(p)));
+                if finishing_box && inside {
+                    state.set_client_cursor(Some(p));
+                }
                 LRESULT(0)
             }
             WM_SETCURSOR if l.0 & 0xffff == HTCLIENT as isize => {
-                let cursor = state.model.try_borrow().ok().and_then(|model| {
-                    if !model.content_visible() {
-                        return None;
-                    }
-                    let point = model.pointer?;
-                    if model.dock_furniture_at(point) {
-                        return Some(IDC_HAND);
-                    }
-                    let panel = model.geometry.panel_at(point)?;
-                    if panel.resize.contains(point) {
-                        Some(IDC_SIZENWSE)
-                    } else if panel.header.contains(point) && !panel.menu.contains(point) {
-                        Some(IDC_SIZEALL)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(cursor) = cursor
-                    && let Ok(cursor) = LoadCursorW(None, cursor)
-                {
-                    SetCursor(Some(cursor));
+                // This can precede WM_MOUSEMOVE, and the live class has no
+                // default cursor. Own the client arrow as well as the grips.
+                if state.set_client_cursor(current_client_pointer(window, false)) {
                     LRESULT(1)
                 } else {
                     DefWindowProcW(window, message, w, l)
                 }
             }
             WM_MOUSEMOVE => {
+                use windows::Win32::System::SystemServices::MK_LBUTTON;
                 let p = client(l);
+                let inside = in_client(window, p);
+                let captured = keys::GetCapture() == window.0;
                 let mut track = keys::TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<keys::TRACKMOUSEEVENT>() as u32,
                     dwFlags: keys::TME_LEAVE,
@@ -1711,24 +1828,45 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     dwHoverTime: 0,
                 };
                 keys::TrackMouseEvent(&mut track);
-                state.dispatch(window, Event::Move(p, mouse_modifiers(w)), Some(Some(p)));
+                let held = w.0 & MK_LBUTTON.0 as usize != 0;
+                if state.box_gesture_tracking() && (!held || !captured) {
+                    state.dispatch(window, Event::Cancel, Some(inside.then_some(p)));
+                    if inside {
+                        state.set_client_cursor(Some(p));
+                    }
+                } else {
+                    // During a capture Windows doesn't send WM_SETCURSOR.
+                    // Use the coordinates of this motion before OLE can take over.
+                    if captured || inside {
+                        state.set_client_cursor(Some(p));
+                    }
+                    state.dispatch(
+                        window,
+                        Event::Move(p, mouse_modifiers(w)),
+                        Some(inside.then_some(p)),
+                    );
+                }
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
                 let mut point = POINT::default();
                 if GetCursorPos(&mut point).is_ok() && ScreenToClient(window, &mut point).as_bool()
                 {
-                    state.dispatch(
-                        window,
+                    let event = if state.box_gesture_tracking()
+                        && (keys::GetCapture() != window.0
+                            || keys::GetKeyState(keys::VK_LBUTTON as i32) >= 0)
+                    {
+                        Event::Cancel
+                    } else {
                         Event::Move(
                             Point {
                                 x: point.x,
                                 y: point.y,
                             },
                             modifiers(),
-                        ),
-                        Some(None),
-                    );
+                        )
+                    };
+                    state.dispatch(window, event, Some(None));
                 }
                 LRESULT(0)
             }
@@ -1774,24 +1912,27 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 DefWindowProcW(window, message, w, l)
             }
             WM_CAPTURECHANGED | WM_CANCELMODE => {
-                if let Ok(mut model) = state.model.try_borrow_mut() {
-                    let tracking = model.tracking();
-                    if tracking || message == WM_CANCELMODE {
-                        model.blank.cancel();
-                    }
-                    model.dock_input(Event::Cancel);
-                    model.organize_input(Event::Cancel);
-                    model.send(Event::Cancel);
-                    if tracking || message == WM_CANCELMODE {
-                        model.drag = None;
-                        model.effect = DROPEFFECT_NONE;
-                    }
-                }
+                state.cancel_client_gestures(window, message == WM_CANCELMODE);
                 if message == WM_CANCELMODE && keys::GetCapture() == window.0 {
                     keys::ReleaseCapture();
                 }
-                let _ = InvalidateRect(Some(window), None, false);
-                state.report();
+                if keys::GetCapture().is_null()
+                    && let Some(at) = current_client_pointer(window, true)
+                {
+                    state.set_client_cursor(Some(at));
+                }
+                LRESULT(0)
+            }
+            WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
+                // A native WM_SYSCOMMAND move/size loop owns its own capture.
+                // Clear only the canvas gesture; don't release native capture.
+                state.cancel_client_gestures(window, true);
+                if message == WM_EXITSIZEMOVE
+                    && keys::GetCapture().is_null()
+                    && let Some(at) = current_client_pointer(window, true)
+                {
+                    state.set_client_cursor(Some(at));
+                }
                 LRESULT(0)
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {

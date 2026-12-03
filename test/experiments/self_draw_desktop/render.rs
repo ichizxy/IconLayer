@@ -568,7 +568,7 @@ pub(crate) struct Scene<'a> {
     pub hot: Option<usize>,
     pub box_hot: Option<&'a (organizer::BoxId, organizer::TileKey)>,
     pub hidden_labels: &'a BTreeSet<usize>,
-    pub marquee: Option<Rect>,
+    pub marquee: Option<(Rect, bool)>,
     pub drag: Option<&'a DragPreview>,
     pub folder_highlight: Option<usize>,
     pub drop_badge: Option<DropBadge>,
@@ -738,11 +738,13 @@ impl Device {
         self.organizer(scene);
         self.draw_box_decorations(scene);
         self.draw_items(scene, true);
-        self.draw_box_controls(scene);
-        if let Some(marquee) = scene.marquee {
-            self.fill(marquee, color(0, 120, 215, 48));
+        if let Some((marquee, fill)) = scene.marquee {
+            if fill {
+                self.fill(marquee, color(0, 120, 215, 48));
+            }
             self.border(marquee, color(0, 120, 215, 255));
         }
+        self.draw_box_controls(scene);
         if let Some(drag) = drag {
             let inserting = scene
                 .placement_preview

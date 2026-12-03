@@ -78,9 +78,8 @@ impl Class {
             if RegisterClassW(&WNDCLASSW {
                 hInstance: instance,
                 lpfnWndProc: procedure,
-                // The live layer is a desktop child, not a cursor owner.
-                // Leave WM_SETCURSOR to the Win32 parent/default route; a
-                // registered arrow would be reapplied during client hover.
+                // The shared procedure sets the client cursor; non-client
+                // requests still take the native parent/default route.
                 lpszClassName: name,
                 ..Default::default()
             }) == 0
