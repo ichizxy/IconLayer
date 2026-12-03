@@ -26,6 +26,148 @@ fn placement(item: &ItemId, cell: Point, profile: &Profile) -> DesktopPlacement 
     }
 }
 
+#[derive(Clone, Copy)]
+struct Lattice {
+    first: Point,
+    last: Point,
+    step: Point,
+}
+
+impl Lattice {
+    fn new(p: &Profile) -> Option<Self> {
+        let grid = p.grid;
+        let extent = |origin: i32, step: i32, start: i32, end: i32| {
+            let first = start + (origin - start).rem_euclid(step);
+            let end = end - step;
+            (first <= end).then(|| (first, end - (end - first).rem_euclid(step)))
+        };
+        let (left, right) = extent(
+            grid.origin.x,
+            grid.step.x,
+            grid.bounds.left,
+            grid.bounds.right,
+        )?;
+        let (top, bottom) = extent(
+            grid.origin.y,
+            grid.step.y,
+            grid.bounds.top,
+            grid.bounds.bottom,
+        )?;
+        Some(Self {
+            first: point(left, top),
+            last: point(right, bottom),
+            step: grid.step,
+        })
+    }
+
+    fn slots(self) -> impl Iterator<Item = Point> {
+        (self.first.x..=self.last.x)
+            .step_by(self.step.x as usize)
+            .flat_map(move |x| {
+                (self.first.y..=self.last.y)
+                    .step_by(self.step.y as usize)
+                    .map(move |y| point(x, y))
+            })
+    }
+
+    fn nearest(self, at: Point) -> Point {
+        let axis = |at: i32, first: i32, last: i32, step: i32| {
+            let delta = i64::from(at) - i64::from(first);
+            let step = i64::from(step);
+            let rounded = (delta + step / 2).div_euclid(step) * step + i64::from(first);
+            rounded.clamp(i64::from(first), i64::from(last)) as i32
+        };
+        point(
+            axis(at.x, self.first.x, self.last.x, self.step.x),
+            axis(at.y, self.first.y, self.last.y, self.step.y),
+        )
+    }
+
+    fn land_group(self, grip: &DragGrip, desired: Point, all_loose: bool) -> Option<Landing> {
+        // Project the old spatial arrangement once. A common translation
+        // keeps the row/column shape independent of which item was grabbed.
+        let old: Vec<_> = grip
+            .items
+            .iter()
+            .map(|item| self.nearest(item.cell))
+            .collect();
+        let anchor = old[grip.anchor];
+        let left = old.iter().map(|cell| cell.x).min()?;
+        let top = old.iter().map(|cell| cell.y).min()?;
+        let right = old.iter().map(|cell| cell.x).max()?;
+        let bottom = old.iter().map(|cell| cell.y).max()?;
+        let target = self.nearest(desired);
+        let at = point(
+            target.x.clamp(
+                anchor.x + self.first.x - left,
+                anchor.x + self.last.x - right,
+            ),
+            target.y.clamp(
+                anchor.y + self.first.y - top,
+                anchor.y + self.last.y - bottom,
+            ),
+        );
+        if all_loose && at == grip.anchor().cell {
+            // A drag clamped to its starting seat (including at the edge)
+            // must not silently rewrite the other members' old positions.
+            return None;
+        }
+        let mut claimed = BTreeSet::new();
+        let mut origins = BTreeMap::new();
+        let mut deferred = Vec::new();
+        // Reserve the grabbed item and all distinct well-formed seats first.
+        // A previously stacked set keeps a common seat; other rows cannot
+        // silently become stacked just because two old phases round alike.
+        for i in std::iter::once(grip.anchor).chain(
+            grip.desktop_order()
+                .into_iter()
+                .filter(|&i| i != grip.anchor),
+        ) {
+            let key = order(grip.items[i].cell);
+            if let std::collections::btree_map::Entry::Vacant(entry) = origins.entry(key) {
+                let seat = point(at.x + old[i].x - anchor.x, at.y + old[i].y - anchor.y);
+                entry.insert(seat);
+                if !claimed.insert(order(seat)) {
+                    deferred.push((key, seat));
+                }
+            }
+        }
+        let mut stacked = BTreeSet::new();
+        for (key, seat) in deferred {
+            let actual = grip.anchor().cell;
+            let projected = point(at.x + key.0 - actual.x, at.y + key.1 - actual.y);
+            if let Some(empty) = self
+                .slots()
+                .filter(|&cell| !claimed.contains(&order(cell)))
+                .min_by_key(|&cell| (distance(cell, projected), order(cell)))
+            {
+                claimed.insert(order(empty));
+                origins.insert(key, empty);
+            } else {
+                stacked.insert(order(seat));
+            }
+        }
+        Some(Landing {
+            cells: grip
+                .items
+                .iter()
+                .map(|item| origins[&order(item.cell)])
+                .collect(),
+            stacked,
+        })
+    }
+}
+
+pub(in crate::window) fn grid_slots(profile: &Profile) -> impl Iterator<Item = Point> {
+    Lattice::new(profile).into_iter().flat_map(Lattice::slots)
+}
+
+#[derive(Default)]
+struct Landing {
+    cells: Vec<Point>,
+    stacked: BTreeSet<(i32, i32)>,
+}
+
 impl Geometry {
     pub(super) fn plan_desktop(
         &self,
@@ -54,12 +196,23 @@ impl Geometry {
                 })
             })
             .collect();
+        let lattice = grid.then(|| Lattice::new(p)).flatten();
         let native = if all_loose {
             self.native_return(grip, delta, p).filter(|cells| {
-                grid || cells
-                    .iter()
-                    .zip(&grip.items)
-                    .all(|(cell, item)| point(cell.x - item.cell.x, cell.y - item.cell.y) == delta)
+                if !grid {
+                    return cells.iter().zip(&grip.items).all(|(cell, item)| {
+                        point(cell.x - item.cell.x, cell.y - item.cell.y) == delta
+                    });
+                }
+                cells.iter().all(|&cell| {
+                    Visual::icon_rect(cell, p)
+                        .intersection(p.grid.bounds)
+                        .is_some()
+                }) && (lattice
+                    .is_some_and(|grid| cells.iter().all(|&cell| grid.nearest(cell) == cell))
+                    || self
+                        .direct_collisions(p, &stationary, cells, true)
+                        .is_empty())
             })
         } else {
             None
@@ -69,10 +222,16 @@ impl Geometry {
             anchor.x.saturating_add(delta.x),
             anchor.y.saturating_add(delta.y),
         );
-        // A deliberate drop on an existing, possibly off-grid item keeps
-        // the old occupied-seat behavior. It does not redefine the empty grid.
-        let occupied_shift = grid
-            .then(|| {
+        let native_return = native.is_some();
+        let landing = if let Some(cells) = native {
+            Some(Landing {
+                cells,
+                ..Landing::default()
+            })
+        } else if let Some(lattice) = lattice {
+            // Direct aiming still picks that nominal occupied seat, never
+            // the off-grid coordinates of the item currently covering it.
+            let occupied = {
                 let reach = p.px(SNAP) / 2;
                 stationary
                     .iter()
@@ -81,17 +240,28 @@ impl Geometry {
                         (cell.x - desired.x).abs() <= reach && (cell.y - desired.y).abs() <= reach
                     })
                     .min_by_key(|cell| (distance(*cell, desired), order(*cell)))
-                    .map(|seat| point(seat.x - anchor.x, seat.y - anchor.y))
+            };
+            lattice.land_group(grip, occupied.unwrap_or(desired), all_loose)
+        } else if grid {
+            None
+        } else {
+            let shift = clamp_free_group(p, grip, delta);
+            Some(Landing {
+                cells: grip
+                    .items
+                    .iter()
+                    .map(|item| point(item.cell.x + shift.x, item.cell.y + shift.y))
+                    .collect(),
+                ..Landing::default()
             })
-            .flatten()
-            .filter(|&shift| clamp_group(p, grip, shift, false) == shift);
-        let shift = occupied_shift.unwrap_or_else(|| clamp_group(p, grip, delta, grid));
-        let landed = native.clone().unwrap_or_else(|| {
-            grip.items
-                .iter()
-                .map(|item| point(item.cell.x + shift.x, item.cell.y + shift.y))
-                .collect()
-        });
+        };
+        let Some(Landing {
+            cells: landed,
+            stacked,
+        }) = landing
+        else {
+            return Self::unchanged_grip(p, grip);
+        };
         if all_loose
             && landed
                 .iter()
@@ -100,15 +270,16 @@ impl Geometry {
         {
             return Self::unchanged_grip(p, grip);
         }
-        if grid
+        if let Some(lattice) = lattice
             && all_loose
-            && native.is_none()
+            && !native_return
+            && stacked.is_empty()
             && let Some(pointed_icon) = pointed_icon
             && !visuals
                 .iter()
                 .any(|v| v.item.folder && selected.contains(&v.item.id))
             && let Some(plan) =
-                self.plan_dense_mouse_queue(p, grip, &landed, &stationary, pointed_icon)
+                self.plan_dense_mouse_queue(p, lattice, grip, &landed, &stationary, pointed_icon)
         {
             return plan;
         }
@@ -123,33 +294,27 @@ impl Geometry {
             ..PlacementPreview::default()
         };
         let mut items = Vec::new();
-        let mut grid_stack = BTreeSet::new();
-        if grid {
-            let blocked: Vec<_> = stationary
-                .iter()
-                .enumerate()
-                .filter_map(|(id, row)| {
-                    let cell = loose_footprint(p, row.cell);
-                    let direct = preview.frames.iter().any(|candidate| {
-                        let origin = point(candidate.left, candidate.top);
-                        candidate.intersection(cell).is_some()
-                            && !(native.is_some()
-                                && self.native_cells.get(&row.id) == Some(&row.cell)
-                                && Visual::icon_rect(origin, p)
-                                    .intersection(Visual::icon_rect(row.cell, p))
-                                    .is_none())
-                    });
-                    direct.then_some(id)
-                })
-                .collect();
+        let mut grid_stack: BTreeSet<_> = grip
+            .items
+            .iter()
+            .zip(&landed)
+            .filter_map(|(item, &cell)| {
+                stacked
+                    .contains(&order(cell))
+                    .then(|| item.identity.clone())
+            })
+            .collect();
+        preview.stacked = !grid_stack.is_empty();
+        if let Some(lattice) = lattice {
+            let blocked = self.direct_collisions(p, &stationary, &landed, native_return);
             let vacated = grip
                 .items
                 .iter()
                 .filter(|item| item.home == Home::Desktop)
                 .map(|item| item.cell);
-            let pushed = push_grid(p, &stationary, &preview.frames, &blocked, vacated);
+            let pushed = push_grid(p, lattice, &stationary, &preview.frames, &blocked, vacated);
             let terminal = pushed.terminal;
-            preview.stacked = terminal.is_some();
+            preview.stacked |= terminal.is_some();
             if let Some(terminal) = terminal {
                 // Record every member of the forced stack, including any
                 // native occupant that didn't change cells. Unshifted ones
@@ -215,9 +380,37 @@ impl Geometry {
         }
     }
 
+    fn direct_collisions(
+        &self,
+        p: &Profile,
+        stationary: &[Stationary<'_>],
+        landed: &[Point],
+        native_return: bool,
+    ) -> Vec<usize> {
+        stationary
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                let occupied = loose_footprint(p, row.cell);
+                landed
+                    .iter()
+                    .any(|&cell| {
+                        loose_footprint(p, cell).intersection(occupied).is_some()
+                            && !(native_return
+                                && self.native_anchors.get(&row.id) == Some(&row.cell)
+                                && Visual::icon_rect(cell, p)
+                                    .intersection(Visual::icon_rect(row.cell, p))
+                                    .is_none())
+                    })
+                    .then_some(i)
+            })
+            .collect()
+    }
+
     fn plan_dense_mouse_queue(
         &self,
         profile: &Profile,
+        lattice: Lattice,
         grip: &DragGrip,
         landed: &[Point],
         stationary: &[Stationary<'_>],
@@ -226,15 +419,7 @@ impl Geometry {
         if !self.grid_stack_hidden.is_empty() || !self.overflow.is_empty() {
             return None;
         }
-        let grid = profile.grid;
-        let slots: Vec<_> = (grid.origin.x.max(grid.bounds.left)..=grid.bounds.right - grid.step.x)
-            .step_by(grid.step.x as usize)
-            .flat_map(|x| {
-                (grid.origin.y.max(grid.bounds.top)..=grid.bounds.bottom - grid.step.y)
-                    .step_by(grid.step.y as usize)
-                    .map(move |y| point(x, y))
-            })
-            .collect();
+        let slots: Vec<_> = lattice.slots().collect();
         let slot = |cell| slots.binary_search_by_key(&order(cell), |&p| order(p)).ok();
         let mut occupants = vec![None; slots.len()];
         for row in stationary {
@@ -272,9 +457,9 @@ impl Geometry {
                 if c == grabbed
                     && d == pointed
                     && slots[a].x == slots[c].x
-                    && slots[c].y - slots[a].y == grid.step.y
+                    && slots[c].y - slots[a].y == lattice.step.y
                     && slots[b].x == slots[d].x
-                    && slots[d].y - slots[b].y == grid.step.y => {}
+                    && slots[d].y - slots[b].y == lattice.step.y => {}
             _ => return None,
         }
 
@@ -362,7 +547,7 @@ fn distance(a: Point, b: Point) -> i64 {
     x * x + y * y
 }
 
-fn clamp_group(p: &Profile, grip: &DragGrip, shift: Point, align: bool) -> Point {
+fn clamp_free_group(p: &Profile, grip: &DragGrip, shift: Point) -> Point {
     let first = grip.items[0].cell;
     let (left, top, right, bottom) = grip.items.iter().fold(
         (first.x, first.y, first.x, first.y),
@@ -375,31 +560,12 @@ fn clamp_group(p: &Profile, grip: &DragGrip, shift: Point, align: bool) -> Point
             )
         },
     );
-    let anchor = grip.anchor().cell;
     let area = p.grid.bounds;
     let limit = |horizontal| {
-        let (delta, lo, hi, area_start, area_end, anchor, origin, step) = if horizontal {
-            (
-                shift.x,
-                left,
-                right,
-                area.left,
-                area.right,
-                anchor.x,
-                p.grid.origin.x,
-                p.grid.step.x,
-            )
+        let (delta, lo, hi, area_start, area_end, step) = if horizontal {
+            (shift.x, left, right, area.left, area.right, p.grid.step.x)
         } else {
-            (
-                shift.y,
-                top,
-                bottom,
-                area.top,
-                area.bottom,
-                anchor.y,
-                p.grid.origin.y,
-                p.grid.step.y,
-            )
+            (shift.y, top, bottom, area.top, area.bottom, p.grid.step.y)
         };
         let min = area_start - lo;
         let max = area_end - hi - step;
@@ -428,18 +594,6 @@ fn clamp_group(p: &Profile, grip: &DragGrip, shift: Point, align: bool) -> Point
         if lower > upper {
             return 0;
         }
-        if align {
-            let step = i64::from(step);
-            let from = i64::from(anchor) - i64::from(origin);
-            let first = (from + i64::from(lower) + step - 1).div_euclid(step);
-            let last = (from + i64::from(upper)).div_euclid(step);
-            if first <= last {
-                let nearest = (from + i64::from(delta) + step / 2).div_euclid(step);
-                return (nearest.clamp(first, last) * step - from) as i32;
-            }
-            // An oversized/off-grid group may have no legal lattice point.
-            // Preserve its common translation and exposed icon pixels.
-        }
         delta.clamp(lower, upper)
     };
     point(limit(true), limit(false))
@@ -455,6 +609,7 @@ struct Push {
 // then the next column to the right. One wrap can reuse the source's seat.
 fn push_grid(
     p: &Profile,
+    lattice: Lattice,
     stationary: &[Stationary<'_>],
     targets: &[Rect],
     blocked: &[usize],
@@ -462,28 +617,13 @@ fn push_grid(
 ) -> Push {
     let Some(pivot) = blocked
         .iter()
-        .map(|&id| stationary[id].cell)
+        .map(|&id| lattice.nearest(stationary[id].cell))
         .min_by_key(|&cell| order(cell))
     else {
         return Push::default();
     };
     let area = p.grid.bounds;
-    let step = p.grid.step;
-    let phase = |point: i32, left: i32, right: i32, step: i32| {
-        left + (point - left)
-            .rem_euclid(step)
-            .min((right - left - step).max(0))
-    };
-    let x = phase(pivot.x, area.left, area.right, step.x);
-    let y = phase(pivot.y, area.top, area.bottom, step.y);
-    let slots: Vec<_> = (x..=area.right - step.x)
-        .step_by(step.x as usize)
-        .flat_map(|x| {
-            (y..=area.bottom - step.y)
-                .step_by(step.y as usize)
-                .map(move |y| point(x, y))
-        })
-        .collect();
+    let slots: Vec<_> = lattice.slots().collect();
     let pivot = order(pivot);
     let key = |cell| {
         let (x, y) = order(cell);
@@ -491,15 +631,19 @@ fn push_grid(
     };
     let mut taken = BTreeSet::new();
     let mut pending = BTreeSet::new();
+    let rank = |id: usize| {
+        let cell = stationary[id].cell;
+        (key(lattice.nearest(cell)), order(cell), id)
+    };
     for &id in blocked {
         taken.insert(id);
-        pending.insert((key(stationary[id].cell), id));
+        pending.insert(rank(id));
     }
     let start = slots.partition_point(|&cell| order(cell) < pivot);
     let mut result = Push::default();
     let mut last = point(targets[0].left, targets[0].top);
     for &slot in slots[start..].iter().chain(&slots[..start]) {
-        let Some(&(first, _)) = pending.first() else {
+        let Some(&(first, _, _)) = pending.first() else {
             break;
         };
         let tile = loose_footprint(p, slot);
@@ -515,27 +659,17 @@ fn push_grid(
         for (id, row) in stationary.iter().enumerate() {
             if !taken.contains(&id) && loose_footprint(p, row.cell).intersection(tile).is_some() {
                 taken.insert(id);
-                pending.insert((key(row.cell), id));
+                pending.insert(rank(id));
             }
         }
-        let (_, id) = pending.pop_first().unwrap();
+        let (_, _, id) = pending.pop_first().unwrap();
         result.moves.push((id, slot));
         last = slot;
     }
     if !pending.is_empty() {
-        // An off-grid source can leave a real opening outside the phase of
-        // the first blocked column. Use that opening (or an empty canonical
-        // seat) before falling back to a terminal stack. The extra pass
-        // never pushes stationary rows outside the forward shift chain.
-        let origin = p.grid.origin;
-        let canonical = (origin.x.max(area.left)..=area.right - step.x)
-            .step_by(step.x as usize)
-            .flat_map(|x| {
-                (origin.y.max(area.top)..=area.bottom - step.y)
-                    .step_by(step.y as usize)
-                    .map(move |y| point(x, y))
-            });
-        for slot in vacated.chain(canonical) {
+        // Reuse a source's nominal cell or another open standard cell before
+        // stacking. Never recreate an off-grid source as a displaced seat.
+        for slot in vacated.map(|cell| lattice.nearest(cell)).chain(slots) {
             if pending.is_empty() {
                 break;
             }
@@ -555,7 +689,7 @@ fn push_grid(
             {
                 continue;
             }
-            let (_, id) = pending.pop_first().unwrap();
+            let (_, _, id) = pending.pop_first().unwrap();
             result.moves.push((id, slot));
             last = slot;
         }
@@ -566,7 +700,7 @@ fn push_grid(
         result.terminal = Some(last);
         result
             .moves
-            .extend(pending.into_iter().map(|(_, id)| (id, last)));
+            .extend(pending.into_iter().map(|(_, _, id)| (id, last)));
     }
     result
 }

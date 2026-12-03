@@ -14,6 +14,7 @@ use std::{
 
 #[path = "organization/desktop_arrangement.rs"]
 mod desktop_arrangement;
+pub(super) use desktop_arrangement::grid_slots;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -138,7 +139,7 @@ pub(crate) struct Geometry {
     pub(crate) docks: dock::Layout,
     reserved_boxes: Vec<Rect>,
     displaced_native: BTreeMap<usize, Position>,
-    native_cells: BTreeMap<usize, Point>,
+    native_anchors: BTreeMap<usize, Point>,
     native_order: BTreeMap<usize, usize>,
     pub(super) desktop_mode: DesktopPlacementMode,
     pub(crate) overflow: Vec<usize>,
@@ -454,6 +455,7 @@ pub(crate) struct Decoration {
 
 pub(super) struct BaseGrid<'a> {
     pub(super) positions: &'a BTreeMap<usize, Point>,
+    pub(super) native_anchors: BTreeMap<usize, Point>,
     pub(super) slots: &'a [Point],
 }
 
@@ -661,7 +663,7 @@ impl Geometry {
         let mut reserved = Vec::new();
         let mut geometry = Self {
             docks: dock::Layout::arrange(profile, snapshot, entries),
-            native_cells: base.positions.clone(),
+            native_anchors: base.native_anchors,
             native_order: entries
                 .iter()
                 .filter_map(|entry| Some((entry.id, entry.native_order?)))
@@ -1385,7 +1387,7 @@ impl Geometry {
         profile: &Profile,
     ) -> Option<Vec<Point>> {
         let anchor = grip.anchor();
-        let native = self.native_cells.get(&anchor.render)?;
+        let native = self.native_anchors.get(&anchor.render)?;
         let shift = Point {
             x: native.x - anchor.cell.x,
             y: native.y - anchor.cell.y,
@@ -1400,7 +1402,7 @@ impl Geometry {
         grip.items
             .iter()
             .map(|item| {
-                let native = *self.native_cells.get(&item.render)?;
+                let native = *self.native_anchors.get(&item.render)?;
                 ((native.x - item.cell.x - shift.x).abs() <= rounding
                     && (native.y - item.cell.y - shift.y).abs() <= rounding)
                     .then_some(native)

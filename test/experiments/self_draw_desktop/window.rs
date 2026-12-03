@@ -274,17 +274,7 @@ impl Model {
         organizer: Option<&Organizer>,
         box_pages: &BTreeMap<organizer::BoxId, usize>,
     ) -> Result<Projection> {
-        let grid = self.profile.grid;
-        let slots: Vec<_> = (0..((grid.bounds.right - grid.origin.x) / grid.step.x).max(0))
-            .flat_map(|x| {
-                (0..((grid.bounds.bottom - grid.origin.y) / grid.step.y).max(0)).map(move |y| {
-                    Point {
-                        x: grid.origin.x + x * grid.step.x,
-                        y: grid.origin.y + y * grid.step.y,
-                    }
-                })
-            })
-            .collect();
+        let slots: Vec<_> = organization::grid_slots(&self.profile).collect();
         let base_entries: Vec<_> = entries
             .iter()
             .filter(|entry| {
@@ -330,6 +320,10 @@ impl Model {
                 &organizer.snapshot(),
                 organization::BaseGrid {
                     positions: &base,
+                    native_anchors: entries
+                        .iter()
+                        .filter_map(|entry| Some((entry.id, self.native_anchor(entry)?)))
+                        .collect(),
                     slots: &slots,
                 },
                 &self.visuals,
@@ -376,6 +370,13 @@ impl Model {
             geometry,
         })
     }
+    fn native_anchor(&self, entry: &Entry) -> Option<Point> {
+        entry.native_position.map(|p| Point {
+            x: p.x - self.area.work.left - self.profile.inset.x,
+            y: p.y - self.area.work.top,
+        })
+    }
+
     fn native_cells(&self, entries: &[&Entry], slots: &[Point]) -> Result<BTreeMap<usize, Point>> {
         let old_native: BTreeMap<_, _> = self
             .entries
@@ -395,12 +396,6 @@ impl Model {
                     .is_some_and(|common| common == image || common == other)
             })
         };
-        let native_cell = |entry: &Entry| {
-            entry.native_position.map(|p| Point {
-                x: p.x - self.area.work.left - self.profile.inset.x,
-                y: p.y - self.area.work.top,
-            })
-        };
         let mut positions = BTreeMap::new();
         let mut used = Vec::with_capacity(entries.len());
         let mut local = Vec::new();
@@ -417,7 +412,7 @@ impl Model {
             {
                 used.push(image);
                 positions.insert(entry.id, cell);
-                if self.reordered.contains(&entry.id) || Some(cell) != native_cell(entry) {
+                if self.reordered.contains(&entry.id) || Some(cell) != self.native_anchor(entry) {
                     local.push(image);
                 }
             }
@@ -427,7 +422,9 @@ impl Model {
             if positions.contains_key(&entry.id) {
                 continue;
             }
-            let preferred = native_cell(entry).unwrap_or(self.profile.grid.origin);
+            let preferred = self
+                .native_anchor(entry)
+                .unwrap_or(self.profile.grid.origin);
             let arrival = !old_native.contains_key(&entry.id);
             // Explorer's own partially overlapping free positions are still
             // valid. Do not let a new item cover a displayed item, or any

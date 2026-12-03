@@ -15,6 +15,8 @@ use windows::Win32::{
 mod dense;
 #[path = "drag_hwnd_check.rs"]
 mod drag_hwnd_check;
+#[path = "drag_replay/grid_phase.rs"]
+mod grid_phase;
 
 const fn p(x: i32, y: i32) -> Point {
     Point { x, y }
@@ -1671,6 +1673,9 @@ fn at_opposite_edges_a_drag_cannot_hide_a_clipped_member() -> Result<()> {
     model.send(Event::Key(Key::A, ctrl));
     assert_eq!(model.input.selected(), &BTreeSet::from([0, 1]));
     for (drop, dy) in [(p(92, 180), 0), (p(92, 270), STEP.y)] {
+        // A blocked horizontal gesture changes nothing. Once the group
+        // actually moves, its clipped member uses the last whole grid cell.
+        let far = if dy == 0 { 2500 } else { 2415 };
         start(&mut model, grab);
         model.pointer = Some(drop);
         model.send(Event::Move(drop, plain));
@@ -1681,7 +1686,7 @@ fn at_opposite_edges_a_drag_cannot_hide_a_clipped_member() -> Result<()> {
                 .iter()
                 .map(|frame| p(frame.left, frame.top))
                 .collect::<Vec<_>>(),
-            [p(0, 152 + dy), p(2500, 152 + dy)]
+            [p(0, 152 + dy), p(far, 152 + dy)]
         );
         let intent = model
             .organize_input(Event::LeftUp(drop, plain, 150))
@@ -1693,9 +1698,9 @@ fn at_opposite_edges_a_drag_cannot_hide_a_clipped_member() -> Result<()> {
             assert_eq!(dy, 0);
             assert_eq!(model.organizer.as_ref().unwrap().model.revision(), 0);
         }
-        assert_eq!(at(&model, 1).cell, p(2500, 152 + dy));
+        assert_eq!(at(&model, 1).cell, p(far, 152 + dy));
         assert_eq!(
-            model.input.hit(&model.hit_layout(), p(2540, 180 + dy)),
+            model.input.hit(&model.hit_layout(), p(far + 40, 180 + dy)),
             Some(1)
         );
     }
@@ -1709,7 +1714,9 @@ fn a_grid_group_snaps_the_grabbed_icon_not_the_first_painted_one() -> Result<()>
         (p(120, 120), false), // A: painted first, not the placement anchor.
         (p(325, 300), false), // B: grabbed / first Agent item.
         (p(617, 300), false), // C: occupied target for B.
-        (p(297, 120), false), // D: A should only meet its edge.
+        // D used to meet A's off-grid landing only at its edge. The aligned
+        // landing overlaps D, so it now participates in the queue.
+        (p(297, 120), false),
     ];
     let cell = |model: &Model, id| {
         model
@@ -1749,15 +1756,15 @@ fn a_grid_group_snaps_the_grabbed_icon_not_the_first_painted_one() -> Result<()>
                     .iter()
                     .map(|r| p(r.left, r.top))
                     .collect::<Vec<_>>(),
-                [p(392, 120), p(597, 300)]
+                [p(345, 152), p(575, 302)]
             );
             assert_eq!(
                 preview
                     .displaced
                     .iter()
-                    .map(|s| &s.item)
+                    .map(|s| (&s.item, p(s.rect.left, s.rect.top)))
                     .collect::<Vec<_>>(),
-                [&ids[2]]
+                [(&ids[3], p(230, 152)), (&ids[2], p(575, 452))]
             );
             let Some(Some(organization::Intent::Commit(command))) =
                 model.organize_input(Event::LeftUp(drop, plain, 450))
@@ -1776,11 +1783,10 @@ fn a_grid_group_snaps_the_grabbed_icon_not_the_first_painted_one() -> Result<()>
             before.revision + 1
         );
         assert_eq!(
-            [cell(&model, 0), cell(&model, 1), cell(&model, 3)],
-            [p(392, 120), p(597, 300), p(277, 120)],
-            "mouse={mouse}, C should be the only shifted neighbor"
+            [0, 1, 2, 3].map(|id| cell(&model, id)),
+            [p(345, 152), p(575, 302), p(575, 452), p(230, 152)],
+            "mouse={mouse}: same grid and relative group translation"
         );
-        assert_ne!(cell(&model, 2), p(597, 300));
         model.commit_organizer(Command::Undo)?;
         assert_eq!(
             [
