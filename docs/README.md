@@ -4,9 +4,9 @@
 
 ## 从这里开始
 
-[上次授权部署为 `a242f5d`](../target/desktop-drawing-box-move-reviewed/release/desktop-drawing.exe)。2026-12-02 15:25 UTC 的只读检查显示：原生图标与两只 Explorer 任务栏可见，桌面绘制主进程和守护均未运行。退出原因未记录；后续以 `--status-desktop` 的读回为准。以下命令从仓库根目录运行。
+[正式版 `ff1cbdc`](../target/desktop-drawing-placement-final/release/desktop-drawing.exe)于 2026-12-03 07:37 UTC 经授权启用，验收时双屏、托盘、守护和两只 Explorer 任务栏正常。当前会话状态以 `--status-desktop` 为准。以下命令从仓库根目录运行。
 
-打开[摆放候选 `ff1cbdc`](../target/desktop-drawing-placement-final/release/desktop-drawing.exe)的独立样例，不读取个人布局或接管桌面：
+打开独立样例，不读取个人布局或接管桌面：
 
 ```powershell
 & .\target\desktop-drawing-placement-final\release\desktop-drawing.exe --preview
@@ -15,24 +15,24 @@
 查询当前接管状态：
 
 ```powershell
-& .\target\desktop-drawing-box-move-reviewed\release\desktop-drawing.exe --status-desktop
+& .\target\desktop-drawing-placement-final\release\desktop-drawing.exe --status-desktop
 ```
 
-如发现仍有接管会话，可用该会话的托盘「恢复原生桌面并退出」、**Ctrl+Alt+Shift+D**，或用启动它的 EXE 执行 `--restore-desktop`（上次部署版的例子如下）。若已回到原生，无需再恢复。
+退出本版接管时，从托盘选「恢复原生桌面并退出」、按 **Ctrl+Alt+Shift+D**，或运行：
 
 ```powershell
-& .\target\desktop-drawing-box-move-reviewed\release\desktop-drawing.exe --restore-desktop
+& .\target\desktop-drawing-placement-final\release\desktop-drawing.exe --restore-desktop
 ```
 
-直接双击 EXE 或裸 `cargo run` 会尝试接管真实桌面。取得本次换版授权后，先确认原生图标可见、旧主进程和守护均已退出；勿覆盖运行中的 EXE。如果还要退回旧应用，换版前另存旧布局 JSON 和对应 `.icons` 目录（若有）；回到 Windows 原生桌面不需要这份备份。[现场记录与布局回退](开发与验证.md#本次正式版实机验收)。
+直接双击 EXE 或裸 `cargo run` 会尝试接管真实桌面。以后换版须取得授权；确认原生图标已可见、旧主进程和守护均已退出后再启动，勿覆盖运行中的 EXE。本次按授权未另存布局；恢复 Windows 原生桌面不依赖布局备份。[上线记录与旧版回退限制](开发与验证.md#本次正式版实机验收)。
 
-**候选摆放尚未在实桌部署。** 任意位置跟手可叠放；对齐网格时抓住的图标占目标位，挡路图标依次让位。两种内部摆放都不显示红框。接管后可从托盘「桌面摆放」切换；网格全满时，点左下数字可找到被压住的项目。[预览切换、Agent 命令和测试](开发与验证.md#验证桌面摆放与原位回拖)。
+从托盘 **桌面摆放 → 任意位置／对齐网格** 切换。任意位置跟手可叠放；对齐网格时抓住的图标占目标位，挡路图标依次让位。主屏两种内部摆放都不显示红框。网格全满时，点左下数字可找到被压住的项目。[预览切换、Agent 命令和测试](开发与验证.md#验证桌面摆放与原位回拖)。
 
 ## 桌面收纳与 Dock
 
 从通知区「桌面绘制 → 新建盒子…」或按 **Ctrl+Shift+B** 新建，原 **Ctrl+Shift+N** 仍可用。拖标题移动，拖右下角缩放，**⋯ → 背景…** 可选透明、半透明或不透明。桌面内部拖入／拖出只改收纳；**Ctrl+M** 可换盒或移出，**Ctrl+Z** 撤销，解散不会删除原文件。副屏沿用原有桌面操作。
 
-拖动时可在目标盒上滚轮翻页，按新短线插入，同盒跨页也可用。把盒内「控制面板」等项目拖到盒外空白，松手落在桌面格框内；原盒自动补格，其余桌面图标不动。拖经外部窗口再回主屏，普通成员仍按短线或桌面格框放置；盒内纯引用只移动引用，Dock 的引用不改变主归属。[操作与复测](开发与验证.md#在盒内盒间和桌面移动)。
+拖动时可在目标盒上滚轮翻页，按短线插入，同盒跨页也可用。把盒内「控制面板」等项目拖到桌面，松手按当前摆放模式落位，原盒自动补格。拖经外部窗口再回主屏，普通成员仍按短线或桌面预览放置；盒内纯引用只移动引用，Dock 的引用不改变主归属。[操作与复测](开发与验证.md#在盒内盒间和桌面移动)。
 
 盒子移动或缩放时，散放图标留在原处。透明盒内可点到未被遮挡的散放图标；两个文件名重叠时只显示前景名称，移开盒子后恢复。盒里无图标的地方仍属于盒子，可收纳投放，不当作空白壁纸。投放不会穿过盒体写入下层真实文件夹。
 
