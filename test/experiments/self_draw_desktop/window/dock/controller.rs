@@ -71,6 +71,11 @@ impl Model {
             return json!({"desktop_placement_mode":self.geometry.desktop_mode,"create":null,"overflow_control":null,"boxes":[],"docks":[],"pending_boxes":[],"overflow":[],"grid_stack_hidden":[],"unplaced_docks":[],"animation_timer_active":false});
         }
         let mut ordinary = self.geometry.inspect();
+        let grid = self.profile.grid;
+        ordinary["desktop_grid"] = json!({
+            "origin": [grid.origin.x, grid.origin.y],
+            "spacing": [grid.step.x, grid.step.y],
+        });
         let docks = self.inspect_docks();
         for (key, value) in docks.as_object().unwrap() {
             ordinary[key] = value.clone();

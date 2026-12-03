@@ -35,10 +35,7 @@ impl Geometry {
     ) -> DropPlan {
         let grid = self.desktop_mode == DesktopPlacementMode::Grid;
         let all_loose = grip.items.iter().all(|item| item.home == Home::Desktop);
-        if all_loose
-            && (delta == Point::default()
-                || grid && snap(delta.x, p.px(SNAP)) == 0 && snap(delta.y, p.px(SNAP)) == 0)
-        {
+        if all_loose && delta == Point::default() {
             return Self::unchanged_grip(p, grip);
         }
         let selected: BTreeSet<_> = grip.rendered_ids().collect();
@@ -65,31 +62,27 @@ impl Geometry {
             None
         };
         let anchor = grip.anchor().cell;
-        let step = p.px(SNAP);
         let desired = point(
             anchor.x.saturating_add(delta.x),
             anchor.y.saturating_add(delta.y),
         );
-        let shift = if !grid {
-            delta
-        } else if let Some(seat) = stationary
-            .iter()
-            .map(|row| row.cell)
-            .filter(|cell| {
-                (cell.x - desired.x).abs() <= step / 2 && (cell.y - desired.y).abs() <= step / 2
+        // A deliberate drop on an existing, possibly off-grid item keeps
+        // the old occupied-seat behavior. It does not redefine the empty grid.
+        let occupied_shift = grid
+            .then(|| {
+                let reach = p.px(SNAP) / 2;
+                stationary
+                    .iter()
+                    .map(|row| row.cell)
+                    .filter(|cell| {
+                        (cell.x - desired.x).abs() <= reach && (cell.y - desired.y).abs() <= reach
+                    })
+                    .min_by_key(|cell| (distance(*cell, desired), order(*cell)))
+                    .map(|seat| point(seat.x - anchor.x, seat.y - anchor.y))
             })
-            .min_by_key(|cell| (distance(*cell, desired), order(*cell)))
-        {
-            point(seat.x - anchor.x, seat.y - anchor.y)
-        } else if all_loose {
-            point(snap(delta.x, step), snap(delta.y, step))
-        } else {
-            point(
-                snap(desired.x, step) - anchor.x,
-                snap(desired.y, step) - anchor.y,
-            )
-        };
-        let shift = clamp_group(p, grip, shift);
+            .flatten()
+            .filter(|&shift| clamp_group(p, grip, shift, false) == shift);
+        let shift = occupied_shift.unwrap_or_else(|| clamp_group(p, grip, delta, grid));
         let landed = native.clone().unwrap_or_else(|| {
             grip.items
                 .iter()
@@ -104,14 +97,14 @@ impl Geometry {
         {
             return Self::unchanged_grip(p, grip);
         }
-        let order = grip.desktop_order();
-        let frames: Vec<_> = order
+        let paint_order = grip.desktop_order();
+        let frames: Vec<_> = paint_order
             .iter()
             .map(|&i| loose_footprint(p, landed[i]))
             .collect();
         let mut preview = PlacementPreview {
             frames,
-            dragged_ids: order.iter().map(|&i| grip.items[i].render).collect(),
+            dragged_ids: paint_order.iter().map(|&i| grip.items[i].render).collect(),
             ..PlacementPreview::default()
         };
         let mut items = Vec::new();
@@ -175,8 +168,29 @@ impl Geometry {
                 }
             }
         }
+        if !self.grid_stack_hidden.is_empty() {
+            // An existing stack can be carried together by stable ID. Moving
+            // its members does not make the lower rows reachable by clicking.
+            let mut translated = BTreeMap::<_, Vec<_>>::new();
+            for (row, &cell) in grip.items.iter().zip(&landed) {
+                translated
+                    .entry((order(row.cell), order(cell)))
+                    .or_default()
+                    .push(row);
+            }
+            for rows in translated.into_values() {
+                if rows.len() > 1
+                    && rows
+                        .iter()
+                        .any(|row| self.grid_stack_hidden.contains(&row.render))
+                {
+                    grid_stack.extend(rows.into_iter().map(|row| row.identity.clone()));
+                }
+            }
+            preview.stacked |= !grid_stack.is_empty();
+        }
         items.extend(
-            order
+            paint_order
                 .iter()
                 .map(|&i| placement(&grip.items[i].identity, landed[i], p)),
         );
@@ -193,7 +207,7 @@ fn distance(a: Point, b: Point) -> i64 {
     x * x + y * y
 }
 
-fn clamp_group(p: &Profile, grip: &DragGrip, shift: Point) -> Point {
+fn clamp_group(p: &Profile, grip: &DragGrip, shift: Point, align: bool) -> Point {
     let first = grip.items[0].cell;
     let (left, top, right, bottom) = grip.items.iter().fold(
         (first.x, first.y, first.x, first.y),
@@ -206,64 +220,74 @@ fn clamp_group(p: &Profile, grip: &DragGrip, shift: Point) -> Point {
             )
         },
     );
-    let limit = |delta: i32,
-                 lo: i32,
-                 hi: i32,
-                 area_start: i32,
-                 area_end: i32,
-                 span: i32,
-                 horizontal: bool| {
+    let anchor = grip.anchor().cell;
+    let area = p.grid.bounds;
+    let limit = |horizontal| {
+        let (delta, lo, hi, area_start, area_end, anchor, origin, step) = if horizontal {
+            (
+                shift.x,
+                left,
+                right,
+                area.left,
+                area.right,
+                anchor.x,
+                p.grid.origin.x,
+                p.grid.step.x,
+            )
+        } else {
+            (
+                shift.y,
+                top,
+                bottom,
+                area.top,
+                area.bottom,
+                anchor.y,
+                p.grid.origin.y,
+                p.grid.step.y,
+            )
+        };
         let min = area_start - lo;
-        let max = area_end - hi - span;
-        if min <= max {
-            delta.clamp(min, max)
+        let max = area_end - hi - step;
+        let (lower, upper) = if min <= max {
+            (min, max)
         } else {
             // Even when the full grid footprints can't fit, preserve all
             // each member's currently visible icon pixels along this axis.
             // An already clipped edge member must not leave the canvas.
-            let (lower, upper) =
-                grip.items
-                    .iter()
-                    .fold((i32::MIN, i32::MAX), |(lower, upper), item| {
-                        let icon = Visual::icon_rect(item.cell, p);
-                        let (start, end) = if horizontal {
-                            (icon.left, icon.right)
-                        } else {
-                            (icon.top, icon.bottom)
-                        };
-                        let visible = (end.min(area_end) - start.max(area_start)).max(1);
-                        (
-                            lower.max(area_start + visible - end),
-                            upper.min(area_end - visible - start),
-                        )
-                    });
-            if lower <= upper {
-                delta.clamp(lower, upper)
-            } else {
-                0
-            }
+            grip.items
+                .iter()
+                .fold((i32::MIN, i32::MAX), |(lower, upper), item| {
+                    let icon = Visual::icon_rect(item.cell, p);
+                    let (start, end) = if horizontal {
+                        (icon.left, icon.right)
+                    } else {
+                        (icon.top, icon.bottom)
+                    };
+                    let visible = (end.min(area_end) - start.max(area_start)).max(1);
+                    (
+                        lower.max(area_start + visible - end),
+                        upper.min(area_end - visible - start),
+                    )
+                })
+        };
+        if lower > upper {
+            return 0;
         }
+        if align {
+            let step = i64::from(step);
+            let from = i64::from(anchor) - i64::from(origin);
+            let first = (from + i64::from(lower) + step - 1).div_euclid(step);
+            let last = (from + i64::from(upper)).div_euclid(step);
+            if first <= last {
+                let nearest = (from + i64::from(delta) + step / 2).div_euclid(step);
+                return (nearest.clamp(first, last) * step - from) as i32;
+            }
+            // An oversized/off-grid group may have no legal lattice point.
+            // Preserve its common translation and exposed icon pixels.
+        }
+        delta.clamp(lower, upper)
     };
-    point(
-        limit(
-            shift.x,
-            left,
-            right,
-            p.grid.bounds.left,
-            p.grid.bounds.right,
-            p.grid.step.x,
-            true,
-        ),
-        limit(
-            shift.y,
-            top,
-            bottom,
-            p.grid.bounds.top,
-            p.grid.bounds.bottom,
-            p.grid.step.y,
-            false,
-        ),
-    )
+    point(limit(true), limit(false))
 }
 
 #[derive(Default)]

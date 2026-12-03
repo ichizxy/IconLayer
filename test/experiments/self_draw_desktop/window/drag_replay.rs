@@ -1156,6 +1156,97 @@ fn an_off_grid_desktop_grab_can_return_exactly_to_its_original_cell() -> Result<
 }
 
 #[test]
+fn desktop_grid_uses_the_profile_phase_and_each_physical_half_step() -> Result<()> {
+    use organizer::{Command, Position};
+
+    let rows = [(p(45, 152), false), (p(701, 577), false)];
+    let at = |model: &Model, id| model.visuals.iter().find(|v| v.item.id == id).unwrap().item;
+    let initial = p(25, 152);
+    let below = p(82, 226);
+    let next = p(140, 302);
+    for mouse in [true, false] {
+        let mut model = organizer_replay(&rows, None)?;
+        model.profile.grid.origin = p(25, 2);
+        assert_eq!(
+            model.organizer_ui()["desktop_grid"],
+            json!({"origin":[25,2],"spacing":[115,150]})
+        );
+        let a = at(&model, 0);
+        assert_eq!(a.cell, initial);
+        let other = at(&model, 1).cell;
+        let item = model.entries[0].identity.clone();
+        let before = model.organizer.as_ref().unwrap().model.revision();
+        let command = if mouse {
+            let grab = p(a.image.left + 10, a.image.top + 54);
+            let aimed = |seat: Point| p(grab.x + seat.x - initial.x, grab.y + seat.y - initial.y);
+            let mods = Modifiers::default();
+            start(&mut model, grab);
+            let hover = aimed(below);
+            model.pointer = Some(hover);
+            model.send(Event::Move(hover, mods));
+            let preview = model.organizer_placement_preview().unwrap();
+            assert_eq!(
+                preview.frames.first().map(|r| p(r.left, r.top)),
+                Some(initial)
+            );
+            let hover = aimed(p(83, 226));
+            model.pointer = Some(hover);
+            model.send(Event::Move(hover, mods));
+            let preview = model.organizer_placement_preview().unwrap();
+            assert_eq!(
+                preview.frames.first().map(|r| p(r.left, r.top)),
+                Some(p(next.x, initial.y))
+            );
+            // The button-up can be newer than the last move, and crosses the Y midpoint.
+            let release = aimed(p(83, 227));
+            let Some(Some(organization::Intent::Commit(command))) =
+                model.organize_input(Event::LeftUp(release, mods, 150))
+            else {
+                return Err("没有提交跨越原生格距的最终落点".into());
+            };
+            command
+        } else {
+            Command::MoveDesktopItems {
+                items: vec![item],
+                position: Position { x: 55, y: 151 }, // rounds to (83, 227) at 144 DPI
+            }
+        };
+        assert_eq!(model.commit_organizer(command)?.revision, before + 1);
+        assert_eq!(at(&model, 0).cell, next);
+        assert_eq!(at(&model, 1).cell, other);
+        model.commit_organizer(Command::Undo)?;
+        assert_eq!(at(&model, 0).cell, initial);
+        assert_eq!(at(&model, 1).cell, other);
+    }
+    Ok(())
+}
+
+#[test]
+fn desktop_grid_clamps_within_the_last_whole_cell_not_to_the_work_area_edge() -> Result<()> {
+    let mut model = organizer_replay(&[(p(45, 152), false)], None)?;
+    model.profile.grid.origin = p(25, 2);
+    let a = model.visuals[0].item;
+    let at = p(a.image.left + 28, a.image.top + 32);
+    let release = p(1198, 798);
+    let mods = Modifiers::default();
+    start(&mut model, at);
+    model.pointer = Some(release);
+    model.send(Event::Move(release, mods));
+    let preview = model.organizer_placement_preview().unwrap();
+    let frame = preview.frames[0];
+    assert_eq!(p(frame.left, frame.top), p(1060, 602));
+    assert_eq!(frame.intersection(model.profile.grid.bounds), Some(frame));
+    let Some(Some(organization::Intent::Commit(command))) =
+        model.organize_input(Event::LeftUp(release, mods, 150))
+    else {
+        return Err("没有提交末端整格".into());
+    };
+    model.commit_organizer(command)?;
+    assert_eq!(model.visuals[0].item.cell, p(frame.left, frame.top));
+    Ok(())
+}
+
+#[test]
 fn a_second_drag_restores_the_native_pixel_even_at_150_percent() -> Result<()> {
     use organizer::DesktopPlacementMode;
     let rows = [(p(45, 152), false), (p(45, 302), false)];
@@ -1378,6 +1469,52 @@ fn a_full_grid_accepts_a_box_member_without_losing_its_terminal_item() -> Result
 }
 
 #[test]
+fn moving_an_existing_grid_stack_keeps_the_lower_item_reachable_until_unstacked() -> Result<()> {
+    use organizer::{Command, DesktopPixels, DesktopPlacement, Position};
+    let mut model = organizer_replay(&[(p(20, 2), false), (p(135, 152), false)], None)?;
+    let [lower, upper] = [0, 1].map(|id| model.entries[id].identity.clone());
+    let at = |model: &Model, id| model.visuals.iter().find(|v| v.item.id == id).unwrap().item;
+    model.commit_organizer(Command::PlaceDesktopItems {
+        items: [&lower, &upper]
+            .into_iter()
+            .map(|item| DesktopPlacement {
+                item: item.clone(),
+                pixels: DesktopPixels {
+                    x: 115,
+                    y: 152,
+                    dpi: 144,
+                },
+            })
+            .collect(),
+        grid_stack: BTreeSet::from([lower.clone(), upper.clone()]),
+    })?;
+    assert_eq!(
+        model.geometry.inspect()["grid_stack_hidden"],
+        json!([lower])
+    );
+    model.commit_organizer(Command::MoveDesktopItems {
+        items: vec![upper.clone(), lower.clone()],
+        position: Position { x: 460, y: 301 },
+    })?;
+    assert_eq!(at(&model, 0).cell, p(690, 452));
+    assert_eq!(at(&model, 1).cell, p(690, 452));
+    assert_eq!(
+        model.geometry.inspect()["grid_stack_hidden"],
+        json!([lower])
+    );
+    assert_eq!(model.input.hit(&model.hit_layout(), p(730, 480)), Some(1));
+    model.commit_organizer(Command::MoveDesktopItems {
+        items: vec![upper],
+        position: Position { x: 537, y: 301 },
+    })?;
+    assert_eq!(at(&model, 0).cell, p(690, 452));
+    assert_eq!(at(&model, 1).cell, p(805, 452));
+    assert_eq!(model.geometry.inspect()["grid_stack_hidden"], json!([]));
+    assert_eq!(model.input.hit(&model.hit_layout(), p(730, 480)), Some(0));
+    Ok(())
+}
+
+#[test]
 fn at_opposite_edges_a_drag_cannot_hide_a_clipped_member() -> Result<()> {
     let seeds = [(p(20, 152), false), (p(2520, 152), false)];
     let work = RECT {
@@ -1409,7 +1546,7 @@ fn at_opposite_edges_a_drag_cannot_hide_a_clipped_member() -> Result<()> {
     model.send(Event::Focus(true));
     model.send(Event::Key(Key::A, ctrl));
     assert_eq!(model.input.selected(), &BTreeSet::from([0, 1]));
-    for (drop, dy) in [(p(92, 180), 0), (p(92, 240), 60)] {
+    for (drop, dy) in [(p(92, 180), 0), (p(92, 270), STEP.y)] {
         start(&mut model, grab);
         model.pointer = Some(drop);
         model.send(Event::Move(drop, plain));
@@ -1691,7 +1828,8 @@ fn taking_the_first_box_item_to_an_empty_desktop_cell_compacts_only_its_box() ->
     let next = at(&model, 1).cell;
     let neighbor = at(&model, 2).cell;
     let initial = model.organizer.as_ref().unwrap().model.snapshot();
-    let target = p(720, 612);
+    let desired = p(720, 612);
+    let target = p(690, 602);
     let grab = p(
         (first.image.left + first.image.right) / 2,
         (first.image.top + first.image.bottom) / 2,
@@ -1727,7 +1865,7 @@ fn taking_the_first_box_item_to_an_empty_desktop_cell_compacts_only_its_box() ->
     assert_eq!(model.organizer.as_ref().unwrap().model.snapshot(), initial);
     assert_eq!(at(&model, 2).cell, neighbor);
 
-    let release = move_to(target);
+    let release = move_to(desired);
     assert!(model.geometry.panel_at(release).is_none());
     start(&mut model, grab);
     model.pointer = Some(release);

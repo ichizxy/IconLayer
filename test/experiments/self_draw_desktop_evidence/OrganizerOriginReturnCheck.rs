@@ -411,6 +411,13 @@ fn dense_native_return() -> Result<()> {
         for snapshot in [&held_return, &free_return, &occupied] {
             safe_preview(snapshot);
         }
+        // The non-square native step is 115 × 150 at this DPI. An empty
+        // drag lands at (25 + 3*115, 2 + 2*150), not on an 8 DIP sub-grid.
+        assert_eq!(
+            away_held["preview"]["rects"][0],
+            json!([370, 302, 485, 452])
+        );
+        assert_eq!(cell(&away, &paths[0]), Point { x: 370, y: 302 });
         assert_eq!(
             free_return["preview"]["rects"][0],
             json!([25, 152, 140, 302])
