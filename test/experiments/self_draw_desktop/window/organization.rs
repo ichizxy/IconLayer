@@ -139,6 +139,7 @@ pub(crate) struct Geometry {
     reserved_boxes: Vec<Rect>,
     displaced_native: BTreeMap<usize, Position>,
     native_cells: BTreeMap<usize, Point>,
+    native_order: BTreeMap<usize, usize>,
     pub(super) desktop_mode: DesktopPlacementMode,
     pub(crate) overflow: Vec<usize>,
     grid_stack_hidden: Vec<usize>,
@@ -661,6 +662,10 @@ impl Geometry {
         let mut geometry = Self {
             docks: dock::Layout::arrange(profile, snapshot, entries),
             native_cells: base.positions.clone(),
+            native_order: entries
+                .iter()
+                .filter_map(|entry| Some((entry.id, entry.native_order?)))
+                .collect(),
             desktop_mode: snapshot.desktop_placement_mode,
             ..Self::default()
         };
@@ -1275,7 +1280,7 @@ impl Geometry {
                 )
             });
         grip.map_or_else(DropPlan::default, |grip| {
-            self.plan_grip(profile, visuals, &grip, point)
+            self.plan_grip(profile, visuals, &grip, point, None)
         })
     }
 
@@ -1285,6 +1290,7 @@ impl Geometry {
         visuals: &[Visual],
         grip: &DragGrip,
         point: Point,
+        pointed_icon: Option<usize>,
     ) -> DropPlan {
         let all_loose = grip.items.iter().all(|item| item.home == Home::Desktop);
         let delta = Point {
@@ -1354,7 +1360,7 @@ impl Geometry {
         if grip.has_references() {
             return DropPlan::default();
         }
-        self.plan_desktop(profile, visuals, grip, delta)
+        self.plan_desktop(profile, visuals, grip, delta, pointed_icon)
     }
 
     fn unchanged_grip(profile: &Profile, grip: &DragGrip) -> DropPlan {
@@ -1590,7 +1596,7 @@ impl Model {
                 };
                 let Some(command) = self
                     .geometry
-                    .plan_desktop(&self.profile, &self.visuals, &grip, delta)
+                    .plan_desktop(&self.profile, &self.visuals, &grip, delta, None)
                     .command
                 else {
                     return Ok(organizer::Commit {
@@ -1929,8 +1935,9 @@ impl Model {
                 ..DropPlan::default()
             };
         }
+        let pointed_icon = self.input.painted_hit(&self.hit_layout(), point);
         self.geometry
-            .plan_grip(&self.profile, &self.visuals, grip, point)
+            .plan_grip(&self.profile, &self.visuals, grip, point, pointed_icon)
     }
 
     pub(super) fn organizer_placement_preview(&self) -> Option<PlacementPreview> {

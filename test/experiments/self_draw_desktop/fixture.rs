@@ -447,6 +447,7 @@ impl Host for PreviewHost {
                     name: shell::display_name(&path)?,
                     icon: shell::icon_with_appearance(&path, icons, &self.wic, self.badges)?,
                     native_position: None,
+                    native_order: None,
                     external: None,
                     path,
                 })

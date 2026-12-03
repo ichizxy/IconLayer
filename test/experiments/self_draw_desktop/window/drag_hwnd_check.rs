@@ -73,7 +73,7 @@ struct Probe(HWND, Box<Window>);
 impl Probe {
     fn new(instance: HINSTANCE) -> Result<Self> {
         const ITEMS: [(Point, bool); 2] = [(A, false), (C, false)];
-        let host = Rc::new(ReplayHost { seeds: &ITEMS });
+        let host = Rc::new(ReplayHost::new(&ITEMS));
         let model = Model::new(
             &*host,
             Area {
@@ -82,6 +82,14 @@ impl Probe {
             },
             144,
         )?;
+        Self::with_model(instance, host, model, WORK)
+    }
+    fn with_model(
+        instance: HINSTANCE,
+        host: Rc<dyn Host>,
+        model: Model,
+        work: RECT,
+    ) -> Result<Self> {
         let state = Box::new(Window {
             host,
             model: RefCell::new(model),
@@ -96,10 +104,10 @@ impl Probe {
                 CLASS,
                 w!("Isolated drag replay"),
                 WS_POPUP | WS_VISIBLE,
-                WORK.left,
-                WORK.top,
-                WORK.right - WORK.left,
-                WORK.bottom - WORK.top,
+                work.left,
+                work.top,
+                work.right - work.left,
+                work.bottom - work.top,
                 None,
                 None,
                 Some(instance),
@@ -111,7 +119,7 @@ impl Probe {
         };
         Ok(Self(hwnd, state))
     }
-    fn message(&self, message: u32, flags: usize, screen: Point) -> Value {
+    fn send(&self, message: u32, flags: usize, screen: Point) -> POINT {
         let mut pt = POINT {
             x: screen.x,
             y: screen.y,
@@ -126,6 +134,10 @@ impl Probe {
                 Some(LPARAM(packed as isize)),
             );
         }
+        pt
+    }
+    fn message(&self, message: u32, flags: usize, screen: Point) -> Value {
+        let pt = self.send(message, flags, screen);
         let state = self.1.model.borrow().inspect();
         json!({
             "screen":[screen.x,screen.y], "client":[pt.x,pt.y],
@@ -146,13 +158,17 @@ impl Drop for Probe {
     }
 }
 
-fn check() -> Result<()> {
+fn on_inactive_desktop(run: impl FnOnce(HINSTANCE) -> Result<()>) -> Result<()> {
     let input = Desktop(unsafe { OpenInputDesktop(0, 0, 1) });
     let old = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
-    let name: Vec<_> = format!("DesktopOrganizer.DragCheck.{}", std::process::id())
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    let name: Vec<_> = format!(
+        "DesktopOrganizer.DragCheck.{}.{}",
+        std::process::id(),
+        unsafe { GetCurrentThreadId() },
+    )
+    .encode_utf16()
+    .chain([0])
+    .collect();
     let null = std::ptr::null_mut();
     // Deliberately omit DESKTOP_SWITCHDESKTOP; the test desktop stays inactive.
     let isolated =
@@ -165,20 +181,32 @@ fn check() -> Result<()> {
     let instance = HINSTANCE(unsafe {
         windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null())
     });
-    unsafe {
-        assert!(
-            !SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null()
-        );
-        if RegisterClassW(&WNDCLASSW {
-            lpfnWndProc: Some(procedure),
-            hInstance: instance,
-            lpszClassName: CLASS,
-            ..Default::default()
-        }) == 0
-        {
-            return Err(windows::core::Error::from_thread().into());
-        }
-    }
+    assert!(unsafe {
+        !SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null()
+    });
+    static REGISTER: std::sync::OnceLock<windows::core::Result<()>> = std::sync::OnceLock::new();
+    REGISTER
+        .get_or_init(|| unsafe {
+            if RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(procedure),
+                hInstance: instance,
+                lpszClassName: CLASS,
+                ..Default::default()
+            }) == 0
+            {
+                Err(windows::core::Error::from_thread())
+            } else {
+                Ok(())
+            }
+        })
+        .clone()?;
+    let result = run(instance);
+    let current_input = Desktop(unsafe { OpenInputDesktop(0, 0, 1) });
+    assert_eq!(desktop_name(current_input.0)?, name_input);
+    result
+}
+
+fn check(instance: HINSTANCE) -> Result<()> {
     let mut cases = Vec::new();
     let mut measured_dpi = 0;
     for (label, grab, end, last_move, group, right) in [
@@ -234,8 +262,6 @@ fn check() -> Result<()> {
             "case":label, "down":down, "move_3":below, "move_4":same_cell, "last_move":moved, "release":up,
         }));
     }
-    let current_input = Desktop(unsafe { OpenInputDesktop(0, 0, 1) });
-    assert_eq!(desktop_name(current_input.0)?, name_input);
     let out = Path::new(env!("DESKTOP_EXPERIMENT_ROOT"))
         .join("test/output/self-draw-desktop/cursor-drag-check");
     fs::create_dir_all(&out)?;
@@ -253,7 +279,63 @@ fn check() -> Result<()> {
 #[test]
 #[ignore = "requires an interactive Windows session with permission to create an inactive desktop"]
 fn isolated_hwnd_drag_landing() {
-    std::thread::spawn(|| check().map_err(|error| error.to_string()))
+    std::thread::spawn(|| on_inactive_desktop(check).map_err(|error| error.to_string()))
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an interactive Windows session with permission to create an inactive desktop"]
+fn isolated_hwnd_recorded_dense_pair() {
+    fn check_pair(instance: HINSTANCE) -> Result<()> {
+        let case = dense::cases()
+            .into_iter()
+            .find(|case| case.selected.len() == 2)
+            .unwrap();
+        let host = Rc::new(ReplayHost::recorded_shell_order(case.seeds.clone()));
+        let work = dense::WORK;
+        let area = Area {
+            work,
+            monitor: work,
+        };
+        let dir = std::env::temp_dir().join(format!("desktop-dense-hwnd-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let store = dir.join("layout.json");
+        let model = Model::with_organizer(&*host, area, 144, Some(Some(store.clone())))?;
+        let probe = Probe::with_model(instance, host.clone(), model, work)?;
+        assert_eq!(dense::cells(&probe.1.model.borrow()), case.before);
+        for &(at, ctrl) in &case.selection_clicks {
+            let flags = if ctrl { CTRL } else { 0 };
+            probe.send(WM_LBUTTONDOWN, flags | BUTTON, at);
+            probe.send(WM_LBUTTONUP, flags, at);
+        }
+        probe.send(WM_LBUTTONDOWN, BUTTON, case.press);
+        assert_eq!(probe.1.model.borrow().input.selected(), &case.selected);
+        probe.send(WM_MOUSEMOVE, BUTTON, case.release);
+        dense::check_preview(&case, &probe.1.model.borrow());
+        assert_eq!(dense::cells(&probe.1.model.borrow()), case.before);
+        probe.send(WM_LBUTTONUP, 0, case.release);
+        assert_eq!(dense::cells(&probe.1.model.borrow()), case.after);
+        assert!(
+            probe
+                .1
+                .model
+                .borrow()
+                .organizer_placement_preview()
+                .is_none()
+        );
+        drop(probe);
+        let reloaded = Model::with_organizer(&*host, area, 144, Some(Some(store.clone())))?;
+        assert_eq!(dense::cells(&reloaded), case.after);
+        drop(reloaded);
+        fs::remove_file(store.with_extension("lock"))?;
+        fs::remove_file(store)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    std::thread::spawn(|| on_inactive_desktop(check_pair).map_err(|error| error.to_string()))
         .join()
         .unwrap()
         .unwrap();

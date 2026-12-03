@@ -737,6 +737,7 @@ impl Model {
         let old_identity = entry.identity.clone();
         self.ids.rename_origin(before, &result.path);
         entry.identity = host.organizer_identity(&result.path, &mut self.ids);
+        entry.native_order = None;
         let identity = entry.identity.clone();
         if let Some(binding) = &mut entry.external {
             binding.item = result.item.clone();

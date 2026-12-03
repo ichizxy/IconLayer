@@ -11,6 +11,8 @@ use windows::Win32::{
     UI::Shell::IContextMenu,
 };
 
+#[path = "drag_replay/dense.rs"]
+mod dense;
 #[path = "drag_hwnd_check.rs"]
 mod drag_hwnd_check;
 
@@ -24,11 +26,28 @@ const B: Point = p(1170, 1052);
 const C: Point = p(1055, 1202);
 const STEP: Point = p(115, 150);
 
-struct ReplayHost<'a> {
-    seeds: &'a [(Point, bool)],
+struct ReplayHost<S> {
+    seeds: S,
+    shell_order: bool,
 }
 
-impl Host for ReplayHost<'_> {
+impl<S> ReplayHost<S> {
+    fn new(seeds: S) -> Self {
+        Self {
+            seeds,
+            shell_order: false,
+        }
+    }
+
+    fn recorded_shell_order(seeds: S) -> Self {
+        Self {
+            seeds,
+            shell_order: true,
+        }
+    }
+}
+
+impl<S: AsRef<[(Point, bool)]>> Host for ReplayHost<S> {
     fn is_live(&self) -> bool {
         true
     }
@@ -73,7 +92,7 @@ impl Host for ReplayHost<'_> {
         Ok(Background::transparent())
     }
     fn item_paths(&self) -> Result<Vec<PathBuf>> {
-        Ok((0..self.seeds.len())
+        Ok((0..self.seeds.as_ref().len())
             .map(|id| PathBuf::from(format!("fixture-{id}")))
             .collect())
     }
@@ -82,8 +101,9 @@ impl Host for ReplayHost<'_> {
         Ok(self
             .item_paths()?
             .into_iter()
-            .zip(self.seeds)
-            .map(|(path, &(position, folder))| Entry {
+            .zip(self.seeds.as_ref())
+            .enumerate()
+            .map(|(native_order, (path, &(position, folder)))| Entry {
                 id: ids.id(&path),
                 identity: crate::host::shell_identity(&path),
                 name: path.to_string_lossy().into_owned(),
@@ -95,6 +115,7 @@ impl Host for ReplayHost<'_> {
                     bytes: vec![255; (4 * icons * icons) as usize],
                 },
                 native_position: Some(position),
+                native_order: self.shell_order.then_some(native_order),
                 external: None,
             })
             .collect())
@@ -141,7 +162,7 @@ fn replay(seeds: &[(Point, bool)], work_x: i32, work_y: i32) -> Model {
 
 fn replay_in(seeds: &[(Point, bool)], work: RECT) -> Result<Model> {
     let mut model = Model::new(
-        &ReplayHost { seeds },
+        &ReplayHost::new(seeds),
         Area {
             work,
             monitor: work,
@@ -329,9 +350,7 @@ fn live_arrival_cannot_cover_a_session_move_and_deletion_keeps_it() -> Result<()
     assert!(matches!(release(&mut model, to), Some(Action::Reorder(_))));
 
     // Explorer still reports A's original anchor and puts the newcomer at B.
-    model.reload(&ReplayHost {
-        seeds: &[(A, false), (B, false)],
-    })?;
+    model.reload(&ReplayHost::new(&[(A, false), (B, false)]))?;
     assert_eq!(model.visuals.len(), 2);
     assert_eq!(model.positions[&0], p(B.x - 20, B.y));
     assert_eq!(model.positions[&1], p(A.x - 20, A.y));
@@ -339,9 +358,7 @@ fn live_arrival_cannot_cover_a_session_move_and_deletion_keeps_it() -> Result<()
     assert_eq!(model.input.hit(&model.hit_layout(), from), Some(1));
     assert_eq!(model.input.selected(), &BTreeSet::from([0]));
 
-    model.reload(&ReplayHost {
-        seeds: &[(C, false)],
-    })?;
+    model.reload(&ReplayHost::new(&[(C, false)]))?;
     // The newcomer was deleted, and Explorer's new A anchor does not undo
     // the explicit session edit.
     assert_eq!(model.positions, BTreeMap::from([(0, p(B.x - 20, B.y))]));
@@ -468,7 +485,7 @@ fn live_native_free_images_keep_partial_overlap_on_start_and_reload() -> Result<
         (2, p(C.x - 20, C.y)),
     ]);
     assert_eq!(model.positions, expected);
-    model.reload(&ReplayHost { seeds: &seeds })?;
+    model.reload(&ReplayHost::new(&seeds))?;
     assert_eq!(model.positions, expected);
     assert_eq!(
         model.input.hit(&model.hit_layout(), p(A.x + 40, A.y + 40)),
@@ -547,9 +564,7 @@ fn live_capacity_error_does_not_drop_or_partially_install_items() -> Result<()> 
     start(&mut model, grab);
     assert_eq!(release(&mut model, grab), None);
     let error = model
-        .reload(&ReplayHost {
-            seeds: &[(anchor, false), (anchor, false)],
-        })
+        .reload(&ReplayHost::new(&[(anchor, false), (anchor, false)]))
         .unwrap_err();
     assert_eq!(error.to_string(), "当前工作区没有可安置全部原生项目的空位");
     assert_eq!(model.entries.len(), 1);
@@ -568,7 +583,7 @@ fn organizer_replay(seeds: &[(Point, bool)], store: Option<PathBuf>) -> Result<M
         bottom: 800,
     };
     Model::with_organizer(
-        &ReplayHost { seeds },
+        &ReplayHost::new(seeds),
         Area {
             work,
             monitor: work,
@@ -994,7 +1009,7 @@ fn a_pending_catalogue_waits_for_box_move_and_resize_then_includes_arrival() -> 
         let end = p(start.x + 40, start.y + 40);
         model.organize_input(Event::Move(end, Modifiers::default()));
         assert!(model.tracking() && !model.input.tracking());
-        let next_catalog = ReplayHost { seeds: &after };
+        let next_catalog = ReplayHost::new(&after);
         // Same tracking gate as the attached health and preview refresh.
         if !model.tracking() {
             model.reload(&next_catalog)?;
@@ -1033,7 +1048,7 @@ fn a_saturated_primary_retains_every_project_through_refresh_and_restart() -> Re
     let seeds = [(p(45, 60), false); 120];
     let mut model = organizer_replay(&seeds[..3], Some(store.clone()))?;
     model_box(&mut model, "大盒", 0, 0, 720, 480)?;
-    model.reload(&ReplayHost { seeds: &seeds })?;
+    model.reload(&ReplayHost::new(&seeds))?;
     assert!(!model.geometry.overflow.is_empty());
     assert_eq!(
         model.visuals.len() + model.geometry.overflow.len(),
@@ -1065,7 +1080,7 @@ fn a_saturated_primary_retains_every_project_through_refresh_and_restart() -> Re
         restarted.organizer.as_ref().unwrap().model.snapshot(),
         current
     );
-    restarted.reload(&ReplayHost { seeds: &seeds[..3] })?;
+    restarted.reload(&ReplayHost::new(&seeds[..3]))?;
     assert!(restarted.geometry.overflow.is_empty());
     assert_eq!(restarted.visuals.len(), 3);
     assert_eq!(restarted.geometry.panels[0].id, BoxId(1));
@@ -1349,7 +1364,7 @@ fn explorer_occupied_cell_replay_keeps_center_and_corner_in_the_same_queue() -> 
         ),
     ] {
         let mut model = Model::with_organizer(
-            &ReplayHost { seeds: &seeds },
+            &ReplayHost::new(&seeds),
             Area {
                 work,
                 monitor: work,
@@ -1428,7 +1443,7 @@ fn grid_displaces_the_whole_queue_into_the_draggers_vacated_seat_in_one_move() -
         bottom: 152,
     };
     let mut model = Model::with_organizer(
-        &ReplayHost { seeds: &seeds },
+        &ReplayHost::new(&seeds),
         Area {
             work,
             monitor: work,
@@ -1524,7 +1539,7 @@ fn a_full_grid_accepts_a_box_member_without_losing_its_terminal_item() -> Result
         bottom: 302,
     };
     let mut model = Model::with_organizer(
-        &ReplayHost { seeds: &seeds },
+        &ReplayHost::new(&seeds),
         Area {
             work,
             monitor: work,
@@ -1633,7 +1648,7 @@ fn at_opposite_edges_a_drag_cannot_hide_a_clipped_member() -> Result<()> {
         bottom: 720,
     };
     let mut model = Model::with_organizer(
-        &ReplayHost { seeds: &seeds },
+        &ReplayHost::new(&seeds),
         Area {
             work,
             monitor: work,
@@ -2054,7 +2069,7 @@ fn a_new_desktop_item_keeps_its_alternate_cell_after_release_undo_and_restart() 
             home: Home::Desktop,
             before: None,
         })?;
-        model.reload(&ReplayHost { seeds: &seeds })?;
+        model.reload(&ReplayHost::new(&seeds))?;
         let other = model.entries[2].identity.clone();
         let ordinary = model.entries[3].identity.clone();
         if mixed {
@@ -2120,7 +2135,7 @@ fn a_new_desktop_item_keeps_its_alternate_cell_after_release_undo_and_restart() 
                 .position,
             None
         );
-        model.reload(&ReplayHost { seeds: &seeds })?;
+        model.reload(&ReplayHost::new(&seeds))?;
         assert_eq!(at(&model, 1).cell, displaced);
         assert_eq!(at(&model, 3).cell, unrelated);
         let published = store.with_extension("moved.json");
@@ -2172,7 +2187,7 @@ fn placing_a_loose_item_in_a_box_does_not_return_its_neighbor_to_the_vacated_nat
         home: Home::Desktop,
         before: None,
     })?;
-    model.reload(&ReplayHost { seeds: &seeds })?;
+    model.reload(&ReplayHost::new(&seeds))?;
     let cell = |model: &Model, id| {
         model
             .visuals
@@ -2311,7 +2326,7 @@ fn a_drag_retained_by_the_wheel_still_cancels_on_escape_or_source_refresh() -> R
         assert!(!model.visuals.iter().any(|v| v.item.id == 2));
         assert!(model.input.drag().is_some());
         if refresh {
-            model.reload(&ReplayHost { seeds: &rows[..2] })?;
+            model.reload(&ReplayHost::new(&rows[..2]))?;
         } else {
             model.send(Event::Key(Key::Escape, Modifiers::default()));
         }
@@ -2430,7 +2445,7 @@ fn a_pure_box_reference_uses_the_visible_insert_mark_without_changing_primary_ho
 fn a_transient_rename_roster_keeps_selection_and_rebinds_only_after_converging() -> Result<()> {
     use organizer::{BoxId, Command, ModelError};
     let seeds = [(p(45, 60), false)];
-    let host = ReplayHost { seeds: &seeds };
+    let host = ReplayHost::new(&seeds);
     let mut model = organizer_replay(&seeds, None)?;
     model_box(&mut model, "引用", 210, 65, 320, 280)?;
     let item = model.entries[0].identity.clone();
@@ -2481,7 +2496,7 @@ fn a_transient_rename_roster_keeps_selection_and_rebinds_only_after_converging()
 fn confirmed_view_omission_round_trips_original_organizer_placement() -> Result<()> {
     use organizer::{BoxId, Command};
     let seeds = [(p(45, 60), false), (p(45, 160), false), (p(45, 260), false)];
-    let host = ReplayHost { seeds: &seeds };
+    let host = ReplayHost::new(&seeds);
     let mut model = organizer_replay(&seeds[..2], None)?;
     model_box(&mut model, "配置保持", 210, 65, 320, 280)?;
     let a = model.entries[0].identity.clone();
@@ -2565,7 +2580,7 @@ fn narrow_restart_preserves_pending_box_and_restores_without_a_layout_reset() ->
         right: 620,
         bottom: 800,
     };
-    let host = ReplayHost { seeds: &seeds };
+    let host = ReplayHost::new(&seeds);
     let mut narrow = Model::with_organizer(
         &host,
         Area {
@@ -2604,7 +2619,7 @@ fn stable_reload_saves_first_file_witness_and_retires_confirmed_absent_names_wit
     let root = std::env::temp_dir().join(format!("desktop-witness-{}-{stamp}", std::process::id()));
     fs::create_dir(&root)?;
     let seeds = [(p(45, 60), false)];
-    let host = ReplayHost { seeds: &seeds };
+    let host = ReplayHost::new(&seeds);
     let stage = |model: &Model, path: &Path, known: bool| {
         model.prepare_reload(|size, ids| {
             let mut row = host.entries(size, ids)?.remove(0);

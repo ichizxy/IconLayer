@@ -23,6 +23,8 @@ pub(crate) struct Entry {
     pub folder: bool,
     pub icon: Raster,
     pub native_position: Option<Point>,
+    /// Relative order of this binding in the current native desktop view.
+    pub native_order: Option<usize>,
     pub external: Option<ExternalBinding>,
 }
 

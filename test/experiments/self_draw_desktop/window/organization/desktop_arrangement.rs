@@ -4,6 +4,7 @@ struct Stationary<'a> {
     id: usize,
     item: &'a ItemId,
     cell: Point,
+    folder: bool,
 }
 
 fn point(x: i32, y: i32) -> Point {
@@ -32,6 +33,7 @@ impl Geometry {
         visuals: &[Visual],
         grip: &DragGrip,
         delta: Point,
+        pointed_icon: Option<usize>,
     ) -> DropPlan {
         let grid = self.desktop_mode == DesktopPlacementMode::Grid;
         let all_loose = grip.items.iter().all(|item| item.home == Home::Desktop);
@@ -48,6 +50,7 @@ impl Geometry {
                     id,
                     item,
                     cell: v.item.cell,
+                    folder: v.item.folder,
                 })
             })
             .collect();
@@ -96,6 +99,18 @@ impl Geometry {
                 .all(|(cell, item)| *cell == item.cell)
         {
             return Self::unchanged_grip(p, grip);
+        }
+        if grid
+            && all_loose
+            && native.is_none()
+            && let Some(pointed_icon) = pointed_icon
+            && !visuals
+                .iter()
+                .any(|v| v.item.folder && selected.contains(&v.item.id))
+            && let Some(plan) =
+                self.plan_dense_mouse_queue(p, grip, &landed, &stationary, pointed_icon)
+        {
+            return plan;
         }
         let paint_order = grip.desktop_order();
         let frames: Vec<_> = paint_order
@@ -198,6 +213,146 @@ impl Geometry {
             command: Some(Command::PlaceDesktopItems { items, grid_stack }),
             preview,
         }
+    }
+
+    fn plan_dense_mouse_queue(
+        &self,
+        profile: &Profile,
+        grip: &DragGrip,
+        landed: &[Point],
+        stationary: &[Stationary<'_>],
+        pointed_icon: usize,
+    ) -> Option<DropPlan> {
+        if !self.grid_stack_hidden.is_empty() || !self.overflow.is_empty() {
+            return None;
+        }
+        let grid = profile.grid;
+        let slots: Vec<_> = (grid.origin.x.max(grid.bounds.left)..=grid.bounds.right - grid.step.x)
+            .step_by(grid.step.x as usize)
+            .flat_map(|x| {
+                (grid.origin.y.max(grid.bounds.top)..=grid.bounds.bottom - grid.step.y)
+                    .step_by(grid.step.y as usize)
+                    .map(move |y| point(x, y))
+            })
+            .collect();
+        let slot = |cell| slots.binary_search_by_key(&order(cell), |&p| order(p)).ok();
+        let mut occupants = vec![None; slots.len()];
+        for row in stationary {
+            if occupants[slot(row.cell)?]
+                .replace((row.id, row.item, row.folder))
+                .is_some()
+            {
+                return None;
+            }
+        }
+        let mut insertions = Vec::new();
+        for (item, &cell) in grip.items.iter().zip(landed) {
+            let source = slot(item.cell)?;
+            let target = slot(cell)?;
+            if occupants[source]
+                .replace((item.render, &item.identity, false))
+                .is_some()
+            {
+                return None;
+            }
+            insertions.push((source, target));
+        }
+
+        let (grabbed, pointed) = insertions[grip.anchor];
+        let (id, _, folder) = occupants[pointed]?;
+        if id != pointed_icon || folder || occupants[pointed + 1..].iter().any(Option::is_none) {
+            return None;
+        }
+        insertions.sort_unstable();
+        // The recorded multi-item case is an adjacent vertical pair grabbed
+        // by its lower item, inserted over another adjacent vertical pair.
+        match insertions.as_slice() {
+            [_] => {}
+            &[(a, b), (c, d)]
+                if c == grabbed
+                    && d == pointed
+                    && slots[a].x == slots[c].x
+                    && slots[c].y - slots[a].y == grid.step.y
+                    && slots[b].x == slots[d].x
+                    && slots[d].y - slots[b].y == grid.step.y => {}
+            _ => return None,
+        }
+
+        let mut queue: Vec<_> = occupants
+            .iter()
+            .enumerate()
+            .map(|(i, row)| row.map(|_| i))
+            .collect();
+        for &(source, target) in &insertions {
+            let (src, _, _) = occupants[source]?;
+            let (dst, _, folder) = occupants[target]?;
+            if folder || insertions.iter().any(|&(index, _)| index == target) {
+                return None;
+            }
+            // Match the recorded queues: when physical and Shell relative
+            // order agree, land on the source side of the target; otherwise
+            // take its slot. Shift only the occupied interval into the source.
+            let old = source.cmp(&target);
+            let rank = self
+                .native_order
+                .get(&src)?
+                .cmp(self.native_order.get(&dst)?);
+            if rank.is_eq() || old.is_eq() {
+                return None;
+            }
+            for row in &occupants[source.min(target)..=source.max(target)] {
+                self.native_order.get(&row.as_ref()?.0)?;
+            }
+            let end = if old == rank {
+                if source < target {
+                    target - 1
+                } else {
+                    target + 1
+                }
+            } else {
+                target
+            };
+            let current = queue.iter().position(|&row| row == Some(source))?;
+            if current < end {
+                queue[current..=end].rotate_left(1);
+            } else {
+                queue[end..=current].rotate_right(1);
+            }
+        }
+
+        let mut final_cells = BTreeMap::new();
+        let mut items = Vec::new();
+        let mut preview = PlacementPreview::default();
+        for (end, start) in queue.into_iter().enumerate() {
+            let Some(start) = start else { continue };
+            let (render, item, _) = occupants[start]?;
+            let cell = slots[end];
+            final_cells.insert(render, cell);
+            if start != end {
+                items.push(placement(item, cell, profile));
+                if !grip.items.iter().any(|g| g.render == render) {
+                    preview.displaced.push(DesktopShift {
+                        render,
+                        item: item.clone(),
+                        rect: loose_footprint(profile, cell),
+                    });
+                }
+            }
+        }
+        for i in grip.desktop_order() {
+            let render = grip.items[i].render;
+            preview
+                .frames
+                .push(loose_footprint(profile, final_cells[&render]));
+            preview.dragged_ids.push(render);
+        }
+        Some(DropPlan {
+            command: (!items.is_empty()).then(|| Command::PlaceDesktopItems {
+                items,
+                grid_stack: BTreeSet::new(),
+            }),
+            preview,
+        })
     }
 }
 

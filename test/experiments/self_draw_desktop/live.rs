@@ -284,6 +284,7 @@ impl<'a> LiveItems<'a> {
                     folder: row.folder,
                     icon: self.catalogue_icon(row, icons, index)?,
                     native_position: Some(row.position),
+                    native_order: None,
                     external: None,
                 })
             })
@@ -313,6 +314,9 @@ impl<'a> LiveItems<'a> {
                     folder: row.folder,
                     icon: self.catalogue_icon(row, icons, index)?,
                     native_position: Some(row.position),
+                    // The filtered catalogue preserves IFolderView enumeration order.
+                    // A retained rename is not yet a confirmed binding at that rank.
+                    native_order: row.renamed.is_none().then_some(index),
                     external: None,
                 })
             })
@@ -429,6 +433,7 @@ impl Host for LiveHost {
             folder: attrs.contains(SFGAO_FOLDER),
             icon,
             native_position: None,
+            native_order: None,
             external: Some(ExternalBinding {
                 item,
                 filesystem,
