@@ -1309,6 +1309,115 @@ fn a_second_drag_restores_the_native_pixel_even_at_150_percent() -> Result<()> {
 }
 
 #[test]
+fn explorer_occupied_cell_replay_keeps_center_and_corner_in_the_same_queue() -> Result<()> {
+    use organizer::Command;
+
+    // Anonymized anchors and pointer points from the Windows 10 19045
+    // desktop at 144 DPI, Auto Arrange off and Align to grid on. The Shell
+    // anchors are icon-left X; the app's cells start 20 px to their left.
+    let seeds = [
+        (p(1055, 1052), false),
+        (p(1170, 1052), false),
+        (p(1170, 1202), false),
+        (p(940, 902), false),
+    ];
+    let work = RECT {
+        left: 0,
+        top: 0,
+        right: 2560,
+        bottom: 1394,
+    };
+    let to_cell = |anchor: Point| p(anchor.x - 20, anchor.y);
+    let before = seeds.map(|(anchor, _)| to_cell(anchor));
+    let blank = [p(1055, 1202), seeds[1].0, seeds[2].0, seeds[3].0];
+    let occupied = [p(1170, 1052), p(1170, 1202), p(1285, 2), seeds[3].0];
+    for (case, press, release, native_after, shifted) in [
+        ("blank", p(1091, 1092), p(1091, 1242), blank, &[][..]),
+        (
+            "occupied center",
+            p(1091, 1092),
+            p(1206, 1092),
+            occupied,
+            &[1, 2][..],
+        ),
+        (
+            "occupied corner",
+            p(1057, 1127),
+            p(1155, 1194),
+            occupied,
+            &[1, 2][..],
+        ),
+    ] {
+        let mut model = Model::with_organizer(
+            &ReplayHost { seeds: &seeds },
+            Area {
+                work,
+                monitor: work,
+            },
+            144,
+            Some(None),
+        )?;
+        let cells = |model: &Model| {
+            [0, 1, 2, 3].map(|id| {
+                model
+                    .visuals
+                    .iter()
+                    .find(|v| v.item.id == id)
+                    .unwrap()
+                    .item
+                    .cell
+            })
+        };
+        assert_eq!(model.profile.grid.step, p(115, 150));
+        assert_eq!(model.profile.grid.origin, p(0, 2));
+        assert_eq!(cells(&model), before, "{case}: native starting positions");
+        let wanted = native_after.map(to_cell);
+        let revision = model.organizer.as_ref().unwrap().model.revision();
+        let mods = Modifiers::default();
+        model.send(Event::Focus(true));
+        start(&mut model, press);
+        assert_eq!(model.input.selected(), &BTreeSet::from([0]), "{case}");
+        model.pointer = Some(release);
+        model.send(Event::Move(release, mods));
+        let preview = model.organizer_placement_preview().unwrap();
+        assert_eq!(preview.dragged_ids, [0], "{case}: preview source");
+        assert_eq!(
+            preview
+                .frames
+                .iter()
+                .map(|r| p(r.left, r.top))
+                .collect::<Vec<_>>(),
+            [wanted[0]],
+            "{case}: preview cell"
+        );
+        assert_eq!(
+            preview
+                .displaced
+                .iter()
+                .map(|row| (&row.item, p(row.rect.left, row.rect.top)))
+                .collect::<Vec<_>>(),
+            shifted
+                .iter()
+                .map(|&id| (&model.entries[id].identity, wanted[id]))
+                .collect::<Vec<_>>(),
+            "{case}: only the native queue is displaced"
+        );
+        assert_eq!(cells(&model), before, "{case}: preview does not edit");
+        let Some(Some(organization::Intent::Commit(command))) =
+            model.organize_input(Event::LeftUp(release, mods, 150))
+        else {
+            return Err(format!("{case}: no desktop placement").into());
+        };
+        assert_eq!(model.commit_organizer(command)?.revision, revision + 1);
+        assert_eq!(cells(&model), wanted, "{case}: matches Explorer");
+        assert!(model.organizer_placement_preview().is_none(), "{case}");
+        model.commit_organizer(Command::Undo)?;
+        assert_eq!(cells(&model), before, "{case}: one atomic undo");
+    }
+    Ok(())
+}
+
+#[test]
 fn grid_displaces_the_whole_queue_into_the_draggers_vacated_seat_in_one_move() -> Result<()> {
     use organizer::{Command, Position};
     let seeds = [(p(20, 2), false), (p(135, 2), false), (p(250, 2), false)];
