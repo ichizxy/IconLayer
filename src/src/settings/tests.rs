@@ -60,6 +60,8 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
                 material: MenuMaterial::Default,
                 size,
                 label_style: LabelStyle::Native,
+                label_font: LabelFont::default(),
+                show_labels: true,
                 badges: mode != menu::Mode::Builtin,
                 checkboxes: size.is_none(),
                 hidden: MenuScope::ALL.map(|s| (s, KEY.into())).into(),
@@ -97,11 +99,53 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
         format!("{valid}labels light\nlabels dark\n"),
         format!("{valid}material unknown\n"),
         format!("{valid}material cloud\nmaterial glass\n"),
+        format!("{valid}labels-hidden\nlabels-hidden\n"),
+        format!("{valid}font @宋体\n"),
+        format!("{valid}font \n"),
+        format!("{valid}font a\tb\n"),
+        format!("{valid}font {}\n", "a".repeat(32)),
+        format!("{valid}font Arial\nfont 宋体\n"),
+        format!("{valid}points 5\n"),
+        format!("{valid}points 25\n"),
+        format!("{valid}points 9.5\n"),
+        format!("{valid}points 10\npoints 11\n"),
         format!("{valid}hide file private.txt\n"),
         format!("{valid}hide file {KEY}\nhide file {KEY}\n"),
     ] {
         assert!(store::decode(&corrupt).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn v1_label_overrides_are_independent_and_preserve_menu_rules() -> AppResult<()> {
+    let v1 = format!(
+        "IconLayer 1\nmode night\nsize large\nbadges false\ncheckboxes true\nlabels dark\nmaterial glass\nhide file {KEY}\nmenu file\n{KEY}\nend\n"
+    );
+    let old = store::decode(&v1)?;
+    assert!(old.show_labels);
+    assert_eq!(old.label_font, LabelFont::default());
+    for show_labels in [true, false] {
+        for family in [None, Some("等线"), Some("Microsoft YaHei UI")] {
+            for points in [None, Some(6), Some(24)] {
+                let mut p = Preferences {
+                    label_font: LabelFont {
+                        family: family.map(str::to_owned),
+                        points,
+                    },
+                    show_labels,
+                    ..old.clone()
+                };
+                assert_eq!(store::decode(&store::encode(&p)?)?, p);
+                p.show_labels = true;
+                p.label_font = LabelFont::default();
+                assert_eq!(store::encode(&p)?, v1);
+            }
+        }
+    }
+    let mut invalid = old;
+    invalid.label_font.family = Some("x\nhide file k0102030405060708".into());
+    assert!(store::encode(&invalid).is_err());
     Ok(())
 }
 

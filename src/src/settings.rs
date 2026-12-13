@@ -4,7 +4,7 @@ mod organization;
 mod store;
 mod ui;
 
-use crate::{AppResult, menu, model::IconSize, render::LabelStyle};
+use crate::{AppResult, menu, model::IconSize, render::LabelStyle, text::LabelFont};
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 use windows::Win32::Foundation::HWND;
 
@@ -68,6 +68,8 @@ pub(crate) struct Preferences {
     pub material: MenuMaterial,
     pub size: Option<IconSize>,
     pub label_style: LabelStyle,
+    pub label_font: LabelFont,
+    pub show_labels: bool,
     pub badges: bool,
     pub checkboxes: bool,
     pub hidden: BTreeSet<(MenuScope, String)>,
@@ -81,6 +83,8 @@ impl Default for Preferences {
             material: MenuMaterial::Default,
             size: None,
             label_style: LabelStyle::Native,
+            label_font: LabelFont::default(),
+            show_labels: true,
             badges: true,
             checkboxes: true,
             hidden: BTreeSet::new(),

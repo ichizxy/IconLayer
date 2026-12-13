@@ -200,6 +200,7 @@ fn read_nodes<'a>(
 // Check the same invariants both ways, including keys for commands not
 // encountered in this session. A hidden folder must exist in that scope.
 fn validate(prefs: &Preferences) -> AppResult<()> {
+    prefs.label_font.validate().map_err(|_| INVALID)?;
     fn check<'a>(
         nodes: &'a [MenuNode],
         depth: usize,
@@ -280,6 +281,17 @@ pub(super) fn encode(prefs: &Preferences) -> AppResult<String> {
         MenuMaterial::Acrylic => text.push_str("material acrylic\n"),
         MenuMaterial::Glass => text.push_str("material glass\n"),
     }
+    // Omit defaults so existing v1 files stay byte-for-byte compatible.
+    // Visibility never erases a user's font, size or label style.
+    if !prefs.show_labels {
+        text.push_str("labels-hidden\n");
+    }
+    if let Some(family) = &prefs.label_font.family {
+        text.push_str(&format!("font {family}\n"));
+    }
+    if let Some(points) = prefs.label_font.points {
+        text.push_str(&format!("points {points}\n"));
+    }
     for (scope, key) in &prefs.hidden {
         text.push_str(&format!("hide {} {key}\n", scope_id(*scope)));
     }
@@ -336,6 +348,14 @@ pub(super) fn decode(text: &str) -> AppResult<Preferences> {
         Some("material glass") => MenuMaterial::Glass,
         _ => return Err(INVALID.into()),
     };
+    let show_labels = lines.next_if_eq(&"labels-hidden").is_none();
+    let family = lines
+        .next_if(|s| s.starts_with("font "))
+        .map(|line| line["font ".len()..].to_owned());
+    let points = lines
+        .next_if(|s| s.starts_with("points "))
+        .map(|line| line["points ".len()..].parse::<u8>().map_err(|_| INVALID))
+        .transpose()?;
     let mut hidden = BTreeSet::new();
     while let Some(line) = lines.next_if(|s| s.starts_with("hide ")) {
         let (id, key) = line
@@ -359,6 +379,8 @@ pub(super) fn decode(text: &str) -> AppResult<Preferences> {
         material,
         size,
         label_style,
+        label_font: LabelFont { family, points },
+        show_labels,
         badges,
         checkboxes,
         hidden,

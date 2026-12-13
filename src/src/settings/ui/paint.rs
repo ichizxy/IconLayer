@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     menu::presenter::{self, Style},
     pixels::Dib,
-    text::Font,
+    text::{Font, LabelFont},
 };
 use layout::rect;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -24,6 +24,7 @@ pub(super) struct Look {
     icon: Font,
     sample: Font,
     sample_icon: Font,
+    label: Font,
     pub contrast: bool,
 }
 
@@ -102,7 +103,20 @@ impl Look {
         }
     }
 
-    pub fn new(layout: Layout) -> AppResult<Self> {
+    pub fn ink(&self) -> COLORREF {
+        rgb(if self.contrast {
+            system(COLOR_WINDOWTEXT)
+        } else {
+            INK
+        })
+    }
+
+    pub fn set_label_font(&mut self, spec: &LabelFont) -> AppResult<()> {
+        self.label = Font::for_label(spec, self.layout.dpi as u32, true)?;
+        Ok(())
+    }
+
+    pub fn new(layout: Layout, spec: &LabelFont) -> AppResult<Self> {
         let font = |px, weight, face: PCWSTR| -> AppResult<Font> {
             let h = unsafe {
                 CreateFontW(
@@ -150,6 +164,7 @@ impl Look {
             icon: font(16, 400, icons)?,
             sample: font(11, 400, face)?,
             sample_icon: font(11, 400, icons)?,
+            label: Font::for_label(spec, layout.dpi as u32, true)?,
             contrast,
         })
     }
@@ -209,6 +224,9 @@ impl Look {
                     (card.top - layout.heading(), "桌面图标"),
                 ];
                 for (y, title) in titles {
+                    if layout.heading() < 20 {
+                        break;
+                    }
                     c.text(
                         rect(m, y, layout.w - m, y + layout.heading()),
                         title,
@@ -228,15 +246,15 @@ impl Look {
                 c.panel(card, paper, border, 8);
                 let y = card.top + layout.row();
                 c.title(card.top, y, "\u{e80a}", "图标大小", ink);
-                c.title(y, y + layout.row(), "\u{e8d2}", "标签风格", ink);
-                for n in 1..4 {
-                    c.line(
-                        m + 14,
-                        layout.w - m - 14,
-                        card.top + n * layout.row(),
-                        border,
-                    );
-                }
+                c.line(m + 14, layout.w - m - 14, y, border);
+                c.fill(
+                    rect(layout.w / 2, y + 6, layout.w / 2 + 1, card.bottom - 6),
+                    border,
+                    0,
+                );
+                c.panel(layout.lettering(), paper, border, 8);
+                let draft = dialog.draft.borrow();
+                c.label_preview(layout.preview(), &draft);
             } else {
                 c.panel(field, paper, border, 5);
                 c.text(
@@ -419,7 +437,9 @@ impl Look {
                     c.text(rect(offset, 0, w, h), text, &self.body, ink, DT_CENTER);
                 }
                 SYSTEM..=LARGE | PLAIN..=DARK => {
-                    let (bg, edge, ink) = if active {
+                    let (bg, edge, ink) = if !enabled {
+                        (BG, if active { 0xb0bac6 } else { BORDER }, 0x929ba6)
+                    } else if active {
                         (0xe7f1ff, BLUE, 0x1256a1)
                     } else if hot {
                         (HOVER, BORDER, INK)
@@ -429,15 +449,20 @@ impl Look {
                     c.panel(r, bg, edge, 5);
                     c.text(r, text, &self.body, ink, DT_CENTER);
                 }
-                BADGES | CHECKS => {
+                BADGES | CHECKS | SHOW_LABELS => {
                     if hot {
                         c.fill(inset(r, 1, 0), HOVER, 5);
                     }
                     let glyph = if id == BADGES { "\u{e8a7}" } else { "\u{e73a}" };
                     let y = h / 2;
                     let x = w - 29;
-                    c.text(rect(7, 0, 30, h), glyph, &self.icon, MUTED, DT_CENTER);
-                    c.text(rect(40, 0, w - 66, h), text, &self.body, INK, DT_LEFT);
+                    let start = if id == SHOW_LABELS || self.layout.w < 460 {
+                        6
+                    } else {
+                        c.text(rect(7, 0, 30, h), glyph, &self.icon, MUTED, DT_CENTER);
+                        40
+                    };
+                    c.text(rect(start, 0, w - 54, h), text, &self.body, INK, DT_LEFT);
                     let track = rect(x - 20, y - 10, x + 20, y + 10);
                     let knob = if active { x + 10 } else { x - 10 };
                     if active {
@@ -604,6 +629,75 @@ impl Canvas<'_> {
         }
     }
 
+    fn label_preview(&mut self, r: RECT, draft: &Preferences) {
+        let font = &self.look.label;
+        let layout = self.look.layout;
+        let dip = |px| (px * 96 + layout.dpi - 1) / layout.dpi;
+        let mut size = SIZE::default();
+        let text = "项目 A";
+        unsafe {
+            SelectObject(self.image.dc, font.0.into());
+            let _ = GetTextExtentPoint32W(
+                self.image.dc,
+                &text.encode_utf16().collect::<Vec<_>>(),
+                &mut size,
+            );
+        }
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        let x = (r.left + r.right) / 2;
+        let name = if draft.show_labels {
+            (dip(size.cy) + 8).min(h / 2 + 4)
+        } else {
+            0
+        };
+        let unit = (w / 19).min((h - 45) / 6).clamp(4, 7);
+        let y = (r.top + r.bottom - name) / 2;
+        if self.look.contrast {
+            self.fill(r, system(COLOR_WINDOW), 5);
+        } else {
+            self.landscape(r, DAY);
+        }
+        // Same self-contained sample at every DPI, never a user's icon.
+        let folder =
+            |l, t, right, b| rect(x + l * unit, y + t * unit, x + right * unit, y + b * unit);
+        self.fill(folder(-4, -3, 0, -1), 0xffca58, 3);
+        self.fill(folder(-4, -2, 4, 3), 0xe69614, 3);
+        self.fill(inset(folder(-4, -2, 4, 2), 3, 2), PAPER, 2);
+        self.fill(folder(-4, -1, 4, 3), 0xffce51, 3);
+        if !draft.show_labels {
+            return;
+        }
+        let half = ((dip(size.cx) + 13) / 2).min(w / 2 - 2);
+        let top = y + 3 * unit + 4;
+        let band = rect(x - half, top, x + half, top + name - 4);
+        let ink = if self.look.contrast {
+            system(COLOR_WINDOWTEXT)
+        } else {
+            match draft.label_style {
+                LabelStyle::Native => {
+                    self.text(
+                        rect(band.left + 1, band.top + 1, band.right + 1, band.bottom + 1),
+                        text,
+                        font,
+                        0x132944,
+                        DT_CENTER,
+                    );
+                    PAPER
+                }
+                LabelStyle::Light => {
+                    self.fill(band, 0xeff6ff, 4);
+                    INK
+                }
+                LabelStyle::Dark => {
+                    self.fill(band, 0x1d3149, 4);
+                    PAPER
+                }
+            }
+        };
+        self.text(band, text, font, ink, DT_CENTER);
+    }
+
     fn preview(&mut self, r: RECT, id: i32, material: MenuMaterial) {
         let native = id == NATIVE;
         let (paper, hot, ink, accent) = match id {
@@ -697,7 +791,7 @@ impl Canvas<'_> {
                 let v = y * 1000 / h;
                 let disc = |a: i32, b: i32| {
                     let (dx, dy) = (x - w * a / 1000, y - h * b / 1000);
-                    dx * dx + dy * dy < (h / 10).pow(2)
+                    dx * dx + dy * dy < (h / 10).min(w / 16).pow(2)
                 };
                 let pixel = if v > 820 - (((u + 100) as f32 * 0.006).sin() * 94.0) as i32 {
                     near

@@ -10,7 +10,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_CENTERIMAGE},
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::{HSTRING, PCWSTR, w},
@@ -18,6 +18,7 @@ use windows::{
 
 mod drag;
 mod edit;
+mod fonts;
 mod layout;
 mod paint;
 #[cfg(test)]
@@ -44,6 +45,12 @@ const PLAIN: i32 = 35;
 const DARK: i32 = 37;
 const BADGES: i32 = 40;
 const CHECKS: i32 = 41;
+const SHOW_LABELS: i32 = 42;
+const FAMILY: i32 = 43;
+const POINTS: i32 = 44;
+const FAMILY_TITLE: i32 = 45;
+const POINTS_TITLE: i32 = 46;
+const PLATE_TITLE: i32 = 47;
 const SCOPE: i32 = 50;
 const SEARCH: i32 = 51;
 const RESET: i32 = 52;
@@ -85,8 +92,12 @@ fn label(id: i32) -> &'static str {
         DEFAULT_BG..=GLASS => MATERIALS[(id - DEFAULT_BG) as usize].1,
         SYSTEM..=LARGE => SIZES[(id - SYSTEM) as usize].1,
         PLAIN..=DARK => LABELS[(id - PLAIN) as usize].1,
-        BADGES => "显示图标角标",
-        CHECKS => "显示项目复选框",
+        BADGES => "显示角标",
+        CHECKS => "显示复选框",
+        SHOW_LABELS => "显示图标文字",
+        FAMILY_TITLE => "字体",
+        POINTS_TITLE => "字号",
+        PLATE_TITLE => "底色",
         RESET => "显示全部菜单项",
         RESTORE => "恢复未识别项",
         NEW_FOLDER => "新建文件夹",
@@ -99,18 +110,19 @@ fn label(id: i32) -> &'static str {
     }
 }
 
-fn choices() -> impl Iterator<Item = i32> {
+fn appearance() -> impl Iterator<Item = i32> {
     [APPEAR, MENUS]
         .into_iter()
         .chain(DAY..=NATIVE)
         .chain(DEFAULT_BG..=GLASS)
         .chain(SYSTEM..=LARGE)
+        .chain([BADGES, CHECKS, SHOW_LABELS])
+        .chain([FAMILY_TITLE, FAMILY, POINTS_TITLE, POINTS, PLATE_TITLE])
         .chain(PLAIN..=DARK)
-        .chain([BADGES, CHECKS])
 }
 
 fn controls() -> impl Iterator<Item = i32> {
-    choices().chain([
+    appearance().chain([
         SCOPE, SEARCH, NEW_FOLDER, GROUP, MOVE, MORE, TREE, NOTICE, RESTORE, RESET, SAVE, CANCEL,
     ])
 }
@@ -142,6 +154,8 @@ struct Dialog {
     hwnd: HWND,
     directory: Directory,
     draft: RefCell<Preferences>,
+    fonts: fonts::Families,
+    dropdown: Cell<Option<(i32, usize)>>,
     look: RefCell<Look>,
     menus: Cell<bool>,
     rebuilding: Cell<bool>,
@@ -177,11 +191,14 @@ fn open(
         .ok()
         .map_err(error)?;
     }
-    let look = Look::new(place.layout)?;
+    let look = Look::new(place.layout, &current.label_font)?;
+    let fonts = fonts::Families::load(current.label_font.family.as_deref())?;
     let hwnd = place.create(owner)?;
     let dialog = Box::new(Dialog {
         hwnd,
         draft: RefCell::new(current.clone()),
+        fonts,
+        dropdown: Cell::default(),
         directory,
         look: RefCell::new(look),
         menus: Cell::new(false),
@@ -250,8 +267,16 @@ impl Dialog {
 
     fn controls(&self, p: &Preferences) -> AppResult<()> {
         let menus = self.directory.initial.is_some();
-        for id in choices() {
+        for id in appearance() {
             let on = match id {
+                FAMILY_TITLE..=PLATE_TITLE => {
+                    self.add(WC_STATIC, id, WINDOW_STYLE(SS_CENTERIMAGE.0))?;
+                    continue;
+                }
+                FAMILY | POINTS => {
+                    self.font_combo(id, &p.label_font)?;
+                    continue;
+                }
                 APPEAR => !menus,
                 MENUS => menus,
                 DAY..=NATIVE => p.mode == MODES[(id - DAY) as usize].0,
@@ -260,6 +285,7 @@ impl Dialog {
                 PLAIN..=DARK => p.label_style == LABELS[(id - PLAIN) as usize].0,
                 BADGES => p.badges,
                 CHECKS => p.checkboxes,
+                SHOW_LABELS => p.show_labels,
                 _ => false,
             };
             let kind = if id >= BADGES {
@@ -270,7 +296,7 @@ impl Dialog {
             let mut style = WINDOW_STYLE((kind | BS_PUSHLIKE) as u32);
             if matches!(
                 id,
-                APPEAR | DAY | DEFAULT_BG | SYSTEM | PLAIN | BADGES | CHECKS
+                APPEAR | DAY | DEFAULT_BG | SYSTEM | PLAIN | BADGES | CHECKS | SHOW_LABELS
             ) {
                 style |= WS_GROUP;
             }
@@ -283,6 +309,7 @@ impl Dialog {
             }
         }
         self.update_materials(p.mode);
+        self.enable_labels(p.show_labels);
         let combo = self.add(
             WC_COMBOBOX,
             SCOPE,
@@ -331,18 +358,24 @@ impl Dialog {
         for id in controls() {
             let ctrl = child(self.hwnd, id);
             let r = layout.scale(layout.at(id));
+            let height = if id == SCOPE {
+                layout.px(34)
+            } else {
+                r.bottom - r.top
+            };
             send(ctrl, WM_SETFONT, font.0 as usize, 0);
             match id {
                 TREE => {
                     send(ctrl, TVM_SETINDENT, layout.px(18) as usize, 0);
                 }
-                SCOPE => {
-                    send(
-                        ctrl,
-                        CB_SETITEMHEIGHT,
-                        usize::MAX,
-                        (layout.px(34) - 6) as isize,
-                    );
+                SCOPE | FAMILY | POINTS => {
+                    send(ctrl, CB_SETITEMHEIGHT, usize::MAX, (height - 6) as isize);
+                    if id != SCOPE {
+                        send(ctrl, CB_SETMINVISIBLE, 12, 0);
+                    }
+                    if id == FAMILY {
+                        send(ctrl, CB_SETDROPPEDWIDTH, layout.px(300) as usize, 0);
+                    }
                 }
                 _ => {}
             }
@@ -353,16 +386,20 @@ impl Dialog {
                     r.left,
                     r.top,
                     r.right - r.left,
-                    r.bottom - r.top,
+                    if matches!(id, FAMILY | POINTS) {
+                        layout.px(260)
+                    } else {
+                        r.bottom - r.top
+                    },
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 )
                 .map_err(error)?;
-                if id == SCOPE {
+                if matches!(id, SCOPE | FAMILY | POINTS) {
                     // Windows may enforce a smaller closed height than the
                     // requested selection field, especially on classic themes.
                     let mut actual = RECT::default();
                     GetWindowRect(ctrl, &mut actual).map_err(error)?;
-                    let y = r.top + (layout.px(34) - (actual.bottom - actual.top)) / 2;
+                    let y = r.top + (height - (actual.bottom - actual.top)) / 2;
                     SetWindowPos(
                         ctrl,
                         None,
@@ -387,7 +424,7 @@ impl Dialog {
         self.menus.set(menus);
         for id in controls() {
             let visible = match id {
-                DAY..=CHECKS => !menus,
+                DAY..=PLATE_TITLE => !menus,
                 SCOPE..=TREE | NEW_FOLDER..=MORE => menus,
                 NOTICE | RESTORE => false,
                 _ => true,
@@ -437,10 +474,24 @@ impl Dialog {
                 self.draft.borrow_mut().size = SIZES[(id - SYSTEM) as usize].0
             }
             (PLAIN..=DARK, BN_CLICKED) => {
-                self.draft.borrow_mut().label_style = LABELS[(id - PLAIN) as usize].0
+                self.draft.borrow_mut().label_style = LABELS[(id - PLAIN) as usize].0;
+                invalidate(self.hwnd);
             }
             (BADGES, BN_CLICKED) => self.draft.borrow_mut().badges = checked(self.hwnd, BADGES),
             (CHECKS, BN_CLICKED) => self.draft.borrow_mut().checkboxes = checked(self.hwnd, CHECKS),
+            (SHOW_LABELS, BN_CLICKED) => {
+                let visible = checked(self.hwnd, SHOW_LABELS);
+                self.draft.borrow_mut().show_labels = visible;
+                self.enable_labels(visible);
+            }
+            (FAMILY | POINTS, CBN_DROPDOWN) => {
+                let list = child(self.hwnd, id);
+                let index = send(list, CB_GETCURSEL, 0, 0).max(0) as usize;
+                self.dropdown.set(Some((id, index)));
+                send(list, CB_SETTOPINDEX, index.saturating_sub(5), 0);
+            }
+            (FAMILY | POINTS, CBN_CLOSEUP) => self.dropdown.set(None),
+            (FAMILY | POINTS, CBN_SELCHANGE) => self.font_changed(id)?,
             (SCOPE, CBN_SELCHANGE) | (SEARCH, EN_CHANGE) => self.refresh_tree()?,
             (SEARCH, EN_SETFOCUS | EN_KILLFOCUS) => invalidate(self.hwnd),
             (NEW_FOLDER..=MORE, BN_CLICKED) => self.toolbar(id)?,
@@ -484,6 +535,17 @@ impl Dialog {
             return true;
         }
         if key == VK_ESCAPE && send(child(self.hwnd, SCOPE), CB_GETDROPPEDSTATE, 0, 0) == 0 {
+            // The list reports arrow-key previews as selection changes.
+            // Escape cancels just this dropdown, including its live preview.
+            if let Some((id, initial)) = self.dropdown.take() {
+                let list = child(self.hwnd, id);
+                send(list, CB_SHOWDROPDOWN, 0, 0);
+                send(list, CB_SETCURSEL, initial, 0);
+                if let Err(e) = self.font_changed(id) {
+                    self.failed(e);
+                }
+                return true;
+            }
             self.finish(false);
             return true;
         }
@@ -546,7 +608,9 @@ impl Dialog {
     fn dpi_changed(&self, dpi: u32, suggested: RECT) -> AppResult<()> {
         self.cancel_drag();
         let place = Placement::monitor(Some((dpi, suggested)))?;
-        let old = self.look.replace(Look::new(place.layout)?);
+        let old = self
+            .look
+            .replace(Look::new(place.layout, &self.draft.borrow().label_font)?);
         let r = place.area;
         unsafe {
             SetWindowPos(
@@ -627,10 +691,20 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     return LRESULT(0);
                 }
                 WM_ERASEBKGND => return LRESULT(1),
-                WM_CTLCOLORSTATIC if HWND(l.0 as _) == child(hwnd, NOTICE) => {
+                WM_CTLCOLORSTATIC
+                    if matches!(
+                        GetDlgCtrlID(HWND(l.0 as _)),
+                        NOTICE | FAMILY_TITLE..=PLATE_TITLE
+                    ) =>
+                {
                     let dc = HDC(w.0 as _);
                     SetBkColor(dc, COLORREF(GetSysColor(COLOR_WINDOW)));
-                    SetTextColor(dc, d.look.borrow().note_color());
+                    let ctrl = HWND(l.0 as _);
+                    if ctrl == child(hwnd, NOTICE) {
+                        SetTextColor(dc, d.look.borrow().note_color());
+                    } else if IsWindowEnabled(ctrl).as_bool() {
+                        SetTextColor(dc, d.look.borrow().ink());
+                    }
                     return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
                 }
                 WM_PAINT | WM_PRINTCLIENT => {

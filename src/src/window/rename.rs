@@ -6,7 +6,7 @@ use std::path::Path;
 use windows::Win32::UI::Controls::{EM_GETLINECOUNT, EM_GETRECT, EM_LIMITTEXT, EM_SETSEL};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub(super) fn extension_changed(old: &str, new: &str) -> bool {
     let extension = |s: &str| Path::new(s).extension()?.to_str().map(str::to_lowercase);
@@ -235,20 +235,17 @@ impl Surface {
         directory: bool,
         revision: u64,
     ) -> AppResult<Option<String>> {
-        let (bounds, dpi, native_width, name) = {
+        let (bounds, dpi, native_width, label_font, name) = {
             let s = self.state.borrow();
             (
                 s.canvas.bounds,
                 s.desktop.screen(frame.id).physical_dpi.max(96),
                 s.desktop.native_title_width(),
+                s.desktop.label_font().clone(),
                 Name::new(leaf, &s.items[frame.id].name, directory),
             )
         };
-        let font = if native_width.is_some() {
-            Font::desktop(dpi)?
-        } else {
-            Font::new(dpi)?
-        };
+        let font = Font::for_label(&label_font, dpi, native_width.is_some())?;
         let width = native_width.unwrap_or_else(|| crate::model::metrics(dpi).text_width);
         let placement = Placement::at(self.hwnd, frame, bounds, width, font.line_px()?)?;
         let r = placement.rect(width, 1);

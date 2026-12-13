@@ -279,6 +279,20 @@ pub(super) fn before_close(surface: &Surface, hwnd: HWND) -> AppResult<()> {
         )
         .map_err(error)?;
         crop.image().save(&path)?;
+        if let Some(family) = &surface.state.borrow().desktop.label_font().family {
+            let font = HFONT(SendMessageW(hwnd, WM_GETFONT, None, None).0 as _);
+            let mut face = LOGFONTW::default();
+            let size = size_of::<LOGFONTW>() as i32;
+            if GetObjectW(font.into(), size, Some((&raw mut face).cast())) != size {
+                return Err("无法读取重命名字体".into());
+            }
+            let actual = String::from_utf16_lossy(&face.lfFaceName);
+            let actual = actual.trim_end_matches('\0');
+            println!("EDIT font={actual}, height={}", face.lfHeight);
+            if actual != family {
+                return Err("重命名框未使用所选字体".into());
+            }
+        }
         if first != 0
             || h != lines * frame.line_px + 4
             || (left + w / 2 - mid).abs() > 1
@@ -326,6 +340,10 @@ fn preview(dir: &Path, files: &[(&str, &str)]) -> AppResult<Window> {
             source: path.into(),
         });
     }
+    preview_items(items)
+}
+
+pub(in crate::window) fn preview_items(items: Vec<Item>) -> AppResult<Window> {
     // Restricted construction gives us stock images, no clipboard listener,
     // image provider, watcher, real desktop, or OLE drag/drop registration.
     let source = Source::new(&items, false)?;
@@ -366,6 +384,63 @@ fn preview(dir: &Path, files: &[(&str, &str)]) -> AppResult<Window> {
         s.desktop = desktop;
     }
     Ok(app)
+}
+
+pub(in crate::window) fn check_label_actions(
+    app: &Window,
+    old_label: Rect,
+    path: PathBuf,
+) -> AppResult<()> {
+    let frame = app.state.borrow().desktop.icon_frame(0);
+    let visible = app.state.borrow().desktop.labels_visible();
+    let icon = center(frame.icon);
+    click(app, WM_LBUTTONDOWN, icon)?;
+    button(app, WM_LBUTTONDBLCLK, 1, icon);
+    assert!(matches!(
+        app.state.borrow().press.as_ref().unwrap().click,
+        Some(Click::Open(_))
+    ));
+    app.cancel(); // Examine the intent; never dispatch a Shell open.
+    let plan = |typed, key| {
+        INPUT.set(Some(Input {
+            initial: "Mira",
+            selected: 4,
+            typed,
+            key: Some(key),
+        }));
+    };
+    CAPTURE.set(Some(path));
+    if visible {
+        plan("", VK_ESCAPE);
+        click(app, WM_LBUTTONDBLCLK, center(frame.label))?;
+    } else {
+        // Check the old title even with this item already selected.
+        let blank = center(old_label);
+        assert_eq!(app.state.borrow().desktop.hit(blank), None);
+        for down in [WM_LBUTTONDOWN, WM_LBUTTONDBLCLK] {
+            button(app, down, 1, blank);
+            assert!(app.state.borrow().press.as_ref().unwrap().click.is_none());
+            app.cancel();
+        }
+        click(app, WM_LBUTTONDOWN, icon)?;
+        plan("", VK_ESCAPE);
+        check::send_owned(app.hwnd, WM_KEYDOWN, VK_F2.0 as usize, 1);
+        if let Some(e) = app.last_error.take() {
+            return Err(e);
+        }
+        assert!(INPUT.take().is_none());
+        let (dir, revision) = {
+            let state = app.state.borrow();
+            (state.root(), state.revision)
+        };
+        plan("Nova", VK_RETURN);
+        app.execute(menu::Action::File(Command::Rename), &dir, revision)?;
+        assert!(INPUT.take().is_none());
+    }
+    assert!(CAPTURE.take().is_none());
+    assert!(app.state.borrow().canvas.editing.is_none());
+    assert_eq!(unsafe { GetFocus() }, app.hwnd);
+    app.check_error()
 }
 
 #[test]

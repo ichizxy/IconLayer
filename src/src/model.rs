@@ -1,5 +1,6 @@
 //! Screen-space layout and input. All coordinates are physical pixels; item IDs
 //! are indices into the same snapshot on every screen, not grid positions.
+use crate::text::LabelFont;
 use std::collections::BTreeSet;
 
 #[path = "model/layout.rs"]
@@ -104,6 +105,19 @@ pub struct Screen {
     pub checkboxes: bool,
 }
 
+impl Screen {
+    pub(crate) fn compact_height(&self) -> i32 {
+        let rows = self.labels.iter().map(Vec::len).max().unwrap_or(1).min(2);
+        rows as i32 * self.line_px
+    }
+}
+
+pub(crate) struct MeasuredLabels {
+    pub line_px: i32,
+    pub labels: Vec<Vec<String>>,
+    pub titles: Vec<NativeTitle>,
+}
+
 /// ListView measures the expanded title width and the normal row count
 /// independently. Neither is a property of the icon or its grid position.
 #[derive(Clone, Copy)]
@@ -171,6 +185,8 @@ enum Gesture {
 #[derive(Clone, Default)]
 pub struct Desktop {
     grids: Vec<Grid>,
+    label_font: LabelFont,
+    hide_labels: bool,
     cells: Vec<Cell>,
     view: View,
     native: Option<NativeGrid>,
@@ -232,6 +248,8 @@ impl Desktop {
             return Err("snapshot identity count mismatch".into());
         }
         let mut next = Self::listed(items, self.view);
+        next.label_font.clone_from(&self.label_font);
+        next.hide_labels = self.hide_labels;
         if self.native.is_some() {
             next.native.clone_from(&self.native);
             next.homes = previous
@@ -244,6 +262,14 @@ impl Desktop {
 
     pub(crate) fn native_pixels(&self) -> bool {
         self.native.is_some()
+    }
+
+    pub(crate) fn label_font(&self) -> &LabelFont {
+        &self.label_font
+    }
+
+    pub(crate) fn labels_visible(&self) -> bool {
+        !self.hide_labels
     }
 
     pub(crate) fn native_title_width(&self) -> Option<i32> {
@@ -285,7 +311,7 @@ impl Desktop {
     }
 
     pub(crate) fn caption(&self, focused: bool) -> Option<usize> {
-        if !self.view.visible || self.hide_preview || self.dragging() {
+        if self.hide_labels || !self.view.visible || self.hide_preview || self.dragging() {
             return None;
         }
         if self.gesture.is_some() {
@@ -308,8 +334,9 @@ impl Desktop {
     }
 
     pub(crate) fn caption_hit_area(&self) -> Option<(usize, Rect)> {
-        self.painted_caption
-            .filter(|_| self.view.visible && !self.dragging() && !self.hide_preview)
+        self.painted_caption.filter(|_| {
+            !self.hide_labels && self.view.visible && !self.dragging() && !self.hide_preview
+        })
     }
 
     fn order(&self) -> impl DoubleEndedIterator<Item = usize> {

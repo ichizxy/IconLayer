@@ -39,6 +39,128 @@ fn exact(d: &Desktop, id: usize, p: Point) {
 }
 
 #[test]
+fn label_changes_keep_native_homes_hits_and_undo_across_mixed_dpi() -> Result<(), String> {
+    use crate::text::{Font, MAX_LABEL_PT};
+    let points = [point(20, 7), point(20, 157), point(480, 7), point(480, 157)];
+    let rows =
+        ["季度收支明细表.txt", "Next", "Meeting notes.txt", "共享"].map(|name| crate::Item {
+            name: name.into(),
+            source: Default::default(),
+        });
+    let layout = Layout {
+        bounds: Rect {
+            left: 0,
+            top: 0,
+            right: 920,
+            bottom: 650,
+        },
+        monitors: [(0, 96), (460, 192)]
+            .map(|(left, dpi)| Monitor {
+                id: left.to_string(),
+                dpi,
+                work: Rect {
+                    left,
+                    top: 0,
+                    right: left + 460,
+                    bottom: 650,
+                },
+            })
+            .into(),
+    };
+    let mut d = Desktop::listed_native(items(4), native(points.map(Some).into(), true, false))?;
+    layout.reflow(&rows, true, &mut d)?;
+    let system = d.frames();
+    let base = d.record();
+    let big = LabelFont {
+        family: Some("Microsoft YaHei UI".into()),
+        points: Some(MAX_LABEL_PT),
+    };
+    let changes =
+        |d: &mut Desktop, font: &LabelFont, visible| layout.apply_labels(&rows, d, font, visible);
+    changes(&mut d, &big, true)?;
+    for (id, p) in points.into_iter().enumerate() {
+        exact(&d, id, p);
+        let f = d.icon_frame(id);
+        assert_eq!(f.line_px, Font::for_label(&big, f.dpi, true)?.line_px()?);
+        assert!(f.line_px > system[id].line_px);
+        if id % 2 == 0 {
+            let next = d.icon_frame(id + 1);
+            assert!(f.clipped && !f.lines.is_empty());
+            assert!(f.label.bottom + 4 <= next.icon.top);
+            assert!(!f.bounds.overlaps(next.bounds));
+            println!(
+                "dpi={} text={:?} fit={:?} next={:?}",
+                f.dpi, f.lines, f.label, next.icon
+            );
+        }
+    }
+    assert_eq!(d.record(), base);
+    assert_eq!(d.revision(), 0);
+    changes(&mut d, &LabelFont::default(), true)?;
+    assert_eq!(d.frames(), system);
+
+    d.set_icon_size(Some(IconSize::Small))?;
+    let zoomed = d.frames();
+    let record = d.record();
+    let rev = d.revision();
+    d.painted_caption = Some((0, zoomed[0].label));
+    changes(&mut d, &big, false)?;
+    assert_eq!(d.record(), record);
+    assert_eq!(d.revision(), rev);
+    assert!(d.caption_hit_area().is_none());
+    for frame in &zoomed {
+        let hidden = d.icon_frame(frame.id);
+        assert_eq!(hidden.icon, frame.icon);
+        assert_eq!(hidden.bounds, frame.icon);
+        assert!(hidden.lines.is_empty() && !hidden.clipped);
+        assert_eq!(hidden.label.left, hidden.label.right);
+        assert_eq!(hidden.label.top, hidden.label.bottom);
+        assert_eq!(d.hit(point(frame.label.left, frame.label.top)), None);
+    }
+    d.apply(Undo)?;
+    for (id, p) in points.into_iter().enumerate() {
+        exact(&d, id, p);
+    }
+    changes(&mut d, &big, true)?;
+    d.apply(Redo)?;
+    assert_eq!(d.record(), record);
+    let map = [Some(0), Some(1), Some(2), Some(3)];
+    let mut next = d.relisted(items(4), &map)?;
+    layout.reflow(&rows, true, &mut next)?;
+    let before = d.frames();
+    d.replace(next, &map)?;
+    assert_eq!(d.frames(), before);
+    assert_eq!(d.label_font(), &big);
+    assert!(d.labels_visible());
+    changes(&mut d, &big, false)?;
+    d.key(Key::Home, PLAIN);
+    d.key(Key::Down, PLAIN);
+    assert!(d.selection().eq([1]));
+    assert!(d.icon_frame(1).checkbox.is_some());
+    d.down(d.center(d.cells[1]), PLAIN);
+    d.move_to(point(720, 295));
+    let ghost = d.frames().into_iter().find(|f| f.ghost).unwrap();
+    assert_eq!(ghost.dpi, 192);
+    assert_eq!(ghost.bounds, ghost.icon);
+    assert!(ghost.lines.is_empty());
+    d.cancel();
+    assert!(
+        changes(
+            &mut d,
+            &LabelFont {
+                points: Some(25),
+                family: None
+            },
+            true
+        )
+        .is_err()
+    );
+    assert_eq!(d.label_font(), &big);
+    assert!(!d.labels_visible());
+    Ok(())
+}
+
+#[test]
 fn settings_follow_measured_pixels_through_zoom_relist_and_undo() -> Result<(), String> {
     let positions = [point(20, 7), point(20, 307), point(-771, -139)];
     let panels = || vec![panel(3), second(3)];

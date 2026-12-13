@@ -1142,7 +1142,7 @@ impl Window {
                 if let Some(permit) = &mut trial {
                     permit.place(&mut state)?;
                 }
-                let settings = state.start_settings(layer && !restricted);
+                let settings = state.start_settings(layer && !restricted)?;
                 let mode = settings.current().mode;
                 let state = Rc::new(RefCell::new(state));
                 let source = state.borrow().source.clone();

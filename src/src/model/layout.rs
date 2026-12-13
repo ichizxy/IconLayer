@@ -109,6 +109,7 @@ impl Grid {
         size: IconSize,
         pitch: Option<Pitch>,
         titles: &[NativeTitle],
+        slot_height: Option<i32>,
     ) -> Result<Self, String> {
         let work = screen.work;
         let w = work.right.saturating_sub(work.left);
@@ -129,8 +130,8 @@ impl Grid {
         let icon = size.pixels(screen.dpi);
         m.step_y += icon - m.icon;
         m.icon = icon;
-        let max_lines = screen.labels.iter().map(Vec::len).max().unwrap_or(1).min(2);
-        let height = m.icon + px(screen.dpi, 7) + max_lines as i32 * screen.line_px;
+        let height =
+            m.icon + px(screen.dpi, 7) + slot_height.unwrap_or_else(|| screen.compact_height());
         m.step_y = m.step_y.max(height);
         let cols = w.saturating_add(1) / m.step_x;
         let mut grid = Self {
@@ -546,16 +547,56 @@ impl Desktop {
         Ok(())
     }
 
+    /// Replace only glyph runs and measurements. Even free-position residuals,
+    /// temporary projections and the exact undo stack are independent of type.
+    pub(crate) fn set_labels(
+        &mut self,
+        font: &LabelFont,
+        visible: bool,
+        mut measure: impl FnMut(u32) -> Result<MeasuredLabels, String>,
+    ) -> Result<(), String> {
+        font.validate()?;
+        if self.label_font == *font && self.labels_visible() == visible {
+            return Ok(());
+        }
+        if self.label_font != *font {
+            // Stage all displays first so a failed second measurement cannot
+            // leave the first panel using a different font from the renderer.
+            let mut by_dpi = BTreeMap::new();
+            for grid in &self.grids {
+                let dpi = grid.screen.dpi;
+                if let std::collections::btree_map::Entry::Vacant(slot) = by_dpi.entry(dpi) {
+                    let text = measure(dpi)?;
+                    if text.labels.len() != self.cells.len() {
+                        return Err("桌面文字与项目清单不匹配".into());
+                    }
+                    slot.insert(text);
+                }
+            }
+            for grid in &mut self.grids {
+                let text = &by_dpi[&grid.screen.dpi];
+                grid.screen.line_px = text.line_px;
+                grid.screen.labels.clone_from(&text.labels);
+                grid.titles.clone_from(&text.titles);
+            }
+            self.label_font.clone_from(font);
+        }
+        self.hide_labels = !visible;
+        self.painted_caption = None;
+        Ok(())
+    }
+
     /// Build and validate a replacement before cancelling any live pointer grab.
     /// The renderer may remeasure at a smaller scale and retry a crowded layout.
     pub fn reflow(&mut self, screens: Vec<Screen>) -> Result<(), ReflowError> {
-        self.reflow_measured(screens, &BTreeMap::new())
+        self.reflow_measured(screens, &BTreeMap::new(), &BTreeMap::new())
     }
 
     pub(crate) fn reflow_measured(
         &mut self,
         screens: Vec<Screen>,
         titles: &BTreeMap<u32, Vec<NativeTitle>>,
+        slot_heights: &BTreeMap<u32, i32>,
     ) -> Result<(), ReflowError> {
         let count = screens
             .first()
@@ -591,7 +632,8 @@ impl Desktop {
             .map(|s| {
                 let pitch = native.as_ref().map(|n| n.pitch(&s));
                 let measured = titles.get(&s.dpi).map_or(&[][..], Vec::as_slice);
-                Grid::new(s, count, view.size, pitch, measured)
+                let slot_height = slot_heights.get(&s.dpi).copied();
+                Grid::new(s, count, view.size, pitch, measured, slot_height)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut homes = if native.is_some() && !self.homes.is_empty() {
@@ -614,6 +656,8 @@ impl Desktop {
         let mut next = Self {
             grids,
             cells,
+            label_font: self.label_font.clone(),
+            hide_labels: self.hide_labels,
             homes,
             priority: (0..count).collect(),
             items: std::mem::take(&mut self.items),
@@ -796,18 +840,56 @@ impl Desktop {
         let p = grid.origin(c);
         let icon = grid.icon(c);
         let line = screen.line_px;
+        if self.hide_labels {
+            // Keep a zero-area EDIT/IME anchor. The old caption and all its
+            // padding must be ordinary desktop, even for a selected icon.
+            let x = icon.left + grid.m.icon / 2;
+            let gap = px(screen.dpi, 3);
+            let y = if icon.bottom + gap + line <= area.bottom || icon.top - gap - line < area.top {
+                icon.bottom + gap
+            } else {
+                icon.top - gap
+            };
+            return Geometry {
+                bounds: icon,
+                icon,
+                label: Rect {
+                    left: x,
+                    right: x,
+                    top: y,
+                    bottom: y,
+                },
+                visible: 0,
+            };
+        }
         let pad = px(screen.dpi, 7);
+        let below = if grid.pitch.is_some() {
+            icon.bottom + px(screen.dpi, 3)
+        } else {
+            p.y + grid.m.icon + px(screen.dpi, 4)
+        };
         let title = grid.titles.get(id);
         let mut visible = screen.labels[id].len();
-        if self.expanded() != Some(id) {
+        let compact = self.expanded() != Some(id);
+        let mut row = line;
+        if compact {
             visible = visible.min(title.map_or(2, |t| t.compact_lines));
+            if self.label_font != LabelFont::default() {
+                // Keep both the hit box and the four-pixel shadow inside
+                // this row, including a partial last row. Fold to one line
+                // before fitting the whole mask; never borrow the row above.
+                let end = (p.y + grid.m.step_y).min(area.bottom);
+                let space = (end - (below + 4).max(p.y + grid.m.icon + pad)).max(0);
+                row = line.min(space.max(1));
+                visible = visible.min((space / row) as usize);
+            }
         }
-        let available = ((area.bottom - p.y - grid.m.icon - pad) / line).max(0);
-        let above = ((p.y - area.top) / line).max(0);
+        let available = ((area.bottom - p.y - grid.m.icon - pad) / row).max(0);
+        let above = ((p.y - area.top) / row).max(0);
         // At the bottom prefer unfolding upwards to moving the icon under the pointer.
         let upwards = visible > available as usize && above > available;
         visible = visible.min(if upwards { above } else { available } as usize);
-        let height = line * visible as i32;
+        let height = row * visible as i32;
         let top = if upwards { p.y - height } else { p.y };
         let width = title.map_or(grid.m.text_width, |t| t.width);
         // A title taking the last available pixel fills the usual 1px
@@ -824,10 +906,8 @@ impl Desktop {
         let left = p.x + (span - width) / 2;
         let y = if upwards {
             top + px(screen.dpi, 2)
-        } else if grid.pitch.is_some() {
-            icon.bottom + px(screen.dpi, 3)
         } else {
-            p.y + grid.m.icon + px(screen.dpi, 4)
+            below
         };
         let label = Rect {
             left,
@@ -878,7 +958,7 @@ impl Desktop {
             label,
             checkbox,
             lines: text[..visible].to_vec(),
-            clipped: visible < text.len(),
+            clipped: !self.hide_labels && visible < text.len(),
             line_px: screen.line_px,
             selected,
             hot,

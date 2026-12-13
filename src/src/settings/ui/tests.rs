@@ -2,6 +2,7 @@
 //! cursor movement, clipboard, real shell items or preference store.
 use super::*;
 use crate::pixels::Dib;
+mod lettering;
 mod organize;
 mod scene;
 pub(crate) use scene::{EditorCase, inspect_editor};
@@ -222,6 +223,11 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
             (VK_TAB, DEFAULT_BG),
             (VK_RIGHT, DEFAULT_BG + 1),
             (VK_TAB, SYSTEM),
+            (VK_TAB, BADGES),
+            (VK_TAB, CHECKS),
+            (VK_TAB, SHOW_LABELS),
+            (VK_TAB, FAMILY),
+            (VK_TAB, POINTS),
             (VK_TAB, PLAIN),
             (VK_RIGHT, PLAIN + 1),
         ] {
@@ -232,7 +238,11 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
             };
             assert!(IsDialogMessageW(d.hwnd, &msg).as_bool());
             assert_eq!(GetFocus(), ctrl(target));
-            assert!(checked(d.hwnd, target));
+            if matches!(target, FAMILY | POINTS) {
+                assert_eq!(send(ctrl(target), CB_GETCURSEL, 0, 0), 0);
+            } else {
+                assert!(checked(d.hwnd, target));
+            }
         }
         assert_eq!(d.draft.borrow().label_style, LabelStyle::Light);
         assert_eq!(d.draft.borrow().material, MenuMaterial::Cloud);
@@ -241,7 +251,7 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
         assert!(checked(d.hwnd, DARK) && !checked(d.hwnd, PLAIN + 1));
         assert!(checked(d.hwnd, DAY) && checked(d.hwnd, SYSTEM));
         println!(
-            "Tab: theme -> background -> size -> label; Right: cloud, light; click: dark; other groups intact"
+            "Tab: theme -> background -> size -> toggles -> font -> points -> plate; Right: cloud, light; click: dark"
         );
         for id in [NATIVE, DAY, DAY + 1, SYSTEM + 1, SYSTEM, SYSTEM + 2, LARGE] {
             click(ctrl(id));
@@ -255,6 +265,8 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
         assert!(!IsWindowVisible(ctrl(DAY)).as_bool());
         assert!(!IsWindowVisible(ctrl(GLASS)).as_bool());
         assert!(!IsWindowVisible(ctrl(DARK)).as_bool());
+        assert!(!IsWindowVisible(ctrl(FAMILY)).as_bool());
+        assert!(!IsWindowVisible(ctrl(POINTS)).as_bool());
         let tree = ctrl(TREE);
         let root = send(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0);
         assert_ne!(root, 0);
@@ -427,14 +439,40 @@ fn working_area_bounds() -> AppResult<()> {
     ] {
         let l = Layout::new(dpi, layout::rect(0, 0, w, h))?;
         for id in [
-            APPEAR, MENUS, DAY, NATIVE, DEFAULT_BG, GLASS, SYSTEM, LARGE, PLAIN, DARK, BADGES,
-            CHECKS, TREE, SEARCH, NEW_FOLDER, GROUP, MOVE, MORE, RESET, SAVE, CANCEL,
+            APPEAR,
+            MENUS,
+            DAY,
+            NATIVE,
+            DEFAULT_BG,
+            GLASS,
+            SYSTEM,
+            LARGE,
+            PLAIN,
+            DARK,
+            BADGES,
+            CHECKS,
+            SHOW_LABELS,
+            FAMILY,
+            POINTS,
+            FAMILY_TITLE,
+            POINTS_TITLE,
+            PLATE_TITLE,
+            TREE,
+            SEARCH,
+            NEW_FOLDER,
+            GROUP,
+            MOVE,
+            MORE,
+            RESET,
+            SAVE,
+            CANCEL,
         ] {
             let r = l.at(id);
             assert!(r.left >= 0 && r.top >= 0 && r.bottom <= l.h && r.right <= l.w);
             assert!(r.left < r.right && r.top < r.bottom);
         }
-        assert_eq!(l.at(PLAIN).left, l.at(SYSTEM).left);
+        assert_eq!(l.at(PLAIN).left, l.at(FAMILY).left);
+        assert_eq!(l.at(POINTS).right, l.at(LARGE).right);
         assert!(l.at(GROUP).right < l.at(MOVE).left);
         assert!(l.at(MORE).bottom < l.at(TREE).top);
         assert_eq!(l.at(DARK).right, l.at(LARGE).right);
@@ -443,7 +481,14 @@ fn working_area_bounds() -> AppResult<()> {
         assert!(l.at(GLASS).bottom < l.options().top);
         assert_eq!(l.at(GLASS).right, l.at(NATIVE).right);
         assert!(l.at(PLAIN).top > l.at(SYSTEM).bottom);
-        assert!(l.at(DARK).bottom < l.at(BADGES).top);
+        assert!(l.at(LARGE).bottom < l.at(BADGES).top);
+        assert!(l.at(BADGES).right < l.at(CHECKS).left);
+        assert!(l.at(BADGES).bottom < l.at(SHOW_LABELS).top);
+        assert!(l.preview().right < l.at(FAMILY_TITLE).left);
+        assert!(l.at(FAMILY_TITLE).right < l.at(FAMILY).left);
+        assert!(l.at(FAMILY).bottom < l.at(POINTS).top);
+        assert!(l.at(POINTS).bottom < l.at(PLAIN).top);
+        assert!(l.at(DARK).bottom < l.at(SAVE).top);
         assert!(l.at(PLAIN).left > l.margin() + 110);
     }
     Ok(())

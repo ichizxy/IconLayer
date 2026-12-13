@@ -2,8 +2,8 @@
 //! to the same physical-pixel work areas.
 use crate::{
     AppResult, Item,
-    model::{Desktop, Rect, ReflowError},
-    text,
+    model::{Desktop, Rect, ReflowError, Screen},
+    text::{self, LabelFont},
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, RECT},
@@ -175,6 +175,21 @@ impl Layout {
         Ok(layout)
     }
 
+    pub(crate) fn apply_labels(
+        &self,
+        items: &[Item],
+        desktop: &mut Desktop,
+        font: &LabelFont,
+        visible: bool,
+    ) -> AppResult<()> {
+        // Use the effective DPI of the current grids, not the nominal DPI
+        // of a monitor which may be running a compressed preview.
+        let width = desktop.native_title_width();
+        desktop.set_labels(font, visible, |dpi| {
+            text::measure_labels(items, dpi, font, width)
+        })
+    }
+
     pub fn reflow(
         &self,
         items: &[Item],
@@ -210,8 +225,9 @@ impl Layout {
             {
                 continue;
             }
-            let mut screens: Vec<crate::model::Screen> = Vec::new();
+            let mut screens: Vec<Screen> = Vec::new();
             let mut titles = std::collections::BTreeMap::new();
+            let mut slot_heights = std::collections::BTreeMap::new();
             for m in &self.monitors {
                 let dpi = scale(m);
                 let mut screen = if let Some(previous) = screens.iter().find(|s| s.dpi == dpi) {
@@ -221,18 +237,30 @@ impl Layout {
                     copy.id.clone_from(&m.id);
                     copy.work = m.work;
                     copy
-                } else if let Some(width) = title_width {
-                    let (screen, measured) =
-                        text::measure_native(items, m.id.clone(), m.work, dpi, checkboxes, width)?;
-                    titles.insert(dpi, measured);
-                    screen
                 } else {
-                    text::measure(items, m.id.clone(), m.work, dpi, checkboxes)?
+                    let font = desktop.label_font();
+                    if !native && *font != LabelFont::default() {
+                        // The generated grid reserves the same compact slot
+                        // as before customization, including at the last row.
+                        let base = text::measure(items, m.id.clone(), m.work, dpi, checkboxes)?;
+                        slot_heights.insert(dpi, base.compact_height());
+                    }
+                    let measured = text::measure_labels(items, dpi, font, title_width)?;
+                    titles.insert(dpi, measured.titles);
+                    Screen {
+                        id: m.id.clone(),
+                        work: m.work,
+                        dpi,
+                        physical_dpi: m.dpi,
+                        checkboxes,
+                        labels: measured.labels,
+                        line_px: measured.line_px,
+                    }
                 };
                 screen.physical_dpi = m.dpi;
                 screens.push(screen);
             }
-            match desktop.reflow_measured(screens, &titles) {
+            match desktop.reflow_measured(screens, &titles, &slot_heights) {
                 Ok(()) => return Ok(()),
                 Err(ReflowError::Capacity { .. }) if !minimum => continue,
                 Err(e) => return Err(e),

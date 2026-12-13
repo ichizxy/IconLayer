@@ -4,13 +4,17 @@ use crate::settings::{EditorCase, inspect_editor};
 use std::cell::RefCell;
 use windows::Win32::{System::Threading::GetCurrentThreadId, UI::Controls::BST_CHECKED};
 
+mod labels;
+
+type EditorProbe = Box<dyn FnOnce(HWND) -> AppResult<()>>;
+
 // Exercise real TrackPopupMenu and the real editor using only owner-thread
 // messages on a fresh non-input desktop. No hooks, taskbar icon or user data.
 thread_local! {
     static STEP: Cell<u32> = const { Cell::new(0) };
     static TICKS: Cell<u32> = const { Cell::new(0) };
     static TARGET: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
-    static EDITOR: Cell<Option<EditorCase>> = const { Cell::new(None) };
+    static EDITOR: Cell<Option<EditorProbe>> = const { Cell::new(None) };
     static OBSERVED: RefCell<Option<AppResult<()>>> = const { RefCell::new(None) };
 }
 
@@ -57,9 +61,9 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
         }
         let Some(hwnd) = dialog else { return };
         if IsWindowVisible(hwnd).as_bool()
-            && let Some(case) = EDITOR.take()
+            && let Some(inspect) = EDITOR.take()
         {
-            let result = inspect_editor(hwnd, case);
+            let result = inspect(hwnd);
             if result.is_err() {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
@@ -196,7 +200,7 @@ fn generated_folder_context_editor() -> AppResult<()> {
             bound.validate()?;
             let _ = SetFocus(Some(app.hwnd));
             TICKS.set(0);
-            EDITOR.set(Some(case));
+            EDITOR.set(Some(Box::new(move |hwnd| inspect_editor(hwnd, case))));
             assert_ne!(SetTimer(Some(owner), 1, 40, Some(drive)), 0);
             if matches!(case, EditorCase::Fresh | EditorCase::Unknown) {
                 SendMessageW(app.hwnd, tray::OPEN_SETTINGS, None, None);
@@ -278,7 +282,7 @@ fn private_editor_group_roundtrip() -> AppResult<()> {
             EditorCase::ShowGroup,
         ] {
             TICKS.set(0);
-            EDITOR.set(Some(case));
+            EDITOR.set(Some(Box::new(move |hwnd| inspect_editor(hwnd, case))));
             assert_ne!(SetTimer(Some(owner), 1, 40, Some(drive)), 0);
             let edited = session.in_menu(|| {
                 settings::menu_scope(scope);
@@ -496,6 +500,11 @@ fn settings_write_conflict_keeps_the_render_and_undo_state() -> AppResult<()> {
                 mode: menu::Mode::Custom,
                 size: Some(crate::model::IconSize::Large),
                 label_style: LabelStyle::Light,
+                label_font: crate::text::LabelFont {
+                    family: None,
+                    points: Some(16),
+                },
+                show_labels: false,
                 badges: false,
                 checkboxes: false,
                 ..initial.clone()
@@ -505,6 +514,11 @@ fn settings_write_conflict_keeps_the_render_and_undo_state() -> AppResult<()> {
         assert_eq!(app.settings.current(), initial);
         assert_eq!(app.menu_mode.get(), original_mode);
         assert_eq!(app.state.borrow().canvas.label_style, initial.label_style);
+        assert_eq!(app.state.borrow().desktop.label_font(), &initial.label_font);
+        assert_eq!(
+            app.state.borrow().desktop.labels_visible(),
+            initial.show_labels
+        );
         assert_eq!(app.state.borrow().desktop.frames(), prior);
         assert!(!app.state.borrow().desktop.can_apply(LayoutAction::Undo));
         assert_eq!(Session::fixture(root).current(), conflicting);

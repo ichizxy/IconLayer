@@ -260,6 +260,9 @@ impl Desktop {
                 f.bounds.top = f.bounds.top.min(top).min(f.label.top);
                 f.bounds.right = f.bounds.right.max(f.icon.right);
                 f.bounds.bottom = f.bounds.bottom.max(f.icon.bottom).max(f.label.bottom);
+                if self.hide_labels {
+                    f.bounds = f.icon;
+                }
             }
             frames.push(f);
         }

@@ -7,7 +7,7 @@ const EXTRA: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_DLGMODA
 
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
-    dpi: i32,
+    pub dpi: i32,
     pub w: i32,
     pub h: i32,
 }
@@ -31,7 +31,7 @@ impl Layout {
         Ok(Self {
             dpi,
             w: (x * 96 / dpi).min(576),
-            h: (y * 96 / dpi).min(504),
+            h: (y * 96 / dpi).min(584),
         })
     }
 
@@ -52,25 +52,55 @@ impl Layout {
         if self.w >= 500 { 24 } else { 14 }
     }
     pub fn tabs(self) -> i32 {
-        if self.h >= 420 { 52 } else { 40 }
+        (self.h / 11).clamp(36, 52)
     }
     pub fn footer(self) -> i32 {
-        self.h - if self.h >= 420 { 68 } else { 50 }
+        self.h - (self.h / 9).clamp(46, 64)
     }
     pub fn row(self) -> i32 {
-        (self.h / 12).clamp(28, 40)
+        (self.h / 15).max(28).min(self.h / 13)
     }
     pub fn heading(self) -> i32 {
-        (20 + (self.h - 312) / 12).clamp(20, 36)
+        if self.h < 410 {
+            self.gap()
+        } else {
+            self.h / 16
+        }
+    }
+
+    fn gap(self) -> i32 {
+        (self.h / 40 - 4).clamp(5, 10)
     }
 
     pub fn options(self) -> RECT {
-        let bottom = self.footer() - if self.h >= 456 { 14 } else { 6 };
+        let bottom = self.lettering().top - self.gap();
+        rect(
+            self.margin(),
+            bottom - 2 * self.row(),
+            self.w - self.margin(),
+            bottom,
+        )
+    }
+
+    pub fn lettering(self) -> RECT {
+        let bottom = self.footer() - self.gap();
         rect(
             self.margin(),
             bottom - 4 * self.row(),
             self.w - self.margin(),
             bottom,
+        )
+    }
+
+    pub fn preview(self) -> RECT {
+        let card = self.lettering();
+        let gap = self.gap();
+        let left = card.left + gap;
+        rect(
+            left,
+            card.top + gap,
+            left + (card.right - card.left) / 3,
+            card.bottom - gap,
         )
     }
 
@@ -109,7 +139,7 @@ impl Layout {
                 let (i, count, left, top, bottom) = if id >= DEFAULT_BG {
                     (id - DEFAULT_BG, 4, m + 46, bottom - self.row(), bottom)
                 } else {
-                    let spacing = if self.h >= 420 { 10 } else { 4 };
+                    let spacing = self.gap();
                     (
                         id - DAY,
                         3,
@@ -121,27 +151,48 @@ impl Layout {
                 let x = |col| left + col * (end - left + gap) / count;
                 rect(x(i), top, x(i + 1) - gap, bottom)
             }
-            SYSTEM..=LARGE | PLAIN..=DARK => {
+            SYSTEM..=LARGE => {
                 let x = end - 14;
                 let slot = ((end - m - 228) / 3).clamp(36, 52);
                 let half = (self.row() / 2 - 3).min(16);
                 let y = card.top + self.row() / 2;
-                if id >= PLAIN {
-                    // Match the edges of the entire size group above.
-                    let span = 84 + 3 * (slot + 4);
-                    let edge = |i| x - i * (span + 4) / 3;
-                    let i = DARK - id;
-                    let y = y + self.row();
-                    rect(edge(i + 1) + 4, y - half, edge(i), y + half)
-                } else {
-                    let right = x - (LARGE - id) * (slot + 4);
-                    let width = if id == SYSTEM { 84 } else { slot };
-                    rect(right - width, y - half, right, y + half)
-                }
+                let right = x - (LARGE - id) * (slot + 4);
+                let width = if id == SYSTEM { 84 } else { slot };
+                rect(right - width, y - half, right, y + half)
             }
             BADGES | CHECKS => {
-                let top = card.top + (id - BADGES + 2) * self.row();
-                rect(m + 6, top + 1, end - 6, top + self.row() - 2)
+                let x = self.w / 2;
+                let (left, right) = if id == BADGES {
+                    (m + 6, x)
+                } else {
+                    (x + 1, end - 6)
+                };
+                rect(left, card.top + self.row() + 1, right, card.bottom - 2)
+            }
+            SHOW_LABELS..=PLATE_TITLE | PLAIN..=DARK => {
+                let top = self.lettering().top;
+                let left = self.preview().right + if self.w >= 500 { 20 } else { 12 };
+                let right = end - 14;
+                let field = left + 42;
+                if id == SHOW_LABELS {
+                    return rect(left - 6, top + 2, end - 6, top + self.row() - 1);
+                }
+                let row = match id {
+                    FAMILY | FAMILY_TITLE => 1,
+                    POINTS | POINTS_TITLE => 2,
+                    _ => 3,
+                };
+                let y = top + row * self.row() + self.row() / 2;
+                let half = (self.row() / 2 - 2).min(16);
+                let (l, r) = match id {
+                    FAMILY_TITLE..=PLATE_TITLE => (left, field - 4),
+                    FAMILY | POINTS => (field, right),
+                    _ => {
+                        let edge = |i| field + i * (right - field + 4) / 3;
+                        (edge(id - PLAIN), edge(id - PLAIN + 1) - 4)
+                    }
+                };
+                rect(l, y - half, r, y + half)
             }
             SCOPE => rect(m, edit.top, end.min(edit.left - 10), edit.top + 280),
             SEARCH => rect(

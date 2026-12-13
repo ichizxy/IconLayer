@@ -11,6 +11,9 @@ fn mods() -> Mods {
 }
 
 fn on_label(desktop: &Desktop, id: usize, at: Point) -> bool {
+    if !desktop.labels_visible() {
+        return false;
+    }
     if let Some((caption, rect)) = desktop.caption_hit_area()
         && rect.contains(at)
     {

@@ -2,42 +2,135 @@
 //! DPI. The model alone decides which measured lines are visible and hittable.
 use crate::{
     AppResult, Item,
-    model::{NativeTitle, Rect, Screen, metrics},
+    model::{MeasuredLabels, NativeTitle, Rect, Screen, metrics},
     pixels::{Dib, Image, fade, over},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use windows::{
-    Win32::{
-        Foundation::{COLORREF, RECT, SIZE},
-        Graphics::Gdi::*,
-        UI::{
-            Controls::DrawShadowText, HiDpi::SystemParametersInfoForDpi,
-            WindowsAndMessaging::SPI_GETICONTITLELOGFONT,
-        },
+use windows::Win32::{
+    Foundation::{COLORREF, LPARAM, RECT, SIZE},
+    Graphics::Gdi::*,
+    UI::{
+        Controls::DrawShadowText, HiDpi::SystemParametersInfoForDpi,
+        WindowsAndMessaging::SPI_GETICONTITLELOGFONT,
     },
-    core::w,
 };
+
+pub(crate) const MIN_LABEL_PT: u8 = 6;
+pub(crate) const MAX_LABEL_PT: u8 = 24;
+
+/// Each unset attribute follows the corresponding icon-title default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct LabelFont {
+    pub family: Option<String>,
+    pub points: Option<u8>,
+}
+
+impl LabelFont {
+    pub(crate) fn validate(&self) -> AppResult<()> {
+        if self.family.as_deref().is_some_and(|name| {
+            name.is_empty()
+                || name.trim() != name
+                || name.starts_with('@')
+                || name.chars().any(char::is_control)
+                || name.encode_utf16().count() >= 32
+        }) {
+            return Err("无效的桌面字体名称".into());
+        }
+        if self
+            .points
+            .is_some_and(|pt| !(MIN_LABEL_PT..=MAX_LABEL_PT).contains(&pt))
+        {
+            return Err(format!("桌面字号应为 {MIN_LABEL_PT}–{MAX_LABEL_PT} 磅"));
+        }
+        Ok(())
+    }
+}
+
+fn face_name(name: &str) -> [u16; 32] {
+    let mut face = [0; 32];
+    for (dst, src) in face.iter_mut().zip(name.encode_utf16()) {
+        *dst = src;
+    }
+    face
+}
+
+// CreateFontIndirectW can silently substitute an unrelated typeface. A
+// removed family should follow the desktop default, retaining just the size.
+fn installed(face: [u16; 32]) -> AppResult<bool> {
+    unsafe extern "system" fn found(
+        _: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        param: LPARAM,
+    ) -> i32 {
+        unsafe { *(param.0 as *mut bool) = true };
+        0
+    }
+    let request = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        lfFaceName: face,
+        ..Default::default()
+    };
+    let mut present = false;
+    let dib = Dib::new(1, 1)?;
+    unsafe {
+        EnumFontFamiliesExW(
+            dib.dc,
+            &request,
+            Some(found),
+            LPARAM((&raw mut present) as isize),
+            0,
+        );
+    }
+    Ok(present)
+}
 
 pub struct Font(pub HFONT);
 
 impl Font {
-    pub(crate) fn desktop(dpi: u32) -> AppResult<Self> {
+    pub(crate) fn for_label(spec: &LabelFont, dpi: u32, native: bool) -> AppResult<Self> {
+        spec.validate()?;
         let mut lf = LOGFONTW::default();
-        unsafe {
-            SystemParametersInfoForDpi(
-                SPI_GETICONTITLELOGFONT.0,
-                size_of::<LOGFONTW>() as u32,
-                Some((&raw mut lf).cast()),
-                0,
-                dpi,
-            )
-            .map_err(|e| format!("无法读取桌面图标字体: {e}"))?;
-            let font = CreateFontIndirectW(&lf);
-            if font.is_invalid() {
-                return Err("不能创建桌面图标字体".into());
+        if native {
+            unsafe {
+                SystemParametersInfoForDpi(
+                    SPI_GETICONTITLELOGFONT.0,
+                    size_of::<LOGFONTW>() as u32,
+                    Some((&raw mut lf).cast()),
+                    0,
+                    dpi,
+                )
+                .map_err(|e| format!("无法读取桌面图标字体: {e}"))?;
             }
-            Ok(Self(font))
+        } else {
+            lf.lfHeight = -metrics(dpi).font_px;
+            lf.lfWeight = 400;
+            lf.lfCharSet = DEFAULT_CHARSET;
+            lf.lfQuality = ANTIALIASED_QUALITY;
+            lf.lfFaceName = face_name("Microsoft YaHei UI");
         }
+        if let Some(name) = &spec.family {
+            let face = face_name(name);
+            if installed(face)? {
+                lf.lfFaceName = face;
+                lf.lfCharSet = DEFAULT_CHARSET;
+                lf.lfWidth = 0;
+            }
+        }
+        if let Some(pt) = spec.points {
+            // Negative height is the character em, not the entire line box.
+            lf.lfHeight = -((i64::from(pt) * i64::from(dpi) + 36) / 72).max(1) as i32;
+            lf.lfWidth = 0;
+        }
+        let font = unsafe { CreateFontIndirectW(&lf) };
+        if font.is_invalid() {
+            return Err("不能创建桌面图标字体".into());
+        }
+        Ok(Self(font))
+    }
+
+    pub(crate) fn desktop(dpi: u32) -> AppResult<Self> {
+        Self::for_label(&LabelFont::default(), dpi, true)
     }
 
     pub fn line_px(&self) -> AppResult<i32> {
@@ -47,28 +140,7 @@ impl Font {
     }
 
     pub fn new(dpi: u32) -> AppResult<Self> {
-        let handle = unsafe {
-            CreateFontW(
-                -metrics(dpi).font_px,
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
-                0,
-                w!("Microsoft YaHei UI"),
-            )
-        };
-        if handle.is_invalid() {
-            return Err("不能创建桌面字体".into());
-        }
-        Ok(Self(handle))
+        Self::for_label(&LabelFont::default(), dpi, false)
     }
 }
 impl Drop for Font {
@@ -188,37 +260,35 @@ fn native_title(
     Ok((lines, title))
 }
 
-pub(crate) fn measure_native(
+pub(crate) fn measure_labels(
     items: &[Item],
-    id: String,
-    work: Rect,
     dpi: u32,
-    checkboxes: bool,
-    width: i32,
-) -> AppResult<(Screen, Vec<NativeTitle>)> {
-    let font = Font::desktop(dpi)?;
+    spec: &LabelFont,
+    native_width: Option<i32>,
+) -> AppResult<MeasuredLabels> {
+    let font = Font::for_label(spec, dpi, native_width.is_some())?;
     let dib = Dib::new(1, 1)?;
     unsafe { SelectObject(dib.dc, font.0.into()) };
     let line_px = size(dib.dc, "国Ag")?.cy;
-    let mut labels = Vec::with_capacity(items.len());
-    let mut titles = Vec::with_capacity(items.len());
-    for item in items {
-        let (lines, title) = native_title(dib.dc, &item.name, width, line_px)?;
-        labels.push(lines);
-        titles.push(title);
+    if !(1..=2048).contains(&line_px) {
+        return Err("无效的桌面字体行高".into());
     }
-    Ok((
-        Screen {
-            id,
-            work,
-            dpi,
-            physical_dpi: dpi,
-            line_px,
-            labels,
-            checkboxes,
-        },
+    let mut labels = Vec::with_capacity(items.len());
+    let mut titles = Vec::new();
+    for item in items {
+        if let Some(width) = native_width {
+            let (lines, title) = native_title(dib.dc, &item.name, width, line_px)?;
+            labels.push(lines);
+            titles.push(title);
+        } else {
+            labels.push(wrap(dib.dc, &item.name, metrics(dpi).text_width)?);
+        }
+    }
+    Ok(MeasuredLabels {
+        line_px,
+        labels,
         titles,
-    ))
+    })
 }
 
 pub fn measure(
@@ -228,23 +298,14 @@ pub fn measure(
     dpi: u32,
     checkboxes: bool,
 ) -> AppResult<Screen> {
-    let font = Font::new(dpi)?;
-    let dib = Dib::new(1, 1)?;
-    unsafe {
-        SelectObject(dib.dc, font.0.into());
-    }
-    let line_px = size(dib.dc, "国Ag")?.cy;
-    let labels = items
-        .iter()
-        .map(|i| wrap(dib.dc, &i.name, metrics(dpi).text_width))
-        .collect::<AppResult<_>>()?;
+    let text = measure_labels(items, dpi, &LabelFont::default(), None)?;
     Ok(Screen {
         id,
         work,
         dpi,
         physical_dpi: dpi,
-        line_px,
-        labels,
+        line_px: text.line_px,
+        labels: text.labels,
         checkboxes,
     })
 }
@@ -291,8 +352,7 @@ fn middle_fit(dc: HDC, name: &str, width: i32) -> AppResult<String> {
     Ok(cut(low))
 }
 
-pub(crate) fn caption(dpi: u32, name: &str, width: i32) -> AppResult<(String, SIZE)> {
-    let font = Font::new(dpi)?;
+pub(crate) fn caption(font: &Font, name: &str, width: i32) -> AppResult<(String, SIZE)> {
     let dib = Dib::new(1, 1)?;
     unsafe { SelectObject(dib.dc, font.0.into()) };
     let text = middle_fit(dib.dc, name, width)?;
@@ -308,7 +368,7 @@ pub fn raster(
     ink: Option<u32>,
 ) -> AppResult<Image> {
     raster_width(
-        dpi,
+        &Font::new(dpi)?,
         line_px,
         lines,
         clipped,
@@ -317,8 +377,6 @@ pub fn raster(
     )
 }
 
-/// The wallpaper isn't in the layer. Recover premultiplied coverage from
-/// the same system shadow and glyphs painted on black and on white.
 pub(crate) fn raster_native(
     dpi: u32,
     line_px: i32,
@@ -327,7 +385,19 @@ pub(crate) fn raster_native(
     ink: Option<u32>,
     w: i32,
 ) -> AppResult<Image> {
-    let font = Font::desktop(dpi)?;
+    raster_title(&Font::desktop(dpi)?, line_px, lines, clipped, ink, w)
+}
+
+/// The wallpaper isn't in the layer. Recover premultiplied coverage from
+/// the same system shadow and glyphs painted on black and on white.
+pub(crate) fn raster_title(
+    font: &Font,
+    line_px: i32,
+    lines: &[String],
+    clipped: bool,
+    ink: Option<u32>,
+    w: i32,
+) -> AppResult<Image> {
     let h = line_px * lines.len() as i32 + 4;
     let mut mask = Dib::new(w, h)?;
     unsafe {
@@ -405,14 +475,13 @@ pub(crate) fn raster_native(
 }
 
 pub(crate) fn raster_width(
-    dpi: u32,
+    font: &Font,
     line_px: i32,
     lines: &[String],
     clipped: bool,
     ink: Option<u32>,
     w: i32,
 ) -> AppResult<Image> {
-    let font = Font::new(dpi)?;
     let h = line_px * lines.len() as i32 + 4;
     let mut mask = Dib::new(w, h)?;
     unsafe {
@@ -474,6 +543,127 @@ pub(crate) fn raster_width(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn requested(font: &Font) -> LOGFONTW {
+        let mut lf = LOGFONTW::default();
+        let bytes = size_of::<LOGFONTW>() as i32;
+        assert_eq!(
+            unsafe { GetObjectW(font.0.into(), bytes, Some((&raw mut lf).cast())) },
+            bytes
+        );
+        lf
+    }
+
+    #[test]
+    fn label_font_changes_only_requested_axes_and_missing_faces_keep_the_size() -> AppResult<()> {
+        let spec = LabelFont {
+            family: Some("Consolas".into()),
+            points: None,
+        };
+        for dpi in [96, 120, 144, 192] {
+            let mut system = LOGFONTW::default();
+            unsafe {
+                SystemParametersInfoForDpi(
+                    SPI_GETICONTITLELOGFONT.0,
+                    size_of::<LOGFONTW>() as u32,
+                    Some((&raw mut system).cast()),
+                    0,
+                    dpi,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            let base = requested(&Font::desktop(dpi)?);
+            assert_eq!(base.lfHeight, system.lfHeight);
+            assert_eq!(base.lfFaceName, system.lfFaceName);
+            let family = requested(&Font::for_label(&spec, dpi, true)?);
+            assert_eq!(family.lfHeight, base.lfHeight);
+            assert_eq!(family.lfFaceName, face_name("Consolas"));
+            for pt in [MIN_LABEL_PT, 11, MAX_LABEL_PT] {
+                let points = Some(pt);
+                let font = Font::for_label(
+                    &LabelFont {
+                        family: None,
+                        points,
+                    },
+                    dpi,
+                    true,
+                )?;
+                let sized = requested(&font);
+                assert_eq!(sized.lfFaceName, base.lfFaceName);
+                assert_eq!(-sized.lfHeight, ((u32::from(pt) * dpi + 36) / 72) as i32);
+                let missing = LabelFont {
+                    family: Some("Unavailable-IconLayer-Face".into()),
+                    points,
+                };
+                assert_eq!(requested(&Font::for_label(&missing, dpi, true)?), sized);
+                println!(
+                    "{dpi} dpi, {pt} pt: em={} line={}",
+                    -sized.lfHeight,
+                    font.line_px()?
+                );
+            }
+        }
+        for bad in ["", " name", "name\0x", "@vertical", &"a".repeat(32)] {
+            assert!(
+                LabelFont {
+                    family: Some(bad.into()),
+                    points: None
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        for bad in [0, 5, 25, 255] {
+            assert!(
+                LabelFont {
+                    family: None,
+                    points: Some(bad)
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_runs_keep_clusters_across_user_sizes_and_native_and_preview_fonts() -> AppResult<()>
+    {
+        let items = ["Project Q4 2026.txt", "春日会计报告编辑版e\u{301}.txt"].map(|name| Item {
+            name: name.into(),
+            source: Default::default(),
+        });
+        for width in [Some(111), None] {
+            let measure = |pt| {
+                measure_labels(
+                    &items,
+                    144,
+                    &LabelFont {
+                        family: Some("Consolas".into()),
+                        points: Some(pt),
+                    },
+                    width,
+                )
+            };
+            let small = measure(MIN_LABEL_PT)?;
+            let large = measure(MAX_LABEL_PT)?;
+            assert!(large.line_px > small.line_px);
+            for (id, item) in items.iter().enumerate() {
+                assert!(small.labels[id].len() < large.labels[id].len());
+                assert!(
+                    large.labels[id]
+                        .iter()
+                        .flat_map(|s| s.graphemes(true))
+                        .eq(item.name.graphemes(true))
+                );
+                println!(
+                    "{width:?} {}: {:?} -> {:?}",
+                    item.name, small.labels[id], large.labels[id]
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn native_compact_words_keep_full_graphemes_and_system_shadow() {

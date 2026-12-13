@@ -24,11 +24,11 @@ fn start_size(desktop: &mut Desktop, settings: &Session, prefs: &Appearance) {
 }
 
 impl State {
-    pub(super) fn start_settings(&mut self, daily: bool) -> Session {
+    pub(super) fn start_settings(&mut self, daily: bool) -> AppResult<Session> {
         let settings = Session::new(daily, self.checkboxes);
         if !daily {
             settings.start_view(menu::Mode::Native, self.desktop.icon_size());
-            return settings;
+            return Ok(settings);
         }
         if !cfg!(test)
             && !crate::check::isolated()
@@ -36,10 +36,21 @@ impl State {
         {
             self.images.use_custom_icons(crate::fixture::local_data());
         }
+        self.restore_appearance(&settings)?;
+        Ok(settings)
+    }
+
+    fn restore_appearance(&mut self, settings: &Session) -> AppResult<()> {
         let prefs = settings.current();
-        start_size(&mut self.desktop, &settings, &prefs);
+        start_size(&mut self.desktop, settings, &prefs);
+        self.layout.apply_labels(
+            &self.items,
+            &mut self.desktop,
+            &prefs.label_font,
+            prefs.show_labels,
+        )?;
         self.set_icon_appearance(&prefs);
-        settings
+        Ok(())
     }
 
     fn set_icon_appearance(&mut self, prefs: &Appearance) {
@@ -171,20 +182,34 @@ impl Surface {
     }
 
     fn apply_settings(&self, current: &Appearance, next: Appearance) -> AppResult<()> {
+        let resize = next.size != current.size;
+        let relabel =
+            next.label_font != current.label_font || next.show_labels != current.show_labels;
         let mut staged = None;
-        if next.size != current.size {
-            let mut desktop = self.state.borrow().desktop.clone();
-            if desktop.set_icon_size(next.size)? {
-                staged = Some(desktop);
+        if resize || relabel {
+            let state = self.state.borrow();
+            let mut desktop = state.desktop.clone();
+            let resized = resize && desktop.set_icon_size(next.size)?;
+            if relabel {
+                state.layout.apply_labels(
+                    &state.items,
+                    &mut desktop,
+                    &next.label_font,
+                    next.show_labels,
+                )?;
             }
+            staged = Some((desktop, resized));
         }
         self.settings.commit(next.clone())?;
         self.menu_mode.set(next.mode);
         {
             let mut state = self.state.borrow_mut();
-            if let Some(desktop) = staged {
+            if let Some((desktop, resized)) = staged {
                 state.desktop = desktop;
-                self.files.clear_history();
+                // Label changes are presentation only, not a layout action.
+                if resized {
+                    self.files.clear_history();
+                }
             }
             state.set_icon_appearance(&next);
         }

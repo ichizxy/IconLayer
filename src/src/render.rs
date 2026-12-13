@@ -1,4 +1,6 @@
 //! One renderer for the normal preview, DWM layer, and reference capture.
+#[cfg(test)]
+mod label_tests;
 mod labels;
 #[cfg(test)]
 mod motion;
@@ -71,6 +73,35 @@ type Label = (
 );
 const LABEL_BYTES: usize = 32 << 20;
 
+/// All cached images share one font choice. Switching families invalidates
+/// the entire bank even when glyph runs, point size and line height match.
+#[derive(Default)]
+struct Labels {
+    spec: text::LabelFont,
+    fonts: HashMap<(u32, bool), text::Font>,
+    masks: HashMap<Label, Image>,
+    bytes: usize,
+}
+
+impl Labels {
+    fn select(&mut self, spec: &text::LabelFont) {
+        if self.spec != *spec {
+            *self = Self {
+                spec: spec.clone(),
+                ..Self::default()
+            };
+        }
+    }
+
+    fn font(&mut self, dpi: u32, native: bool) -> AppResult<&text::Font> {
+        use std::collections::hash_map::Entry;
+        Ok(match self.fonts.entry((dpi, native)) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(text::Font::for_label(&self.spec, dpi, native)?),
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Background {
     Preview,
@@ -126,8 +157,7 @@ pub struct Canvas {
     pub(crate) editing: Option<usize>,
     backdrop: Vec<u32>,
     desktop_theme: Option<HashMap<u32, selection::Theme>>,
-    labels: HashMap<Label, Image>,
-    label_bytes: usize,
+    labels: Labels,
     previous: Option<Scene>,
     pub(crate) contrast: Option<Contrast>,
     pub(crate) label_style: LabelStyle,
@@ -139,6 +169,7 @@ pub struct Canvas {
 struct Scene {
     frames: Vec<Frame>,
     native: bool,
+    font: text::LabelFont,
     caption: Option<Caption>,
     textures: Vec<u64>,
     band: Option<Band>,
@@ -170,7 +201,12 @@ impl Caption {
         self.id == frame.id || intersection(self.rect, frame.label).is_some()
     }
 
-    fn measure(desktop: &Desktop, frames: &[Frame], focused: bool) -> AppResult<Option<Self>> {
+    fn measure(
+        desktop: &Desktop,
+        frames: &[Frame],
+        focused: bool,
+        labels: &mut Labels,
+    ) -> AppResult<Option<Self>> {
         let Some(id) = desktop.caption(focused) else {
             return Ok(None);
         };
@@ -182,7 +218,7 @@ impl Caption {
         loop {
             let limit = (work.right - work.left).min(4 * dpi as i32);
             let padding = (limit / 6).min(12);
-            let (text, size) = text::caption(dpi, &name, limit - padding)?;
+            let (text, size) = text::caption(labels.font(dpi, false)?, &name, limit - padding)?;
             let w = (size.cx + padding).min(limit);
             let h = size.cy + 4;
             let left =
@@ -238,15 +274,23 @@ impl Caption {
             // A very tight row on an unusually high-DPI panel can be
             // shorter than the physical font. Remeasure a smaller font
             // rather than clipping glyphs or covering an icon centre.
-            if dpi <= 96 || space <= 4 {
+            let minimum = if labels.spec == text::LabelFont::default() {
+                96
+            } else {
+                36
+            };
+            if dpi <= minimum || space <= 4 {
                 return Ok(None);
             }
-            dpi = ((dpi * (space - 4) as u32) / size.cy as u32).max(96);
+            dpi = ((dpi * (space - 4) as u32) / size.cy as u32).max(minimum);
         }
     }
 }
 
 fn extent(f: &Frame) -> Rect {
+    if f.lines.is_empty() {
+        return f.bounds;
+    }
     Rect {
         left: f.bounds.left.min(f.label.left - 2),
         right: f.bounds.right.max(f.label.right + 2),
@@ -340,7 +384,8 @@ fn band_damage(old: Option<Band>, new: Option<Band>, mut include: impl FnMut(Rec
 }
 
 impl Scene {
-    fn new(desktop: &Desktop, focused: bool, canvas: &Canvas) -> AppResult<Self> {
+    fn new(desktop: &Desktop, focused: bool, canvas: &mut Canvas) -> AppResult<Self> {
+        canvas.labels.select(desktop.label_font());
         let mut frames = desktop.frames();
         // The native EDIT replaces the label. Do not leave the old text,
         // plate or expanded selection behind it when the name shrinks.
@@ -357,9 +402,10 @@ impl Scene {
             caption: if canvas.editing.is_some() {
                 None
             } else {
-                Caption::measure(desktop, &frames, focused)?
+                Caption::measure(desktop, &frames, focused, &mut canvas.labels)?
             },
             native: desktop.native_pixels(),
+            font: desktop.label_font().clone(),
             frames,
             textures: Vec::new(),
             band: desktop.marquee().map(|rect| {
@@ -389,6 +435,7 @@ impl Scene {
 
     fn damage(&self, old: &Self, area: Rect) -> Vec<Rect> {
         if self.native != old.native
+            || self.font != old.font
             || self.contrast != old.contrast
             || self.label_style != old.label_style
             || self.cut != old.cut
@@ -491,8 +538,7 @@ impl Canvas {
             desktop_theme: matches!(background, Background::Transparent).then(HashMap::new),
             cut: Vec::new(),
             editing: None,
-            labels: HashMap::new(),
-            label_bytes: 0,
+            labels: Labels::default(),
             previous: None,
             contrast: None,
             label_style: LabelStyle::Native,
@@ -521,6 +567,7 @@ impl Canvas {
     }
 
     fn paint(&mut self, scene: &Scene, images: &Images, clip: Rect) -> AppResult<()> {
+        self.labels.select(&scene.font);
         let mut out = Paint {
             area: self.bounds,
             clip,
@@ -590,17 +637,18 @@ impl Canvas {
                     plate,
                 );
                 let temporary;
-                let label = if let Some(mask) = self.labels.get(&key) {
+                let label = if let Some(mask) = self.labels.masks.get(&key) {
                     mask
                 } else {
                     let text_ink = ink.or_else(|| plate.map(|p| p.ink));
+                    let font = self.labels.font(f.dpi, scene.native)?;
                     let mask = if scene.native {
-                        text::raster_native(f.dpi, f.line_px, &f.lines, f.clipped, text_ink, width)?
+                        text::raster_title(font, f.line_px, &f.lines, f.clipped, text_ink, width)?
                     } else {
-                        text::raster(f.dpi, f.line_px, &f.lines, f.clipped, text_ink)?
+                        text::raster_width(font, f.line_px, &f.lines, f.clipped, text_ink, width)?
                     };
                     let mask = if let Some(p) = plate {
-                        p.mount(mask, f.dpi, f.label.bottom - f.label.top)
+                        p.mount(mask, f.dpi, f.line_px * f.lines.len() as i32)
                     } else {
                         mask
                     };
@@ -609,20 +657,24 @@ impl Canvas {
                         temporary = mask;
                         &temporary
                     } else {
-                        if self.labels.len() >= 8192 || self.label_bytes + bytes > LABEL_BYTES {
-                            self.labels.clear();
-                            self.label_bytes = 0;
+                        if self.labels.masks.len() >= 8192
+                            || self.labels.bytes + bytes > LABEL_BYTES
+                        {
+                            self.labels.masks.clear();
+                            self.labels.bytes = 0;
                         }
-                        self.label_bytes += bytes;
-                        self.labels.entry(key).or_insert(mask)
+                        self.labels.bytes += bytes;
+                        self.labels.masks.entry(key).or_insert(mask)
                     }
                 };
+                let height = f.label.bottom - f.label.top + 4;
+                let width = ((label.w * height + label.h / 2) / label.h).max(1);
                 out.image(
                     label,
-                    f.label.left - 2 - plate.map_or(0, |p| p.extra),
+                    f.label.left - 2 - plate.map_or(0, |p| p.extra) + (label.w - width) / 2,
                     f.label.top,
-                    label.w,
-                    label.h,
+                    width,
+                    height,
                     alpha,
                 );
             }
@@ -667,7 +719,7 @@ impl Canvas {
             let r = c.rect;
             let plate = scene.label_style.plate(c.dpi, 0);
             let label = text::raster_width(
-                c.dpi,
+                self.labels.font(c.dpi, false)?,
                 r.bottom - r.top - 4,
                 std::slice::from_ref(&c.text),
                 false,
