@@ -5,16 +5,22 @@ use windows::core::w;
 
 const SETTINGS: u32 = 0x8500;
 const SYSTEM: u32 = 0x8501;
+const ICON: u32 = 0x8502;
+
+pub(super) fn offers_icon(req: &Request<'_>) -> bool {
+    req.layer && matches!(req.items, [item] if crate::icon::supported(item))
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Group {
     pub menu: HMENU,
     pub selector: HMENU,
     complete: bool,
+    icon: bool,
 }
 
 impl Group {
-    pub fn attach(native: &Native, mode: Mode, complete: bool) -> AppResult<Self> {
+    pub fn attach(native: &Native, req: &Request<'_>, complete: bool) -> AppResult<Self> {
         let root = native.popup.0;
         let popup = if let Some(layout) = &native.layout {
             layout.management.take().ok_or("菜单组已使用")?
@@ -22,7 +28,12 @@ impl Group {
             Popup(unsafe { CreatePopupMenu() }.map_err(error)?)
         };
         let menu = popup.0;
-        let selector = mode::attach(menu, mode, native.layout.is_none())?;
+        let icon = offers_icon(req);
+        if icon {
+            unsafe { AppendMenuW(menu, MF_STRING, ICON as _, w!("更改图标(&I)…")) }
+                .map_err(error)?;
+        }
+        let selector = mode::attach(menu, req.mode, native.layout.is_none() && !icon)?;
         unsafe {
             AppendMenuW(menu, MF_STRING, SETTINGS as _, w!("设置(&S)")).map_err(error)?;
             if !complete {
@@ -40,12 +51,15 @@ impl Group {
             menu,
             selector,
             complete,
+            icon,
         })
     }
 
     pub fn resolve(self, root: HMENU, id: u32) -> AppResult<Option<Choice>> {
         let (parent, choice) = if let Some(mode) = Mode::from_id(id) {
             (self.selector, Choice::Switch(mode))
+        } else if id == ICON && self.icon {
+            (self.menu, Choice::Application(Action::CustomizeIcon))
         } else if id == SETTINGS {
             (self.menu, Choice::Application(Action::Settings))
         } else if id == SYSTEM && !self.complete {

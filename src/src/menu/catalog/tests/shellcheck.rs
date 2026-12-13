@@ -246,7 +246,7 @@ fn current_desktop_root() -> AppResult<()> {
         shell.layout.as_ref().unwrap().configure(&policy.view)?;
         let rows: Vec<_> = if mode == Mode::Native {
             let controls = files::Session::attach(&shell, &policy, true)?;
-            let group = manager::Group::attach(&shell, mode, false)?;
+            let group = manager::Group::attach(&shell, &req, false)?;
             let mut filter = Filter::new(&req, &shell, group.menu, &controls, &policy);
             filter.init(shell.popup.0)?;
             let root = entries(&shell)?;

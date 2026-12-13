@@ -7,6 +7,7 @@ use windows::{
 mod accessibility;
 mod check;
 mod fixture;
+mod icon;
 mod live;
 mod menu;
 mod model;

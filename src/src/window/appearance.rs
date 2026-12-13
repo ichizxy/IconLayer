@@ -5,6 +5,8 @@ use super::*;
 use crate::settings::{Preferences as Appearance, Session};
 
 #[cfg(test)]
+mod icon_tests;
+#[cfg(test)]
 mod size_tests;
 #[cfg(test)]
 mod tests;
@@ -28,6 +30,12 @@ impl State {
             settings.start_view(menu::Mode::Native, self.desktop.icon_size());
             return settings;
         }
+        if !cfg!(test)
+            && !crate::check::isolated()
+            && std::env::var_os("ICON_LAYER_TEST_ROOT").is_none()
+        {
+            self.images.use_custom_icons(crate::fixture::local_data());
+        }
         let prefs = settings.current();
         start_size(&mut self.desktop, &settings, &prefs);
         self.set_icon_appearance(&prefs);
@@ -43,6 +51,86 @@ impl State {
 }
 
 impl Surface {
+    pub(super) fn customize_icon(&self, revision: u64) -> AppResult<()> {
+        self.check_operation(revision)?;
+        let (id, target, title, mut anchor, dpi, full, current, custom) = {
+            let s = self.state.borrow();
+            let mut selection = s.desktop.selection();
+            let id = selection
+                .next()
+                .filter(|_| selection.next().is_none())
+                .ok_or("请只选择一个项目")?;
+            let frame = s.desktop.icon_frame(id);
+            let (full, art) = s.images.preview_icon(id)?;
+            let title = match full {
+                Some(true) => format!("{}（有内容）", s.items[id].name),
+                Some(false) => format!("{}（空）", s.items[id].name),
+                None => s.items[id].name.clone(),
+            };
+            let anchor = POINT {
+                x: (frame.icon.left + frame.icon.right) / 2 - s.layout.bounds.left,
+                y: (frame.icon.top + frame.icon.bottom) / 2 - s.layout.bounds.top,
+            };
+            let custom = art.is_some();
+            let current = art.unwrap_or_else(|| s.images.peek(id, frame.image_size).clone());
+            (
+                id,
+                s.bind(id),
+                title,
+                anchor,
+                s.desktop.screen(id).physical_dpi,
+                full,
+                current,
+                custom,
+            )
+        };
+        target.validate()?;
+        unsafe { ClientToScreen(self.hwnd, &mut anchor) }
+            .ok()
+            .map_err(error)?;
+        self.check_operation(revision)?;
+        let previous = self.mode.replace(Mode::Settings);
+        self.state.borrow_mut().settings_open = true;
+        let answer = crate::icon::editor::edit(
+            self.dialog_owner(),
+            anchor,
+            dpi,
+            &title,
+            &current,
+            custom,
+            &|| {
+                // settings_open deliberately makes OLE can_commit() false.
+                // The full guard is rechecked after the modal loop unwinds.
+                if self.closed.get() || self.state.borrow().revision != revision {
+                    return Err("窗口或屏幕已改变，已取消操作".into());
+                }
+                Ok(())
+            },
+        );
+        self.state.borrow_mut().settings_open = false;
+        self.mode.set(previous);
+        if self.closed.get() {
+            return Ok(());
+        }
+        let Some(change) = answer? else {
+            return Ok(());
+        };
+        target.validate()?;
+        if full.is_some() && shell::recycle::occupied() != full {
+            return Err("回收站状态已改变，请刷新后重试".into());
+        }
+        self.check_operation(revision)?;
+        {
+            let mut state = self.state.borrow_mut();
+            if !state.desktop.selection().eq([id]) || state.bind(id) != target {
+                return Err("项目已改变，请重新选择".into());
+            }
+            state.images.edit_icon(id, full, change)?;
+        }
+        self.redraw();
+        Ok(())
+    }
+
     pub(super) fn tray_settings(&self) {
         if self.mode.get() == Mode::Settings {
             // Re-selecting Settings raises the existing editor. The tray

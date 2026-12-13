@@ -7,6 +7,7 @@ mod native;
 mod preferences;
 use preferences::Preferences;
 mod input;
+mod rename;
 mod transfer;
 mod trial;
 mod typing;
@@ -118,7 +119,12 @@ impl Controls {
 
 struct Press {
     right: bool,
-    activate: Option<Bound>,
+    click: Option<Click>,
+}
+
+enum Click {
+    Open(Bound),
+    Rename(Bound),
 }
 
 #[derive(Clone, Copy)]
@@ -352,6 +358,7 @@ pub struct Surface {
     pub(crate) access: crate::accessibility::Bridge,
     typing: RefCell<typing::Prefix>,
     composition: typing::Composition,
+    pending_rename: RefCell<Option<commands::PendingRename>>,
     pub menu_mode: Cell<menu::Mode>,
     settings: crate::settings::Session,
     preview_view: shell::view::Preview,
@@ -705,6 +712,7 @@ impl Surface {
     }
 
     fn invalidate_operation(&self) {
+        self.pending_rename.take();
         {
             let mut s = self.state.borrow_mut();
             s.revision = s.revision.wrapping_add(1);
@@ -851,6 +859,7 @@ impl Surface {
                     self.observe()?;
                     if self.mode.get() == Mode::Idle && !self.closed.get() {
                         self.save_layout()?;
+                        self.confirm_pending_rename();
                     }
                     if self.mode.get() == Mode::Idle
                         && self.clipboard_dirty.replace(false)
@@ -1155,6 +1164,7 @@ impl Window {
                     access: crate::accessibility::Bridge::new(hwnd),
                     typing: Default::default(),
                     composition: Default::default(),
+                    pending_rename: Default::default(),
                     menu_mode: Cell::new(mode),
                     settings,
                     preview_view: Default::default(),

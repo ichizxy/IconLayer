@@ -4,6 +4,8 @@ mod input;
 mod layout;
 #[cfg(test)]
 pub(in crate::menu) mod management;
+mod material;
+pub(crate) use material::material_preview;
 mod paint;
 mod probe;
 mod scenarios;

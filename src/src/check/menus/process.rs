@@ -92,7 +92,7 @@ fn perf_root(name: &str) -> AppResult<std::path::PathBuf> {
     Ok(crate::fixture::target()?.join(format!("sync-{}", &name[PREFIX.len()..])))
 }
 
-pub(crate) fn child(worker: &str) -> AppResult<()> {
+fn startup_desktop() -> AppResult<Option<String>> {
     // Even a manual invocation of the internal switch must never open
     // a preview or initialize Shell on the input desktop.
     let name = unsafe {
@@ -104,7 +104,7 @@ pub(crate) fn child(worker: &str) -> AppResult<()> {
                 .as_wide()
                 .starts_with(&PREFIX.encode_utf16().collect::<Vec<_>>())
         {
-            return Err("缺少私有桌面".into());
+            return Ok(None);
         }
         let d = HANDLE(GetThreadDesktop(GetCurrentThreadId()).map_err(error)?.0);
         let mut active = 1u32;
@@ -130,6 +130,11 @@ pub(crate) fn child(worker: &str) -> AppResult<()> {
         }
         String::from_utf16(expected.as_wide()).map_err(|_| "桌面名称无效")?
     };
+    Ok(Some(name))
+}
+
+pub(crate) fn child(worker: &str) -> AppResult<()> {
+    let name = startup_desktop()?.ok_or("缺少私有桌面")?;
     if matches!(worker, DND | TRANSFER) {
         folder(&name)?; // require the launcher's exact GUID form
     }
@@ -343,6 +348,10 @@ pub(crate) fn run(area: &str) -> AppResult<()> {
         }
         _ => return Err("未知检查".into()),
     };
+    run_workers(&name, area, workers, timeout)
+}
+
+fn run_workers(name: &str, area: &str, workers: &[&str], timeout: u32) -> AppResult<()> {
     let access = DESKTOP_CREATEWINDOW.0
         | DESKTOP_CREATEMENU.0
         | DESKTOP_READOBJECTS.0
@@ -350,7 +359,7 @@ pub(crate) fn run(area: &str) -> AppResult<()> {
         | DESKTOP_ENUMERATE.0;
     let desktop = unsafe {
         CreateDesktopW(
-            &HSTRING::from(&name),
+            &HSTRING::from(name),
             None,
             None,
             DESKTOP_CONTROL_FLAGS(0),
@@ -363,7 +372,7 @@ pub(crate) fn run(area: &str) -> AppResult<()> {
     // process termination. Always close after an ordinary launch failure.
     let mut result = Ok(());
     for &worker in workers {
-        result = match launch(&name, area, worker) {
+        result = match launch(name, area, worker) {
             Ok(process) => match wait(process, area, timeout)? {
                 (0, false) => Ok(()),
                 (code, false)
@@ -392,4 +401,50 @@ pub(crate) fn run(area: &str) -> AppResult<()> {
     }
     sync_stage("desktop_closed");
     result
+}
+
+/// Run just the calling libtest case on a fresh desktop, including any
+/// text-service threads that can outlive the STA. A zero exit code alone
+/// also means "no matching tests"; require a per-case completion event.
+#[cfg(test)]
+pub(crate) fn private_test(test: impl FnOnce() -> AppResult<()>) -> AppResult<()> {
+    let thread = std::thread::current();
+    let case = thread
+        .name()
+        .filter(|s| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
+        })
+        .ok_or("私有测试名称无效")?;
+    let event_name = |name: &str| HSTRING::from(format!(r"Local\{name}.{case}"));
+    if let Some(name) = startup_desktop()? {
+        folder(&name)?;
+        let done = unsafe {
+            let event = OpenEventW(EVENT_MODIFY_STATE, false, &event_name(&name)).map_err(error)?;
+            OwnedHandle::from_raw_handle(event.0)
+        };
+        super::private_sta(test, |_| {})?;
+        return unsafe { SetEvent(HANDLE(done.as_raw_handle())) }.map_err(error);
+    }
+
+    let name = format!("{PREFIX}{:?}", unsafe { CoCreateGuid() }.map_err(error)?);
+    let done = unsafe {
+        let event_name = event_name(&name);
+        SetLastError(ERROR_SUCCESS);
+        let event = CreateEventW(None, true, false, &event_name).map_err(error)?;
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        let owned = OwnedHandle::from_raw_handle(event.0);
+        if exists {
+            return Err("私有测试事件已存在".into());
+        }
+        owned
+    };
+    let args = format!("--exact --nocapture --test-threads=1 {case}");
+    run_workers(&name, "unit", &[&args], 30_000)?;
+    if unsafe { WaitForSingleObject(HANDLE(done.as_raw_handle()), 0) } != WAIT_OBJECT_0 {
+        return Err(format!("未收到私有测试的完成信号：{case}"));
+    }
+    println!(r#"{{"unit":"desktop_closed","test":"{case}"}}"#);
+    Ok(())
 }

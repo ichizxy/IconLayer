@@ -21,6 +21,7 @@ fn cache(n: usize) -> (Images, Requests, Replies) {
     let (replies, rx) = mpsc::channel();
     let images = Images {
         fallback: image(0xff90cced),
+        custom: None,
         badges: true,
         sources: vec![Bound::item("fixture".into(), None); n],
         bin: None,

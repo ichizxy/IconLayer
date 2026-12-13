@@ -29,6 +29,15 @@ pub(super) fn with<R>(catalog: &Rc<RefCell<Catalog>>, f: impl FnOnce() -> R) -> 
     f()
 }
 
+pub(crate) fn menu_material() -> MenuMaterial {
+    ACTIVE.with_borrow(|active| {
+        active
+            .as_ref()
+            .map(|v| v.catalog.borrow().current.material)
+            .unwrap_or_default()
+    })
+}
+
 pub(crate) fn menu_scope(scope: MenuScope) {
     ACTIVE.with_borrow_mut(|active| {
         if let Some(visit) = active {

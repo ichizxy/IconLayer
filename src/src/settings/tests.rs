@@ -57,6 +57,7 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
         ] {
             let prefs = Preferences {
                 mode,
+                material: MenuMaterial::Default,
                 size,
                 label_style: LabelStyle::Native,
                 badges: mode != menu::Mode::Builtin,
@@ -65,11 +66,19 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
                 organization: Organization::default(),
             };
             for label_style in [LabelStyle::Native, LabelStyle::Light, LabelStyle::Dark] {
-                let prefs = Preferences {
-                    label_style,
-                    ..prefs.clone()
-                };
-                assert_eq!(store::decode(&store::encode(&prefs)?)?, prefs);
+                for material in [
+                    MenuMaterial::Default,
+                    MenuMaterial::Cloud,
+                    MenuMaterial::Acrylic,
+                    MenuMaterial::Glass,
+                ] {
+                    let prefs = Preferences {
+                        label_style,
+                        material,
+                        ..prefs.clone()
+                    };
+                    assert_eq!(store::decode(&store::encode(&prefs)?)?, prefs);
+                }
             }
         }
     }
@@ -86,6 +95,8 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
         valid.replace("true", "yes"),
         format!("{valid}labels unknown\n"),
         format!("{valid}labels light\nlabels dark\n"),
+        format!("{valid}material unknown\n"),
+        format!("{valid}material cloud\nmaterial glass\n"),
         format!("{valid}hide file private.txt\n"),
         format!("{valid}hide file {KEY}\nhide file {KEY}\n"),
     ] {
@@ -101,6 +112,7 @@ fn existing_hidden_items_survive_style_changes_and_return_to_native() -> AppResu
     );
     let mut prefs = store::decode(&v1)?;
     assert_eq!(prefs.label_style, LabelStyle::Native);
+    assert_eq!(prefs.material, MenuMaterial::Default);
     prefs.label_style = LabelStyle::Dark;
     let mut reopened = store::decode(&store::encode(&prefs)?)?;
     assert_eq!(reopened, prefs);
@@ -131,6 +143,7 @@ fn settings_are_lazy_private_atomic_and_reopened_without_paths() -> AppResult<()
     assert!(!path.parent().unwrap().exists());
     let mut prefs = Preferences {
         mode: menu::Mode::Custom,
+        material: MenuMaterial::Cloud,
         size: Some(IconSize::Large),
         badges: false,
         ..first.current()
@@ -142,11 +155,17 @@ fn settings_are_lazy_private_atomic_and_reopened_without_paths() -> AppResult<()
     assert!(stale.commit(Preferences::default()).is_err());
     assert_eq!(open().current(), prefs);
     first.in_menu(|| {
+        assert_eq!(menu_material(), MenuMaterial::Cloud);
         assert!(hidden(item.scope, KEY));
         assert!(!hidden(MenuScope::Multiple, KEY));
-        stale.in_menu(|| assert!(!hidden(item.scope, KEY)));
+        stale.in_menu(|| {
+            assert_eq!(menu_material(), MenuMaterial::Default);
+            assert!(!hidden(item.scope, KEY));
+        });
+        assert_eq!(menu_material(), MenuMaterial::Cloud);
         assert!(hidden(item.scope, KEY));
     });
+    assert_eq!(menu_material(), MenuMaterial::Default);
     assert!(!hidden(item.scope, KEY));
     let reopened = open();
     let label = || {

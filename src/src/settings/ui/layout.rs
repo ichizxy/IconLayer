@@ -58,14 +58,14 @@ impl Layout {
         self.h - if self.h >= 420 { 68 } else { 50 }
     }
     pub fn row(self) -> i32 {
-        ((self.h + 24) / 12).clamp(30, 44)
+        (self.h / 12).clamp(28, 40)
     }
     pub fn heading(self) -> i32 {
-        ((self.h + 10) / 12).clamp(28, 40)
+        (20 + (self.h - 312) / 12).clamp(20, 36)
     }
 
     pub fn options(self) -> RECT {
-        let bottom = self.footer() - if self.h >= 456 { 22 } else { 10 };
+        let bottom = self.footer() - if self.h >= 456 { 14 } else { 6 };
         rect(
             self.margin(),
             bottom - 4 * self.row(),
@@ -103,16 +103,23 @@ impl Layout {
         match id {
             APPEAR => rect(m - 6, 0, m + 78, self.tabs()),
             MENUS => rect(m + 84, 0, m + 198, self.tabs()),
-            DAY..=NATIVE => {
-                let gap = if self.w >= 500 { 12 } else { 8 };
-                let i = id - DAY;
-                let x = |col| m + col * (end - m + gap) / 3;
-                rect(
-                    x(i),
-                    self.tabs() + self.heading(),
-                    x(i + 1) - gap,
-                    card.top - self.heading(),
-                )
+            DAY..=NATIVE | DEFAULT_BG..=GLASS => {
+                let bottom = card.top - self.heading();
+                let gap = if self.w >= 500 { 10 } else { 6 };
+                let (i, count, left, top, bottom) = if id >= DEFAULT_BG {
+                    (id - DEFAULT_BG, 4, m + 46, bottom - self.row(), bottom)
+                } else {
+                    let spacing = if self.h >= 420 { 10 } else { 4 };
+                    (
+                        id - DAY,
+                        3,
+                        m,
+                        self.tabs() + self.heading(),
+                        bottom - self.row() - spacing,
+                    )
+                };
+                let x = |col| left + col * (end - left + gap) / count;
+                rect(x(i), top, x(i + 1) - gap, bottom)
             }
             SYSTEM..=LARGE | PLAIN..=DARK => {
                 let x = end - 14;

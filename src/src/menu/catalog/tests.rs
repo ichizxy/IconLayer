@@ -126,6 +126,48 @@ fn policy(req: &Request<'_>) -> AppResult<files::Policy> {
 }
 
 #[test]
+fn custom_icon_is_a_single_selection_management_command_in_every_style() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let item = Bound::item("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".into(), None);
+        let pair = [item.clone(), item.clone()];
+        let expected = Choice::Application(Action::CustomizeIcon);
+        let mut req = request(&item);
+        let policy = policy(&req)?;
+        for (layer, count) in [(true, 1), (true, 2), (true, 0), (false, 1)] {
+            req.layer = layer;
+            req.items = &pair[..count];
+            let available = layer && count == 1;
+            for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+                req.mode = mode;
+                let (native, calls) = menu()?;
+                let list = Catalog::new(&req, &native, &policy)?;
+                let parent = list.rows.last().unwrap();
+                assert_eq!(parent.label, "桌面管理(&M)");
+                assert!(!list.rows.iter().any(|r| r.label.starts_with("更改图标")));
+                let icon = parent
+                    .children
+                    .iter()
+                    .find(|r| r.label.starts_with("更改图标"));
+                assert_eq!(icon.is_some(), available);
+                if let Some(child) = icon {
+                    assert_eq!(list.resolve(&native, child.command.unwrap())?, expected);
+                }
+                drop(list);
+                let group = manager::Group::attach(&native, &req, false)?;
+                let id = unsafe { GetMenuItemID(group.menu, 0) };
+                if available {
+                    assert_eq!(native.selected(id, None, Some(group))?, Some(expected));
+                } else {
+                    assert!(group.resolve(native.popup.0, 0x8502)?.is_none());
+                }
+                assert_eq!(calls.calls.get(), 0);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn current_numeric_extension_and_lazy_child_are_checked_on_selection() -> AppResult<()> {
     let item = Bound::item("test".into(), None);
     let req = request(&item);
@@ -232,7 +274,7 @@ fn root_and_child_visibility_match_across_styles_and_native() -> AppResult<()> {
         }
         req.mode = Mode::Native;
         let controls = files::Session::attach(&shell, &policy, false)?;
-        let group = manager::Group::attach(&shell, req.mode, false)?;
+        let group = manager::Group::attach(&shell, &req, false)?;
         let mut filter = Filter::new(&req, &shell, group.menu, &controls, &policy);
         filter.init(shell.popup.0)?;
         let native = entries(&shell)?;
@@ -242,7 +284,7 @@ fn root_and_child_visibility_match_across_styles_and_native() -> AppResult<()> {
         assert_eq!(unsafe { GetMenuItemCount(Some(native[0].child)) }, 1);
         assert!(!filter.allowed(2) && !filter.allowed(3));
         let (complete, _) = menu()?;
-        let _ = manager::Group::attach(&complete, req.mode, true)?;
+        let _ = manager::Group::attach(&complete, &req, true)?;
         assert!(entries(&complete)?.iter().any(|entry| entry.id == 2));
         assert_eq!(counts.calls.get(), 0);
         Ok(())

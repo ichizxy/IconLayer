@@ -29,7 +29,11 @@ pub(crate) fn tag(action: Model) -> Option<&'static str> {
         Model::ByName => Some("name"),
         Model::ByType => Some("type"),
         Model::Layout(crate::model::LayoutAction::Visible) => Some("visible"),
-        Model::New(_) | Model::File(_) | Model::Layout(_) | Model::Settings => None,
+        Model::New(_)
+        | Model::File(_)
+        | Model::Layout(_)
+        | Model::Settings
+        | Model::CustomizeIcon => None,
     }
 }
 

@@ -325,7 +325,7 @@ impl Native {
             self.popup.0,
             unsafe { GetMenuItemCount(Some(self.popup.0)) } - 1,
         );
-        let group = manager::Group::attach(self, req.mode, complete)?;
+        let group = manager::Group::attach(self, req, complete)?;
         let selector = group.selector;
         let filter =
             controls

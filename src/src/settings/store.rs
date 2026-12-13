@@ -274,6 +274,12 @@ pub(super) fn encode(prefs: &Preferences) -> AppResult<String> {
         LabelStyle::Light => text.push_str("labels light\n"),
         LabelStyle::Dark => text.push_str("labels dark\n"),
     }
+    match prefs.material {
+        MenuMaterial::Default => {}
+        MenuMaterial::Cloud => text.push_str("material cloud\n"),
+        MenuMaterial::Acrylic => text.push_str("material acrylic\n"),
+        MenuMaterial::Glass => text.push_str("material glass\n"),
+    }
     for (scope, key) in &prefs.hidden {
         text.push_str(&format!("hide {} {key}\n", scope_id(*scope)));
     }
@@ -323,6 +329,13 @@ pub(super) fn decode(text: &str) -> AppResult<Preferences> {
         Some("labels dark") => LabelStyle::Dark,
         _ => return Err(INVALID.into()),
     };
+    let material = match lines.next_if(|s| s.starts_with("material ")) {
+        None => MenuMaterial::Default,
+        Some("material cloud") => MenuMaterial::Cloud,
+        Some("material acrylic") => MenuMaterial::Acrylic,
+        Some("material glass") => MenuMaterial::Glass,
+        _ => return Err(INVALID.into()),
+    };
     let mut hidden = BTreeSet::new();
     while let Some(line) = lines.next_if(|s| s.starts_with("hide ")) {
         let (id, key) = line
@@ -343,6 +356,7 @@ pub(super) fn decode(text: &str) -> AppResult<Preferences> {
     }
     let prefs = Preferences {
         mode,
+        material,
         size,
         label_style,
         badges,

@@ -1,5 +1,6 @@
 //! Shell namespace + UI STA. Resolve icons and previews on a separate STA.
 //! Requests belong to an immutable snapshot and size, not a grid location.
+mod custom;
 pub(crate) mod native;
 mod objects;
 mod overlay;
@@ -7,6 +8,7 @@ pub(crate) mod recycle;
 pub mod view;
 use crate::{
     AppResult, Item,
+    icon::{Artwork, Store},
     pixels::{Dib, Image},
     snapshot::{self, Bound},
 };
@@ -111,6 +113,7 @@ struct Cached {
 
 enum Request {
     Image(Key, Bound),
+    Custom(Key, Bound, Option<bool>, Artwork),
     BinIcon(Key, Option<bool>),
     BinState,
 }
@@ -135,6 +138,7 @@ impl Loaded {
 
 pub struct Images {
     fallback: Image,
+    custom: Option<AppResult<Store>>,
     badges: bool,
     pending: HashSet<Key>,
     ready: HashMap<Key, Cached>,
@@ -235,6 +239,7 @@ impl Images {
     pub(crate) fn stock() -> AppResult<Self> {
         Ok(Self {
             fallback: fallback()?,
+            custom: None,
             badges: true,
             sources: vec![],
             bin: None,
@@ -327,6 +332,9 @@ impl Images {
                         Request::Image(key, target) => Reply::Image(decode(&target, key, |name| {
                             load(name, key, previews(&target))
                         })),
+                        Request::Custom(key, target, full, art) => {
+                            custom::load(key, &target, full, art, previews(&target))
+                        }
                         Request::BinIcon(key, full) => {
                             Reply::BinIcon(recycle::icon(key, full), full)
                         }
@@ -344,6 +352,7 @@ impl Images {
         init.recv().map_err(|e| e.to_string())??;
         Ok(Self {
             fallback: fallback()?,
+            custom: None,
             badges: true,
             sources,
             bin: None,
@@ -380,6 +389,9 @@ impl Images {
                 remap.insert(prev, id);
             }
         }
+        if let Some(Ok(store)) = &mut self.custom {
+            store.rebind_images(&sources, &mut remap);
+        }
         for ((row, size), mut data) in old.drain() {
             if let Some(&id) = remap.get(&row) {
                 data.value.key = (id, size);
@@ -402,7 +414,8 @@ impl Images {
         }
         if let Some(tx) = &self.tx {
             let generation = self.generation.load(Ordering::Relaxed);
-            let request = if let Some(bin) = &mut self.bin
+            let is_bin = self.bin.as_ref().is_some_and(|bin| bin.row == Some(key.0));
+            let full = if let Some(bin) = &mut self.bin
                 && bin.row == Some(key.0)
             {
                 // Do not race the first occupancy read with a cached namespace icon.
@@ -410,9 +423,19 @@ impl Images {
                     bin.deferred = true;
                     return;
                 }
-                Request::BinIcon(key, bin.occupied)
+                bin.occupied
             } else {
-                Request::Image(key, self.sources[key.0].clone())
+                None
+            };
+            let target = &self.sources[key.0];
+            let request = if let Some(Ok(store)) = &self.custom
+                && let Some(art) = store.artwork(key.0, target, full)
+            {
+                Request::Custom(key, target.clone(), full, art.clone())
+            } else if is_bin {
+                Request::BinIcon(key, full)
+            } else {
+                Request::Image(key, target.clone())
             };
             match tx.try_send((generation, request)) {
                 Ok(()) => {
@@ -593,6 +616,7 @@ fn a_late_thumbnail_cannot_clear_a_new_request_or_overwrite_new_pixels() {
     };
     let mut cache = Images {
         fallback: pixel(0),
+        custom: None,
         badges: true,
         sources: vec![Bound::item("old".into(), None)],
         bin: None,

@@ -20,7 +20,7 @@ thread_local! {
 /// A real window and input queue, but no competition with the user's apps.
 /// Do not switch the interactive desktop or transfer any COM object across.
 pub fn private(test: impl FnOnce() -> AppResult<()> + Send + 'static) -> AppResult<()> {
-    use crate::shell::{Apartment, error};
+    use crate::shell::error;
     use windows::{
         Win32::System::{Com::CoCreateGuid, StationsAndDesktops::*},
         core::HSTRING,
@@ -46,34 +46,41 @@ pub fn private(test: impl FnOnce() -> AppResult<()> + Send + 'static) -> AppResu
         let desktop =
             unsafe { CreateDesktopW(&name, None, None, DESKTOP_CONTROL_FLAGS(0), flags, None) }
                 .map_err(error)?;
-        let result = unsafe { SetThreadDesktop(desktop) }.map_err(error).and_then(|()| {
-            // Unit tests create multiple desktops in one process. The IME can
-            // leave a CicLoaderWndClass thread attached after this STA exits.
-            // Disable it only on this non-input test thread, before OLE can
-            // create a window. Interactive windows keep normal IME support.
-            #[cfg(test)]
-            unsafe {
-                use windows::Win32::{System::Threading::GetCurrentThreadId, UI::Input::Ime::ImmDisableIME};
-                if !ImmDisableIME(GetCurrentThreadId()).as_bool() {
-                    return Err("无法在私有测试线程停用输入法".into());
-                }
-            }
-            let apartment = Apartment::enter()?;
-            super::isolate();
-            PRIVATE.set(true);
-            println!(r#"{{"scope":"owned_non_input_desktop","window":"RustIconLayer.Preview","global_input":false}}"#);
-            let result = crate::window::outcome(test());
-            stage("test_returned");
-            drop(apartment);
-            stage("apartment_left");
-            result
-        });
+        let result = unsafe { SetThreadDesktop(desktop) }
+            .map_err(error)
+            .and_then(|()| private_sta(test, stage));
         Ok((desktop.0 as usize, result))
     });
     let (desktop, result) = worker.join().map_err(|_| "检查线程异常退出")??;
     stage("worker_joined");
     unsafe { CloseDesktop(HDESK(desktop as _)) }.map_err(error)?;
     stage("desktop_closed");
+    result
+}
+
+fn private_sta(test: impl FnOnce() -> AppResult<()>, stage: impl Fn(&str)) -> AppResult<()> {
+    // Disable IME only on this non-input test thread, before OLE creates
+    // windows. Native EDIT can still start a process-lived CicLoaderWndClass
+    // helper, so its tests use process::private_test instead of private.
+    #[cfg(test)]
+    unsafe {
+        use windows::Win32::{
+            System::Threading::GetCurrentThreadId, UI::Input::Ime::ImmDisableIME,
+        };
+        if !ImmDisableIME(GetCurrentThreadId()).as_bool() {
+            return Err("无法在私有测试线程停用输入法".into());
+        }
+    }
+    let apartment = crate::shell::Apartment::enter()?;
+    super::isolate();
+    PRIVATE.set(true);
+    println!(
+        r#"{{"scope":"owned_non_input_desktop","window":"RustIconLayer.Preview","global_input":false}}"#
+    );
+    let result = crate::window::outcome(test());
+    stage("test_returned");
+    drop(apartment);
+    stage("apartment_left");
     result
 }
 

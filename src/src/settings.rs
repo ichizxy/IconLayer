@@ -8,7 +8,7 @@ use crate::{AppResult, menu, model::IconSize, render::LabelStyle};
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 use windows::Win32::Foundation::HWND;
 
-pub(crate) use catalog::{arrangement, hidden, menu_scope, observe_menu, organized};
+pub(crate) use catalog::{arrangement, hidden, menu_material, menu_scope, observe_menu, organized};
 pub(crate) use organization::{MenuNode, Organization};
 #[cfg(test)]
 pub(crate) use ui::tests::{EditorCase, inspect_editor, private_session};
@@ -53,9 +53,19 @@ pub(crate) struct MenuEntry {
     pub trail: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum MenuMaterial {
+    #[default]
+    Default,
+    Cloud,
+    Acrylic,
+    Glass,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Preferences {
     pub mode: menu::Mode,
+    pub material: MenuMaterial,
     pub size: Option<IconSize>,
     pub label_style: LabelStyle,
     pub badges: bool,
@@ -68,6 +78,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             mode: menu::Mode::Builtin,
+            material: MenuMaterial::Default,
             size: None,
             label_style: LabelStyle::Native,
             badges: true,

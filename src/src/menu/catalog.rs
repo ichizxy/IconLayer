@@ -17,6 +17,7 @@ pub(super) use visibility::scope;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    CustomizeIcon,
     Settings,
     Refresh,
     ByName,
@@ -48,6 +49,7 @@ impl Choice {
             Self::Switch(mode) => mode.name(),
             Self::Application(action) => match action {
                 Action::Settings => "settings",
+                Action::CustomizeIcon => "customize-icon",
                 Action::Refresh => "refresh",
                 Action::ByName => "name",
                 Action::ByType => "type",

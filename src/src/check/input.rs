@@ -15,8 +15,14 @@ use windows::Win32::{
     },
 };
 
+#[derive(Clone, Copy)]
+struct EditPlan {
+    stem: &'static str,
+    commit: bool,
+}
+
 thread_local! {
-    static EDIT:Cell<Option<bool>>=const{Cell::new(None)};
+    static EDIT:Cell<Option<EditPlan>>=const{Cell::new(None)};
     static VERIFY:Cell<bool>=const{Cell::new(false)};
 }
 
@@ -38,13 +44,16 @@ pub(crate) fn before_close(hwnd: HWND) -> AppResult<()> {
 }
 
 pub(crate) fn editor(hwnd: HWND) -> AppResult<bool> {
-    let Some(commit) = EDIT.take() else {
+    let Some(EditPlan { stem, commit }) = EDIT.take() else {
         return Ok(false);
     };
     unsafe {
         verify!(GetFocus() == hwnd);
+        let mut text = [0u16; 256];
+        let len = GetWindowTextW(hwnd, &mut text) as usize;
+        verify!(String::from_utf16_lossy(&text[..len]) == format!("{stem}.txt"));
         let sel = SendMessageW(hwnd, EM_GETSEL, None, None).0;
-        verify!(sel == 3 << 16);
+        verify!(sel == (stem.encode_utf16().count() as isize) << 16);
         dense::record_editor(hwnd)?;
         let post =
             |msg, key, l| PostMessageW(Some(hwnd), msg, WPARAM(key), LPARAM(l)).map_err(error);
@@ -293,7 +302,10 @@ pub(crate) fn run(single: bool) -> AppResult<()> {
             let identity = snapshot::stamp(before).ok_or("missing file")?;
             let after = fixture.dir.join("中文名称.txt");
             for commit in [false, true] {
-                EDIT.set(Some(commit));
+                EDIT.set(Some(EditPlan {
+                    stem: "甲 乙",
+                    commit,
+                }));
                 key(VK_F2)?;
                 verify!(EDIT.get().is_none());
                 verify!(Path::new(before).exists() != commit && after.exists() == commit);

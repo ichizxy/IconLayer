@@ -21,7 +21,7 @@ use windows::{
 pub struct Font(pub HFONT);
 
 impl Font {
-    fn desktop(dpi: u32) -> AppResult<Self> {
+    pub(crate) fn desktop(dpi: u32) -> AppResult<Self> {
         let mut lf = LOGFONTW::default();
         unsafe {
             SystemParametersInfoForDpi(

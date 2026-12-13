@@ -284,6 +284,8 @@ fn reopen_an_old_file_without_leaking_the_catalog_or_overwriting_a_newer_layout(
     let session = open();
     let stale = open();
     let mut p = session.current();
+    assert_eq!(p.material, MenuMaterial::Default);
+    p.material = MenuMaterial::Acrylic;
     let entry = entry(1, "打开 private.txt");
     session.in_menu(|| observe_menu(&[entry]));
     let roots = [key(1), KEY.into()];
@@ -301,6 +303,7 @@ fn reopen_an_old_file_without_leaking_the_catalog_or_overwriting_a_newer_layout(
     assert_eq!(reopened.current(), p);
     reopened.in_menu(|| assert!(hidden(File, &key(1))));
     p.reset_tree(File);
+    p.material = MenuMaterial::Default;
     reopened.commit(p)?;
     assert_eq!(fs::read_to_string(&path).unwrap(), old);
     println!(

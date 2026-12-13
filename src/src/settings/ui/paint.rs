@@ -1,7 +1,11 @@
 //! Draw only the chrome and miniature previews. All interactive rectangles
 //! are real HWNDs; the system still owns focus, toggles and keyboard input.
 use super::*;
-use crate::{pixels::Dib, text::Font};
+use crate::{
+    menu::presenter::{self, Style},
+    pixels::Dib,
+    text::Font,
+};
 use layout::rect;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 
@@ -20,7 +24,7 @@ pub(super) struct Look {
     icon: Font,
     sample: Font,
     sample_icon: Font,
-    contrast: bool,
+    pub contrast: bool,
 }
 
 fn rgb(color: u32) -> COLORREF {
@@ -201,18 +205,26 @@ impl Look {
             c.line(0, layout.w, layout.footer(), border);
             if !dialog.menus.get() {
                 let titles = [
-                    (layout.tabs(), "右键菜单风格"),
+                    (layout.tabs(), "菜单风格"),
                     (card.top - layout.heading(), "桌面图标"),
                 ];
                 for (y, title) in titles {
                     c.text(
-                        rect(m, y + 4, layout.w - m, y + layout.heading()),
+                        rect(m, y, layout.w - m, y + layout.heading()),
                         title,
                         &self.heading,
                         ink,
                         DT_LEFT,
                     );
                 }
+                let bg = layout.at(DEFAULT_BG);
+                c.text(
+                    rect(m, bg.top, bg.left, bg.bottom),
+                    "背景",
+                    &self.body,
+                    ink,
+                    DT_LEFT,
+                );
                 c.panel(card, paper, border, 8);
                 let y = card.top + layout.row();
                 c.title(card.top, y, "\u{e80a}", "图标大小", ink);
@@ -257,7 +269,7 @@ impl Look {
         })
     }
 
-    pub fn button(&self, draw: &NMCUSTOMDRAW) -> bool {
+    pub fn button(&self, draw: &NMCUSTOMDRAW, dialog: &Dialog) -> bool {
         let id = draw.hdr.idFrom as i32;
         if self.contrast || label(id).is_empty() {
             return false;
@@ -279,7 +291,7 @@ impl Look {
             unsafe {
                 SetDCBrushColor(
                     c.image.dc,
-                    rgb(if matches!(id, DAY..=NATIVE) {
+                    rgb(if matches!(id, DAY..=NATIVE | DEFAULT_BG..=GLASS) {
                         BG
                     } else {
                         PAPER
@@ -340,12 +352,13 @@ impl Look {
                     if active {
                         c.panel(inset(r, 1, 1), PAPER, edge, 8);
                     }
-                    let bottom = if h >= 84 { 40 } else { 30 };
-                    if h > bottom + 20 {
-                        c.preview(rect(6, 6, w - 6, h - bottom), id);
-                    }
-                    let y = if h > bottom + 20 {
-                        h - bottom / 2
+                    let y = if h >= 58 {
+                        c.preview(
+                            rect(6, 6, w - 6, h - 32),
+                            id,
+                            dialog.draft.borrow().material,
+                        );
+                        h - 16
                     } else {
                         h / 2
                     };
@@ -366,6 +379,44 @@ impl Look {
                         INK,
                         DT_LEFT,
                     );
+                }
+                DEFAULT_BG..=GLASS => {
+                    let edge = match (enabled, active, hot) {
+                        (true, true, _) => BLUE,
+                        (true, false, true) => 0x8aaccf,
+                        (false, true, _) => 0xb0bac6,
+                        _ => BORDER,
+                    };
+                    let thickness = if active { 2 } else { 1 };
+                    let inside = inset(r, thickness, thickness);
+                    c.fill(r, edge, 7);
+                    let ink = match dialog.draft.borrow().mode {
+                        Mode::Native => {
+                            c.fill(inside, BG, 7 - thickness);
+                            MUTED
+                        }
+                        mode => {
+                            let dark = mode == Mode::Custom;
+                            let style = if dark { Style::Custom } else { Style::Builtin };
+                            let material = MATERIALS[(id - DEFAULT_BG) as usize].0;
+                            if !c.material(inside, 7 - thickness, style, material) {
+                                c.fill(inside, if dark { 0x24272e } else { PAPER }, 7 - thickness);
+                            }
+                            if dark { PAPER } else { INK }
+                        }
+                    };
+                    let offset = if active { 18 } else { 0 };
+                    if active {
+                        let x = (w - text.chars().count() as i32 * 14 - offset) / 2;
+                        c.text(
+                            rect(x, 0, x + 16, h),
+                            "\u{e73e}",
+                            &self.icon,
+                            ink,
+                            DT_CENTER,
+                        );
+                    }
+                    c.text(rect(offset, 0, w, h), text, &self.body, ink, DT_CENTER);
                 }
                 SYSTEM..=LARGE | PLAIN..=DARK => {
                     let (bg, edge, ink) = if active {
@@ -522,7 +573,7 @@ impl Canvas<'_> {
             rect(m + 11, top, m + 34, bottom),
             glyph,
             &self.look.icon,
-            MUTED,
+            if self.look.contrast { color } else { MUTED },
             DT_CENTER,
         );
         self.text(
@@ -534,7 +585,26 @@ impl Canvas<'_> {
         );
     }
 
-    fn preview(&mut self, r: RECT, id: i32) {
+    fn material(&self, area: RECT, radius: i32, style: Style, material: MenuMaterial) -> bool {
+        let r = self.look.layout.scale(area);
+        let d = self.look.layout.px(radius * 2);
+        let dc = self.image.dc;
+        // Each button has its own unclipped DIB. Only clip the menu surface,
+        // never the caption or focus rectangle.
+        unsafe {
+            let region = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, d, d);
+            if region.is_invalid() {
+                return false;
+            }
+            let clipped = SelectClipRgn(dc, Some(region)) != RGN_ERROR;
+            let _ = DeleteObject(region.into());
+            let ok = clipped && presenter::material_preview(dc, r, style, material);
+            SelectClipRgn(dc, None);
+            ok
+        }
+    }
+
+    fn preview(&mut self, r: RECT, id: i32, material: MenuMaterial) {
         let native = id == NATIVE;
         let (paper, hot, ink, accent) = match id {
             DAY => (0xf9fafc, 0xe6effb, 0x182335, 0x2266b0),
@@ -550,19 +620,29 @@ impl Canvas<'_> {
         let width = (r.right - r.left - 14).min(96);
         let space = r.bottom - r.top;
         let height = (space - if space >= 40 { 10 } else { 4 }).min(60);
-        if height < 30 {
-            return;
-        }
         let y = (r.top + r.bottom) / 2;
         let x = r.right - width - ((r.right - r.left - width) / 4);
         let menu = rect(x, y - height / 2, x + width, y + height / 2);
-        let radius = if native { 0 } else { 5 };
-        self.fill(menu, paper, radius);
-        let selected = rect(x + 3, menu.top + 3, x + width - 3, y);
-        self.fill(selected, hot, if native { 0 } else { 3 });
-        let normal = rect(x + 3, y, x + width - 3, menu.bottom - 3);
+        let style = if id == DAY {
+            Style::Builtin
+        } else {
+            Style::Custom
+        };
+        if native || !self.material(menu, 5, style, material) {
+            self.fill(menu, paper, if native { 0 } else { 5 });
+        }
+        // A compact work area can fit just the submenu row.
+        let split = if height >= 30 { y } else { menu.top };
+        let selected = rect(x + 3, menu.top + 3, x + width - 3, split);
+        if split == y {
+            self.fill(selected, hot, if native { 0 } else { 3 });
+        }
+        let normal = rect(x + 3, split, x + width - 3, menu.bottom - 3);
         for (band, text, icon) in [(selected, "刷新", "\u{e72c}"), (normal, "新建", "\u{e710}")]
         {
+            if band.bottom <= band.top {
+                continue;
+            }
             if !native {
                 self.text(
                     rect(x + 5, band.top, x + 25, band.bottom),
@@ -586,7 +666,7 @@ impl Canvas<'_> {
             );
         }
         self.text(
-            rect(menu.right - 20, y, menu.right - 4, normal.bottom),
+            rect(menu.right - 20, split, menu.right - 4, normal.bottom),
             "\u{e76c}",
             &self.look.sample_icon,
             ink,

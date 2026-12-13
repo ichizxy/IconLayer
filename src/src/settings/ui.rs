@@ -1,7 +1,9 @@
 //! A modal editing session on the surface thread. Native controls retain
 //! keyboard, IME, checked-state and accessibility behavior. Only Save returns
 //! a draft; the owner is responsible for persistence and reflow.
-use super::{LabelStyle, MenuEntry, MenuNode, MenuScope, Preferences, catalog::Directory};
+use super::{
+    LabelStyle, MenuEntry, MenuMaterial, MenuNode, MenuScope, Preferences, catalog::Directory,
+};
 use crate::{AppResult, menu::Mode, model::IconSize, shell::error};
 use std::cell::{Cell, RefCell};
 use windows::{
@@ -34,6 +36,8 @@ const APPEAR: i32 = 10;
 const MENUS: i32 = 11;
 const DAY: i32 = 20;
 const NATIVE: i32 = 22;
+const DEFAULT_BG: i32 = 24;
+const GLASS: i32 = 27;
 const SYSTEM: i32 = 30;
 const LARGE: i32 = 33;
 const PLAIN: i32 = 35;
@@ -55,6 +59,12 @@ const MODES: [(Mode, &str); 3] = [
     (Mode::Custom, "夜晚模式"),
     (Mode::Native, "原生模式"),
 ];
+const MATERIALS: [(MenuMaterial, &str); 4] = [
+    (MenuMaterial::Default, "默认"),
+    (MenuMaterial::Cloud, "水云"),
+    (MenuMaterial::Acrylic, "亚克力"),
+    (MenuMaterial::Glass, "玻璃"),
+];
 const SIZES: [(Option<IconSize>, &str); 4] = [
     (None, "跟随系统"),
     (Some(IconSize::Small), "小"),
@@ -72,6 +82,7 @@ fn label(id: i32) -> &'static str {
         APPEAR => "外观",
         MENUS => "右键菜单",
         DAY..=NATIVE => MODES[(id - DAY) as usize].1,
+        DEFAULT_BG..=GLASS => MATERIALS[(id - DEFAULT_BG) as usize].1,
         SYSTEM..=LARGE => SIZES[(id - SYSTEM) as usize].1,
         PLAIN..=DARK => LABELS[(id - PLAIN) as usize].1,
         BADGES => "显示图标角标",
@@ -92,6 +103,7 @@ fn choices() -> impl Iterator<Item = i32> {
     [APPEAR, MENUS]
         .into_iter()
         .chain(DAY..=NATIVE)
+        .chain(DEFAULT_BG..=GLASS)
         .chain(SYSTEM..=LARGE)
         .chain(PLAIN..=DARK)
         .chain([BADGES, CHECKS])
@@ -243,6 +255,7 @@ impl Dialog {
                 APPEAR => !menus,
                 MENUS => menus,
                 DAY..=NATIVE => p.mode == MODES[(id - DAY) as usize].0,
+                DEFAULT_BG..=GLASS => p.material == MATERIALS[(id - DEFAULT_BG) as usize].0,
                 SYSTEM..=LARGE => p.size == SIZES[(id - SYSTEM) as usize].0,
                 PLAIN..=DARK => p.label_style == LABELS[(id - PLAIN) as usize].0,
                 BADGES => p.badges,
@@ -255,7 +268,10 @@ impl Dialog {
                 BS_AUTORADIOBUTTON
             };
             let mut style = WINDOW_STYLE((kind | BS_PUSHLIKE) as u32);
-            if matches!(id, APPEAR | DAY | SYSTEM | PLAIN | BADGES | CHECKS) {
+            if matches!(
+                id,
+                APPEAR | DAY | DEFAULT_BG | SYSTEM | PLAIN | BADGES | CHECKS
+            ) {
                 style |= WS_GROUP;
             }
             if id >= BADGES || on {
@@ -266,6 +282,7 @@ impl Dialog {
                 send(button, BM_SETCHECK, BST_CHECKED.0 as usize, 0);
             }
         }
+        self.update_materials(p.mode);
         let combo = self.add(
             WC_COMBOBOX,
             SCOPE,
@@ -389,6 +406,16 @@ impl Dialog {
         Ok(())
     }
 
+    fn update_materials(&self, mode: Mode) {
+        for id in DEFAULT_BG..=GLASS {
+            let ctrl = child(self.hwnd, id);
+            unsafe {
+                let _ = EnableWindow(ctrl, mode != Mode::Native);
+            }
+            invalidate(ctrl);
+        }
+    }
+
     fn command(&self, id: i32, code: u32) -> AppResult<()> {
         match (id, code) {
             (SAVE | CANCEL, BN_CLICKED) => self.finish(id == SAVE),
@@ -396,7 +423,15 @@ impl Dialog {
                 self.page(id == MENUS)?
             }
             (DAY..=NATIVE, BN_CLICKED) => {
-                self.draft.borrow_mut().mode = MODES[(id - DAY) as usize].0
+                let mode = MODES[(id - DAY) as usize].0;
+                self.draft.borrow_mut().mode = mode;
+                self.update_materials(mode);
+            }
+            (DEFAULT_BG..=GLASS, BN_CLICKED) if self.draft.borrow().mode != Mode::Native => {
+                self.draft.borrow_mut().material = MATERIALS[(id - DEFAULT_BG) as usize].0;
+                for id in DAY..NATIVE {
+                    invalidate(child(self.hwnd, id));
+                }
             }
             (SYSTEM..=LARGE, BN_CLICKED) => {
                 self.draft.borrow_mut().size = SIZES[(id - SYSTEM) as usize].0
@@ -580,7 +615,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         });
                     } else if hdr.code == NM_CUSTOMDRAW {
                         let draw = &*(l.0 as *const NMCUSTOMDRAW);
-                        if draw.dwDrawStage == CDDS_PREPAINT && d.look.borrow().button(draw) {
+                        if draw.dwDrawStage == CDDS_PREPAINT && d.look.borrow().button(draw, d) {
                             return LRESULT(CDRF_SKIPDEFAULT as isize);
                         }
                     }

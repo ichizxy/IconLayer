@@ -1,10 +1,12 @@
 use super::{
     Row, Style,
     layout::{Panel, Scale},
+    material::{self, Plates},
 };
 use crate::{
     AppResult,
     pixels::{Dib, Image},
+    settings::{self, MenuMaterial},
     shell::error,
     text::Font,
 };
@@ -56,10 +58,10 @@ impl Palette {
         }
     }
 
-    fn normal(style: Style) -> Self {
+    fn normal(style: Style, material: MenuMaterial) -> Self {
         let color = |light, dark| rgb(if style == Style::Builtin { light } else { dark });
-        Self {
-            surface: color(0xf9fafc, 0x24272e),
+        let mut p = Self {
+            surface: rgb(material::plain(style)),
             border: color(0xc8d1de, 0x4c5361),
             line: color(0xdde2e9, 0x404651),
             text: color(0x182335, 0xf4f6fa),
@@ -69,7 +71,19 @@ impl Palette {
             hover: color(0xe6effb, 0x343f50),
             active: color(0x123766, 0xffffff),
             accent: color(0x2266b0, 0x8cc4ff),
+        };
+        if material != MenuMaterial::Default {
+            p.shortcut = color(0x394e64, 0xdbe6f5);
+            p.disabled = color(0x647487, 0xa5b5c8);
+            p.line = color(0xb1c4d3, 0x506478);
+            p.hover = color(0xffffff, 0x445975);
+            if material == MenuMaterial::Acrylic {
+                p.hover = color(0xe1dcea, 0x56485b);
+                p.line = color(0xd3cdd4, 0x5d5360);
+                p.accent = color(0x6c4d8a, 0xdfc6ff);
+            }
         }
+        p
     }
 }
 
@@ -77,6 +91,8 @@ pub(super) struct Skin {
     pub scale: Scale,
     pub alpha: Option<u8>,
     pub radius: i32,
+    pub material: MenuMaterial,
+    plates: Plates,
     palette: Palette,
     caption: Font,
     glyph: Font,
@@ -152,14 +168,21 @@ impl Skin {
     }
 
     pub fn new(scale: Scale, high: bool, composed: bool) -> AppResult<Self> {
+        let material = if high {
+            MenuMaterial::Default
+        } else {
+            settings::menu_material()
+        };
         let palette = if high {
             Palette::system()
         } else {
-            Palette::normal(scale.style)
+            Palette::normal(scale.style, material)
         };
         Ok(Self {
             scale,
             palette,
+            material,
+            plates: Plates::default(),
             alpha: (!high && composed).then_some(250),
             radius: if high { 0 } else { scale.px(8) },
             caption: font(scale.px(14), w!("Microsoft YaHei UI"))?,
@@ -237,8 +260,13 @@ impl Skin {
             SelectObject(dc, GetStockObject(NULL_PEN));
             SelectObject(dc, GetStockObject(DC_BRUSH));
         }
-        fill(dc, c.border, 0, 0, w, h, 0);
-        fill(dc, c.surface, 1, 1, w - 1, h - 1, (self.radius - 1).max(0));
+        if self.material == MenuMaterial::Default {
+            fill(dc, c.border, 0, 0, w, h, 0);
+            fill(dc, c.surface, 1, 1, w - 1, h - 1, (self.radius - 1).max(0));
+        } else {
+            self.plates
+                .draw(dib, scale.style, self.material, self.radius)?;
+        }
         let view = panel.viewport();
         let offset = panel.area.top;
         if panel.arrow > 0 {
@@ -364,6 +392,50 @@ impl Skin {
         }
         Ok(())
     }
+}
+
+#[test]
+fn tinted_surfaces_keep_captions_and_shortcuts_legible() -> AppResult<()> {
+    fn luminance(rgb: u32) -> f32 {
+        let linear = |shift| {
+            let v = ((rgb >> shift) & 255u32) as f32 / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+    }
+    crate::check::menus::private(|| {
+        for style in [Style::Builtin, Style::Custom] {
+            for material in [
+                MenuMaterial::Cloud,
+                MenuMaterial::Acrylic,
+                MenuMaterial::Glass,
+            ] {
+                let palette = Palette::normal(style, material);
+                let mut dib = Dib::new(312, 255)?;
+                Plates::default().draw(&dib, style, material, 12)?;
+                let mut min = [f32::MAX; 3];
+                let inks = [palette.text, palette.shortcut, palette.disabled]
+                    .map(|color| luminance(color.0.swap_bytes() >> 8));
+                for row in dib.pixels().chunks_exact(312).skip(12).take(231) {
+                    for &bg in &row[12..300] {
+                        let paper = luminance(bg);
+                        for (limit, ink) in min.iter_mut().zip(inks) {
+                            *limit = limit.min((paper.max(ink) + 0.05) / (paper.min(ink) + 0.05));
+                        }
+                    }
+                }
+                println!(
+                    "{style:?} {material:?} minimum caption/shortcut/disabled contrast {min:.2?}"
+                );
+                assert!(min[0] >= 4.5 && min[1] >= 4.5 && min[2] >= 3.);
+            }
+        }
+        Ok(())
+    })
 }
 
 #[test]

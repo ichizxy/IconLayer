@@ -262,9 +262,17 @@ fn exercise(p: &Probe, dir: &Path) -> AppResult<()> {
         "covered-click.png",
         || {
             let before = hit();
+            let original = dir.join(format!("{STEM}.txt"));
+            let identity = snapshot::stamp(original.as_os_str()).ok_or("missing caption sample")?;
+            RECORD.set(Some(p.dir.join("covered-edit.png")));
+            EDIT.set(Some(EditPlan {
+                stem: STEM,
+                commit: false,
+            }));
             p.mouse(WM_LBUTTONDOWN, pt, 1);
             p.capture("covered-down.png")?;
             let held = p.window.state.borrow().desktop.pressed();
+            verify!(EDIT.get().is_some());
             p.mouse(WM_LBUTTONUP, pt, 0);
             p.capture("covered-click.png")?;
             let selected = p.selected();
@@ -273,6 +281,14 @@ fn exercise(p: &Probe, dir: &Path) -> AppResult<()> {
                 before.unwrap_or(usize::MAX),
                 held.unwrap_or(usize::MAX)
             );
+            p.expect(0, &[0])?;
+            verify!(EDIT.get().is_none() && !VERIFY.get());
+            let (font, line, height) = EDIT_SIZE.take().ok_or("missing caption editor")?;
+            verify!(font == metrics(144).font_px && line <= height);
+            verify!(p.window.state.borrow().items[0].source == original);
+            verify!(fs::read(&original).map_err(io)? == [0]);
+            verify!(snapshot::stamp(original.as_os_str()).is_some_and(|v| identity.same_file(&v)));
+            verify!(!dir.join("中文名称.txt").try_exists().map_err(io)?);
             p.stroke(VK_HOME, &[])?;
             let external = publish(p, "dense-top");
             if before != Some(0) || held != Some(0) || selected != [0] {
@@ -290,7 +306,9 @@ fn exercise(p: &Probe, dir: &Path) -> AppResult<()> {
             p.expect(0, &[0])?;
             p.mouse(WM_MOUSEMOVE, center(p.frame(5).icon), 0);
             inspect(p, "walk-to-neighbor.png", Some(5))?;
-            Ok("left/right/hover=0; walked_to_center=5; UIA=0".into())
+            Ok(format!(
+                "left/right/hover=0; EDIT=0 font={font} Esc=same_id_and_bytes; walked_to_center=5; UIA=0"
+            ))
         },
     )?;
     p.stroke(VK_DOWN, &[VK_CONTROL])?;
@@ -367,7 +385,10 @@ fn exercise(p: &Probe, dir: &Path) -> AppResult<()> {
             let after = dir.join("中文名称.txt");
             let old = snapshot::stamp(before.as_os_str()).ok_or("missing sample")?;
             RECORD.set(Some(p.dir.join("edit.png")));
-            EDIT.set(Some(true));
+            EDIT.set(Some(EditPlan {
+                stem: "改名项",
+                commit: true,
+            }));
             p.stroke(VK_F2, &[])?;
             let (font, line, height) = EDIT_SIZE.take().ok_or("editor not observed")?;
             verify!(!before.exists() && fs::read(&after).map_err(io)? == [LAST as u8]);

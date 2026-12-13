@@ -123,6 +123,7 @@ pub struct Canvas {
     pub bounds: Rect,
     pub dib: Dib,
     pub(crate) cut: Vec<usize>,
+    pub(crate) editing: Option<usize>,
     backdrop: Vec<u32>,
     desktop_theme: Option<HashMap<u32, selection::Theme>>,
     labels: HashMap<Label, Image>,
@@ -340,9 +341,24 @@ fn band_damage(old: Option<Band>, new: Option<Band>, mut include: impl FnMut(Rec
 
 impl Scene {
     fn new(desktop: &Desktop, focused: bool, canvas: &Canvas) -> AppResult<Self> {
-        let frames = desktop.frames();
+        let mut frames = desktop.frames();
+        // The native EDIT replaces the label. Do not leave the old text,
+        // plate or expanded selection behind it when the name shrinks.
+        if let Some(id) = canvas.editing
+            && let Some(frame) = frames.iter_mut().find(|f| f.id == id && !f.ghost)
+        {
+            frame.lines.clear();
+            frame.selected = false;
+            frame.focused = false;
+            frame.hot = false;
+            frame.checkbox = None;
+        }
         Ok(Self {
-            caption: Caption::measure(desktop, &frames, focused)?,
+            caption: if canvas.editing.is_some() {
+                None
+            } else {
+                Caption::measure(desktop, &frames, focused)?
+            },
             native: desktop.native_pixels(),
             frames,
             textures: Vec::new(),
@@ -474,6 +490,7 @@ impl Canvas {
             backdrop,
             desktop_theme: matches!(background, Background::Transparent).then(HashMap::new),
             cut: Vec::new(),
+            editing: None,
             labels: HashMap::new(),
             label_bytes: 0,
             previous: None,
@@ -559,7 +576,7 @@ impl Canvas {
                 f.icon,
                 if self.cut.contains(&f.id) { 107 } else { alpha },
             );
-            if scene.caption.as_ref().is_none_or(|c| !c.replaces(f)) {
+            if !f.lines.is_empty() && scene.caption.as_ref().is_none_or(|c| !c.replaces(f)) {
                 let width = f.label.right - f.label.left + 4;
                 let plate = scene.label_style.plate(f.dpi, f.label.left - r.left);
                 let key = (

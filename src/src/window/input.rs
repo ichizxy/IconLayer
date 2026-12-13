@@ -10,6 +10,15 @@ fn mods() -> Mods {
     }
 }
 
+fn on_label(desktop: &Desktop, id: usize, at: Point) -> bool {
+    if let Some((caption, rect)) = desktop.caption_hit_area()
+        && rect.contains(at)
+    {
+        return caption == id;
+    }
+    desktop.icon_frame(id).label.contains(at)
+}
+
 impl Surface {
     pub(super) fn activate(&self, names: Vec<Bound>) {
         let revision = self.state.borrow().revision;
@@ -122,6 +131,12 @@ impl Surface {
             ctrl: flags & 8 != 0,
             shift: flags & 4 != 0,
         };
+        // down() may select a new item, or prepare to collapse a group
+        // on release. Neither is the second click on a selected title.
+        let prior = {
+            let mut ids = s.desktop.selection();
+            ids.next().filter(|_| ids.next().is_none())
+        };
         if right {
             // Background commands address the layout, not the selected files.
             // Keep focus, range anchor and membership until an item is hit.
@@ -131,17 +146,25 @@ impl Surface {
         } else {
             s.desktop.down(point, keys);
         }
-        let click_opens = self.controls == Controls::Interactive
-            && !right
-            && !keys.ctrl
-            && !keys.shift
-            && (s.single_click != (msg == WM_LBUTTONDBLCLK));
-        let activate = s
-            .desktop
-            .pressed()
-            .filter(|_| click_opens)
-            .map(|id| s.bind(id));
-        s.press = Some(Press { right, activate });
+        let plain = self.controls == Controls::Interactive && !right && !keys.ctrl && !keys.shift;
+        let click = s.desktop.pressed().filter(|_| plain).and_then(|id| {
+            if !s.single_click
+                && prior == Some(id)
+                && unsafe { GetKeyState(VK_MENU.0 as i32) } >= 0
+                && s.stamps[id].is_some_and(|v| v.local())
+                && !s.source.disconnected(&s.items[id].source)
+                && on_label(&s.desktop, id, point)
+            {
+                // Both a slow second DOWN and the fast DBLCLK go
+                // through the same drag/capture gate on button-up.
+                Some(Click::Rename(s.bind(id)))
+            } else if s.single_click != (msg == WM_LBUTTONDBLCLK) {
+                Some(Click::Open(s.bind(id)))
+            } else {
+                None
+            }
+        });
+        s.press = Some(Press { right, click });
     }
 
     fn button_up(&self, point: Point, client: Point, right: bool, flags: usize) -> AppResult<()> {
@@ -156,10 +179,24 @@ impl Surface {
         if self.controls == Controls::Interactive && self.start_drag(client, Some(flags)) {
             return Ok(());
         }
-        let (popup, activate) = {
+        let (popup, click) = {
             let mut s = self.state.borrow_mut();
             let press = s.press.take().unwrap();
             let clicked = !s.desktop.dragging() && s.desktop.pressed() == s.desktop.hit(point);
+            let click = press.click.filter(|action| {
+                clicked
+                    && flags & 12 == 0
+                    && match action {
+                        Click::Open(_) => true,
+                        Click::Rename(_) => {
+                            !s.single_click
+                                && unsafe { GetKeyState(VK_MENU.0 as i32) } >= 0
+                                && s.desktop
+                                    .pressed()
+                                    .is_some_and(|id| on_label(&s.desktop, id, point))
+                        }
+                    }
+            });
             if (right && !s.desktop.dragging())
                 || (self.controls == Controls::Samples && s.desktop.dragging())
             {
@@ -167,8 +204,7 @@ impl Surface {
             } else {
                 s.layout_up(point);
             }
-            let activate = press.activate.filter(|_| clicked && flags & 12 == 0);
-            (right && clicked, activate)
+            (right && clicked, click)
         };
         self.release();
         if popup {
@@ -188,8 +224,19 @@ impl Surface {
                 },
                 blank,
             );
-        } else if let Some(name) = activate {
-            self.activate(vec![name]);
+        } else if let Some(action) = click {
+            match action {
+                Click::Open(name) => self.activate(vec![name]),
+                Click::Rename(item) => {
+                    let (root, revision) = {
+                        let s = self.state.borrow();
+                        (s.root(), s.revision)
+                    };
+                    self.perform(Mode::File, || {
+                        self.file_command(Command::Rename, &[item], &root, revision)
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -618,7 +665,7 @@ fn review_layout_drag_in_private_window() -> AppResult<()> {
             send(WM_LBUTTONDOWN, if ctrl { 9 } else { 1 }, p);
             assert_eq!(unsafe { GetCapture() }, hwnd);
             let s = app.state.borrow();
-            assert!(s.press.as_ref().unwrap().activate.is_none());
+            assert!(s.press.as_ref().unwrap().click.is_none());
         };
         let ghosts = || {
             app.state
@@ -634,15 +681,7 @@ fn review_layout_drag_in_private_window() -> AppResult<()> {
         send(WM_RBUTTONDOWN, 2, first);
         assert!(app.state.borrow().press.is_none());
         send(WM_LBUTTONDBLCLK, 1, first);
-        assert!(
-            app.state
-                .borrow()
-                .press
-                .as_ref()
-                .unwrap()
-                .activate
-                .is_none()
-        );
+        assert!(app.state.borrow().press.as_ref().unwrap().click.is_none());
         send(WM_LBUTTONUP, 0, first);
         down(first, false);
         app.paint(None)?;

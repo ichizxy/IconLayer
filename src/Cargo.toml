@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 crc32fast = "1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "webp", "gif", "ico", "tiff"] }
 png = "0.18"
 unicode-segmentation = "1.13"
 windows-core = "0.62.2"

@@ -104,6 +104,9 @@ impl Catalog {
             manage.push(refresh);
             manage.push(this.new_items());
         }
+        if manager::offers_icon(req) {
+            manage.push(this.app("更改图标(&I)…", "\u{eb9f}", Action::CustomizeIcon));
+        }
         let manager = this.management(req.mode, manage, true);
         separator(&mut rows);
         rows.push(manager);
