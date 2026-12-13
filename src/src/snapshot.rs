@@ -1,0 +1,591 @@
+//! Preserve layout by identity across asynchronous Shell and file changes.
+//! No live directory is ever queried for an isolated window.
+#[cfg(test)]
+mod layout_tests;
+mod source;
+use crate::{AppResult, Item, fixture, shell};
+pub use source::{Entry, Source, Visibility};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::{OsStr, OsString},
+    fs,
+    path::Path,
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Storage::FileSystem::*,
+        System::Threading::WaitForSingleObject,
+        UI::{Shell::*, WindowsAndMessaging::WM_APP},
+    },
+    core::{HSTRING, PCWSTR},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Identity {
+    File(u64, [u8; 16]),
+    Legacy(u32, u32, u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stamp {
+    id: Identity,
+    created: FILETIME,
+    written: FILETIME,
+    attributes: u32,
+    size: u64,
+}
+
+impl Stamp {
+    // Cross-process rendezvous is scoped to this executable on disk, not
+    // merely its path or the crate version shared by development builds.
+    pub(crate) fn recovery_identity(self) -> String {
+        let file = match self.id {
+            Identity::File(volume, id) => format!("f{volume:016x}{:032x}", u128::from_le_bytes(id)),
+            Identity::Legacy(volume, hi, lo) => format!("l{volume:08x}{hi:08x}{lo:08x}"),
+        };
+        let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+        format!(
+            "{file}.{:016x}.{:016x}.{:016x}",
+            ticks(self.created),
+            ticks(self.written),
+            self.size
+        )
+    }
+
+    pub fn same_file(&self, other: &Self) -> bool {
+        self.id == other.id && self.created == other.created
+    }
+    pub fn is_directory(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+    }
+    pub fn local(&self) -> bool {
+        !source::deferred(self.attributes)
+    }
+}
+
+/// A click or a modal menu owns the displayed object's identity, not
+/// permission to operate on whatever next appears at its path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bound {
+    pub source: OsString,
+    pub version: Option<Stamp>,
+    // A hard link in a replacement root can have the original file's ID.
+    parent: Option<std::sync::Arc<Bound>>,
+    blocked: bool,
+    locator: Option<source::Locator>,
+}
+
+impl Bound {
+    /// The directory and the file must both survive. Leaf spelling
+    /// disambiguates hard links; mutable metadata never belongs to the ID.
+    pub(crate) fn layout_item(&self, display: &str, parsing: &OsStr) -> crate::model::LayoutItem {
+        use crate::model::{LayoutItem, ObjectKey, UnresolvedLeaf};
+        use std::os::windows::ffi::OsStrExt;
+        fn bytes(name: &OsStr) -> Vec<u8> {
+            name.encode_wide().flat_map(u16::to_le_bytes).collect()
+        }
+        fn append(id: &mut Vec<u8>, stamp: Stamp) {
+            match stamp.id {
+                Identity::File(volume, index) => {
+                    id.push(1);
+                    id.extend(volume.to_le_bytes());
+                    id.extend(index);
+                }
+                Identity::Legacy(volume, hi, lo) => {
+                    id.push(2);
+                    id.extend(volume.to_le_bytes());
+                    id.extend(hi.to_le_bytes());
+                    id.extend(lo.to_le_bytes());
+                }
+            }
+            id.extend(stamp.created.dwHighDateTime.to_le_bytes());
+            id.extend(stamp.created.dwLowDateTime.to_le_bytes());
+        }
+        // The tagged, fixed-width parent stamp is a complete prefix of
+        // the existing on-disk key, including its creation time.
+        fn parent_prefix(parent: Stamp) -> Vec<u8> {
+            let mut identity = b"entry:".to_vec();
+            append(&mut identity, parent);
+            identity
+        }
+        let path = Path::new(&self.source);
+        let parent = self.parent.as_ref().and_then(|p| p.version);
+        let key = if !path.is_absolute() && !parsing.is_empty() {
+            let mut identity = b"namespace:".to_vec();
+            identity.extend(bytes(parsing));
+            Some(ObjectKey {
+                identity,
+                leaf: vec![],
+            })
+        } else if let (Some(parent), Some(stamp), Some(name)) =
+            (parent, self.version, path.file_name())
+        {
+            let mut identity = parent_prefix(parent);
+            append(&mut identity, stamp);
+            Some(ObjectKey {
+                identity,
+                leaf: bytes(name),
+            })
+        } else {
+            None
+        };
+        LayoutItem {
+            unresolved_leaf: if key.is_none() && path.is_absolute() {
+                path.file_name().map(|name| UnresolvedLeaf {
+                    parent_prefix: parent.map(parent_prefix),
+                    leaf: bytes(name),
+                })
+            } else {
+                None
+            },
+            key,
+            name: display.to_lowercase(),
+            kind: match self.version {
+                None => String::new(),
+                Some(v) if v.is_directory() => String::from("1"),
+                Some(_) => format!(
+                    "2{}",
+                    path.extension()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_lowercase()
+                ),
+            },
+            size: self.version.filter(|v| !v.is_directory()).map(|v| v.size),
+            modified: self.version.map(|v| {
+                (u64::from(v.written.dwHighDateTime) << 32) | u64::from(v.written.dwLowDateTime)
+            }),
+        }
+    }
+
+    pub fn capture(path: &Path) -> AppResult<Self> {
+        let version = stamp(path.as_os_str()).ok_or("无法确认目标身份")?;
+        Ok(Self {
+            source: path.into(),
+            version: Some(version),
+            parent: None,
+            blocked: false,
+            locator: None,
+        })
+    }
+
+    pub fn directory(path: &Path) -> AppResult<Self> {
+        use std::os::windows::fs::MetadataExt;
+        let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err("拒绝不确定的目标目录".into());
+        }
+        Self::capture(path)
+    }
+
+    // Refuse to follow a replacement root, and deny renaming the root
+    // between identity validation and subsequent relative file operations.
+    pub fn lock_directory(&self) -> AppResult<fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        if !self.valid()
+            || !Path::new(&self.source).is_absolute()
+            || !self.version.is_some_and(|v| v.is_directory())
+        {
+            return Err("无法确认目录身份".into());
+        }
+        let lock = fs::File::options()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags(
+                (FILE_FLAG_OPEN_REPARSE_POINT
+                    | FILE_FLAG_BACKUP_SEMANTICS
+                    | FILE_FLAG_OPEN_NO_RECALL)
+                    .0,
+            )
+            .open(&self.source)
+            .map_err(|e| e.to_string())?;
+        Self::directory(Path::new(&self.source))?;
+        self.validate()?;
+        Ok(lock)
+    }
+
+    /// Derive a child only from a trusted, still-current directory.
+    /// A folder paste keeps the desktop locator *and* the target folder.
+    pub fn child(&self, path: &Path) -> AppResult<Self> {
+        if !path.is_absolute()
+            || path.parent() != Some(Path::new(&self.source))
+            || path.file_name().is_none()
+            || !self.version.is_some_and(|v| v.is_directory())
+            || self.parent.as_ref().is_some_and(|p| p.parent.is_some())
+        {
+            return Err("无法确认直接子项".into());
+        }
+        self.validate()?;
+        let mut child = Self::capture(path)?;
+        child.parent = Some(std::sync::Arc::new(self.clone()));
+        child.validate()?;
+        Ok(child)
+    }
+
+    pub fn parent_directory(&self) -> AppResult<Self> {
+        let path = Path::new(&self.source);
+        if !path.is_absolute() || self.locator.is_some() {
+            return Err("没有可操作的上级目录".into());
+        }
+        self.validate()?;
+        if let Some(parent) = &self.parent {
+            return Ok((**parent).clone());
+        }
+        let dir = Self::directory(path.parent().ok_or("没有可操作的上级目录")?)?;
+        dir.validate()?;
+        self.validate()?;
+        Ok(dir)
+    }
+
+    pub fn item(source: OsString, version: Option<Stamp>) -> Self {
+        Self {
+            source,
+            version,
+            parent: None,
+            blocked: false,
+            locator: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_attributes(mut self, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Self {
+        self.version.as_mut().unwrap().attributes |= flags.0;
+        self
+    }
+
+    pub fn keeps_image_of(&self, old: &Self) -> bool {
+        self.source == old.source
+            && self.version == old.version
+            && self.parent.as_ref().map(|p| (&p.source, p.version))
+                == old.parent.as_ref().map(|p| (&p.source, p.version))
+            && (self.blocked || !old.blocked)
+    }
+
+    pub fn valid(&self) -> bool {
+        !self.blocked
+            && self.locator.as_ref().is_none_or(|locator| {
+                locator
+                    .resolve()
+                    .is_ok_and(|name| Path::new(&name) == Path::new(&self.source))
+            })
+            && self.parent.as_ref().is_none_or(|parent| {
+                Path::new(&self.source).parent() == Some(Path::new(&parent.source))
+                    && parent.valid()
+            })
+            && current(&self.source, self.version)
+    }
+
+    pub fn validate(&self) -> AppResult<()> {
+        if self.valid() {
+            Ok(())
+        } else {
+            Err("项目已改变或不可访问，请重新选择".into())
+        }
+    }
+}
+
+pub fn current(path: &OsStr, version: Option<Stamp>) -> bool {
+    !Path::new(path).is_absolute()
+        || version.filter(Stamp::local).is_some_and(|before| {
+            stamp(path).is_some_and(|now| {
+                now.local() && (before == now || (before.is_directory() && before.same_file(&now)))
+            })
+        })
+}
+
+pub fn stamp(name: &OsStr) -> Option<Stamp> {
+    if !Path::new(name).is_absolute() {
+        return None;
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let mut full = FILE_ID_INFO::default();
+    let has_id = unsafe {
+        let handle = CreateFileW(
+            &HSTRING::from(name),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
+            None,
+        )
+        .ok()?;
+        let result = GetFileInformationByHandle(handle, &mut info);
+        let has_id = GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut full).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        result.ok()?;
+        has_id
+    };
+    let id = if has_id && full.FileId.Identifier != [0; 16] {
+        Identity::File(full.VolumeSerialNumber, full.FileId.Identifier)
+    } else if info.nFileIndexHigh != 0 || info.nFileIndexLow != 0 {
+        Identity::Legacy(
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        )
+    } else {
+        return None;
+    };
+    Some(Stamp {
+        id,
+        created: info.ftCreationTime,
+        written: info.ftLastWriteTime,
+        attributes: info.dwFileAttributes,
+        size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+    })
+}
+
+/// Exact paths first; file IDs then follow a rename without confusing two
+/// hard links, or assigning the same cell to multiple new objects.
+pub fn mapping(
+    old: &[Item],
+    before: &[Option<Stamp>],
+    items: &[Item],
+    now: &[Option<Stamp>],
+) -> Vec<Option<usize>> {
+    let names: HashMap<_, _> = old
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (&item.source, i))
+        .collect();
+    let mut used = HashSet::new();
+    let mut previous: Vec<_> = items
+        .iter()
+        .zip(now)
+        .map(|(i, stamp)| {
+            names
+                .get(&i.source)
+                .copied()
+                .filter(|&id| {
+                    !Path::new(&i.source).is_absolute()
+                        || before[id]
+                            .zip(*stamp)
+                            .is_some_and(|(prev, cur)| prev.same_file(&cur))
+                        || (i.name == fixture::MISSING_NAME
+                            && before[id].is_none()
+                            && stamp.is_none())
+                })
+                .filter(|id| used.insert(*id))
+        })
+        .collect();
+    let mut by_id = HashMap::new();
+    for (i, value) in before.iter().enumerate() {
+        if !used.contains(&i)
+            && let Some(v) = value
+        {
+            by_id
+                .entry(v.id)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(i));
+        }
+    }
+    // A single old link and two new names is just as ambiguous as the
+    // reverse. Do not let enumeration order decide which inherits focus.
+    let mut candidates = HashSet::new();
+    for (prior, value) in previous.iter().zip(now) {
+        if prior.is_none()
+            && let Some(v) = value
+            && !candidates.insert(v.id)
+        {
+            by_id.remove(&v.id);
+        }
+    }
+    for (slot, value) in previous.iter_mut().zip(now) {
+        if slot.is_none()
+            && let Some(v) = value
+        {
+            *slot = by_id
+                .remove(&v.id)
+                .flatten()
+                .filter(|&i| before[i].is_some_and(|s| s.same_file(v)));
+        }
+    }
+    previous
+}
+
+pub const CHANGED: u32 = WM_APP + 31;
+pub struct Watch {
+    shell: Vec<u32>,
+    files: Vec<HANDLE>,
+}
+impl Watch {
+    pub fn new(hwnd: HWND, source: &Source) -> Self {
+        let mut watch = Self {
+            shell: Vec::new(),
+            files: Vec::new(),
+        };
+        for root in source.roots() {
+            if !root.valid() || source.disconnected(&root.source) {
+                continue;
+            }
+            let path = HSTRING::from(&root.source);
+            watch.directory(PCWSTR(path.as_ptr()));
+            if let Ok(pidl) = shell::Pidl::new(&root.source) {
+                let _ = watch.subscribe(hwnd, pidl, SHCNRF_InterruptLevel | SHCNRF_ShellLevel);
+            }
+        }
+        if source.layer
+            && let Ok(pidl) = shell::Pidl::desktop()
+        {
+            let _ = watch.subscribe(hwnd, pidl, SHCNRF_ShellLevel);
+        }
+        watch
+    }
+
+    pub fn incomplete(&self, source: &Source) -> bool {
+        let count = source.roots().count();
+        self.files.len() != count || self.shell.len() != count + usize::from(source.layer)
+    }
+
+    fn subscribe(&mut self, hwnd: HWND, pidl: shell::Pidl, source: SHCNRF_SOURCE) -> AppResult<()> {
+        let entry = SHChangeNotifyEntry {
+            pidl: pidl.ptr().cast_mut(),
+            fRecursive: false.into(),
+        };
+        let id = unsafe {
+            SHChangeNotifyRegister(
+                hwnd,
+                source | SHCNRF_NewDelivery,
+                SHCNE_DISKEVENTS.0 as i32,
+                CHANGED,
+                1,
+                &entry,
+            )
+        };
+        if id == 0 {
+            return Err("无法监听 Shell 目录变化".into());
+        }
+        self.shell.push(id);
+        Ok(())
+    }
+
+    // Shell notifications can coalesce or miss a second filesystem change.
+    // Rearm native directory events before reading the next snapshot.
+    fn directory(&mut self, path: PCWSTR) {
+        let flags = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_ATTRIBUTES
+            | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        match unsafe { FindFirstChangeNotificationW(path, false, flags) } {
+            Ok(handle) => self.files.push(handle),
+            Err(e) => eprintln!("operation=watch code={:?}", e.code()),
+        }
+    }
+
+    pub fn changed(&mut self) -> bool {
+        let mut changed = false;
+        self.files.retain(|&handle| unsafe {
+            let status = WaitForSingleObject(handle, 0);
+            if status == WAIT_TIMEOUT {
+                return true;
+            }
+            changed = true;
+            if status == WAIT_OBJECT_0 && FindNextChangeNotification(handle).is_ok() {
+                return true;
+            }
+            let _ = FindCloseChangeNotification(handle);
+            false
+        });
+        changed
+    }
+}
+impl Drop for Watch {
+    fn drop(&mut self) {
+        for &handle in &self.files {
+            unsafe {
+                let _ = FindCloseChangeNotification(handle);
+            }
+        }
+        for &id in &self.shell {
+            unsafe {
+                let _ = SHChangeNotifyDeregister(id);
+            }
+        }
+    }
+}
+
+pub fn acknowledge(w: WPARAM, l: LPARAM) {
+    unsafe {
+        let mut pidls = std::ptr::null_mut();
+        let mut event = 0;
+        let lock = SHChangeNotification_Lock(
+            HANDLE(w.0 as _),
+            l.0 as u32,
+            Some(&mut pidls),
+            Some(&mut event),
+        );
+        if !lock.is_invalid() {
+            let _ = SHChangeNotification_Unlock(lock);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_unique_pair_of_unmatched_links_can_follow_a_rename() {
+        let version = Some(Stamp {
+            id: Identity::File(42, [2; 16]),
+            created: FILETIME::default(),
+            written: FILETIME::default(),
+            attributes: FILE_ATTRIBUTE_NORMAL.0,
+            size: 2,
+        });
+        let rows = ["a", "b", "c"].map(|name| Item {
+            name: name.into(),
+            source: format!(r"C:\fixture\{name}").into(),
+        });
+        assert_eq!(
+            mapping(&rows[..1], &[version], &rows[1..], &[version; 2]),
+            [None, None]
+        );
+        assert_eq!(
+            mapping(&rows[1..], &[version; 2], &rows[..1], &[version]),
+            [None]
+        );
+        assert_eq!(
+            mapping(&rows[..2], &[version; 2], &rows[1..], &[version; 2]),
+            [Some(1), Some(0)]
+        );
+    }
+
+    #[test]
+    fn missing_identity_never_transfers_selection_to_replacement() {
+        let file = [Item {
+            name: "test.exe".into(),
+            source: r"C:\fixtures\test.exe".into(),
+        }];
+        let first = Stamp {
+            id: Identity::Legacy(1, 0, 1),
+            created: FILETIME::default(),
+            written: FILETIME::default(),
+            attributes: FILE_ATTRIBUTE_NORMAL.0,
+            size: 1,
+        };
+        let next = Stamp {
+            id: Identity::Legacy(1, 0, 2),
+            ..first
+        };
+        assert_eq!(mapping(&file, &[Some(first)], &file, &[None]), [None]);
+        assert_eq!(mapping(&file, &[None], &file, &[Some(next)]), [None]);
+        assert_eq!(mapping(&file, &[Some(first)], &file, &[Some(next)]), [None]);
+        let virtual_item = [Item {
+            name: "此电脑".into(),
+            source: "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".into(),
+        }];
+        assert_eq!(
+            mapping(&virtual_item, &[None], &virtual_item, &[None]),
+            [Some(0)]
+        );
+    }
+}

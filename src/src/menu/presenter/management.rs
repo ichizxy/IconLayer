@@ -1,0 +1,193 @@
+//! Test-only input to our own HWND on the private STA. No choice is dispatched.
+use super::{
+    Row, Style,
+    input::Session,
+    probe::{capture, ensure, inspect},
+};
+use crate::{
+    AppResult,
+    menu::{Action, Catalog, Choice},
+    shell::error,
+};
+use std::{
+    ops::ControlFlow::{Break, Continue},
+    path::Path,
+};
+use windows::Win32::{
+    Foundation::*,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+pub(in crate::menu) fn folder_command(rows: &[Row], binding: &str) -> Option<usize> {
+    super::layout::folder_command(rows, binding)
+}
+
+pub(in crate::menu) fn observe(
+    owner: HWND,
+    at: POINT,
+    rows: &[Row],
+    style: Style,
+    png: &Path,
+) -> AppResult<()> {
+    ensure!(crate::check::isolated());
+    ensure!(rows.last().is_some_and(|r| r.forward_accelerators));
+    let mut menu = Session::open(owner, at, rows, style)?;
+    capture(&menu, png)?;
+    ensure!(menu.press_key(&|| true, VK_END)? == Continue(()));
+    ensure!(menu.stack[0].panel.selected == Some(rows.len() - 1));
+    ensure!(menu.press_key(&|| true, VK_RIGHT)? == Continue(()) && menu.stack.len() == 2);
+    inspect(&menu.stack[0], true)?;
+    capture(&menu, &png.with_extension("submenu.png"))?;
+    ensure!(menu.press_key(&|| true, VK_ESCAPE)? == Continue(()));
+    ensure!(menu.press_key(&|| true, VK_ESCAPE)? == Break(None));
+    Ok(())
+}
+
+/// Exercise actual hit-testing in the measured popup, including a lazy
+/// branch loaded only when its parent is opened. A path ending on a branch
+/// captures that branch and cancels without choosing a command.
+pub(in crate::menu) fn grouped(
+    req: &crate::menu::Request<'_>,
+    rows: &[Row],
+    positions: &[usize],
+    png: &Path,
+    load: &super::Loader<'_>,
+) -> AppResult<Option<usize>> {
+    ensure!(crate::check::isolated());
+    let style = match req.mode {
+        crate::menu::Mode::Builtin => Style::Builtin,
+        crate::menu::Mode::Custom => Style::Custom,
+        _ => return Err("非自绘菜单".into()),
+    };
+    let mut menu = Session::open(req.owner, req.at, rows, style)?.with_loader(load);
+    for (depth, &index) in positions.iter().enumerate() {
+        ensure!(menu.stack.len() == depth + 1);
+        let preceding = menu.stack[depth].panel.rows[..index]
+            .iter()
+            .filter(|r| r.enabled())
+            .count();
+        ensure!(menu.press_key(&|| true, VK_HOME)? == Continue(()));
+        for _ in 0..preceding {
+            ensure!(menu.press_key(&|| true, VK_DOWN)? == Continue(()));
+        }
+        let panel = &menu.stack[depth].panel;
+        ensure!(panel.selected == Some(index));
+        capture(&menu, &png.with_extension(format!("{}.png", depth + 1)))?;
+        let r = panel.bounds(index).ok_or("未显示指定菜单项")?;
+        let point = crate::model::Point {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        };
+        ensure!(menu.pointer(depth, WM_LBUTTONDOWN, point)? == Continue(()));
+        if let Break(result) = menu.pointer(depth, WM_LBUTTONUP, point)? {
+            ensure!(depth + 1 == positions.len());
+            return Ok(result);
+        }
+    }
+    ensure!(menu.stack.len() == positions.len() + 1);
+    capture(
+        &menu,
+        &png.with_extension(format!("{}.png", menu.stack.len())),
+    )?;
+    for _ in positions {
+        ensure!(menu.press_key(&|| true, VK_ESCAPE)? == Continue(()));
+    }
+    ensure!(menu.press_key(&|| true, VK_ESCAPE)? == Break(None));
+    Ok(None)
+}
+
+fn switcher(menu: &mut Session) -> AppResult<()> {
+    let mut original = [0; 256];
+    unsafe { GetKeyboardState(&mut original) }.map_err(error)?;
+    let mut keys = [0; 256];
+    keys[VK_CONTROL.0 as usize] = 128;
+    keys[VK_MENU.0 as usize] = 128;
+    unsafe { SetKeyboardState(&keys) }.map_err(error)?;
+    let hwnd = menu.stack.last().unwrap().hwnd;
+    let result = menu.post(
+        &|| true,
+        hwnd,
+        WM_SYSKEYDOWN,
+        VK_M.0 as usize,
+        1 | (1 << 29),
+    );
+    unsafe { SetKeyboardState(&original) }.map_err(error)?;
+    ensure!(result? == Continue(()));
+    Ok(())
+}
+
+pub(in crate::menu) fn keyboard(
+    owner: HWND,
+    at: POINT,
+    list: &Catalog,
+    style: Style,
+) -> AppResult<()> {
+    ensure!(crate::check::isolated());
+    let refresh = list
+        .choices
+        .iter()
+        .position(|c| *c == Choice::Application(Action::Refresh))
+        .ok_or("缺少应用刷新命令")?;
+    let mut rows = list.rows.clone();
+    let fake = Row {
+        label: "伪造扩展\tF5".into(),
+        enabled: true,
+        command: Some(usize::MAX),
+        ..Row::default()
+    };
+    rows.insert(0, fake.clone());
+    rows.insert(
+        1,
+        Row {
+            label: "桌面管理(&M)\tCtrl+Alt+M".into(),
+            enabled: true,
+            children: vec![Row {
+                accelerator: "F5",
+                ..fake
+            }],
+            ..Row::default()
+        },
+    );
+    let group = rows.len() - 1;
+    let open = |rows: &[Row]| Session::open(owner, at, rows, style);
+    let mut menu = open(&rows)?;
+    ensure!(menu.press_key(&|| true, VK_HOME)? == Continue(()));
+    ensure!(menu.press_key(&|| true, VK_F5)? == Break(Some(refresh)));
+    drop(menu);
+    let mut menu = open(&rows)?;
+    switcher(&mut menu)?;
+    ensure!(menu.stack.len() == 3 && menu.stack[0].panel.selected == Some(group));
+    inspect(&menu.stack[1], true)?;
+    inspect(&menu.stack[2], false)?;
+    ensure!(menu.stack[2].panel.rows.len() == 3);
+    for row in menu.stack[2].panel.rows.iter() {
+        ensure!(matches!(
+            list.choices[row.command.unwrap()],
+            Choice::Switch(_)
+        ));
+    }
+    ensure!(menu.press_key(&|| true, VK_ESCAPE)? == Continue(()));
+    // Also preserve the existing in-panel binding.
+    switcher(&mut menu)?;
+    ensure!(menu.stack.len() == 3);
+    ensure!(menu.press_key(&|| true, VK_ESCAPE)? == Continue(()));
+    ensure!(menu.press_key(&|| true, VK_F5)? == Break(Some(refresh)));
+    drop(menu);
+    for disable_parent in [true, false] {
+        rows[group].enabled = !disable_parent;
+        for row in &mut rows[group].children {
+            if matches!(row.accelerator, "Ctrl+Alt+M" | "F5") {
+                row.enabled = disable_parent;
+            }
+        }
+        let mut menu = open(&rows)?;
+        switcher(&mut menu)?;
+        ensure!(menu.stack.len() == 1);
+        ensure!(menu.press_key(&|| true, VK_F5)? == Continue(()));
+        ensure!(menu.press_key(&|| true, VK_ESCAPE)? == Break(None));
+    }
+    println!(
+        "style={style:?} root_F5=refresh root_CtrlAltM=selector current_level=pass disabled=blocked forged_labels=ignored commands=0"
+    );
+    Ok(())
+}

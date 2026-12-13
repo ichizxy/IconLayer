@@ -1,0 +1,194 @@
+//! Resolve storage only for the producers/consumers of generated samples.
+//! The desktop and rescue do not use this override.
+use crate::{AppResult, fixture::fixed, snapshot::Bound};
+use std::{
+    env,
+    ffi::OsString,
+    fs::{self, File},
+    io::{ErrorKind, Write},
+    os::windows::ffi::OsStringExt,
+    path::{Component, Path, PathBuf, Prefix},
+    sync::OnceLock,
+};
+use windows::Win32::{
+    System::Com::CoTaskMemFree,
+    UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
+};
+
+pub(super) const TEST_ROOT: &str = "ICON_LAYER_TEST_ROOT";
+const UNAVAILABLE: &str = "运行目录不可用";
+const TEST_ERROR: &str = "ICON_LAYER_TEST_ROOT 不可用";
+
+struct Runtime {
+    target: PathBuf,
+    test: bool,
+    fresh: bool,
+    _pins: Vec<File>,
+}
+
+pub(crate) fn local_data() -> AppResult<PathBuf> {
+    unsafe {
+        let raw = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, None)
+            .map_err(|_| "用户存储不可用")?;
+        let path = PathBuf::from(OsString::from_wide(raw.as_wide()));
+        CoTaskMemFree(Some(raw.0.cast()));
+        Ok(path)
+    }
+}
+
+// A directory merely named "target" is NOT a project or trial credential.
+// The original location is a comparison only. Never open it from a moved exe.
+fn project(exe: &Path) -> Option<PathBuf> {
+    let original = fixed::target();
+    exe.ancestors()
+        .skip(1)
+        .find(|p| *p == original)
+        .map(Path::to_owned)
+}
+
+pub(crate) fn project_target() -> AppResult<PathBuf> {
+    project(&env::current_exe().map_err(|_| UNAVAILABLE)?)
+        .ok_or_else(|| "试验仅限项目构建目录内的冻结程序".into())
+}
+
+fn pin(path: &Path) -> AppResult<File> {
+    Bound::directory(path)?.lock_directory()
+}
+
+fn chain(root: &Path) -> AppResult<Vec<File>> {
+    let mut parts = root.components();
+    if !matches!(parts.next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+        || parts.next() != Some(Component::RootDir)
+        || root.file_name().is_none()
+        || !parts.all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    let mut nodes: Vec<_> = root
+        .ancestors()
+        .take_while(|p| p.file_name().is_some())
+        .collect();
+    nodes.reverse();
+    nodes.into_iter().map(pin).collect()
+}
+
+fn child(path: &Path, pins: &mut Vec<File>, create: bool) -> AppResult<bool> {
+    let mut fresh = false;
+    if create {
+        match fs::create_dir(path) {
+            Ok(()) => fresh = true,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+            Err(_) => return Err(UNAVAILABLE.into()),
+        }
+    }
+    pins.push(pin(path)?);
+    Ok(fresh)
+}
+
+impl Runtime {
+    fn explicit(root: &Path, receiver: bool) -> AppResult<Self> {
+        let mut pins = chain(root)?;
+        pins.push(pin(&root.join("cwd"))?);
+        let target = root.join("target");
+        let fresh = child(&target, &mut pins, !receiver)?;
+        // The launcher reuses one new run across several checks. Do not adopt
+        // an unrelated, already populated target or bootstrap it as a receiver.
+        let stamp = target.join(".icon-layer-test");
+        if fresh {
+            File::create_new(&stamp)
+                .and_then(|mut f| f.write_all(b"IconLayer test 1"))
+                .map_err(|_| TEST_ERROR)?;
+        }
+        pins.push(fixed::read_lease(&stamp).map_err(|_| TEST_ERROR)?);
+        if fs::read(&stamp).map_err(|_| TEST_ERROR)? != b"IconLayer test 1" {
+            return Err(TEST_ERROR.into());
+        }
+        Ok(Self {
+            target,
+            test: true,
+            fresh,
+            _pins: pins,
+        })
+    }
+
+    fn resolve() -> AppResult<Self> {
+        let exe = env::current_exe().map_err(|_| UNAVAILABLE)?;
+        let receiver = super::receiver::is_receiver(&exe);
+        if !cfg!(test)
+            && let Some(root) = env::var_os(TEST_ROOT)
+        {
+            return Self::explicit(Path::new(&root), receiver).map_err(|_| TEST_ERROR.into());
+        }
+        let (target, pins) = if let Some(path) = project(&exe) {
+            let pins = chain(&path)?;
+            (path, pins)
+        } else {
+            let mut path = local_data()?;
+            let mut pins = chain(&path)?;
+            for part in ["IconLayer", "runtime", env!("CARGO_PKG_VERSION"), "target"] {
+                path.push(part);
+                child(&path, &mut pins, !receiver)?;
+            }
+            (path, pins)
+        };
+        Ok(Self {
+            target,
+            test: false,
+            fresh: false,
+            _pins: pins,
+        })
+    }
+}
+
+fn runtime() -> AppResult<&'static Runtime> {
+    static INSTANCE: OnceLock<AppResult<Runtime>> = OnceLock::new();
+    INSTANCE
+        .get_or_init(Runtime::resolve)
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+pub(crate) fn target() -> AppResult<PathBuf> {
+    Ok(runtime()?.target.clone())
+}
+
+pub(super) fn fresh_test_target() -> AppResult<PathBuf> {
+    if env::var_os(TEST_ROOT).is_none() {
+        return Err("需要新的 ICON_LAYER_TEST_ROOT".into());
+    }
+    let run = runtime()?;
+    if !run.test || !run.fresh {
+        return Err("检查必须使用本轮新建的测试目录".into());
+    }
+    Ok(run.target.clone())
+}
+
+pub(crate) fn preview_data() -> AppResult<PathBuf> {
+    let run = runtime()?;
+    if run.test {
+        Ok(run.target.clone())
+    } else {
+        local_data()
+    }
+}
+
+pub(crate) fn evidence(path: &Path) -> String {
+    runtime()
+        .ok()
+        .and_then(|r| path.strip_prefix(&r.target).ok())
+        .map(|relative| format!("target/{}", relative.to_string_lossy().replace('\\', "/")))
+        .unwrap_or_default()
+}
+
+#[test]
+fn only_the_original_build_tree_qualifies_for_project_studies() {
+    let base = fixed::target();
+    assert_eq!(
+        project(&base.join("rc-1/release/icon-layer.exe")),
+        Some(base.clone())
+    );
+    let moved = base
+        .with_file_name("包 空格")
+        .join("target/debug/icon-layer.exe");
+    assert_eq!(project(&moved), None);
+}

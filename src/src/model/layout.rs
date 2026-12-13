@@ -1,0 +1,1014 @@
+use super::*;
+use std::collections::BTreeMap;
+
+#[path = "motion.rs"]
+mod motion;
+#[path = "native.rs"]
+mod native;
+pub(super) use native::NativeGrid;
+use native::Pitch;
+
+/// Capacity is retriable at a smaller scale. Invalid geometry and measurement
+/// failures are not. A rejected user zoom is neither: it keeps the old view.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReflowError {
+    Capacity { needed: usize, available: usize },
+    Invalid(String),
+}
+
+impl ReflowError {
+    pub(crate) const CAPACITY_MESSAGE: &str = "图标空间不足";
+}
+
+impl From<String> for ReflowError {
+    fn from(value: String) -> Self {
+        Self::Invalid(value)
+    }
+}
+
+impl From<ReflowError> for String {
+    fn from(value: ReflowError) -> Self {
+        match value {
+            ReflowError::Capacity { needed, available } => {
+                format!(
+                    "{}（{needed} 项，{available} 格）",
+                    ReflowError::CAPACITY_MESSAGE
+                )
+            }
+            ReflowError::Invalid(reason) => reason,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Cell {
+    pub screen: usize,
+    pub col: i32,
+    pub row: i32,
+    pub dx: i32,
+    pub dy: i32,
+}
+
+#[derive(Clone)]
+pub(super) struct Grid {
+    pub screen: Screen,
+    titles: Vec<NativeTitle>,
+    m: Metrics,
+    cols: i32,
+    rows: i32,
+    height: i32,
+    pitch: Option<Pitch>,
+    offset: Point,
+}
+
+pub(super) struct Geometry {
+    pub bounds: Rect,
+    pub icon: Rect,
+    label: Rect,
+    visible: usize,
+}
+
+fn distance(a: Point, b: Point) -> u64 {
+    u64::from(a.x.abs_diff(b.x))
+        .pow(2)
+        .saturating_add(u64::from(a.y.abs_diff(b.y)).pow(2))
+}
+
+impl IconSize {
+    // A label can only increase a row's footprint. Skip expensive font
+    // measurement only when even this optimistic grid cannot fit.
+    pub(crate) fn capacity_ceiling(self, work: Rect, dpi: u32) -> usize {
+        let m = metrics(dpi);
+        let icon = self.pixels(dpi);
+        let width = work.right.saturating_sub(work.left);
+        let height = work.bottom.saturating_sub(work.top);
+        if width <= 0 || height < icon {
+            return 0;
+        }
+        let cols = width.saturating_add(1) / m.step_x;
+        let rows = 1 + (height - icon) / (m.step_y + icon - m.icon);
+        cols as usize * rows as usize
+    }
+
+    fn pixels(self, dpi: u32) -> i32 {
+        px(
+            dpi,
+            match self {
+                Self::Small => 48,
+                Self::Medium => 72,
+                Self::Large => 96,
+            },
+        )
+    }
+}
+
+impl Grid {
+    fn new(
+        screen: Screen,
+        count: usize,
+        size: IconSize,
+        pitch: Option<Pitch>,
+        titles: &[NativeTitle],
+    ) -> Result<Self, String> {
+        let work = screen.work;
+        let w = work.right.saturating_sub(work.left);
+        let h = work.bottom.saturating_sub(work.top);
+        if screen.id.is_empty()
+            || w <= 0
+            || h <= 0
+            || !(12..=1920).contains(&screen.dpi)
+            || !(12..=1920).contains(&screen.physical_dpi)
+            || !(1..=2048).contains(&screen.line_px)
+            || screen.labels.len() != count
+            || screen.labels.iter().any(Vec::is_empty)
+            || (!titles.is_empty() && titles.len() != count)
+        {
+            return Err(format!("invalid screen, scale or label set: {}", screen.id));
+        }
+        let mut m = metrics(screen.dpi);
+        let icon = size.pixels(screen.dpi);
+        m.step_y += icon - m.icon;
+        m.icon = icon;
+        let max_lines = screen.labels.iter().map(Vec::len).max().unwrap_or(1).min(2);
+        let height = m.icon + px(screen.dpi, 7) + max_lines as i32 * screen.line_px;
+        m.step_y = m.step_y.max(height);
+        let cols = w.saturating_add(1) / m.step_x;
+        let mut grid = Self {
+            screen,
+            titles: titles.to_vec(),
+            m,
+            cols,
+            rows: 0,
+            height,
+            pitch,
+            offset: Point::default(),
+        };
+        grid.resize(size);
+        Ok(grid)
+    }
+
+    fn capacity_at(&self, size: IconSize, follow: bool) -> usize {
+        if let Some(mut pitch) = self.pitch {
+            pitch.follow = follow;
+            let (_, _, cols, rows) = pitch.geometry(&self.screen, size);
+            return cols as usize * rows as usize;
+        }
+        self.cols as usize * self.rows_at(size) as usize
+    }
+
+    fn resize(&mut self, size: IconSize) {
+        if let Some(pitch) = self.pitch {
+            (self.m, self.offset, self.cols, self.rows) = pitch.geometry(&self.screen, size);
+            self.height = self.m.step_y;
+            return;
+        }
+        self.rows = self.rows_at(size);
+        let icon = size.pixels(self.screen.dpi);
+        let shift = icon - self.m.icon;
+        self.m.icon = icon;
+        self.m.step_y += shift;
+        self.height += shift;
+    }
+
+    fn rows_at(&self, size: IconSize) -> i32 {
+        let shift = size.pixels(self.screen.dpi) - self.m.icon;
+        let h = self.screen.work.bottom.saturating_sub(self.screen.work.top) - self.height - shift;
+        if h < 0 {
+            0
+        } else {
+            1 + h / (self.m.step_y + shift)
+        }
+    }
+
+    pub(super) fn can_remember(&self, home: &Home) -> bool {
+        self.screen.id == home.screen
+            && home.col < self.cols
+            && home.row < self.rows
+            && self.screen.dpi == self.screen.physical_dpi
+    }
+
+    fn origin(&self, c: Cell) -> Point {
+        Point {
+            x: self.screen.work.left + self.offset.x + c.col * self.m.step_x + c.dx,
+            y: self.screen.work.top + self.offset.y + c.row * self.m.step_y + c.dy,
+        }
+    }
+
+    fn footprint(&self, c: Cell) -> Rect {
+        if self.pitch.is_some() {
+            // Explorer images can share a label area, but not image pixels
+            // on a grid we project for an explicit size.
+            return self.icon(c);
+        }
+        let p = self.origin(c);
+        Rect {
+            left: p.x,
+            top: p.y,
+            right: p.x + self.m.step_x - 1,
+            bottom: p.y + self.height,
+        }
+    }
+
+    // Store a fine offset from the nearest grid line. Free positions still
+    // share geometry, focus, drawing and hit testing with grid positions.
+    fn free(&self, screen: usize, desired: Point) -> Cell {
+        let (lo, hi) = self.limits(self.screen.work);
+        self.at_image(
+            screen,
+            Point {
+                x: desired.x.clamp(lo.x, hi.x.max(lo.x)) - self.m.icon / 2,
+                y: desired.y.clamp(lo.y, hi.y.max(lo.y)) - self.m.icon / 2,
+            },
+        )
+    }
+
+    fn icon(&self, c: Cell) -> Rect {
+        let p = self.origin(c);
+        let left = p.x + (self.m.step_x - 1 - self.m.icon) / 2;
+        let top = p.y + px(self.screen.dpi, 2);
+        Rect {
+            left,
+            top,
+            right: left + self.m.icon,
+            bottom: top + self.m.icon,
+        }
+    }
+
+    fn clamp(&self, p: Point) -> Point {
+        let r = self.screen.work;
+        Point {
+            x: p.x.clamp(r.left, r.right - 1),
+            y: p.y.clamp(r.top, r.bottom - 1),
+        }
+    }
+}
+
+fn slots(grids: &[Grid]) -> impl Iterator<Item = Cell> {
+    grids.iter().enumerate().flat_map(|(screen, grid)| {
+        (0..grid.cols).flat_map(move |col| {
+            (0..grid.rows).map(move |row| Cell {
+                screen,
+                col,
+                row,
+                dx: 0,
+                dy: 0,
+            })
+        })
+    })
+}
+
+fn center(grids: &[Grid], cell: Cell) -> Point {
+    let r = grids[cell.screen].icon(cell);
+    Point {
+        x: r.left + (r.right - r.left) / 2,
+        y: r.top + (r.bottom - r.top) / 2,
+    }
+}
+
+// A free placement can cover parts of up to four canonical slots. Accept
+// it only if every unplaced object can still be given its own complete slot.
+struct Occupancy {
+    blocked: BTreeMap<Cell, Vec<Cell>>,
+    // A free placement can straddle the last row. Keep a grid fallback
+    // for each item on its own display, including after a one-shot sort.
+    remaining: Vec<usize>,
+    spare: usize,
+    local_spare: Vec<usize>,
+}
+
+impl Occupancy {
+    fn new(grids: &[Grid], count: usize) -> Self {
+        let remaining: Vec<_> = grids
+            .iter()
+            .map(|g| g.cols as usize * g.rows as usize)
+            .collect();
+        Self {
+            blocked: BTreeMap::new(),
+            spare: remaining.iter().sum::<usize>() - count,
+            local_spare: remaining.clone(),
+            remaining,
+        }
+    }
+    // A touched bucket is only a candidate collision. The inter-row
+    // whitespace can contain part of a neighboring free placement.
+    fn vacant(&self, grids: &[Grid], cell: &Cell) -> bool {
+        self.remaining[cell.screen] != 0
+            && self.blocked.get(cell).is_none_or(|others| {
+                let g = &grids[cell.screen];
+                let bounds = g.footprint(*cell);
+                others.iter().all(|&c| !g.footprint(c).overlaps(bounds))
+            })
+    }
+    fn reserve(&mut self, grids: &[Grid], cell: Cell) -> bool {
+        if self.remaining[cell.screen] == 0 {
+            return false;
+        }
+        if cell.dx == 0 && cell.dy == 0 {
+            if !self.vacant(grids, &cell) {
+                return false;
+            }
+            self.blocked.entry(cell).or_default().push(cell);
+            self.remaining[cell.screen] -= 1;
+            return true;
+        }
+        let g = &grids[cell.screen];
+        let bounds = g.footprint(cell);
+        let mut touched = Vec::new();
+        // Native image buckets start at the measured phase, not the work
+        // area's origin. A signed residual can extend before bucket zero.
+        let first = g.footprint(Cell {
+            screen: cell.screen,
+            col: 0,
+            row: 0,
+            dx: 0,
+            dy: 0,
+        });
+        let column = |x: i32| (x - first.left).div_euclid(g.m.step_x);
+        let row_at = |y: i32| (y - first.top).div_euclid(g.m.step_y);
+        let mut extra = 0usize;
+        for col in column(bounds.left)..=column(bounds.right - 1) {
+            for row in row_at(bounds.top)..=row_at(bounds.bottom - 1) {
+                let slot = Cell {
+                    screen: cell.screen,
+                    col,
+                    row,
+                    dx: 0,
+                    dy: 0,
+                };
+                if self
+                    .blocked
+                    .get(&slot)
+                    .is_some_and(|others| others.iter().any(|&c| g.footprint(c).overlaps(bounds)))
+                {
+                    return false;
+                }
+                if (0..g.cols).contains(&col)
+                    && (0..g.rows).contains(&row)
+                    && g.footprint(slot).overlaps(bounds)
+                    && self.vacant(grids, &slot)
+                {
+                    extra += 1;
+                }
+                touched.push(slot);
+            }
+        }
+        // Never consume fewer than one canonical slot in the capacity
+        // ledger, even for a fine offset sharing a boundary with its neighbor.
+        let cost = extra.saturating_sub(1);
+        if cost > self.spare || cost > self.local_spare[cell.screen] {
+            return false;
+        }
+        self.remaining[cell.screen] -= 1;
+        self.spare -= cost;
+        self.local_spare[cell.screen] -= cost;
+        for slot in touched {
+            self.blocked.entry(slot).or_default().push(cell);
+        }
+        true
+    }
+}
+
+fn fill_gaps(
+    grids: &[Grid],
+    cells: &mut [Cell],
+    taken: &mut Occupancy,
+    gaps: Vec<(usize, Point, Option<usize>)>,
+) {
+    for (id, p, preferred) in gaps {
+        let cell = slots(grids)
+            .filter(|cell| taken.vacant(grids, cell))
+            .min_by_key(|&cell| {
+                (
+                    preferred.is_some_and(|s| s != cell.screen),
+                    distance(center(grids, cell), p),
+                )
+            })
+            .expect("enough grid capacity");
+        cells[id] = cell;
+        taken.reserve(grids, cell);
+    }
+}
+
+impl Desktop {
+    // A free Explorer arrangement may contain more images than canonical
+    // slots on one display. Sorting cannot silently move its overflow offscreen.
+    pub(super) fn can_pack(&self) -> bool {
+        if self.native.is_none() {
+            return true;
+        }
+        let mut counts = vec![0; self.grids.len()];
+        for cell in &self.cells {
+            counts[cell.screen] += 1;
+        }
+        self.grids
+            .iter()
+            .zip(counts)
+            .all(|(g, n)| n <= g.capacity_at(self.view.size, self.icon_size().is_none()))
+    }
+
+    /// Only IDs change cells. Selections, anchors, labels and caches keep
+    /// their object identities and all slots come from the current topology.
+    pub fn arrange(&mut self, order: &[usize]) -> Result<(), String> {
+        if !self.can_pack()
+            || order.len() != self.cells.len()
+            || order
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .ne(0..self.cells.len())
+        {
+            return Err("invalid arrangement".into());
+        }
+        self.cancel();
+        self.pack(order);
+        self.remember_visible();
+        Ok(())
+    }
+
+    pub(super) fn pack(&mut self, order: &[usize]) {
+        let mut next = vec![0; self.grids.len()];
+        for &id in order {
+            let screen = self.cells[id].screen;
+            let rows = self.grids[screen].rows;
+            let n = next[screen];
+            self.cells[id] = Cell {
+                screen,
+                col: n / rows,
+                row: n % rows,
+                dx: 0,
+                dy: 0,
+            };
+            next[screen] += 1;
+        }
+    }
+
+    pub fn select_created(&mut self, id: usize) -> Result<(), String> {
+        if id >= self.cells.len() || !self.view.visible {
+            return Err("missing created item".into());
+        }
+        self.cancel();
+        self.select(id, Mods::default());
+        Ok(())
+    }
+
+    /// A rescan can reorder, add, remove or rename objects. The platform
+    /// supplies only the old index for each surviving identity. Reserve every
+    /// surviving cell *before* placing newcomers into the nearest free cells.
+    pub fn replace(&mut self, mut next: Self, previous: &[Option<usize>]) -> Result<(), String> {
+        if next.cells.len() != previous.len() {
+            return Err("snapshot identity count mismatch".into());
+        }
+        let mut seen = BTreeSet::new();
+        if next.native.is_none() {
+            next.homes.fill(None);
+        }
+        for (id, old) in previous.iter().copied().enumerate() {
+            let Some(old) = old else { continue };
+            if old >= self.cells.len() || !seen.insert(old) {
+                return Err("invalid previous item ID".into());
+            }
+            if self.selected.contains(&old) {
+                next.selected.insert(id);
+            }
+            if self.focus == Some(old) {
+                next.focus = Some(id);
+            }
+            if self.anchor == Some(old) {
+                next.anchor = Some(id);
+            }
+            next.homes[id] = self.homes[old].clone();
+            if let Some(key) = self.items.get(old).and_then(|item| item.key.as_ref())
+                && key.identity.starts_with(b"sample:")
+                && let Some(item) = next.items.get_mut(id)
+            {
+                item.key = Some(key.clone());
+            }
+        }
+        let mut rank = vec![0; self.priority.len()];
+        for (position, &id) in self.priority.iter().enumerate() {
+            rank[id] = position;
+        }
+        let mut order: Vec<_> = previous
+            .iter()
+            .map(|old| old.map_or(usize::MAX, |old| rank[old]))
+            .collect();
+        next.retry_pending(self, &rank, &mut order);
+        next.priority.sort_by_key(|&id| order[id]);
+        next.revision = self.revision;
+        if self.cells.len() == previous.len()
+            && previous
+                .iter()
+                .enumerate()
+                .all(|(i, prev)| *prev == Some(i))
+        {
+            next.history = std::mem::take(&mut self.history);
+            if next.native.is_none()
+                || next
+                    .grids
+                    .iter()
+                    .map(|g| (&g.screen.id, g.screen.work, g.screen.dpi))
+                    .ne(self
+                        .grids
+                        .iter()
+                        .map(|g| (&g.screen.id, g.screen.work, g.screen.dpi)))
+            {
+                next.history.forget_projection();
+            }
+        }
+        if next.native.is_some() {
+            // relisted measured these same identities before filling gaps.
+            next.update_order();
+        } else {
+            next.project(Some((self, previous)));
+        }
+        next.focus = next.focus.or_else(|| next.selected.first().copied());
+        next.anchor = next.anchor.or(next.focus);
+        *self = next;
+        Ok(())
+    }
+
+    // Resolve the physical candidate using the very same grid projections as
+    // the first frame. Trial placement is transient; never update preferences.
+    pub(crate) fn grid_centers(&self) -> impl Iterator<Item = Point> + '_ {
+        slots(&self.grids).map(|c| center(&self.grids, c))
+    }
+
+    pub(crate) fn anchor_sample(&mut self, point: Point) -> Result<(), String> {
+        let cell = slots(&self.grids)
+            .find(|&c| center(&self.grids, c) == point)
+            .ok_or("试验格位与屏幕不符")?;
+        if let Some(index) = self.cells.iter().position(|c| *c == cell) {
+            self.cells.swap(0, index);
+        } else {
+            *self.cells.first_mut().ok_or("缺少试验样本")? = cell;
+        }
+        Ok(())
+    }
+
+    /// Build and validate a replacement before cancelling any live pointer grab.
+    /// The renderer may remeasure at a smaller scale and retry a crowded layout.
+    pub fn reflow(&mut self, screens: Vec<Screen>) -> Result<(), ReflowError> {
+        self.reflow_measured(screens, &BTreeMap::new())
+    }
+
+    pub(crate) fn reflow_measured(
+        &mut self,
+        screens: Vec<Screen>,
+        titles: &BTreeMap<u32, Vec<NativeTitle>>,
+    ) -> Result<(), ReflowError> {
+        let count = screens
+            .first()
+            .ok_or_else(|| "no screens".to_owned())?
+            .labels
+            .len();
+        if !self.grids.is_empty() && count != self.cells.len() {
+            return Err(ReflowError::Invalid(
+                "reflow requires the same item IDs".into(),
+            ));
+        }
+        for (i, screen) in screens.iter().enumerate() {
+            if screens[..i]
+                .iter()
+                .any(|s| s.id == screen.id || s.work.overlaps(screen.work))
+            {
+                return Err(ReflowError::Invalid(format!(
+                    "duplicate screen or overlapping work areas: {}",
+                    screen.id
+                )));
+            }
+        }
+        if (!self.items.is_empty() || self.native.is_some()) && self.items.len() != count {
+            return Err(ReflowError::Invalid("layout item count mismatch".into()));
+        }
+        let mut view = self.view;
+        let mut native = self.native.clone();
+        if let Some(native) = &mut native {
+            native.calibrate(&screens, &mut view)?;
+        }
+        let grids = screens
+            .into_iter()
+            .map(|s| {
+                let pitch = native.as_ref().map(|n| n.pitch(&s));
+                let measured = titles.get(&s.dpi).map_or(&[][..], Vec::as_slice);
+                Grid::new(s, count, view.size, pitch, measured)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut homes = if native.is_some() && !self.homes.is_empty() {
+            self.homes.clone()
+        } else {
+            vec![None; count]
+        };
+        let cells = if let Some(native) = &mut native {
+            native.place(&grids, &mut homes)?
+        } else {
+            let cells: Vec<_> = slots(&grids).take(count).collect();
+            if cells.len() < count {
+                return Err(ReflowError::Capacity {
+                    needed: count,
+                    available: cells.len(),
+                });
+            }
+            cells
+        };
+        let mut next = Self {
+            grids,
+            cells,
+            homes,
+            priority: (0..count).collect(),
+            items: std::mem::take(&mut self.items),
+            view,
+            native,
+            ..Self::default()
+        };
+        if self.grids.is_empty() {
+            if next.native.is_none() {
+                next.project(None);
+            }
+            *self = next;
+            return Ok(());
+        }
+        self.replace(next, &(0..count).map(Some).collect::<Vec<_>>())
+            .map_err(Into::into)
+    }
+
+    pub(super) fn fits_size(&self, size: IconSize, follow: bool) -> bool {
+        self.grids
+            .iter()
+            .map(|g| g.capacity_at(size, follow))
+            .sum::<usize>()
+            >= self.cells.len()
+    }
+
+    pub(super) fn change_size(&mut self, size: IconSize) -> Result<(), String> {
+        if self.icon_size() == Some(size) {
+            return Ok(());
+        }
+        if !self.fits_size(size, false) {
+            return Err("工作区不足，无法放大图标".into());
+        }
+        self.resize_grids(size, false);
+        Ok(())
+    }
+
+    pub(super) fn resize_grids(&mut self, size: IconSize, follow: bool) {
+        if let Some(native) = &mut self.native {
+            native.follow(follow);
+        }
+        for grid in &mut self.grids {
+            if let Some(pitch) = &mut grid.pitch {
+                pitch.follow = follow;
+            }
+            grid.resize(size);
+        }
+        self.view.size = size;
+    }
+
+    pub(crate) fn set_checkboxes(&mut self, enabled: bool) {
+        for grid in &mut self.grids {
+            grid.screen.checkboxes = enabled;
+        }
+    }
+
+    pub(super) fn reproject(&mut self) {
+        // The same residuals must survive a zoom/undo and a subsequent
+        // rescan. Only an explicit grid toggle asks us to snap every image.
+        if let Some(native) = &mut self.native
+            && let Ok(cells) = native.place(&self.grids, &mut self.homes)
+        {
+            self.cells = cells;
+            self.update_order();
+        } else {
+            // The requested zoom may fit only after regular grid packing.
+            self.project(None);
+            if self.native.is_some() {
+                self.remember_visible();
+            }
+        }
+    }
+
+    // Project saved preferences onto available monitors, reserving all exact
+    // fits before resolving collisions. Projection is never a user move.
+    pub(super) fn project(&mut self, previous: Option<(&Self, &[Option<usize>])>) {
+        let mut cells: Vec<_> = slots(&self.grids).take(self.cells.len()).collect();
+        let mut taken = Occupancy::new(&self.grids, cells.len());
+        let mut gaps = Vec::new();
+        for &id in &self.priority {
+            let Some(home) = &self.homes[id] else {
+                continue;
+            };
+            let screen = self.grids.iter().position(|g| g.screen.id == home.screen);
+            if let Some(screen) = screen {
+                let grid = &self.grids[screen];
+                if grid.cols > 0 && grid.rows > 0 {
+                    let mut cell = Cell {
+                        screen,
+                        col: home.col.min(grid.cols - 1),
+                        row: home.row.min(grid.rows - 1),
+                        dx: 0,
+                        dy: 0,
+                    };
+                    let mut desired = center(&self.grids, cell);
+                    if !self.view.grid {
+                        let scale = |v: i32| {
+                            (f64::from(v) * f64::from(grid.screen.dpi) / f64::from(home.measured))
+                                .round() as i32
+                        };
+                        desired.x = desired.x.saturating_add(scale(home.dx));
+                        desired.y = desired.y.saturating_add(scale(home.dy));
+                        cell = grid.free(screen, desired);
+                    }
+                    if home.col < grid.cols
+                        && home.row < grid.rows
+                        && taken.reserve(&self.grids, cell)
+                    {
+                        cells[id] = cell;
+                    } else {
+                        gaps.push((id, desired, Some(screen)));
+                    }
+                    continue;
+                }
+            }
+            let (point, preferred) = previous
+                .and_then(|(old, map)| {
+                    let cell = old.cells[map[id]?];
+                    let name = &old.grids[cell.screen].screen.id;
+                    Some((
+                        old.center(cell),
+                        self.grids.iter().position(|g| g.screen.id == *name),
+                    ))
+                })
+                .unwrap_or_else(|| (center(&self.grids, cells[id]), None));
+            gaps.push((id, point, preferred));
+        }
+        fill_gaps(&self.grids, &mut cells, &mut taken, gaps);
+        {
+            let mut available = slots(&self.grids);
+            for (id, home) in self.homes.iter_mut().enumerate() {
+                if home.is_none() {
+                    let c = available
+                        .find(|c| taken.vacant(&self.grids, c))
+                        .expect("capacity checked");
+                    taken.remaining[c.screen] -= 1;
+                    cells[id] = c;
+                    *home = Some(Home::new(&self.grids[c.screen].screen, c));
+                }
+            }
+        }
+        self.cells = cells;
+        self.update_order();
+    }
+
+    pub(super) fn update_order(&mut self) {
+        // Explorer's auto flag does not tell us its sort column. Until an
+        // explicit in-session sort, its existing holes and order are authoritative.
+        if self.view.auto && (self.native.is_none() || self.view.sort.is_some()) && self.can_pack()
+        {
+            self.pack(&self.sorted());
+        } else if self.view.sort.is_some() {
+            // A one-off sort must not silently become auto-arrange on
+            // rescan. Remove its checkmark if the visual order now differs.
+            let mut last = vec![None; self.grids.len()];
+            for id in self.sorted() {
+                let cell = self.cells[id];
+                if last[cell.screen]
+                    .replace(cell)
+                    .is_some_and(|prev| prev > cell)
+                {
+                    self.view.sort = None;
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn center(&self, cell: Cell) -> Point {
+        center(&self.grids, cell)
+    }
+
+    pub(super) fn geometry(&self, id: usize, c: Cell) -> Geometry {
+        self.geometry_in(id, c, self.grids[c.screen].screen.work)
+    }
+
+    fn geometry_in(&self, id: usize, c: Cell, area: Rect) -> Geometry {
+        let grid = &self.grids[c.screen];
+        let screen = &grid.screen;
+        let p = grid.origin(c);
+        let icon = grid.icon(c);
+        let line = screen.line_px;
+        let pad = px(screen.dpi, 7);
+        let title = grid.titles.get(id);
+        let mut visible = screen.labels[id].len();
+        if self.expanded() != Some(id) {
+            visible = visible.min(title.map_or(2, |t| t.compact_lines));
+        }
+        let available = ((area.bottom - p.y - grid.m.icon - pad) / line).max(0);
+        let above = ((p.y - area.top) / line).max(0);
+        // At the bottom prefer unfolding upwards to moving the icon under the pointer.
+        let upwards = visible > available as usize && above > available;
+        visible = visible.min(if upwards { above } else { available } as usize);
+        let height = line * visible as i32;
+        let top = if upwards { p.y - height } else { p.y };
+        let width = title.map_or(grid.m.text_width, |t| t.width);
+        // A title taking the last available pixel fills the usual 1px
+        // gutter. Do not let that change the imported image or the pitch.
+        let span = title.map_or(grid.m.step_x - 1, |_| {
+            (grid.m.step_x - 1).max(width + 4).min(grid.m.step_x)
+        });
+        let bounds = Rect {
+            left: p.x,
+            right: p.x + span,
+            top,
+            bottom: top + (grid.m.icon + pad + height),
+        };
+        let left = p.x + (span - width) / 2;
+        let y = if upwards {
+            top + px(screen.dpi, 2)
+        } else if grid.pitch.is_some() {
+            icon.bottom + px(screen.dpi, 3)
+        } else {
+            p.y + grid.m.icon + px(screen.dpi, 4)
+        };
+        let label = Rect {
+            left,
+            right: left + width,
+            top: y,
+            bottom: y + height,
+        };
+        Geometry {
+            bounds,
+            icon,
+            label,
+            visible,
+        }
+    }
+
+    pub(super) fn frame(&self, id: usize, c: Cell, ghost: bool) -> Frame {
+        self.frame_in(id, c, ghost, self.grids[c.screen].screen.work)
+    }
+
+    fn frame_in(&self, id: usize, c: Cell, ghost: bool, area: Rect) -> Frame {
+        let screen = &self.grids[c.screen].screen;
+        let Geometry {
+            bounds,
+            icon,
+            label,
+            visible,
+        } = self.geometry_in(id, c, area);
+        let text = &screen.labels[id];
+        let selected = self.selected.contains(&id);
+        let hot = self.hot == Some(id) && !ghost;
+        let checkbox = (screen.checkboxes && !ghost && (hot || selected)).then(|| {
+            let size = px(screen.dpi, 20);
+            let top = icon.top;
+            let left = icon.left;
+            Rect {
+                left,
+                top,
+                right: left + size,
+                bottom: top + size,
+            }
+        });
+        Frame {
+            id,
+            dpi: screen.dpi,
+            image_size: icon.right - icon.left,
+            bounds,
+            icon,
+            label,
+            checkbox,
+            lines: text[..visible].to_vec(),
+            clipped: visible < text.len(),
+            line_px: screen.line_px,
+            selected,
+            hot,
+            focused: !ghost && self.focus == Some(id),
+            ghost,
+        }
+    }
+
+    // Only cells sharing a source grid have comparable row/column offsets.
+    fn group_offset(&self, first: Cell, member: Cell, target: &Grid) -> Point {
+        if self.view.grid && self.native.is_none() {
+            return Point {
+                x: (member.col - first.col) * target.m.step_x,
+                y: (member.row - first.row) * target.m.step_y,
+            };
+        }
+        let a = self.center(first);
+        let b = self.center(member);
+        let ratio = if self.native.is_some() {
+            1.0
+        } else {
+            target.screen.dpi as f64 / self.grids[first.screen].screen.dpi as f64
+        };
+        let scale = |n: i32| (n as f64 * ratio).round() as i32;
+        Point {
+            x: scale(b.x - a.x),
+            y: scale(b.y - a.y),
+        }
+    }
+
+    fn place_group(&self, cells: &mut [Cell], members: &[usize], screen: usize, desired: Point) {
+        if !self.view.grid {
+            self.free_group(members, screen, desired, |i, c| cells[i] = c);
+            return;
+        }
+        let old = self.cells[members[0]];
+        let target = &self.grids[screen];
+        let delta = |i: usize| (self.cells[i].col - old.col, self.cells[i].row - old.row);
+        let mut cols = 0..=target.cols - 1;
+        let mut rows = 0..=target.rows - 1;
+        for &i in members {
+            let (x, y) = delta(i);
+            cols = (*cols.start()).max(-x)..=(*cols.end()).min(target.cols - 1 - x);
+            rows = (*rows.start()).max(-y)..=(*rows.end()).min(target.rows - 1 - y);
+        }
+        if cols.is_empty() {
+            cols = 0..=target.cols - 1;
+        }
+        if rows.is_empty() {
+            rows = 0..=target.rows - 1;
+        }
+        let anchor = slots(&self.grids)
+            .filter(|c| c.screen == screen && cols.contains(&c.col) && rows.contains(&c.row))
+            .min_by_key(|&c| distance(self.center(c), desired))
+            .expect("nonempty target");
+        for &i in members {
+            let (x, y) = delta(i);
+            cells[i] = Cell {
+                screen,
+                col: (anchor.col + x).clamp(0, target.cols - 1),
+                row: (anchor.row + y).clamp(0, target.rows - 1),
+                dx: 0,
+                dy: 0,
+            };
+        }
+    }
+
+    fn free_group(
+        &self,
+        members: &[usize],
+        screen: usize,
+        desired: Point,
+        mut place: impl FnMut(usize, Cell),
+    ) {
+        let target = &self.grids[screen];
+        let first = self.cells[members[0]];
+        let offset = |i: usize| self.group_offset(first, self.cells[i], target);
+        // Clamp the shape, not each icon independently. A group can be
+        // larger than the work area; then keep the grabbed icon in view.
+        let (low, high) = target.limits(target.screen.work);
+        let (mut min, mut max) = (low, high);
+        for &i in members {
+            let d = offset(i);
+            min.x = min.x.max(low.x.saturating_sub(d.x));
+            min.y = min.y.max(low.y.saturating_sub(d.y));
+            max.x = max.x.min(high.x.saturating_sub(d.x));
+            max.y = max.y.min(high.y.saturating_sub(d.y));
+        }
+        let constrain = |n: i32, l, h| if l <= h { n.clamp(l, h) } else { n };
+        let x = constrain(desired.x, min.x, max.x);
+        let y = constrain(desired.y, min.y, max.y);
+        for &i in members {
+            let d = offset(i);
+            let at = Point {
+                x: x.saturating_add(d.x),
+                y: y.saturating_add(d.y),
+            };
+            place(i, target.free(screen, at));
+        }
+    }
+
+    pub(super) fn drag_cells(&self, id: usize, origin: Point, p: Point) -> Vec<Cell> {
+        let old = self.cells[id];
+        let mut cells = self.cells.clone();
+        if self.view.auto {
+            return cells;
+        }
+        self.drop_groups(&mut cells, id, origin, p);
+        // A finer-pitch monitor must not move independently while the
+        // grabbed icon still snaps to its original cell.
+        if cells[id] == old {
+            return self.cells.clone();
+        }
+        if self.native.is_some() {
+            return self.native_drop(id, cells);
+        }
+        let mut taken = Occupancy::new(&self.grids, cells.len());
+        let mut gaps = Vec::new();
+        for i in std::iter::once(id).chain(self.selected.iter().copied().filter(|&i| i != id)) {
+            let cell = cells[i];
+            if !taken.reserve(&self.grids, cell) {
+                gaps.push((i, self.center(cell), Some(cell.screen)));
+            }
+        }
+        for (i, &cell) in self.cells.iter().enumerate() {
+            if !self.selected.contains(&i) && !taken.reserve(&self.grids, cell) {
+                gaps.push((i, self.center(cell), Some(cell.screen)));
+            }
+        }
+        fill_gaps(&self.grids, &mut cells, &mut taken, gaps);
+        cells
+    }
+}

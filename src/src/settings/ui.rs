@@ -1,0 +1,621 @@
+//! A modal editing session on the surface thread. Native controls retain
+//! keyboard, IME, checked-state and accessibility behavior. Only Save returns
+//! a draft; the owner is responsible for persistence and reflow.
+use super::{LabelStyle, MenuEntry, MenuNode, MenuScope, Preferences, catalog::Directory};
+use crate::{AppResult, menu::Mode, model::IconSize, shell::error};
+use std::cell::{Cell, RefCell};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+    core::{HSTRING, PCWSTR, w},
+};
+
+mod drag;
+mod edit;
+mod layout;
+mod paint;
+#[cfg(test)]
+pub(crate) mod tests;
+mod tree;
+
+use layout::{Layout, Placement};
+use paint::Look;
+
+pub(super) const CLASS: PCWSTR = w!("RustIconLayer.Settings");
+
+// Stable control IDs; keep each radio group contiguous in both ID and tab order.
+const SAVE: i32 = IDOK.0;
+const CANCEL: i32 = IDCANCEL.0;
+const APPEAR: i32 = 10;
+const MENUS: i32 = 11;
+const DAY: i32 = 20;
+const NATIVE: i32 = 22;
+const SYSTEM: i32 = 30;
+const LARGE: i32 = 33;
+const PLAIN: i32 = 35;
+const DARK: i32 = 37;
+const BADGES: i32 = 40;
+const CHECKS: i32 = 41;
+const SCOPE: i32 = 50;
+const SEARCH: i32 = 51;
+const RESET: i32 = 52;
+const TREE: i32 = 53;
+const NOTICE: i32 = 54;
+const RESTORE: i32 = 55;
+const NEW_FOLDER: i32 = 56;
+const GROUP: i32 = 57;
+const MOVE: i32 = 58;
+const MORE: i32 = 59;
+const MODES: [(Mode, &str); 3] = [
+    (Mode::Builtin, "白天模式"),
+    (Mode::Custom, "夜晚模式"),
+    (Mode::Native, "原生模式"),
+];
+const SIZES: [(Option<IconSize>, &str); 4] = [
+    (None, "跟随系统"),
+    (Some(IconSize::Small), "小"),
+    (Some(IconSize::Medium), "中"),
+    (Some(IconSize::Large), "大"),
+];
+const LABELS: [(LabelStyle, &str); 3] = [
+    (LabelStyle::Native, "原生"),
+    (LabelStyle::Light, "浅底"),
+    (LabelStyle::Dark, "深底"),
+];
+
+fn label(id: i32) -> &'static str {
+    match id {
+        APPEAR => "外观",
+        MENUS => "右键菜单",
+        DAY..=NATIVE => MODES[(id - DAY) as usize].1,
+        SYSTEM..=LARGE => SIZES[(id - SYSTEM) as usize].1,
+        PLAIN..=DARK => LABELS[(id - PLAIN) as usize].1,
+        BADGES => "显示图标角标",
+        CHECKS => "显示项目复选框",
+        RESET => "显示全部菜单项",
+        RESTORE => "恢复未识别项",
+        NEW_FOLDER => "新建文件夹",
+        GROUP => "一键收纳",
+        MOVE => "移动到",
+        MORE => "更多",
+        SAVE => "保存",
+        CANCEL => "取消",
+        _ => "",
+    }
+}
+
+fn choices() -> impl Iterator<Item = i32> {
+    [APPEAR, MENUS]
+        .into_iter()
+        .chain(DAY..=NATIVE)
+        .chain(SYSTEM..=LARGE)
+        .chain(PLAIN..=DARK)
+        .chain([BADGES, CHECKS])
+}
+
+fn controls() -> impl Iterator<Item = i32> {
+    choices().chain([
+        SCOPE, SEARCH, NEW_FOLDER, GROUP, MOVE, MORE, TREE, NOTICE, RESTORE, RESET, SAVE, CANCEL,
+    ])
+}
+
+fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
+    if hwnd.is_invalid() {
+        return 0;
+    }
+    unsafe { SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(LPARAM(l))).0 }
+}
+
+fn child(hwnd: HWND, id: i32) -> HWND {
+    unsafe { GetDlgItem(Some(hwnd), id) }.unwrap_or_default()
+}
+
+fn checked(hwnd: HWND, id: i32) -> bool {
+    send(child(hwnd, id), BM_GETCHECK, 0, 0) == BST_CHECKED.0 as isize
+}
+
+fn invalidate(hwnd: HWND) {
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+struct Dialog {
+    hwnd: HWND,
+    directory: Directory,
+    draft: RefCell<Preferences>,
+    look: RefCell<Look>,
+    menus: Cell<bool>,
+    rebuilding: Cell<bool>,
+    rows: RefCell<Vec<tree::Row>>,
+    drag: Cell<Option<usize>>,
+    drag_at: Cell<Option<LPARAM>>,
+    feedback: RefCell<Option<String>>,
+    masked: RefCell<std::collections::BTreeSet<isize>>,
+    notice: Cell<Option<tree::Notice>>,
+    answer: Cell<Option<bool>>,
+    failure: RefCell<Option<String>>,
+}
+
+pub(super) fn show(
+    owner: HWND,
+    current: &Preferences,
+    directory: Directory,
+) -> AppResult<Option<Preferences>> {
+    open(owner, current, directory, Placement::monitor(None)?)?.run(owner)
+}
+
+fn open(
+    owner: HWND,
+    current: &Preferences,
+    directory: Directory,
+    place: Placement,
+) -> AppResult<Box<Dialog>> {
+    unsafe {
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_TREEVIEW_CLASSES | ICC_STANDARD_CLASSES,
+        })
+        .ok()
+        .map_err(error)?;
+    }
+    let look = Look::new(place.layout)?;
+    let hwnd = place.create(owner)?;
+    let dialog = Box::new(Dialog {
+        hwnd,
+        draft: RefCell::new(current.clone()),
+        directory,
+        look: RefCell::new(look),
+        menus: Cell::new(false),
+        rebuilding: Cell::new(false),
+        rows: RefCell::default(),
+        drag: Cell::default(),
+        drag_at: Cell::default(),
+        feedback: RefCell::default(),
+        masked: RefCell::default(),
+        notice: Cell::new(None),
+        answer: Cell::new(None),
+        failure: RefCell::new(None),
+    });
+    // The Box outlives all callbacks including those in DestroyWindow.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*dialog as *const Dialog) as isize);
+    }
+    dialog.controls(current)?;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
+        if !crate::check::isolated() {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        let initial = if dialog.menus.get() { MENUS } else { APPEAR };
+        let _ = SetFocus(Some(child(hwnd, initial)));
+        let _ = UpdateWindow(hwnd);
+    }
+    Ok(dialog)
+}
+
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        unsafe {
+            if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) == (self as *const Self) as isize {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                self.release_tree();
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+impl Dialog {
+    fn add(&self, class: PCWSTR, id: i32, style: WINDOW_STYLE) -> AppResult<HWND> {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                &HSTRING::from(label(id)),
+                WS_CHILD | style,
+                0,
+                0,
+                0,
+                0,
+                Some(self.hwnd),
+                Some(HMENU(id as _)),
+                Some(GetModuleHandleW(None).map_err(error)?.into()),
+                None,
+            )
+            .map_err(error)
+        }
+    }
+
+    fn controls(&self, p: &Preferences) -> AppResult<()> {
+        let menus = self.directory.initial.is_some();
+        for id in choices() {
+            let on = match id {
+                APPEAR => !menus,
+                MENUS => menus,
+                DAY..=NATIVE => p.mode == MODES[(id - DAY) as usize].0,
+                SYSTEM..=LARGE => p.size == SIZES[(id - SYSTEM) as usize].0,
+                PLAIN..=DARK => p.label_style == LABELS[(id - PLAIN) as usize].0,
+                BADGES => p.badges,
+                CHECKS => p.checkboxes,
+                _ => false,
+            };
+            let kind = if id >= BADGES {
+                BS_AUTOCHECKBOX
+            } else {
+                BS_AUTORADIOBUTTON
+            };
+            let mut style = WINDOW_STYLE((kind | BS_PUSHLIKE) as u32);
+            if matches!(id, APPEAR | DAY | SYSTEM | PLAIN | BADGES | CHECKS) {
+                style |= WS_GROUP;
+            }
+            if id >= BADGES || on {
+                style |= WS_TABSTOP;
+            }
+            let button = self.add(WC_BUTTON, id, style)?;
+            if on {
+                send(button, BM_SETCHECK, BST_CHECKED.0 as usize, 0);
+            }
+        }
+        let combo = self.add(
+            WC_COMBOBOX,
+            SCOPE,
+            WS_GROUP | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+        )?;
+        for scope in MenuScope::ALL {
+            let name = HSTRING::from(scope.label());
+            if send(combo, CB_ADDSTRING, 0, name.as_ptr() as isize) < 0 {
+                return Err("无法创建菜单场景列表".into());
+            }
+        }
+        let initial = MenuScope::ALL
+            .iter()
+            .position(|s| Some(*s) == self.directory.initial)
+            .unwrap_or(0);
+        send(combo, CB_SETCURSEL, initial, 0);
+        let edit = self.add(
+            WC_EDIT,
+            SEARCH,
+            WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        )?;
+        send(edit, EM_SETCUEBANNER, 1, w!("搜索菜单项").0 as isize);
+        send(edit, EM_SETLIMITTEXT, 256, 0);
+        for id in [NEW_FOLDER, GROUP, MOVE, MORE] {
+            self.add(WC_BUTTON, id, WS_TABSTOP | WS_GROUP)?;
+        }
+        self.create_tree()?;
+        self.add(WC_STATIC, NOTICE, WINDOW_STYLE(0))?;
+        self.add(WC_BUTTON, RESTORE, WS_TABSTOP | WS_GROUP)?;
+        self.add(WC_BUTTON, RESET, WS_TABSTOP | WS_GROUP)?;
+        self.add(
+            WC_BUTTON,
+            SAVE,
+            WS_TABSTOP | WS_GROUP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+        )?;
+        self.add(WC_BUTTON, CANCEL, WS_TABSTOP)?;
+        self.arrange()?;
+        self.page(menus)
+    }
+
+    fn arrange(&self) -> AppResult<()> {
+        let (layout, font) = {
+            let look = self.look.borrow();
+            (look.layout, look.body.0)
+        };
+        for id in controls() {
+            let ctrl = child(self.hwnd, id);
+            let r = layout.scale(layout.at(id));
+            send(ctrl, WM_SETFONT, font.0 as usize, 0);
+            match id {
+                TREE => {
+                    send(ctrl, TVM_SETINDENT, layout.px(18) as usize, 0);
+                }
+                SCOPE => {
+                    send(
+                        ctrl,
+                        CB_SETITEMHEIGHT,
+                        usize::MAX,
+                        (layout.px(34) - 6) as isize,
+                    );
+                }
+                _ => {}
+            }
+            unsafe {
+                SetWindowPos(
+                    ctrl,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+                .map_err(error)?;
+                if id == SCOPE {
+                    // Windows may enforce a smaller closed height than the
+                    // requested selection field, especially on classic themes.
+                    let mut actual = RECT::default();
+                    GetWindowRect(ctrl, &mut actual).map_err(error)?;
+                    let y = r.top + (layout.px(34) - (actual.bottom - actual.top)) / 2;
+                    SetWindowPos(
+                        ctrl,
+                        None,
+                        r.left,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                    )
+                    .map_err(error)?;
+                }
+            }
+        }
+        if self.menus.get() {
+            self.layout_tree()?;
+        }
+        invalidate(self.hwnd);
+        Ok(())
+    }
+
+    fn page(&self, menus: bool) -> AppResult<()> {
+        self.menus.set(menus);
+        for id in controls() {
+            let visible = match id {
+                DAY..=CHECKS => !menus,
+                SCOPE..=TREE | NEW_FOLDER..=MORE => menus,
+                NOTICE | RESTORE => false,
+                _ => true,
+            };
+            unsafe {
+                let _ = ShowWindow(
+                    child(self.hwnd, id),
+                    if visible { SW_SHOWNA } else { SW_HIDE },
+                );
+            }
+        }
+        if menus {
+            self.refresh_tree()?;
+        }
+        invalidate(self.hwnd);
+        Ok(())
+    }
+
+    fn command(&self, id: i32, code: u32) -> AppResult<()> {
+        match (id, code) {
+            (SAVE | CANCEL, BN_CLICKED) => self.finish(id == SAVE),
+            (APPEAR | MENUS, BN_CLICKED) if self.menus.get() != (id == MENUS) => {
+                self.page(id == MENUS)?
+            }
+            (DAY..=NATIVE, BN_CLICKED) => {
+                self.draft.borrow_mut().mode = MODES[(id - DAY) as usize].0
+            }
+            (SYSTEM..=LARGE, BN_CLICKED) => {
+                self.draft.borrow_mut().size = SIZES[(id - SYSTEM) as usize].0
+            }
+            (PLAIN..=DARK, BN_CLICKED) => {
+                self.draft.borrow_mut().label_style = LABELS[(id - PLAIN) as usize].0
+            }
+            (BADGES, BN_CLICKED) => self.draft.borrow_mut().badges = checked(self.hwnd, BADGES),
+            (CHECKS, BN_CLICKED) => self.draft.borrow_mut().checkboxes = checked(self.hwnd, CHECKS),
+            (SCOPE, CBN_SELCHANGE) | (SEARCH, EN_CHANGE) => self.refresh_tree()?,
+            (SEARCH, EN_SETFOCUS | EN_KILLFOCUS) => invalidate(self.hwnd),
+            (NEW_FOLDER..=MORE, BN_CLICKED) => self.toolbar(id)?,
+            (RESTORE, BN_CLICKED) => {
+                if let Some(note) = self.notice.get() {
+                    self.draft
+                        .borrow_mut()
+                        .hidden
+                        .retain(|key| key.0 != note.scope || !self.directory.unknown.contains(key));
+                    self.refresh_tree()?;
+                    unsafe {
+                        let _ = SetFocus(Some(child(self.hwnd, SEARCH)));
+                    }
+                }
+            }
+            (RESET, BN_CLICKED) => {
+                self.draft.borrow_mut().hidden.clear();
+                self.refresh_tree()?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(&self, save: bool) {
+        if self.answer.get().is_none() {
+            self.answer.set(Some(save));
+            // A synchronous close can arrive inside GetMessageW.
+            unsafe {
+                let _ = PostMessageW(None, WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn shortcut(&self, msg: &MSG) -> bool {
+        if msg.message != WM_KEYDOWN {
+            return false;
+        }
+        let key = VIRTUAL_KEY(msg.wParam.0 as u16);
+        if self.menus.get() && self.tree_key(msg.hwnd, key) {
+            return true;
+        }
+        if key == VK_ESCAPE && send(child(self.hwnd, SCOPE), CB_GETDROPPEDSTATE, 0, 0) == 0 {
+            self.finish(false);
+            return true;
+        }
+        unsafe {
+            if GetKeyState(VK_CONTROL.0 as i32) < 0 && matches!(key, VK_TAB | VK_F) {
+                let tab = if self.menus.get() && key == VK_TAB {
+                    APPEAR
+                } else {
+                    MENUS
+                };
+                send(child(self.hwnd, tab), BM_CLICK, 0, 0);
+                let target = child(self.hwnd, if key == VK_F { SEARCH } else { tab });
+                let _ = SetFocus(Some(target));
+                if key == VK_F {
+                    send(target, EM_SETSEL, 0, -1);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn run(&self, owner: HWND) -> AppResult<Option<Preferences>> {
+        unsafe {
+            let mut msg = MSG::default();
+            while self.answer.get().is_none() && IsWindow(Some(owner)).as_bool() {
+                // No HWND filter: COM, the tray and the surface's recovery
+                // timer must keep working throughout this nested pump.
+                match GetMessageW(&mut msg, None, 0, 0).0 {
+                    -1 => return Err(error(windows::core::Error::from_thread())),
+                    0 => {
+                        PostQuitMessage(msg.wParam.0 as i32);
+                        return Ok(None);
+                    }
+                    _ => {}
+                }
+                if (msg.hwnd == self.hwnd || IsChild(self.hwnd, msg.hwnd).as_bool())
+                    && (self.shortcut(&msg) || IsDialogMessageW(self.hwnd, &msg).as_bool())
+                {
+                    continue;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if let Some(reason) = self.failure.take() {
+            return Err(reason);
+        }
+        Ok(
+            (self.answer.get() == Some(true) && unsafe { IsWindow(Some(owner)) }.as_bool())
+                .then(|| self.draft.borrow().clone()),
+        )
+    }
+
+    fn failed(&self, reason: String) {
+        self.failure.replace(Some(reason));
+        self.finish(false);
+    }
+
+    fn dpi_changed(&self, dpi: u32, suggested: RECT) -> AppResult<()> {
+        self.cancel_drag();
+        let place = Placement::monitor(Some((dpi, suggested)))?;
+        let old = self.look.replace(Look::new(place.layout)?);
+        let r = place.area;
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+            .map_err(error)?;
+        }
+        self.arrange()?;
+        drop(old);
+        Ok(())
+    }
+}
+
+unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Dialog;
+        if let Some(d) = ptr.as_ref() {
+            match msg {
+                WM_CLOSE => {
+                    d.finish(false);
+                    return LRESULT(0);
+                }
+                WM_DESTROY => d.release_tree(),
+                WM_MOUSEMOVE | WM_LBUTTONUP if d.drag.get().is_some() => {
+                    if let Err(e) = d.drag_to(l, msg == WM_LBUTTONUP) {
+                        d.failed(e);
+                    }
+                    return LRESULT(0);
+                }
+                WM_CANCELMODE | WM_CAPTURECHANGED => d.cancel_drag(),
+                WM_TIMER if w.0 == drag::SCROLL => {
+                    if let Err(e) = d.scroll_drag() {
+                        d.failed(e);
+                    }
+                    return LRESULT(0);
+                }
+                WM_CONTEXTMENU if HWND(w.0 as _) == child(hwnd, TREE) => {
+                    if let Err(e) = d.context_menu(l) {
+                        d.failed(e);
+                    }
+                    return LRESULT(0);
+                }
+                WM_NOTIFYFORMAT => return LRESULT(NFR_UNICODE as isize),
+                WM_NCDESTROY => {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    d.finish(false);
+                }
+                WM_COMMAND => {
+                    if let Err(e) = d.command((w.0 & 0xffff) as i32, (w.0 >> 16) as u32) {
+                        d.failed(e);
+                    }
+                    return LRESULT(0);
+                }
+                WM_NOTIFY if l.0 != 0 => {
+                    let hdr = *(l.0 as *const NMHDR);
+                    if hdr.idFrom == TREE as usize {
+                        return d.tree_notify(hdr, l).unwrap_or_else(|e| {
+                            d.failed(e);
+                            LRESULT(0)
+                        });
+                    } else if hdr.code == NM_CUSTOMDRAW {
+                        let draw = &*(l.0 as *const NMCUSTOMDRAW);
+                        if draw.dwDrawStage == CDDS_PREPAINT && d.look.borrow().button(draw) {
+                            return LRESULT(CDRF_SKIPDEFAULT as isize);
+                        }
+                    }
+                }
+                WM_DPICHANGED if l.0 != 0 => {
+                    if let Err(e) = d.dpi_changed((w.0 & 0xffff) as u32, *(l.0 as *const RECT)) {
+                        d.failed(e);
+                    }
+                    return LRESULT(0);
+                }
+                WM_ERASEBKGND => return LRESULT(1),
+                WM_CTLCOLORSTATIC if HWND(l.0 as _) == child(hwnd, NOTICE) => {
+                    let dc = HDC(w.0 as _);
+                    SetBkColor(dc, COLORREF(GetSysColor(COLOR_WINDOW)));
+                    SetTextColor(dc, d.look.borrow().note_color());
+                    return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+                }
+                WM_PAINT | WM_PRINTCLIENT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let dc = if msg == WM_PAINT {
+                        BeginPaint(hwnd, &mut ps)
+                    } else {
+                        HDC(w.0 as _)
+                    };
+                    if let Err(e) = d.look.borrow().background(dc, d) {
+                        d.failed(e);
+                    }
+                    if msg == WM_PAINT {
+                        let _ = EndPaint(hwnd, &ps);
+                    }
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        }
+        DefWindowProcW(hwnd, msg, w, l)
+    }
+}

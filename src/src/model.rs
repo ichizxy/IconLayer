@@ -1,0 +1,799 @@
+//! Screen-space layout and input. All coordinates are physical pixels; item IDs
+//! are indices into the same snapshot on every screen, not grid positions.
+use std::collections::BTreeSet;
+
+#[path = "model/layout.rs"]
+mod layout;
+#[path = "model/memory.rs"]
+mod memory;
+#[path = "model/scenarios.rs"]
+mod scenarios;
+#[path = "model/store.rs"]
+mod store;
+pub(crate) use layout::ReflowError;
+use layout::{Cell, Grid, NativeGrid};
+use memory::{History, Home, Pending};
+pub use memory::{
+    IconSize, LayoutAction, LayoutItem, LayoutRecord, ObjectKey, Sort, UnresolvedLeaf, View,
+};
+pub use scenarios::check_scenarios;
+pub use store::LayoutStore;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// One Explorer snapshot in physical desktop pixels. Each entry is the
+/// top-left of the icon image, not of its label or selection rectangle.
+#[derive(Clone, Debug)]
+pub(crate) struct NativeLayout {
+    pub(crate) points: Vec<Option<Point>>,
+    pub(crate) icon: i32,
+    pub(crate) step: Point,
+    pub(crate) grid: bool,
+    pub(crate) auto: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn contains(self, p: Point) -> bool {
+        (self.left..self.right).contains(&p.x) && (self.top..self.bottom).contains(&p.y)
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.left.max(other.left) < self.right.min(other.right)
+            && self.top.max(other.top) < self.bottom.min(other.bottom)
+    }
+
+    fn between(a: Point, b: Point) -> Self {
+        Self {
+            left: a.x.min(b.x),
+            top: a.y.min(b.y),
+            right: a.x.max(b.x),
+            bottom: a.y.max(b.y),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Metrics {
+    pub step_x: i32,
+    pub step_y: i32,
+    pub icon: i32,
+    pub text_width: i32,
+    pub font_px: i32,
+}
+
+fn px(dpi: u32, value: i32) -> i32 {
+    ((i64::from(dpi) * i64::from(value) + 72) / 144) as i32
+}
+
+pub fn metrics(dpi: u32) -> Metrics {
+    Metrics {
+        step_x: px(dpi, 115),
+        step_y: px(dpi, 150),
+        icon: px(dpi, 72),
+        text_width: px(dpi, 110),
+        font_px: px(dpi, 18),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Screen {
+    pub id: String,
+    pub work: Rect,
+    pub physical_dpi: u32,
+    pub dpi: u32,
+    pub line_px: i32,
+    pub labels: Vec<Vec<String>>,
+    pub checkboxes: bool,
+}
+
+/// ListView measures the expanded title width and the normal row count
+/// independently. Neither is a property of the icon or its grid position.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeTitle {
+    pub width: i32,
+    pub compact_lines: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub id: usize,
+    pub dpi: u32,
+    /// Shell image cache key. A moving ghost can temporarily draw this
+    /// bitmap at an intermediate size while crossing a DPI boundary.
+    pub(crate) image_size: i32,
+    pub bounds: Rect,
+    pub icon: Rect,
+    pub label: Rect,
+    pub checkbox: Option<Rect>,
+    pub line_px: i32,
+    /// Always complete measured lines, including the last visible grapheme.
+    pub lines: Vec<String>,
+    /// Only the font-aware renderer can fit an ellipsis without splitting a cluster.
+    pub clipped: bool,
+    pub selected: bool,
+    pub hot: bool,
+    pub focused: bool,
+    pub ghost: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    Space,
+    All,
+    Escape,
+}
+
+type Selection = BTreeSet<usize>;
+
+#[derive(Clone)]
+enum Gesture {
+    Item {
+        id: usize,
+        origin: Point,
+        // Clicking a selected item collapses the group only on button-up.
+        pending: Option<Selection>,
+        // Pointer in physical desktop pixels, not the prospective grid cells.
+        preview: Option<Point>,
+    },
+    Band {
+        origin: Point,
+        base: Selection,
+        focus: Option<usize>,
+        mods: Mods,
+        rect: Option<Rect>,
+    },
+}
+
+#[derive(Clone, Default)]
+pub struct Desktop {
+    grids: Vec<Grid>,
+    cells: Vec<Cell>,
+    view: View,
+    native: Option<NativeGrid>,
+    items: Vec<LayoutItem>,
+    homes: Vec<Option<Home>>,
+    pending: Pending,
+    // Preferred positions can conflict after a temporary capacity change.
+    // Most recent explicit moves reserve their position first.
+    priority: Vec<usize>,
+    history: History,
+    revision: u64,
+    selected: Selection,
+    focus: Option<usize>,
+    anchor: Option<usize>,
+    hot: Option<usize>,
+    // The focus can survive Escape, a relayout or a cancelled gesture.
+    // A transient caption belongs to the interaction, not to saved focus.
+    reading_focus: bool,
+    // The caption actually painted on this model generation. A queued
+    // pointer event can arrive before the next invalidation is painted.
+    pub(crate) painted_caption: Option<(usize, Rect)>,
+    gesture: Option<Gesture>,
+    hide_preview: bool,
+}
+
+impl Desktop {
+    pub(crate) fn listed_native(
+        items: Vec<LayoutItem>,
+        native: NativeLayout,
+    ) -> Result<Self, String> {
+        if native.points.len() != items.len() {
+            return Err("原生图标坐标与项目清单不匹配".into());
+        }
+        if !(1..=4096).contains(&native.icon)
+            || !(native.icon..=16384).contains(&native.step.x)
+            || !(native.icon..=16384).contains(&native.step.y)
+        {
+            return Err("无效的原生图标尺寸或间距".into());
+        }
+        let view = View {
+            grid: native.grid,
+            auto: native.auto,
+            ..View::default()
+        };
+        Ok(Self {
+            native: Some(NativeGrid::new(native)),
+            ..Self::listed(items, view)
+        })
+    }
+
+    /// Carry the session's grid and preferred positions into the measurement
+    /// pass. A rescan changes item IDs, not the user's current arrangement.
+    pub(crate) fn relisted(
+        &self,
+        items: Vec<LayoutItem>,
+        previous: &[Option<usize>],
+    ) -> Result<Self, String> {
+        if previous.len() != items.len() {
+            return Err("snapshot identity count mismatch".into());
+        }
+        let mut next = Self::listed(items, self.view);
+        if self.native.is_some() {
+            next.native.clone_from(&self.native);
+            next.homes = previous
+                .iter()
+                .map(|&old| self.homes.get(old?)?.clone())
+                .collect();
+        }
+        Ok(next)
+    }
+
+    pub(crate) fn native_pixels(&self) -> bool {
+        self.native.is_some()
+    }
+
+    pub(crate) fn native_title_width(&self) -> Option<i32> {
+        self.native.as_ref().map(NativeGrid::title_width)
+    }
+
+    pub fn new(screens: Vec<Screen>) -> Result<Self, String> {
+        let mut desktop = Self::default();
+        desktop.reflow(screens)?;
+        Ok(desktop)
+    }
+
+    fn expanded(&self) -> Option<usize> {
+        if self.native.is_some() && self.marquee().is_some() {
+            return None;
+        }
+        if self.selected.len() == 1 {
+            // A Ctrl+arrow move can put focus under the selected item's
+            // expanded label. Give the focus rectangle its row back.
+            self.selected
+                .first()
+                .copied()
+                .filter(|id| self.focus.is_none_or(|f| f == *id))
+                // In a compressed grid a tall label would swallow entire
+                // neighbouring icons. Keep its hit/UIA cell at normal depth.
+                .filter(|&id| !self.compressed(id))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn screen(&self, id: usize) -> &Screen {
+        &self.grids[self.cells[id].screen].screen
+    }
+
+    fn compressed(&self, id: usize) -> bool {
+        let screen = self.screen(id);
+        screen.dpi < screen.physical_dpi
+    }
+
+    pub(crate) fn caption(&self, focused: bool) -> Option<usize> {
+        if !self.view.visible || self.hide_preview || self.dragging() {
+            return None;
+        }
+        if self.gesture.is_some() {
+            // A message pump can paint between button down and up. Keep
+            // the pressed name in place until the drag threshold is crossed.
+            let id = self.pressed()?;
+            return self
+                .painted_caption
+                .filter(|(item, _)| *item == id)
+                .map(|_| id);
+        }
+        self.hot
+            .or(self.focus.filter(|_| focused && self.reading_focus))
+            .filter(|&id| self.compressed(id))
+    }
+
+    pub(crate) fn dismiss_caption(&mut self) {
+        self.reading_focus = false;
+        self.leave();
+    }
+
+    pub(crate) fn caption_hit_area(&self) -> Option<(usize, Rect)> {
+        self.painted_caption
+            .filter(|_| self.view.visible && !self.dragging() && !self.hide_preview)
+    }
+
+    fn order(&self) -> impl DoubleEndedIterator<Item = usize> {
+        let expanded = self.expanded();
+        (0..self.cells.len())
+            .filter(move |&i| Some(i) != expanded)
+            .chain(expanded)
+    }
+
+    pub(crate) fn visible_indices(&self) -> Vec<usize> {
+        if !self.view.visible {
+            return Vec::new();
+        }
+        let mut ids: Vec<_> = (0..self.cells.len()).collect();
+        ids.sort_unstable_by_key(|&i| self.reading_order(i));
+        ids
+    }
+
+    pub(crate) fn icon_frame(&self, id: usize) -> Frame {
+        self.frame(id, self.cells[id], false)
+    }
+
+    pub fn frames(&self) -> Vec<Frame> {
+        if !self.view.visible {
+            return Vec::new();
+        }
+        let mut frames: Vec<_> = self.order().map(|i| self.icon_frame(i)).collect();
+        if !self.hide_preview
+            && !self.view.auto
+            && let Some(Gesture::Item {
+                id,
+                origin,
+                preview: Some(p),
+                ..
+            }) = self.gesture
+        {
+            self.drag_frames(&mut frames, id, origin, p);
+        }
+        frames
+    }
+
+    pub fn hit(&self, p: Point) -> Option<usize> {
+        if !self.view.visible {
+            return None;
+        }
+        if let Some((id, rect)) = self.caption_hit_area()
+            && rect.contains(p)
+        {
+            return Some(id);
+        }
+        // An overlapping label must not intercept an imported image.
+        if self.native.is_some()
+            && let Some(id) = self
+                .order()
+                .rev()
+                .find(|&id| self.geometry(id, self.cells[id]).icon.contains(p))
+        {
+            return Some(id);
+        }
+        self.order()
+            .rev()
+            .find(|&i| self.geometry(i, self.cells[i]).bounds.contains(p))
+    }
+
+    pub fn in_work_area(&self, p: Point) -> bool {
+        self.grids.iter().any(|g| g.screen.work.contains(p))
+    }
+
+    pub fn selection(&self) -> impl Iterator<Item = usize> + '_ {
+        self.selected.iter().copied().filter(|_| self.view.visible)
+    }
+
+    pub(crate) fn selection_anchor(&self) -> Option<usize> {
+        self.anchor
+    }
+
+    pub fn pressed(&self) -> Option<usize> {
+        match self.gesture {
+            Some(Gesture::Item { id, .. }) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn drag_origin(&self) -> Option<(usize, Point)> {
+        match self.gesture {
+            Some(Gesture::Item {
+                id,
+                origin,
+                preview: Some(_),
+                ..
+            }) => Some((id, origin)),
+            _ => None,
+        }
+    }
+
+    pub fn context_point(&self) -> Option<Point> {
+        if !self.view.visible {
+            return None;
+        }
+        let focus = self.focus.filter(|id| self.selected.contains(id));
+        focus
+            .or_else(|| self.selected.first().copied())
+            .map(|id| self.center(self.cells[id]))
+    }
+
+    /// Right-button drag must not collapse an existing multi-selection, or
+    /// turn a checkbox into a left click. Blank clicks target the background.
+    pub fn right_down(&mut self, p: Point) {
+        self.cancel();
+        if !self.view.visible {
+            return;
+        }
+        if let Some(id) = self.hit(p) {
+            if !self.selected.contains(&id) {
+                self.select(id, Mods::default());
+            }
+            self.focus = Some(id);
+            self.gesture = Some(Gesture::Item {
+                id,
+                origin: p,
+                pending: None,
+                preview: None,
+            });
+        } else {
+            self.selected.clear();
+            self.focus = None;
+            self.anchor = None;
+        }
+    }
+
+    /// A single pointer gesture spans the entire drag loop. Leaving the
+    /// surface hides the preview without losing its anchor or committing it.
+    pub fn drop_feedback(&mut self, point: Option<Point>, internal: bool) {
+        self.hide_preview = point.is_some() || internal;
+        self.hot = None;
+        if let Some(p) = point {
+            let hit = self.hit(p);
+            if internal && hit.is_none_or(|id| self.selected.contains(&id)) {
+                self.move_to(p);
+                self.hide_preview = false;
+            } else {
+                self.hot = hit;
+            }
+        }
+    }
+
+    pub fn leave(&mut self) {
+        self.hot = None;
+    }
+
+    pub fn cancel(&mut self) {
+        self.hide_preview = false;
+        if let Some(Gesture::Band { base, focus, .. }) = self.gesture.take() {
+            self.selected = base;
+            self.focus = focus;
+        }
+        self.dismiss_caption();
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.drag_origin().is_some()
+    }
+
+    pub fn marquee(&self) -> Option<Rect> {
+        match self.gesture {
+            Some(Gesture::Band { rect, .. }) => rect,
+            _ => None,
+        }
+    }
+
+    fn range(&self, id: usize) -> Selection {
+        // The desktop-style control spans the rectangle's opposite corners
+        // in *column-major* order, including intervening columns in full.
+        let a = self.center(self.cells[self.anchor.or(self.focus).unwrap_or(id)]);
+        let b = self.center(self.cells[id]);
+        let span = (a.x.min(b.x), a.y.min(b.y))..=(a.x.max(b.x), a.y.max(b.y));
+        (0..self.cells.len())
+            .filter(|&i| {
+                let p = self.center(self.cells[i]);
+                span.contains(&(p.x, p.y))
+            })
+            .collect()
+    }
+
+    fn select(&mut self, id: usize, mods: Mods) {
+        if mods.shift {
+            let range = self.range(id);
+            if mods.ctrl {
+                self.selected.extend(range);
+            } else {
+                self.selected = range;
+            }
+            self.anchor.get_or_insert(self.focus.unwrap_or(id));
+        } else {
+            self.anchor = Some(id);
+            if !mods.ctrl {
+                self.selected.clear();
+            }
+            if !self.selected.insert(id) {
+                self.selected.remove(&id);
+            }
+        }
+        self.focus_item(id);
+    }
+
+    pub(crate) fn select_item(&mut self, id: usize) {
+        self.select(id, Mods::default());
+    }
+
+    pub(crate) fn focus_item(&mut self, id: usize) {
+        self.focus = Some(id);
+        self.reading_focus = true;
+        if self.compressed(id) && self.hot != Some(id) {
+            self.leave();
+        }
+    }
+
+    pub(crate) fn set_selected(&mut self, id: usize, selected: bool) {
+        if selected {
+            self.selected.insert(id);
+            self.anchor.get_or_insert(id);
+        } else {
+            self.selected.remove(&id);
+        }
+    }
+
+    pub fn down(&mut self, p: Point, mods: Mods) {
+        if !self.view.visible {
+            return;
+        }
+        self.hide_preview = false;
+        if self.gesture.is_some() {
+            self.cancel();
+        }
+        let Some(id) = self.hit(p) else {
+            self.hot = None;
+            let base = self.selected.clone();
+            if !mods.ctrl && !mods.shift {
+                self.selected.clear();
+            }
+            self.gesture = Some(Gesture::Band {
+                origin: p,
+                base,
+                focus: self.focus,
+                mods,
+                rect: None,
+            });
+            return;
+        };
+        let checkbox = self.frame(id, self.cells[id], false).checkbox;
+        self.hot = Some(id);
+        if checkbox.is_some_and(|r| r.contains(p))
+            && !self.caption_hit_area().is_some_and(|(_, r)| r.contains(p))
+        {
+            self.select(
+                id,
+                Mods {
+                    ctrl: true,
+                    shift: false,
+                },
+            );
+            return;
+        }
+        let pending = if self.selected.contains(&id) && !mods.shift {
+            self.focus_item(id);
+            self.anchor = Some(id);
+            if mods.ctrl {
+                let mut next = self.selected.clone();
+                next.remove(&id);
+                Some(next)
+            } else {
+                Some(Selection::from([id]))
+            }
+        } else {
+            self.select(id, mods);
+            None
+        };
+        self.gesture = Some(Gesture::Item {
+            id,
+            origin: p,
+            pending,
+            preview: None,
+        });
+    }
+
+    pub fn move_to(&mut self, p: Point) {
+        let Some(mut gesture) = self.gesture.take() else {
+            self.hot = self.hit(p);
+            return;
+        };
+        self.hot = None;
+        match &mut gesture {
+            Gesture::Item {
+                id,
+                origin,
+                preview,
+                ..
+            } => {
+                let dpi = self.grids[self.cells[*id].screen].screen.dpi;
+                let threshold = px(dpi, 6).max(2) as u32;
+                if preview.is_some()
+                    || origin.x.abs_diff(p.x).max(origin.y.abs_diff(p.y)) >= threshold
+                {
+                    *preview = Some(p);
+                } else {
+                    self.hot = Some(*id);
+                }
+            }
+            Gesture::Band {
+                origin,
+                base,
+                focus,
+                mods,
+                rect,
+            } => {
+                let band = Rect::between(*origin, p);
+                if rect.is_some() || origin.x.abs_diff(p.x).max(origin.y.abs_diff(p.y)) >= 3 {
+                    *rect = Some(band);
+                    self.selected = (0..self.cells.len())
+                        .filter(|&i| {
+                            let inside = band.contains(self.center(self.cells[i]));
+                            if mods.ctrl {
+                                inside ^ base.contains(&i)
+                            } else {
+                                inside || (mods.shift && base.contains(&i))
+                            }
+                        })
+                        .collect();
+                    if self.native.is_some() && !mods.ctrl && !mods.shift {
+                        // Keep the pre-band focus if it is still selected.
+                        // Otherwise mark the last selected desktop item in
+                        // column order, without changing the Shift anchor yet.
+                        self.focus = focus.filter(|id| self.selected.contains(id)).or_else(|| {
+                            self.selected
+                                .iter()
+                                .copied()
+                                .max_by_key(|&i| self.reading_order(i))
+                        });
+                    }
+                }
+            }
+        }
+        self.gesture = Some(gesture);
+    }
+
+    pub fn up(&mut self, p: Point) {
+        self.hide_preview = false;
+        self.move_to(p);
+        match self.gesture.take() {
+            Some(Gesture::Item {
+                id,
+                origin,
+                preview: Some(at),
+                ..
+            }) => {
+                self.commit_drag(self.drag_cells(id, origin, at));
+                if self.focus.is_some_and(|id| self.compressed(id)) {
+                    self.dismiss_caption();
+                    return;
+                }
+            }
+            Some(Gesture::Item {
+                pending: Some(next),
+                ..
+            }) => self.selected = next,
+            Some(Gesture::Band { mods, rect, .. }) => {
+                if self.native.is_none() || rect.is_none() || mods.ctrl || mods.shift {
+                    self.focus = self
+                        .selected
+                        .iter()
+                        .copied()
+                        .min_by_key(|&i| self.reading_order(i));
+                }
+                self.anchor = self.focus;
+                self.reading_focus = self.selected.len() == 1;
+            }
+            _ => {}
+        }
+        self.hot = self.hit(p);
+    }
+
+    fn reading_order(&self, id: usize) -> (i32, i32, usize) {
+        let p = self.center(self.cells[id]);
+        (p.x, p.y, id)
+    }
+
+    fn first(&self) -> Option<usize> {
+        (0..self.cells.len()).min_by_key(|&i| self.reading_order(i))
+    }
+
+    /// Display labels may be identical. Start a new search just after
+    /// focus, and keep the current match when the prefix gets longer.
+    pub(crate) fn find_prefix(&mut self, text: &str, cycle: bool) -> bool {
+        if self.gesture.is_some() || !self.view.visible || text.is_empty() {
+            return false;
+        }
+        let current = self.focus.map(|id| self.reading_order(id));
+        let found = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.name.starts_with(text))
+            .map(|(id, _)| id)
+            .min_by_key(|&id| {
+                let key = self.reading_order(id);
+                let wrap = current.is_some_and(|p| key < p || cycle && key == p);
+                (wrap, key)
+            });
+        if let Some(id) = found {
+            self.select_item(id);
+        }
+        found.is_some()
+    }
+
+    fn next(&self, key: Key) -> Option<usize> {
+        if key == Key::End {
+            return (0..self.cells.len()).max_by_key(|&i| self.reading_order(i));
+        }
+        if key == Key::Home || self.focus.is_none() {
+            return self.first();
+        }
+        let current = self.focus?;
+        let p = self.center(self.cells[current]);
+        (0..self.cells.len())
+            .filter_map(|i| {
+                let q = self.center(self.cells[i]);
+                let (x, y) = (
+                    i64::from(q.x) - i64::from(p.x),
+                    i64::from(q.y) - i64::from(p.y),
+                );
+                let (forward, side) = match key {
+                    Key::Up => (-y, x),
+                    Key::Down => (y, x),
+                    Key::Left => (-x, y),
+                    Key::Right => (x, y),
+                    _ => unreachable!(),
+                };
+                // With unsnapped icons a one-pixel wobble of the next row
+                // must not steal a horizontal move toward a distant screen.
+                (forward > 0).then_some((
+                    forward < side.abs(),
+                    forward + 2 * side.abs(),
+                    side.abs(),
+                    self.reading_order(i),
+                    i,
+                ))
+            })
+            .min()
+            .map(|(_, _, _, _, i)| i)
+    }
+
+    pub fn key(&mut self, key: Key, mods: Mods) {
+        if self.gesture.is_some() {
+            if key == Key::Escape {
+                self.cancel();
+            }
+            return;
+        }
+        if self.cells.is_empty() || !self.view.visible {
+            return;
+        }
+        match key {
+            Key::All => {
+                self.selected = (0..self.cells.len()).collect();
+                self.focus = self.focus.or_else(|| self.first());
+            }
+            Key::Escape => {
+                self.selected.clear();
+                self.dismiss_caption();
+            }
+            Key::Space => {
+                if let Some(id) = self.focus.or_else(|| self.first()) {
+                    self.select(id, mods);
+                }
+            }
+            _ => {
+                if let Some(id) = self.next(key) {
+                    if mods.ctrl && !mods.shift {
+                        self.focus_item(id);
+                    } else {
+                        self.select(id, mods);
+                    }
+                }
+            }
+        }
+    }
+}

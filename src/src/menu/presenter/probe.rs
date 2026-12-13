@@ -1,0 +1,319 @@
+//! Exercise only our own live windows. Query the published MSAA interface,
+//! not its backing struct; WM_PRINTCLIENT records content, not composition.
+use super::{
+    Row, Style, access,
+    input::{Flow, Session},
+    window::Popup,
+};
+use crate::{AppResult, model::Point, pixels::Dib, shell::error};
+use std::{
+    ops::ControlFlow::{Break, Continue},
+    path::Path,
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::*,
+    System::Variant::VARIANT,
+    UI::{
+        Accessibility::*, Controls::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
+};
+
+macro_rules! ensure {
+    ($condition:expr) => {
+        if !$condition {
+            return Err(format!(
+                "popup check at {}:{}: {}",
+                file!(),
+                line!(),
+                stringify!($condition)
+            ));
+        }
+    };
+}
+pub(super) use ensure;
+
+fn number(value: windows::core::Result<VARIANT>) -> AppResult<u32> {
+    i32::try_from(&value.map_err(error)?)
+        .map(|v| v as u32)
+        .map_err(error)
+}
+
+pub(super) fn inspect(popup: &Popup, expanded: bool) -> AppResult<IAccessible> {
+    let p = &popup.panel;
+    let reader = access::query(popup.hwnd, OBJID_CLIENT).map_err(error)?;
+    unsafe {
+        ensure!(reader.accChildCount().map_err(error)? as usize == p.rows.len());
+        ensure!(number(reader.get_accRole(&0.into()))? == ROLE_SYSTEM_MENUPOPUP);
+        ensure!(!reader.get_accName(&0.into()).map_err(error)?.is_empty());
+        for (i, row) in p.rows.iter().enumerate() {
+            let child = ((i + 1) as i32).into();
+            let role = number(reader.get_accRole(&child))?;
+            if row.separator() {
+                ensure!(role == ROLE_SYSTEM_SEPARATOR);
+                continue;
+            }
+            ensure!(role == ROLE_SYSTEM_MENUITEM);
+            let name = reader.get_accName(&child).map_err(error)?.to_string();
+            ensure!(!name.is_empty() && name == row.caption().0);
+            let state = number(reader.get_accState(&child))?;
+            let selected = p.selected == Some(i);
+            ensure!((state & STATE_SYSTEM_UNAVAILABLE.0 == 0) == row.enabled());
+            ensure!((state & STATE_SYSTEM_CHECKED != 0) == row.checked);
+            ensure!((state & STATE_SYSTEM_SELECTED != 0) == selected);
+            ensure!((state & STATE_SYSTEM_FOCUSED != 0) == (selected && !expanded));
+            ensure!((state & STATE_SYSTEM_HASPOPUP != 0) == row.submenu());
+            if row.submenu() {
+                let bit = if selected && expanded {
+                    STATE_SYSTEM_EXPANDED
+                } else {
+                    STATE_SYSTEM_COLLAPSED
+                };
+                ensure!(state & STATE_SYSTEM_HASPOPUP != 0 && state & bit != 0);
+            }
+            if let Some(r) = p.bounds(i) {
+                let (mut x, mut y, mut w, mut h) = (0, 0, 0, 0);
+                reader
+                    .accLocation(&mut x, &mut y, &mut w, &mut h, &child)
+                    .map_err(error)?;
+                ensure!((x, y, x + w, y + h) == (r.left, r.top, r.right, r.bottom));
+                ensure!(number(reader.accHitTest(x + w / 2, y + h / 2))? == (i + 1) as u32);
+            } else {
+                ensure!(state & STATE_SYSTEM_OFFSCREEN.0 != 0);
+            }
+        }
+        if let Some(i) = p.selected
+            && !expanded
+        {
+            ensure!(number(reader.accFocus())? == (i + 1) as u32);
+        }
+    }
+    Ok(reader)
+}
+
+pub(super) fn capture(menu: &Session, path: &Path) -> AppResult<()> {
+    let popup = menu.stack.last().ok_or("菜单尚未显示")?;
+    let hwnd = popup.hwnd;
+    let panel = &popup.panel;
+    let area = panel.area;
+    let work = menu.work;
+    let mut r = RECT::default();
+    let mut alpha = 255u8;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+    let mut dib = Dib::new(area.right - area.left, area.bottom - area.top)?;
+    unsafe {
+        GetWindowRect(hwnd, &mut r).map_err(error)?;
+        ensure!(popup.valid()? && IsWindowVisible(hwnd).as_bool());
+        ensure!(
+            (r.left, r.top, r.right, r.bottom) == (area.left, area.top, area.right, area.bottom)
+        );
+        ensure!(
+            r.left >= work.left
+                && r.top >= work.top
+                && r.right <= work.right
+                && r.bottom <= work.bottom
+        );
+        ensure!(GetDpiForWindow(hwnd) == panel.scale.dpi);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        ensure!(ex & WS_EX_NOACTIVATE.0 != 0);
+        if let Some(expected) = popup.alpha {
+            GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags))
+                .map_err(error)?;
+            ensure!(flags == LWA_ALPHA && alpha == expected && alpha < 255);
+        } else {
+            ensure!(ex & WS_EX_LAYERED.0 == 0);
+        }
+        SendMessageW(
+            hwnd,
+            WM_PRINTCLIENT,
+            Some(WPARAM(dib.dc.0 as _)),
+            Some(LPARAM(PRF_CLIENT as _)),
+        );
+    }
+    let image = dib.image();
+    let (mut dark, mut light) = (255, 0);
+    for pixel in &image.data {
+        let y = ((pixel >> 16 & 255) * 3 + (pixel >> 8 & 255) * 6 + (pixel & 255)) / 10;
+        dark = dark.min(y);
+        light = light.max(y);
+    }
+    ensure!(light - dark >= 100);
+    inspect(popup, false)?;
+    let relative = path
+        .strip_prefix(crate::fixture::target()?)
+        .map_err(|_| "截图必须位于夹具目录")?;
+    ensure!(path.symlink_metadata().is_err());
+    image.save(path)?;
+    let name = relative.to_string_lossy().replace('\\', "/");
+    let provider = match panel.scale.style {
+        Style::Builtin => "builtin",
+        Style::Custom => "custom",
+    };
+    let (left, top, width, height, dpi) = (r.left, r.top, dib.w, dib.h, panel.scale.dpi);
+    let (depth, rows) = (menu.stack.len(), panel.rows.len());
+    println!(
+        r#"{{"check":"popup","provider":"{provider}","scope":"owned_hwnd","level":{depth},"rows":{rows},"dpi":{dpi},"xywh":[{left},{top},{width},{height}],"window_alpha":{alpha},"msaa":"pass","capture":"WM_PRINTCLIENT","evidence":"target/{name}","status":"pass"}}"#
+    );
+    Ok(())
+}
+
+fn route(rows: &[Row], target: usize, path: &mut Vec<usize>) -> bool {
+    for (i, row) in rows.iter().enumerate().filter(|(_, row)| row.enabled()) {
+        path.push(i);
+        if row.command == Some(target) || route(&row.children, target, path) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+impl Session<'_> {
+    pub(super) fn post(
+        &mut self,
+        valid: &dyn Fn() -> bool,
+        to: HWND,
+        message: u32,
+        w: usize,
+        l: isize,
+    ) -> AppResult<Flow> {
+        ensure!(self.stack.iter().any(|p| p.hwnd == to));
+        unsafe { PostMessageW(Some(to), message, WPARAM(w), LPARAM(l)) }.map_err(error)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let (received, flow) = self.step(valid)?;
+            if received
+                .is_some_and(|m| (m.hwnd, m.message, m.wParam.0, m.lParam.0) == (to, message, w, l))
+            {
+                return Ok(flow);
+            }
+            if flow.is_break() {
+                let mut head = MSG::default();
+                unsafe {
+                    let _ = PeekMessageW(&mut head, None, 0, 0, PM_NOREMOVE);
+                }
+                let focused = unsafe { GetFocus() } == self.owner;
+                let visible = self.stack.iter().all(|p| p.valid() == Ok(true));
+                return Err(format!(
+                    "验收交互被中断，拒绝执行：发送 {message:x}/{w:x}，回读 {:?}，队首 {:x}，聚焦 {focused}，显示 {visible}，会话 {}",
+                    received.map(|m| m.message),
+                    head.message,
+                    valid()
+                ));
+            }
+        }
+        Err("验收输入超时，拒绝执行".into())
+    }
+
+    pub(super) fn press_key(
+        &mut self,
+        valid: &dyn Fn() -> bool,
+        key: VIRTUAL_KEY,
+    ) -> AppResult<Flow> {
+        self.post(
+            valid,
+            self.stack.last().unwrap().hwnd,
+            WM_KEYDOWN,
+            key.0 as usize,
+            1,
+        )
+    }
+
+    pub(super) fn pointer(&mut self, level: usize, kind: u32, point: Point) -> AppResult<Flow> {
+        let p = &self.stack[level];
+        let x = (point.x - p.panel.area.left) as u16 as u32;
+        let y = (point.y - p.panel.area.top) as u16 as u32;
+        self.post(
+            &|| true,
+            p.hwnd,
+            kind,
+            usize::from(kind == WM_LBUTTONDOWN),
+            (x | (y << 16)) as isize,
+        )
+    }
+}
+
+pub(super) fn drive(
+    mut menu: Session,
+    valid: &dyn Fn() -> bool,
+    select: Option<usize>,
+    png: &Path,
+) -> AppResult<Option<usize>> {
+    let owner = menu.owner;
+    let result = if let Some(cmd) = crate::check::operations::take_key() {
+        use crate::operations::Command::*;
+        // Submit to the actual, visible popup with a *different* row focused.
+        ensure!(menu.press_key(valid, VK_HOME)? == Continue(()));
+        capture(&menu, png)?;
+        let (key, ctrl, alt) = match cmd {
+            Rename => (VK_F2, false, false),
+            Undo => (VK_Z, true, false),
+            Redo => (VK_Y, true, false),
+            PasteLink => (VK_V, true, true),
+            _ => return Err("无效菜单按键".into()),
+        };
+        let mut old = [0; 256];
+        unsafe { GetKeyboardState(&mut old) }.map_err(error)?;
+        let mut keys = [0; 256];
+        if ctrl {
+            keys[VK_CONTROL.0 as usize] = 128;
+        }
+        if alt {
+            keys[VK_MENU.0 as usize] = 128;
+        }
+        let w = menu.stack[0].hwnd;
+        let msg = if alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
+        let bits = if alt { 1 | (1 << 29) } else { 1 };
+        unsafe { SetKeyboardState(&keys) }.map_err(error)?;
+        let input = (|| -> AppResult<Flow> {
+            ensure!(menu.post(valid, w, msg, key.0 as usize, bits | (1 << 30))? == Continue(()));
+            menu.post(valid, w, msg, key.0 as usize, bits)
+        })();
+        unsafe { SetKeyboardState(&old) }.map_err(error)?;
+        let flow = input?;
+        if select.is_none() {
+            ensure!(flow == Continue(()));
+            menu.press_key(valid, VK_ESCAPE)?
+        } else {
+            flow
+        }
+    } else if let Some(target) = select {
+        let mut path = Vec::new();
+        // Walk only the provider's prepared path. Looking for a test command
+        // must never initialize unrelated third-party submenus.
+        ensure!(route(&menu.stack[0].panel.rows, target, &mut path));
+        for (level, i) in path.into_iter().enumerate() {
+            if level > 0 {
+                ensure!(menu.press_key(valid, VK_RIGHT)? == Continue(()));
+                inspect(&menu.stack[level - 1], true)?;
+            }
+            ensure!(menu.stack.len() == level + 1);
+            let preceding = menu.stack[level].panel.rows[..i]
+                .iter()
+                .filter(|row| row.enabled())
+                .count();
+            ensure!(menu.press_key(valid, VK_HOME)? == Continue(()));
+            for _ in 0..preceding {
+                ensure!(menu.press_key(valid, VK_DOWN)? == Continue(()));
+            }
+            ensure!(menu.stack[level].panel.selected == Some(i));
+            if level == 0 {
+                capture(&menu, png)?;
+            } else {
+                capture(&menu, &png.with_extension(format!("{}.png", level + 1)))?;
+            }
+        }
+        menu.press_key(valid, VK_RETURN)?
+    } else {
+        capture(&menu, png)?;
+        menu.press_key(valid, VK_ESCAPE)?
+    };
+    let Break(choice) = result else {
+        return Err("菜单未在预定按键关闭".into());
+    };
+    ensure!(choice == select);
+    drop(menu);
+    ensure!(unsafe { GetFocus() } == owner && unsafe { GetCapture() }.is_invalid());
+    Ok(choice)
+}

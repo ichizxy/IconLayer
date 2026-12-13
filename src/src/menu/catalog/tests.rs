@@ -1,0 +1,250 @@
+//! Inert Shell provider. The tests stop at verified menu choices.
+use super::*;
+mod grouped;
+mod integrity;
+mod shellcheck;
+use crate::{operations::Operations, settings::Session};
+use std::cell::Cell;
+use windows::core::{HRESULT, HSTRING, implement, w};
+
+#[derive(Default)]
+struct Counts {
+    root: Cell<u32>,
+    branch: Cell<u32>,
+    closed: Cell<u32>,
+    calls: Cell<u32>,
+    changed: Cell<bool>,
+}
+
+#[implement(IContextMenu2)]
+struct ProviderFixture(HMENU, Rc<Counts>);
+
+impl IContextMenu_Impl for ProviderFixture_Impl {
+    fn QueryContextMenu(&self, _: HMENU, _: u32, _: u32, _: u32, _: u32) -> HRESULT {
+        E_NOTIMPL
+    }
+    fn InvokeCommand(&self, _: *const CMINVOKECOMMANDINFO) -> windows::core::Result<()> {
+        self.1.calls.set(self.1.calls.get() + 1);
+        Err(E_NOTIMPL.into())
+    }
+    fn GetCommandString(
+        &self,
+        offset: usize,
+        kind: u32,
+        _: *const u32,
+        value: PSTR,
+        max: u32,
+    ) -> windows::core::Result<()> {
+        let word = HSTRING::from(match offset {
+            1 if self.1.changed.get() => "delete",
+            1 => "vendor.search",
+            2 | 5 => "archive.unpack",
+            3 => "empty",
+            8 | 9 => "copy",
+            10 => "undo",
+            _ => return Err(E_NOTIMPL.into()),
+        });
+        if kind != GCS_VERBW || word.len() >= max as usize {
+            return Err(E_NOTIMPL.into());
+        }
+        unsafe { std::ptr::copy_nonoverlapping(word.as_ptr(), value.0.cast(), word.len() + 1) };
+        Ok(())
+    }
+}
+
+impl IContextMenu2_Impl for ProviderFixture_Impl {
+    fn HandleMenuMsg(&self, msg: u32, w: WPARAM, _: LPARAM) -> windows::core::Result<()> {
+        let counts = &self.1;
+        match msg {
+            WM_INITMENUPOPUP if w.0 == self.0.0 as usize => {
+                counts.branch.set(counts.branch.get() + 1);
+                if unsafe { GetMenuItemCount(Some(self.0)) } == 0 {
+                    unsafe {
+                        AppendMenuW(self.0, MF_CHECKED, 3, w!("解压到此处"))?;
+                        AppendMenuW(self.0, MF_DISABLED, 5, w!("不可用"))?;
+                    }
+                }
+            }
+            WM_INITMENUPOPUP => counts.root.set(counts.root.get() + 1),
+            WM_UNINITMENUPOPUP => counts.closed.set(counts.closed.get() + 1),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn menu() -> AppResult<(Native, Rc<Counts>)> {
+    let counters = Rc::new(Counts::default());
+    let popup = Popup(unsafe { CreatePopupMenu() }.map_err(error)?);
+    let child = unsafe { CreatePopupMenu() }.map_err(error)?;
+    unsafe {
+        AppendMenuW(popup.0, MF_SEPARATOR, 0, None).map_err(error)?;
+        AppendMenuW(popup.0, MF_POPUP, child.0 as _, w!("7-Zip")).map_err(error)?;
+        AppendMenuW(popup.0, MF_STRING, 1, w!("数字扩展")).map_err(error)?;
+        AppendMenuW(popup.0, MF_STRING, 2, w!("搜索 Everything…")).map_err(error)?;
+        AppendMenuW(popup.0, MF_STRING, 4, w!("不受信的清空命令")).map_err(error)?;
+        AppendMenuW(popup.0, MF_SEPARATOR, 0, None).map_err(error)?;
+    }
+    let context: IContextMenu2 = ProviderFixture(child, counters.clone()).into();
+    Ok((
+        Native {
+            popup,
+            context: context.cast().map_err(error)?,
+            empty: None,
+            layout: None,
+            preview: None,
+            count: 5,
+            flags: CMF_ITEMMENU,
+        },
+        counters,
+    ))
+}
+
+fn request(item: &Bound) -> Request<'_> {
+    Request {
+        owner: HWND::default(),
+        items: std::slice::from_ref(item),
+        dir: item,
+        layer: true,
+        at: POINT::default(),
+        keys: Mods::default(),
+        mode: Mode::Builtin,
+    }
+}
+
+fn policy(req: &Request<'_>) -> AppResult<files::Policy> {
+    let ops = Operations::new(req.owner, false)?;
+    Ok(files::Policy::new(
+        req,
+        &ops,
+        Arrangement {
+            entries: vec![],
+            undo: false,
+            redo: false,
+        },
+    ))
+}
+
+#[test]
+fn current_numeric_extension_and_lazy_child_are_checked_on_selection() -> AppResult<()> {
+    let item = Bound::item("test".into(), None);
+    let req = request(&item);
+    let policy = policy(&req)?;
+    let (shell, counts) = menu()?;
+    let mut list = Catalog::new(&req, &shell, &policy)?;
+    assert_eq!((counts.root.get(), counts.branch.get()), (1, 0));
+    assert_eq!(list.rows[0].label, "7-Zip");
+    assert_eq!(list.rows[1].label, "数字扩展");
+    assert_eq!(list.rows[2].label, "搜索 Everything…");
+    assert!(!list.rows.iter().any(|r| r.label.contains("清空")));
+    let numeric = list.rows[1].command.unwrap();
+    let search = list.rows[2].command.unwrap();
+    assert_eq!(
+        list.resolve(&shell, numeric)?,
+        Choice::Native {
+            offset: 0,
+            verb: "extension"
+        }
+    );
+    assert_eq!(
+        list.resolve(&shell, search)?,
+        Choice::Native {
+            offset: 1,
+            verb: "extension"
+        }
+    );
+    let rows = list.load(list.rows[0].lazy.unwrap(), &req, &shell, &policy)?;
+    assert_eq!(counts.branch.get(), 1);
+    assert!(rows[0].checked && !rows[1].enabled);
+    assert!(list.resolve(&shell, rows[1].command.unwrap()).is_err());
+    let sub = rows[0].command.unwrap();
+    assert_eq!(
+        list.resolve(&shell, sub)?,
+        Choice::Native {
+            offset: 2,
+            verb: "extension"
+        }
+    );
+    assert!(list.resolve(&shell, usize::MAX).is_err());
+    counts.changed.set(true);
+    assert!(list.resolve(&shell, search).is_err());
+    unsafe {
+        AppendMenuW(shell.popup.0, MF_STRING, 3, w!("重复")).map_err(error)?;
+        ModifyMenuW(shell.popup.0, 1, MF_BYCOMMAND | MF_STRING, 1, w!("已替换")).map_err(error)?;
+    }
+    assert!(list.resolve(&shell, sub).is_err());
+    assert!(list.resolve(&shell, numeric).is_err());
+    drop(list);
+    assert_eq!((counts.closed.get(), counts.calls.get()), (2, 0));
+    Ok(())
+}
+
+#[test]
+fn root_and_child_visibility_match_across_styles_and_native() -> AppResult<()> {
+    let item = Bound::item("test".into(), None);
+    let mut req = request(&item);
+    let session = Session::new(false, false);
+    let policy = policy(&req)?;
+    let (shell, counts) = menu()?;
+    let mut prefs = session.current();
+    let scope = visibility::scope(req.items);
+    let root = entries(&shell)?;
+    let descriptions = visibility::identify(scope, &visibility::Path::default(), &root);
+    let parent = visibility::Path::default().child(descriptions[1].as_ref().unwrap());
+    let child = visibility::identify(
+        scope,
+        &parent,
+        &[Entry {
+            name: "解压到此处".into(),
+            raw: Some("archive.unpack".into()),
+            ..Default::default()
+        }],
+    );
+    for row in [&descriptions[3], &child[0]] {
+        let entry = row.as_ref().unwrap();
+        prefs.hidden.insert((entry.scope, entry.key.clone()));
+    }
+    session.commit(prefs)?;
+    session.in_menu(|| -> AppResult<()> {
+        for mode in [Mode::Builtin, Mode::Custom] {
+            req.mode = mode;
+            let mut list = Catalog::new(&req, &shell, &policy)?;
+            assert!(!list.rows.iter().any(|r| r.label.contains("Everything")));
+            assert!(list.rows.first().is_some_and(|r| !r.label.is_empty()));
+            assert!(
+                !list
+                    .rows
+                    .windows(2)
+                    .any(|p| p.iter().all(|r| r.label.is_empty()))
+            );
+            let manage = list.rows.last().unwrap();
+            assert_eq!(manage.label, "桌面管理(&M)");
+            assert!(manage.children.iter().any(|r| r.label.starts_with("设置")));
+            assert!(
+                manage
+                    .children
+                    .iter()
+                    .any(|r| r.label.starts_with("完整原生"))
+            );
+            let rows = list.load(list.rows[0].lazy.unwrap(), &req, &shell, &policy)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].label, "不可用");
+        }
+        req.mode = Mode::Native;
+        let controls = files::Session::attach(&shell, &policy, false)?;
+        let group = manager::Group::attach(&shell, req.mode, false)?;
+        let mut filter = Filter::new(&req, &shell, group.menu, &controls, &policy);
+        filter.init(shell.popup.0)?;
+        let native = entries(&shell)?;
+        assert!(!native.iter().any(|entry| entry.id == 2));
+        assert_eq!(native.last().unwrap().child, group.menu);
+        filter.init(native[0].child)?;
+        assert_eq!(unsafe { GetMenuItemCount(Some(native[0].child)) }, 1);
+        assert!(!filter.allowed(2) && !filter.allowed(3));
+        let (complete, _) = menu()?;
+        let _ = manager::Group::attach(&complete, req.mode, true)?;
+        assert!(entries(&complete)?.iter().any(|entry| entry.id == 2));
+        assert_eq!(counts.calls.get(), 0);
+        Ok(())
+    })
+}

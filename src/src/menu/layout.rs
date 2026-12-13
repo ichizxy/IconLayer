@@ -1,0 +1,587 @@
+//! Shell owns the file operations; this surface owns layout. Never pass
+//! a view-specific verb to the embedded view or to a covered desktop.
+use super::*;
+use crate::model::{Desktop, IconSize, LayoutAction as L, Sort, View};
+use std::{cell::Cell, collections::HashSet};
+use windows::core::HSTRING;
+
+pub(super) struct OptionRow {
+    pub id: u32,
+    pub title: &'static str,
+    pub action: Action,
+    pub split: bool,
+    pub checked: bool,
+    pub enabled: bool,
+}
+
+const ROWS: [(u32, &str, L); 11] = [
+    (NAME, "按名称(&N)", L::Sort(Sort::Name)),
+    (KIND, "按类型(&T)", L::Sort(Sort::Type)),
+    (0x8210, "按大小(&S)", L::Sort(Sort::Size)),
+    (0x8211, "按修改日期(&D)", L::Sort(Sort::Modified)),
+    (0x8212, "大图标(&L)", L::Size(IconSize::Large)),
+    (0x8213, "中等图标(&M)", L::Size(IconSize::Medium)),
+    (0x8214, "小图标(&I)", L::Size(IconSize::Small)),
+    (0x8215, "自动排列图标(&A)", L::Auto),
+    (0x8216, "将图标与网格对齐(&G)", L::Grid),
+    (0x8217, "显示桌面图标(&V)", L::Visible),
+    (0x8218, "恢复默认布局(&R)", L::Reset),
+];
+
+pub(crate) struct Arrangement {
+    pub(super) entries: Vec<OptionRow>,
+    pub(super) undo: bool,
+    pub(super) redo: bool,
+}
+
+impl Arrangement {
+    pub(crate) fn read(desktop: &Desktop) -> Self {
+        let View {
+            size,
+            auto,
+            grid,
+            visible,
+            sort,
+        } = desktop.view();
+        let entries = ROWS
+            .into_iter()
+            .map(|(id, title, option)| OptionRow {
+                id,
+                title,
+                action: match option {
+                    L::Sort(Sort::Name) => Action::ByName,
+                    L::Sort(Sort::Type) => Action::ByType,
+                    other => Action::Layout(other),
+                },
+                split: matches!(option, L::Size(IconSize::Large) | L::Auto | L::Reset),
+                checked: match option {
+                    L::Sort(by) => sort == Some(by),
+                    L::Size(icon) => size == icon,
+                    L::Auto => auto,
+                    L::Grid => grid,
+                    L::Visible => visible,
+                    _ => false,
+                },
+                enabled: desktop.can_apply(option),
+            })
+            .collect();
+        Self {
+            entries,
+            undo: desktop.can_apply(L::Undo),
+            redo: desktop.can_apply(L::Redo),
+        }
+    }
+}
+
+impl OptionRow {
+    pub(super) fn enabled_for(&self, layout: &Layout) -> bool {
+        self.enabled
+            && (layout.sort
+                || !matches!(
+                    self.action,
+                    Action::ByName | Action::ByType | Action::Layout(L::Sort(_))
+                ))
+    }
+}
+
+const REFRESH: u32 = 0x8200;
+const NAME: u32 = 0x8201;
+const KIND: u32 = 0x8202;
+const ACTIONS: [(u32, Action); 4] = [
+    (REFRESH, Action::Refresh),
+    (NAME, Action::ByName),
+    (KIND, Action::ByType),
+    (0x8217, Action::Layout(L::Visible)),
+];
+
+pub(super) fn plain_separator(menu: HMENU, index: i32) -> bool {
+    if index < 0 {
+        return false;
+    }
+    let mut info = MENUITEMINFOW {
+        cbSize: size_of::<MENUITEMINFOW>() as _,
+        fMask: MIIM_FTYPE | MIIM_SUBMENU | MIIM_DATA,
+        ..Default::default()
+    };
+    unsafe { GetMenuItemInfoW(menu, index as u32, true, &mut info) }.is_ok()
+        && info.fType == MFT_SEPARATOR
+        && info.hSubMenu.is_invalid()
+        && info.dwItemData == 0
+}
+
+fn require(ok: bool) -> AppResult<()> {
+    ok.then_some(())
+        .ok_or_else(|| "系统菜单已变化，未执行操作".into())
+}
+
+// Snapshot command lineage, not display names or language-dependent
+// indices. The first child handle identifies a top-level submenu branch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Item {
+    parent: HMENU,
+    pos: u32,
+    branch: HMENU,
+    child: HMENU,
+    id: u32,
+    enabled: bool,
+    plain: bool,
+}
+impl Item {
+    fn same_target(self, other: Self) -> bool {
+        self.parent == other.parent
+            && self.branch == other.branch
+            && self.child == other.child
+            && self.id == other.id
+    }
+    fn leaf(self) -> bool {
+        self.child.is_invalid()
+    }
+}
+
+#[derive(Default)]
+struct Tree {
+    items: Vec<Item>,
+    seen: HashSet<usize>,
+}
+
+impl Tree {
+    fn read(root: HMENU) -> AppResult<Self> {
+        let mut t = Self::default();
+        t.visit(root, HMENU::default(), true, 0)?;
+        Ok(t)
+    }
+
+    fn visit(&mut self, parent: HMENU, branch: HMENU, enabled: bool, depth: u32) -> AppResult<()> {
+        require(depth < 16 && self.seen.insert(parent.0 as usize))?;
+        let count = unsafe { GetMenuItemCount(Some(parent)) };
+        require(count >= 0 && self.items.len() + count as usize <= 8192)?;
+        for pos in 0..count as u32 {
+            let mut data = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as _,
+                fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU,
+                ..Default::default()
+            };
+            unsafe { GetMenuItemInfoW(parent, pos, true, &mut data) }.map_err(error)?;
+            if data.fType.contains(MFT_SEPARATOR) {
+                continue;
+            }
+            let child = data.hSubMenu;
+            let item = Item {
+                parent,
+                pos,
+                branch,
+                child,
+                id: data.wID,
+                enabled: enabled && (data.fState.0 & (MFS_GRAYED | MFS_DISABLED).0 == 0),
+                plain: !data.fType.contains(MFT_OWNERDRAW),
+            };
+            self.items.push(item);
+            if !item.leaf() {
+                self.visit(
+                    child,
+                    if depth == 0 { child } else { branch },
+                    item.enabled,
+                    depth + 1,
+                )?;
+            }
+        }
+        require(unsafe { GetMenuItemCount(Some(parent)) } == count)
+    }
+
+    fn unique(&self, id: u32) -> AppResult<Item> {
+        let mut matches = self.items.iter().copied().filter(|i| i.id == id);
+        let first = matches.next().ok_or("菜单命令已失效")?;
+        require(matches.next().is_none())?;
+        Ok(first)
+    }
+
+    fn available(&self, id: u32) -> AppResult<Item> {
+        let i = self.unique(id)?;
+        require(i.leaf() && i.enabled)?;
+        Ok(i)
+    }
+}
+
+pub(super) fn available(root: HMENU, id: u32, parent: HMENU) -> AppResult<()> {
+    let row = Tree::read(root)?.available(id)?;
+    require(row.parent == parent && row.plain)
+}
+
+pub(super) fn checked_branch(root: HMENU, id: u32, parent: HMENU, group: HMENU) -> AppResult<()> {
+    let row = Tree::read(root)?.available(id)?;
+    require(row.parent == parent && row.branch == group && row.plain)
+}
+
+pub(super) fn ids(menu: HMENU) -> AppResult<Vec<u32>> {
+    Ok(Tree::read(menu)?.items.into_iter().map(|i| i.id).collect())
+}
+
+pub(super) fn validate_tree(root: HMENU) -> AppResult<()> {
+    Tree::read(root).map(|_| ())
+}
+
+pub(super) fn attached_menus(root: HMENU) -> AppResult<HashSet<usize>> {
+    Ok(Tree::read(root)?.seen)
+}
+
+pub(super) fn root_leaf(menu: HMENU, id: u32) -> AppResult<bool> {
+    let item = Tree::read(menu)?.available(id)?;
+    Ok(item.parent == menu && item.branch.is_invalid())
+}
+
+// Locating a presentation slot does not authorize dispatch. The source
+// can be disabled, but neither command ID may be shared with another item.
+pub(super) fn plain_slot(menu: HMENU, id: u32, unused: u32) -> AppResult<Option<u32>> {
+    let tree = Tree::read(menu)?;
+    let Ok(item) = tree.unique(id) else {
+        return Ok(None);
+    };
+    Ok((item.parent == menu
+        && item.plain
+        && item.leaf()
+        && !tree.items.iter().any(|i| i.id == unused)
+        && unsafe { GetMenuDefaultItem(menu, 0, GMDI_USEDISABLED) } != id)
+        .then_some(item.pos))
+}
+
+pub(super) struct Layout {
+    root: HMENU,
+    pub arrange: HMENU,
+    // Attach this group to the root only for native tracking. Self-drawn
+    // sessions keep the original Shell tree free of application IDs.
+    pub management: RefCell<Option<Popup>>,
+    pub refresh: bool,
+    pub sort: bool,
+    denied: HashSet<u32>,
+    retained: Tree,
+    // RemoveMenu doesn't release the subtree. Keep it alive for the
+    // lifetime of the original Shell menu, then release it exactly once.
+    removed: Vec<Popup>,
+    highlighted: Cell<Option<(HMENU, u32)>>,
+}
+
+#[derive(Default)]
+struct Groups {
+    view: Option<Item>,
+    sort: Option<Item>,
+    group: Option<Item>,
+    refresh: Option<Item>,
+}
+impl Groups {
+    fn identify(native: &Native, tree: &Tree, view: bool, layer: bool) -> AppResult<Self> {
+        let root = native.popup.0;
+        let mut g = Self::default();
+        for &item in &tree.items {
+            require(
+                !matches!(item.id, REFRESH | NAME | KIND | 0x8210..=0x8218)
+                    && Mode::from_id(item.id).is_none(),
+            )?;
+            if item.parent != root {
+                continue;
+            }
+            let Ok(offset) = native.offset(item.id) else {
+                continue;
+            };
+            let (slot, leaf) = match catalog::verb(&native.context, offset) {
+                Some("view") => (&mut g.view, false),
+                Some("arrange") => (&mut g.sort, false),
+                Some("groupby") => (&mut g.group, false),
+                Some("refresh") => (&mut g.refresh, true),
+                _ => continue,
+            };
+            tree.unique(item.id)?;
+            require(item.leaf() == leaf && item.plain && slot.replace(item).is_none())?;
+        }
+        if view {
+            require(
+                g.view.is_some()
+                    && g.sort.is_some()
+                    && (layer || g.group.is_some())
+                    && g.refresh.is_some(),
+            )?;
+        }
+        Ok(g)
+    }
+}
+
+impl Layout {
+    pub fn attach(native: &Native, view: bool, layer: bool) -> AppResult<Self> {
+        let root = native.popup.0;
+        let original = Tree::read(root)?;
+        let groups = Groups::identify(native, &original, view, layer)?;
+        // GetCommandString is external code, not an inert table lookup.
+        require(Tree::read(root)?.items == original.items)?;
+        let refresh = groups.refresh.is_none_or(|i| i.enabled);
+        let sort = groups.sort.is_none_or(|i| i.enabled);
+        let mut erase = [groups.view, groups.group, groups.sort, groups.refresh]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        erase.sort_by_key(|i| std::cmp::Reverse(i.pos));
+        let mut denied = HashSet::new();
+        for i in &original.items {
+            if erase
+                .iter()
+                .any(|p| p.same_target(*i) || (!p.leaf() && p.child == i.branch))
+            {
+                native.offset(i.id)?;
+                original.unique(i.id)?;
+                denied.insert(i.id);
+            }
+        }
+        let mut removed = Vec::new();
+        for row in erase {
+            require(unsafe { GetSubMenu(root, row.pos as i32) } == row.child)?;
+            if row.leaf() {
+                require(unsafe { GetMenuItemID(root, row.pos as i32) } == row.id)?;
+            }
+            unsafe { RemoveMenu(root, row.pos, MF_BYPOSITION) }.map_err(error)?;
+            if !row.leaf() {
+                removed.push(Popup(row.child));
+            }
+        }
+        // A detached layout block often leaves a leading separator. Clean
+        // that boundary before tracking, not after the first selection.
+        while plain_separator(root, 0) {
+            unsafe { RemoveMenu(root, 0, MF_BYPOSITION) }.map_err(error)?;
+        }
+        let retained = Tree::read(root)?;
+        require(retained.items.iter().all(|i| !denied.contains(&i.id)))?;
+        let popup = Popup(unsafe { CreatePopupMenu() }.map_err(error)?);
+        let group = Popup(unsafe { CreatePopupMenu() }.map_err(error)?);
+        let enabled = |yes| if yes { MF_ENABLED } else { MF_GRAYED };
+        unsafe {
+            for (id, label) in [(NAME, "按名称(&N)"), (KIND, "按类型(&T)")] {
+                AppendMenuW(
+                    popup.0,
+                    MF_STRING | enabled(sort),
+                    id as usize,
+                    &HSTRING::from(label),
+                )
+                .map_err(error)?;
+            }
+            AppendMenuW(
+                group.0,
+                MF_STRING | enabled(refresh),
+                REFRESH as usize,
+                &HSTRING::from("刷新(&F)\tF5"),
+            )
+            .map_err(error)?;
+            InsertMenuW(
+                group.0,
+                0,
+                MF_BYPOSITION | MF_POPUP,
+                popup.0.0 as usize,
+                &HSTRING::from("显示与排列(&V)"),
+            )
+            .map_err(error)?;
+        }
+        let arrange = popup.0;
+        std::mem::forget(popup);
+        Ok(Self {
+            root,
+            arrange,
+            management: RefCell::new(Some(group)),
+            refresh,
+            sort,
+            denied,
+            retained,
+            removed,
+            highlighted: Cell::new(None),
+        })
+    }
+
+    pub fn configure(&self, view: &Arrangement) -> AppResult<()> {
+        // Background Shell groups were detached in attach(). Only our
+        // submenu is extended here. Verified Name/Type IDs stay in place.
+        unsafe {
+            require(GetMenuItemCount(Some(self.arrange)) == 2)?;
+            for row in &view.entries {
+                let flags = if row.enabled_for(self) {
+                    MF_ENABLED
+                } else {
+                    MF_GRAYED
+                } | if row.checked {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+                if row.split {
+                    AppendMenuW(self.arrange, MF_SEPARATOR, 0, None).map_err(error)?;
+                }
+                if matches!(row.id, NAME | KIND) {
+                    ModifyMenuW(
+                        self.arrange,
+                        row.id,
+                        MF_BYCOMMAND | MF_STRING | flags,
+                        row.id as usize,
+                        &HSTRING::from(row.title),
+                    )
+                    .map_err(error)?;
+                } else {
+                    AppendMenuW(
+                        self.arrange,
+                        MF_STRING | flags,
+                        row.id as usize,
+                        &HSTRING::from(row.title),
+                    )
+                    .map_err(error)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn actions(&self) -> &'static [(u32, Action)] {
+        &ACTIONS
+    }
+
+    pub fn selected(&self, w: WPARAM, l: LPARAM) {
+        if l.0 == 0 {
+            return;
+        }
+        let flags = (w.0 >> 16) as u32;
+        self.highlighted.set(
+            (flags & (MF_POPUP | MF_SEPARATOR | MF_DISABLED | MF_GRAYED).0 == 0)
+                .then_some((HMENU(l.0 as _), w.0 as u32 & 65535)),
+        );
+    }
+
+    pub fn command(&self, id: u32, management: HMENU) -> AppResult<Option<Choice>> {
+        let item = self.current(id)?;
+        if let Some(&(_, action)) = ACTIONS.iter().find(|&&(v, _)| v == id) {
+            require(if id == REFRESH {
+                self.refresh && item.parent == management && item.branch == management
+            } else {
+                (self.sort || id == 0x8217)
+                    && item.parent == self.arrange
+                    && item.branch == management
+                    && item.leaf()
+                    && item.plain
+            })?;
+            return Ok(Some(Choice::Application(action)));
+        }
+        if let Some(&(_, _, option)) = ROWS.iter().find(|&&(v, _, _)| v == id) {
+            require(
+                item.parent == self.arrange
+                    && item.branch == management
+                    && item.plain
+                    && item.leaf()
+                    && (self.sort || !matches!(option, L::Sort(_))),
+            )?;
+            return Ok(Some(Choice::Application(Action::Layout(option))));
+        }
+        self.shell(&item)?;
+        Ok(None)
+    }
+
+    fn current(&self, id: u32) -> AppResult<Item> {
+        let tree = Tree::read(self.root)?;
+        // A handler may have changed the tree during menu initialization.
+        // A detached view branch or one of its IDs must not re-enter under
+        // a different parent, even if that branch now has a new child ID.
+        require(
+            tree.items.iter().all(|i| !self.denied.contains(&i.id))
+                && self
+                    .removed
+                    .iter()
+                    .all(|p| !tree.seen.contains(&(p.0.0 as usize))),
+        )?;
+        tree.available(id)
+    }
+
+    fn shell(&self, item: &Item) -> AppResult<()> {
+        require(!self.denied.contains(&item.id))?;
+        if self.retained.items.iter().any(|old| old.id == item.id) {
+            let old = self.retained.available(item.id)?;
+            return require(old.same_target(*item));
+        }
+        // A lazy verb must actually have been selected inside a retained
+        // Shell branch. A new root ID or a removed/recycled target is unsafe.
+        require(
+            !item.branch.is_invalid()
+                && self
+                    .retained
+                    .items
+                    .iter()
+                    .any(|p| p.parent == self.root && p.child == item.branch && p.enabled)
+                && self.highlighted.get() == Some((item.parent, item.id)),
+        )
+    }
+
+    /// The presenter does not send WM_MENUSELECT. Admit only a leaf whose
+    /// exact parent chain was reconciled against its session at selection.
+    pub fn projected(&self, parent: HMENU, id: u32) -> AppResult<()> {
+        let item = self.current(id)?;
+        require(item.parent == parent && item.plain)?;
+        self.highlighted.set(Some((parent, id)));
+        self.shell(&item)
+    }
+
+    pub fn verify_shell(&self, id: u32) -> AppResult<()> {
+        self.shell(&self.current(id)?)
+    }
+}
+
+#[test]
+fn reserved_replaced_and_lazy_commands_require_proof() {
+    // Opaque identities only; no Win32 call or actual command.
+    let handle = |n| HMENU(std::ptr::without_provenance_mut(n));
+    let root = handle(1);
+    let branch = handle(2);
+    let parent = Item {
+        parent: root,
+        pos: 1,
+        branch: HMENU::default(),
+        child: branch,
+        id: 11,
+        enabled: true,
+        plain: true,
+    };
+    let leaf = Item {
+        parent: branch,
+        branch,
+        child: HMENU::default(),
+        id: 12,
+        ..parent
+    };
+    let mut layout = Layout {
+        root,
+        arrange: handle(3),
+        management: RefCell::default(),
+        refresh: true,
+        sort: true,
+        denied: HashSet::from([13]),
+        retained: Tree {
+            items: vec![parent, leaf],
+            ..Default::default()
+        },
+        removed: Vec::new(),
+        highlighted: Cell::default(),
+    };
+    assert!(layout.shell(&leaf).is_ok());
+    assert!(
+        layout
+            .shell(&Item {
+                parent: root,
+                ..leaf
+            })
+            .is_err()
+    );
+    assert!(
+        layout
+            .shell(&Item {
+                branch: handle(4),
+                ..leaf
+            })
+            .is_err()
+    );
+    let lazy = Item { id: 14, ..leaf };
+    assert!(layout.shell(&lazy).is_err());
+    layout.highlighted.set(Some((branch, 14)));
+    assert!(layout.shell(&lazy).is_ok());
+    layout.highlighted.set(Some((branch, 13)));
+    assert!(layout.shell(&Item { id: 13, ..lazy }).is_err());
+    layout.retained.items.push(leaf);
+    assert!(layout.shell(&leaf).is_err());
+}
