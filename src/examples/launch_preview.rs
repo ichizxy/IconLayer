@@ -1,8 +1,7 @@
 //! Exercise *real* interactive entry points from a moved candidate, without
 //! opening the user's desktop or profile. Run from the repository root:
-//!   target\debug\examples\launch_preview.exe p2    (or a verified rc-<id>)
-//!   target\debug\examples\launch_preview.exe rc-20261213-a1 --check-shell
-//!   target\debug\examples\launch_preview.exe rc-20261213-a1 --upgrade-a2
+//!   target\debug\examples\launch_preview.exe rc-preview
+//! Input for this example: target\rc-preview\release\icon-layer.exe
 //! The only executable input is a frozen build ID, never a path or a command.
 use std::{
     collections::BTreeSet,
@@ -31,10 +30,6 @@ macro_rules! require {
 
 #[path = "launch_preview/process.rs"]
 mod process;
-#[path = "launch_preview/sta.rs"]
-mod sta;
-#[path = "launch_preview/upgrade.rs"]
-mod upgrade;
 #[path = "launch_preview/view.rs"]
 mod view;
 
@@ -80,11 +75,13 @@ const MODES: [Mode; 2] = [
 ];
 
 fn candidate(id: &str) -> Test<PathBuf> {
-    if id == "p2" {
-        return Ok("sa-1213/portable/p2/迁移 目录/icon-layer.exe".into());
-    }
+    // The special receipt test binary was never approved for interactive preview.
+    require!(
+        !id.eq_ignore_ascii_case("rc-20261213-receipt-test"),
+        "not a preview candidate"
+    );
     let Some(suffix) = id.strip_prefix("rc-") else {
-        return Err("expected p2 or rc-<id>".into());
+        return Err("expected rc-<id>".into());
     };
     require!(
         (1..=64).contains(&suffix.len())
@@ -170,16 +167,18 @@ impl Batch {
         Ok(exe)
     }
 
-    fn stage(id: &str, group: &str) -> Test<Self> {
+    fn stage(id: &str) -> Test<Self> {
         let (mut locks, bytes) = Self::image(id)?;
         // Use native separators throughout the path passed to CreateProcessW;
         // QueryFullProcessImageNameW returns the native, backslash spelling.
-        let base = Self::target().join("sa-1213").join(group);
-        locks.extend(chain(base.parent().unwrap())?);
-        if !base.try_exists()? {
-            fs::create_dir(&base)?;
+        let mut base = Self::target();
+        for part in ["sa-1213", "launch"] {
+            base.push(part);
+            if !base.try_exists()? {
+                fs::create_dir(&base)?;
+            }
+            locks.push(pin(&base, true)?);
         }
-        locks.push(pin(&base, true)?);
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
         let name = format!("{id}-{stamp}-{}", std::process::id());
         let folder = base.join(&name);
@@ -189,7 +188,7 @@ impl Batch {
             locks.push(pin(dir, true)?);
         }
         let exe = Self::package(&folder.join("搬迁 目录"), &bytes, &mut locks)?;
-        println!("evidence=target/sa-1213/{group}/{name}/evidence.jsonl");
+        println!("evidence=target/sa-1213/launch/{name}/evidence.jsonl");
         Ok(Self {
             folder,
             exe,
@@ -277,14 +276,11 @@ fn open_preview(
     desktop: &str,
     case: &str,
     mode: Mode,
+    shell: bool,
     log: &mut File,
 ) -> Test<(process::Child, HWND, String)> {
-    let (entry, prefix) = if mode.scope == "preview" {
-        (sta::Entry::Preview, "preview")
-    } else {
-        (sta::Entry::ShellPreview, "preview-shell")
-    };
-    let mut child = process::Child::start(batch, desktop, case, entry)?;
+    let prefix = if shell { "preview-shell" } else { "preview" };
+    let mut child = process::Child::start(batch, desktop, case, shell)?;
     let hwnd = child.preview()?;
     child.identify(hwnd, log)?;
     writeln!(
@@ -318,14 +314,14 @@ fn sessions(batch: &Batch, desktop: &str, log: &mut File) -> Test<()> {
         for (i, mode) in MODES.into_iter().enumerate() {
             let phase = if reload { "reload" } else { "first" };
             let case = format!("{}-{phase}", mode.scope);
-            let shell = i == 1;
+            let shell = mode.scope == "shell-preview";
             let expected = mode.items.len();
             writeln!(
                 log,
                 r#"{{"case":"{case}","expected_items":{expected},"wheel":{},"expected_exit":0}}"#,
                 if reload { 0 } else { mode.delta }
             )?;
-            let (child, hwnd, dir) = open_preview(batch, desktop, &case, mode, log)?;
+            let (child, hwnd, dir) = open_preview(batch, desktop, &case, mode, shell, log)?;
             if shell {
                 retained.insert(dir.clone());
                 retained.insert(format!(".receipt-{dir}"));
@@ -366,34 +362,17 @@ fn sessions(batch: &Batch, desktop: &str, log: &mut File) -> Test<()> {
 fn check() -> Test<()> {
     let mut args = env::args().skip(1);
     let id = args.next().ok_or("expected a build id")?;
-    let flag = args.next();
     require!(args.next().is_none(), "too many arguments");
-    if flag.as_deref() == Some("--upgrade-a2") {
-        return upgrade::check(&id);
-    }
-    let study = sta::Entry::parse(&id, flag.as_deref())?;
-    let batch = Batch::stage(&id, "launch")?;
+    let batch = Batch::stage(&id)?;
     let mut log = File::create_new(batch.folder.join("evidence.jsonl"))?;
     writeln!(
         log,
-        r#"{{"build":"{id}","image":"搬迁 目录/icon-layer.exe","cwd":"测试 根/cwd","scope":"private_non_input","capture":"{}","external_input":false,"os":"{}"}}"#,
-        if study.is_some() {
-            "own_check_only"
-        } else {
-            "PrintWindow_client"
-        },
+        r#"{{"build":"{id}","image":"搬迁 目录/icon-layer.exe","cwd":"测试 根/cwd","scope":"private_non_input","capture":"PrintWindow_client","external_input":false,"os":"{}"}}"#,
         env::consts::OS
     )?;
-    let result = process::private(|desktop| match study {
-        Some(entry) => entry.run(&batch, desktop, &mut log),
-        None => sessions(&batch, desktop, &mut log),
-    });
+    let result = process::private(|desktop| sessions(&batch, desktop, &mut log));
     match &result {
-        Ok(()) => writeln!(
-            log,
-            r#"{{"status":"pass","sessions":{}}}"#,
-            if study.is_some() { 1 } else { 4 }
-        )?,
+        Ok(()) => writeln!(log, r#"{{"status":"pass","sessions":4}}"#)?,
         Err(e) => writeln!(log, r#"{{"status":"fail","reason":{:?}}}"#, e.to_string())?,
     }
     result
@@ -410,49 +389,11 @@ fn main() -> std::process::ExitCode {
 }
 
 #[test]
-fn direct_checks_are_build_scoped() {
-    use sta::Entry::*;
-    let parse = sta::Entry::parse;
-    let receipt = "rc-20261213-receipt-test";
-    assert!(parse(receipt, None).is_err());
-    assert!(parse("rc-20261213-RECEIPT-test", None).is_err());
-    assert!(parse("p2", None).unwrap().is_none());
-    assert!(parse("rc-20261213-1", None).unwrap().is_none());
-    for (flag, expected) in [
-        ("--check-shell", Shell),
-        ("--check-drag-drop", Drop),
-        ("--check-context-menu", Menu),
-        ("--check-cross-screen", Cross),
-    ] {
-        for id in ["rc-20261213-a1", "rc-20261213-a2"] {
-            assert!(parse(id, Some(flag)).unwrap() == Some(expected));
-        }
-        if expected == Shell {
-            assert!(parse(receipt, Some(flag)).unwrap() == Some(Shell));
-        } else {
-            assert!(parse(receipt, Some(flag)).is_err());
-        }
-        for id in ["p2", "rc-20261213-1", "rc-20261213-a2/.."] {
-            assert!(parse(id, Some(flag)).is_err());
-        }
-    }
-    for bad in [
-        "--preview-shell",
-        "--check",
-        "--restore",
-        "--takeover",
-        "--check-shell --extra",
-        "--check-trial",
-    ] {
-        for id in ["rc-20261213-a1", "rc-20261213-a2", receipt] {
-            assert!(parse(id, Some(bad)).is_err());
-        }
-    }
-}
-
-#[test]
 fn no_paths_or_options() {
     for arg in [
+        "p2",
+        "rc-20261213-receipt-test",
+        "rc-20261213-RECEIPT-test",
         "--preview-shell",
         "..",
         "rc-",

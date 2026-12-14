@@ -167,7 +167,6 @@ fn log_file(path: &Path) -> Test<OwnedHandle> {
 
 pub(super) struct Child {
     pub pid: u32,
-    tid: u32,
     process: OwnedHandle,
     job: OwnedHandle,
     console: Option<(u32, OwnedHandle)>,
@@ -180,18 +179,14 @@ impl Child {
         HANDLE(self.process.as_raw_handle())
     }
 
-    pub fn start(batch: &Batch, desk: &str, case: &str, entry: sta::Entry) -> Test<Self> {
+    pub fn start(batch: &Batch, desk: &str, case: &str, shell: bool) -> Test<Self> {
         let out = log_file(&batch.folder.join(format!("{case}.stdout")))?;
         let err = log_file(&batch.folder.join(format!("{case}.stderr")))?;
         let streams = [HANDLE(out.as_raw_handle()), HANDLE(err.as_raw_handle())];
-        let mut cmd: Vec<_> = format!(
-            "\"{}\"{}{}\0",
-            batch.exe.display(),
-            if entry.flag().is_empty() { "" } else { " " },
-            entry.flag()
-        )
-        .encode_utf16()
-        .collect();
+        let flag = if shell { " --preview-shell" } else { "" };
+        let mut cmd: Vec<_> = format!("\"{}\"{flag}\0", batch.exe.display())
+            .encode_utf16()
+            .collect();
         let mut desktop: Vec<_> = desk.encode_utf16().chain([0]).collect();
         let vars = environment(&batch.root);
         unsafe {
@@ -255,7 +250,6 @@ impl Child {
             launched?;
             let mut child = Self {
                 pid: pi.dwProcessId,
-                tid: pi.dwThreadId,
                 process: OwnedHandle::from_raw_handle(pi.hProcess.0),
                 job,
                 console: None,
@@ -343,7 +337,7 @@ impl Child {
             helper: Option<u32>,
             visited: bool,
             visible: Vec<HWND>,
-            unexpected: bool,
+            unexpected: Option<String>,
         }
         unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
             let query = unsafe { &mut *(data.0 as *mut Query) };
@@ -352,20 +346,33 @@ impl Child {
             unsafe {
                 GetWindowThreadProcessId(window, Some(&mut pid));
                 if query.helper == Some(pid) && IsWindowVisible(window).as_bool() {
-                    query.unexpected = true;
+                    query
+                        .unexpected
+                        .get_or_insert_with(|| "visible console helper".into());
                 }
                 if pid == query.pid {
                     let mut buf = [0u16; 64];
                     let n = GetClassNameW(window, &mut buf);
                     let class = String::from_utf16_lossy(&buf[..n as usize]);
                     if class == "RustIconLayer.Surface" {
-                        query.unexpected = true
-                    }
-                    if IsWindowVisible(window).as_bool() {
+                        query.unexpected = Some("unexpected desktop surface".into());
+                    } else if IsWindowVisible(window).as_bool() {
                         if class == "RustIconLayer.Preview" {
                             query.visible.push(window)
-                        } else {
-                            query.unexpected = true
+                        } else if query.unexpected.is_none() {
+                            // Only a bounded class identifier, never window text.
+                            let label = if !class.is_empty()
+                                && class
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b" ._-#".contains(&b))
+                            {
+                                class.as_str()
+                            } else {
+                                "[unavailable]"
+                            };
+                            query.unexpected = Some(format!(
+                                "unexpected visible candidate window: class={label}"
+                            ));
                         }
                     }
                 }
@@ -377,7 +384,7 @@ impl Child {
             helper: self.console.as_ref().map(|(id, _)| *id),
             visited: false,
             visible: vec![],
-            unexpected: false,
+            unexpected: None,
         };
         unsafe {
             let desk = GetThreadDesktop(GetCurrentThreadId())?;
@@ -393,10 +400,10 @@ impl Child {
                 return Err(format!("private window enumeration: {e}").into());
             }
         }
-        require!(
-            !query.unexpected && query.visible.len() <= 1,
-            "unexpected layer or visible window"
-        );
+        if let Some(reason) = query.unexpected {
+            return Err(reason.into());
+        }
+        require!(query.visible.len() <= 1, "multiple visible preview windows");
         Ok(query.visible)
     }
 
@@ -488,83 +495,6 @@ impl Child {
             .ok()?;
         }
         Ok(counts)
-    }
-
-    // These four existing checks have their own interaction drivers. Observe
-    // their (often hidden) main STA on our desktop; send no messages at all.
-    pub fn wait_check(mut self, ole: bool, log: &mut File) -> Test<u32> {
-        struct Probe {
-            pid: u32,
-            tid: u32,
-            class: &'static str,
-            hwnd: HWND,
-        }
-        unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
-            let p = unsafe { &mut *(data.0 as *mut Probe) };
-            let mut pid = 0;
-            if unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } == p.tid && pid == p.pid {
-                let mut buf = [0u16; 64];
-                let n = unsafe { GetClassNameW(hwnd, &mut buf) };
-                if String::from_utf16_lossy(&buf[..n as usize]) == p.class {
-                    p.hwnd = hwnd
-                }
-            }
-            BOOL(1)
-        }
-        let mut probe = Probe {
-            pid: self.pid,
-            tid: self.tid,
-            class: if ole {
-                "Button"
-            } else {
-                "RustIconLayer.Preview"
-            },
-            hwnd: HWND::default(),
-        };
-        unsafe {
-            let desk = GetThreadDesktop(GetCurrentThreadId())?;
-            non_input(desk)?;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while probe.hwnd.is_invalid() && WaitForSingleObject(self.handle(), 15) == WAIT_TIMEOUT
-            {
-                SetLastError(ERROR_SUCCESS);
-                if let Err(e) =
-                    EnumDesktopWindows(Some(desk), Some(visit), LPARAM((&raw mut probe) as isize))
-                    && e.code() != S_OK
-                {
-                    return Err(e.into());
-                }
-                require!(Instant::now() < deadline, "could not verify private STA");
-            }
-            writeln!(
-                log,
-                r#"{{"pid":{},"tid":{},"private_window":{},"expected_class":"{}","input_desktop":false}}"#,
-                self.pid, self.tid, probe.hwnd.0 as usize, probe.class
-            )?;
-            require!(
-                WaitForSingleObject(self.handle(), 60_000) == WAIT_OBJECT_0,
-                "STA timeout"
-            );
-            let mut code = 0;
-            GetExitCodeProcess(self.handle(), &mut code)?;
-            let end = Instant::now() + Duration::from_secs(3);
-            let mut counts = self.counts()?;
-            while counts.active != 0 && Instant::now() < end {
-                thread::sleep(Duration::from_millis(20));
-                counts = self.counts()?;
-            }
-            self.finished = counts.active == 0;
-            writeln!(
-                log,
-                r#"{{"pid":{},"exit":{code},"process_count":{},"active":{}}}"#,
-                self.pid, counts.total, counts.active
-            )?;
-            require!(
-                self.finished && !probe.hwnd.is_invalid() && !IsWindow(Some(probe.hwnd)).as_bool(),
-                "missing private HWND or active worker"
-            );
-            Ok(code)
-        }
     }
 }
 
