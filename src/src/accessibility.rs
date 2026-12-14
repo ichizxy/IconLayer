@@ -38,6 +38,8 @@ pub(crate) struct Icon {
     pub index: usize,
     pub name: String,
     pub rect: Rect,
+    pub native_image: Option<Rect>,
+    pub layer: crate::model::Layer,
     pub selected: bool,
     pub focused: bool,
     pub enabled: bool,
@@ -270,7 +272,7 @@ impl Surface {
         for rect in view
             .icons
             .iter_mut()
-            .map(|item| &mut item.rect)
+            .flat_map(|item| std::iter::once(&mut item.rect).chain(item.native_image.as_mut()))
             .chain(view.caption.as_mut().map(|(_, r)| r))
         {
             rect.left += origin.x;

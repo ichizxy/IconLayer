@@ -1,5 +1,8 @@
 use super::*;
-use crate::{operations::Command, pixels::Image};
+use crate::{
+    operations::{Command, Outcome},
+    pixels::Image,
+};
 use ole::{Hit, Host};
 use windows::Win32::System::{Ole::MK_ALT, SystemServices::MODIFIERKEYS_FLAGS};
 
@@ -9,6 +12,69 @@ fn deletion(permanent: bool) -> Command {
     } else {
         Command::Recycle
     }
+}
+
+pub(super) enum DropResult {
+    Erase(AppResult<Outcome>),
+    Create(AppResult<Outcome>, Vec<Point>),
+}
+
+// The release ends the mouse gesture, not the validation lease. DialogBox
+// disables its owner before focusing its child (CANCELMODE, KILLFOCUS
+// with a null recipient); the Shell progress window can do the reverse.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum DropFocus {
+    #[default]
+    Inactive,
+    Committing,
+    Disabling,
+    Dialog,
+}
+
+impl DropFocus {
+    pub(super) fn regained(&mut self) {
+        if *self == Self::Dialog {
+            *self = Self::Committing;
+        }
+    }
+
+    pub(super) fn own_modal(&mut self, msg: u32, next: HWND, owner: HWND) -> bool {
+        if *self == Self::Inactive {
+            return false;
+        }
+        if msg == WM_CANCELMODE {
+            if *self != Self::Dialog {
+                *self = Self::Disabling;
+            }
+            return true;
+        }
+        if msg != WM_KILLFOCUS {
+            return false;
+        }
+        let owned = if next.is_invalid() {
+            *self == Self::Disabling
+        } else {
+            unsafe {
+                let dialog = GetAncestor(next, GA_ROOT);
+                !dialog.is_invalid() && GetWindow(dialog, GW_OWNER).is_ok_and(|hwnd| hwnd == owner)
+            }
+        };
+        if owned {
+            *self = Self::Dialog;
+        }
+        owned
+    }
+}
+
+enum FileDrop<'a> {
+    Erase {
+        external: Option<&'a [Bound]>,
+        permanent: bool,
+    },
+    Create {
+        client: Point,
+        link: bool,
+    },
 }
 impl State {
     pub(super) fn session_valid(&self) -> bool {
@@ -85,12 +151,6 @@ impl Host for RefCell<State> {
                 return Hit::Reject;
             }
         }
-        if internal
-            && s.desktop.view().auto
-            && hit.is_none_or(|id| s.desktop.selection().any(|i| i == id))
-        {
-            return Hit::Reject;
-        }
         match hit {
             Some(id) if internal && s.desktop.selection().any(|i| i == id) => Hit::Layout,
             Some(id) => {
@@ -130,84 +190,102 @@ impl Host for RefCell<State> {
     }
 
     fn commit(&self, client: Point) -> bool {
-        if self.hit(client, true) != Hit::Layout || !self.can_commit() {
+        if self.hit(client, true) != Hit::Layout || !self.can_arrange() || !self.can_commit() {
             return false;
         }
         let mut s = self.borrow_mut();
         let point = s.point(client);
         s.layout_up(point);
-        s.committed_layout = true;
         true
     }
 
-    fn can_recycle(&self, internal: bool, permanent: bool) -> bool {
-        if !internal || !self.available() {
+    fn can_arrange(&self) -> bool {
+        self.try_borrow()
+            .is_ok_and(|s| s.desktop.dragging() && !s.desktop.view().auto)
+    }
+
+    fn can_create(&self) -> bool {
+        self.try_borrow().is_ok_and(|s| {
+            s.desktop.dragging()
+                && (s.files.live() || !s.source.layer && (s.samples || crate::check::isolated()))
+                && s.root()
+                    .version
+                    .is_some_and(|v| v.is_directory() && v.local())
+                && s.desktop
+                    .selection()
+                    .all(|id| s.stamps[id].is_some_and(|v| v.local()))
+        })
+    }
+
+    fn create(
+        &self,
+        names: &[OsString],
+        client: Point,
+        link: bool,
+        alive: &dyn Fn() -> bool,
+    ) -> bool {
+        self.can_create()
+            && self.hit(client, true) == Hit::Layout
+            && controlled_drop(self, names, FileDrop::Create { client, link }, alive)
+    }
+
+    fn can_recycle(&self, external: Option<&[Bound]>, permanent: bool) -> bool {
+        if !self.available() {
             return false;
         }
         let (files, items, dir) = {
             let s = self.borrow();
-            if !s.desktop.dragging() {
-                return false;
-            }
-            (s.files.clone(), s.targets(), s.root())
+            let items = match external {
+                Some(items)
+                    if !permanent
+                        && s.source.layer
+                        && s.files.live()
+                        && s.press.is_none()
+                        && !s.desktop.dragging()
+                        && s.external_result.is_none() =>
+                {
+                    items.to_vec()
+                }
+                None if s.desktop.dragging() => s.targets(),
+                _ => return false,
+            };
+            (s.files.clone(), items, s.root())
         };
         files.available(deletion(permanent), &items, &dir)
     }
 
-    fn recycle(&self, names: &[OsString], permanent: bool, alive: &dyn Fn() -> bool) -> bool {
-        if !self.can_commit() || !alive() {
-            return false;
-        }
-        let (files, items, dir, revision, lease, layout) = {
-            let s = self.borrow();
-            if !s.desktop.dragging() || names != s.selection() || s.drop_result.is_some() {
-                return false;
-            }
-            let Ok(lease) = s.session() else { return false };
-            (
-                s.files.clone(),
-                s.targets(),
-                s.root(),
-                s.revision,
-                lease,
-                s.source.layer.then(|| s.layout.clone()),
-            )
-        };
-        // After the first item moves, can_commit() would (correctly) reject
-        // that now-absent source. Recheck the host and gesture here; the
-        // deletion backend revalidates each remaining binding individually.
-        let check = || {
-            if let Some(expected) = &layout
-                && (lease.is_none() || Layout::physical()? != *expected)
-            {
-                return Err("屏幕布局已改变".into());
-            }
-            if let Some(lease) = &lease {
-                lease.check()?
-            }
-            if !alive()
-                || !self.available()
-                || self.borrow().revision != revision
-                || !self.borrow().desktop.dragging()
-            {
-                return Err("拖放已取消".into());
-            }
-            Ok(())
-        };
-        let cmd = deletion(permanent);
-        if crate::check::isolated() {
-            crate::check::operations::dispatched(cmd)
-        }
-        let result = files.execute(cmd, &items, &dir, None, &check);
-        let done = result.as_ref().is_ok_and(|out| {
-            out.completed == items.len() && out.failed + out.uncertain == 0 && !out.cancelled
-        });
-        self.borrow_mut().drop_result = Some(result);
-        done
+    fn confirm_recycle(&self, external: &[Bound]) -> bool {
+        let files = self.borrow().files.clone();
+        self.borrow_mut().drop_focus = DropFocus::Committing;
+        let accepted = files.confirm_recycle_drop(external);
+        let phase = std::mem::take(&mut self.borrow_mut().drop_focus);
+        accepted && phase != DropFocus::Disabling
     }
-    fn refresh(&self) {
+
+    fn recycle(
+        &self,
+        names: &[OsString],
+        external: Option<&[Bound]>,
+        permanent: bool,
+        alive: &dyn Fn() -> bool,
+    ) -> bool {
+        self.can_recycle(external, permanent)
+            && controlled_drop(
+                self,
+                names,
+                FileDrop::Erase {
+                    external,
+                    permanent,
+                },
+                alive,
+            )
+    }
+
+    fn shell_drop(&self, changed: bool) {
+        // An optimized Shell move can return NONE just like a cancellation.
+        // Relist in either case, but only a confirmed effect retires undo.
         let mut s = self.borrow_mut();
-        if !s.committed_layout {
+        if changed {
             s.files.clear_history();
             s.desktop.clear_history();
         }
@@ -230,7 +308,216 @@ impl Host for RefCell<State> {
     }
 }
 
+fn controlled_drop(
+    host: &RefCell<State>,
+    names: &[OsString],
+    action: FileDrop<'_>,
+    alive: &dyn Fn() -> bool,
+) -> bool {
+    if !host.can_commit() || !alive() {
+        return false;
+    }
+    let external = match action {
+        FileDrop::Erase { external, .. } => external,
+        FileDrop::Create { .. } => None,
+    };
+    let (files, items, dir, revision, lease, layout) = {
+        let s = host.borrow();
+        let items = external.map_or_else(|| s.targets(), |items| items.to_vec());
+        if s.desktop.dragging() != external.is_none()
+            || !items.iter().map(|item| &item.source).eq(names)
+            || s.drop_result.is_some()
+        {
+            return false;
+        }
+        let Ok(lease) = s.session() else { return false };
+        (
+            s.files.clone(),
+            items,
+            s.root(),
+            s.revision,
+            lease,
+            s.source.layer.then(|| s.layout.clone()),
+        )
+    };
+    // Capture the projection while the grab still exists. From this point
+    // the backend owns an immutable selection and revalidates each binding;
+    // an owned dialog may take focus, but not revoke the epoch or session.
+    let centers = {
+        let mut s = host.borrow_mut();
+        let centers = match action {
+            FileDrop::Create { client, .. } => Some(s.desktop.copy_centers(s.point(client))),
+            FileDrop::Erase { .. } => None,
+        };
+        if external.is_none() {
+            s.desktop.cancel();
+        }
+        s.drop_focus = DropFocus::Committing;
+        centers
+    };
+    let check = || {
+        if let Some(expected) = &layout
+            && (lease.is_none() || Layout::physical()? != *expected)
+        {
+            return Err("屏幕布局已改变".into());
+        }
+        if let Some(lease) = &lease {
+            lease.check()?
+        }
+        if !alive()
+            || !host.available()
+            || host.borrow().revision != revision
+            || !matches!(
+                host.borrow().drop_focus,
+                DropFocus::Committing | DropFocus::Dialog
+            )
+        {
+            return Err("拖放已取消".into());
+        }
+        Ok(())
+    };
+    let result = match action {
+        FileDrop::Create { link, .. } => files.drop_copy(&items, &dir, link, &check),
+        FileDrop::Erase { permanent, .. } => {
+            let cmd = deletion(permanent);
+            if crate::check::isolated() {
+                crate::check::operations::dispatched(cmd)
+            }
+            files.execute(cmd, &items, &dir, None, &check)
+        }
+    };
+    let done = result.as_ref().is_ok_and(|out| {
+        out.completed == items.len() && out.failed + out.uncertain == 0 && !out.cancelled
+    });
+    let mut s = host.borrow_mut();
+    s.drop_focus = DropFocus::Inactive;
+    if external.is_some() {
+        if result.as_ref().is_ok_and(Outcome::changed) {
+            s.desktop.clear_history();
+            s.schedule();
+        }
+        // No local DoDragDrop frame will drain an external receipt.
+        s.external_result = Some(result);
+    } else {
+        s.drop_result = Some(match centers {
+            Some(points) => DropResult::Create(result, points),
+            None => DropResult::Erase(result),
+        });
+    }
+    done
+}
+
+#[cfg(test)]
+impl Window {
+    // Match the daily dialog owner for both OLE and file operations, but
+    // keep the private preview's source and never publish a notification.
+    pub(crate) fn check_daily_drop(items: Vec<Item>) -> AppResult<Self> {
+        assert!(crate::check::isolated());
+        let mut app = Self::new(items, false)?;
+        let tray = tray::Tray::new(app.hwnd, tray::Purpose::Daily)?;
+        let owner = tray.owner();
+        assert_ne!(owner, app.hwnd);
+        assert!(!unsafe { IsWindowVisible(owner) }.as_bool());
+        let files = Rc::new(crate::operations::Operations::new(owner, false)?);
+        app.controller.revoke();
+        app.0.controller = ole::Controller::with_owner(app.hwnd, app.state.clone(), owner)?;
+        app.state.borrow_mut().files = files.clone();
+        app.0.files = files;
+        app.0.tray = Some(tray);
+        assert_eq!(app.dialog_owner(), owner);
+        Ok(app)
+    }
+}
+
 impl Surface {
+    #[cfg(test)]
+    pub(crate) fn check_released_drop(
+        &self,
+        exercise: impl FnOnce() -> AppResult<()>,
+    ) -> AppResult<()> {
+        assert!(crate::check::isolated() && !self.files.live());
+        let mut result = None;
+        self.perform(Mode::Drag, || {
+            result = Some(exercise());
+            Ok(())
+        });
+        result.ok_or("未进入拖放模式")?
+    }
+
+    pub(super) fn finish_external_drop(&self) {
+        if !self.controller.active() {
+            let result = self.state.borrow_mut().external_result.take();
+            if let Some(result) = result {
+                self.perform(Mode::File, || self.finish_file(result, false));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_bin_drop(
+        &self,
+        names: &[OsString],
+        items: &[Bound],
+        alive: &dyn Fn() -> bool,
+    ) -> bool {
+        assert!(crate::check::isolated() && !self.state.borrow().was_shown && !self.files.live());
+        assert!(!self.state.can_recycle(Some(items), false));
+        let done = controlled_drop(
+            &self.state,
+            names,
+            FileDrop::Erase {
+                external: Some(items),
+                permanent: false,
+            },
+            alive,
+        );
+        let state = self.state.borrow();
+        assert!(state.drop_result.is_none() && state.external_result.is_some());
+        done
+    }
+
+    pub(crate) fn finish_drop(&self) -> AppResult<()> {
+        let result = {
+            let mut s = self.state.borrow_mut();
+            s.desktop.cancel();
+            s.drop_result.take()
+        };
+        match result {
+            None => Ok(()),
+            Some(DropResult::Erase(done)) => self.finish_file(done, true),
+            Some(DropResult::Create(done, points)) => {
+                let targets = if done.as_ref().is_ok_and(|out| out.completed > 0) {
+                    self.files.indexed_paste_targets()
+                } else {
+                    Vec::new()
+                };
+                let report = self.finish_paste(done);
+                if !self.closed.get() && !targets.is_empty() {
+                    let mut s = self.state.borrow_mut();
+                    let created = targets
+                        .iter()
+                        .filter_map(|(index, target)| {
+                            let &at = points.get(*index)?;
+                            let id = s
+                                .items
+                                .iter()
+                                .enumerate()
+                                .find(|(id, item)| {
+                                    item.source == target.source && s.stamps[*id] == target.version
+                                })?
+                                .0;
+                            Some((id, at))
+                        })
+                        .collect::<Vec<_>>();
+                    s.desktop.place_created(&created);
+                    drop(s);
+                    self.sync_access();
+                }
+                report
+            }
+        }
+    }
+
     /// Run only the application-owned right-drag confirmation, without
     /// enumerating third-party commands or invoking any selected command.
     pub(crate) fn check_modal_recovery(&self, at: POINT) -> AppResult<()> {
@@ -321,7 +608,8 @@ impl Surface {
         };
         let allowed = unsafe { ClientToScreen(self.hwnd, &mut at) }.as_bool()
             && unsafe { WindowFromPoint(at) } == self.hwnd
-            && self.state.hit(client, true) == Hit::Layout;
+            && self.state.hit(client, true) == Hit::Layout
+            && self.state.can_arrange();
         self.state.feedback(allowed.then_some(client), true);
         if !released {
             let style = if allowed { IDC_ARROW } else { IDC_NO };
@@ -342,7 +630,6 @@ impl Surface {
                 self.state.commit(client);
             }
             self.state.borrow_mut().desktop.cancel();
-            self.state.borrow_mut().committed_layout = false;
             Ok(())
         });
     }
@@ -404,12 +691,7 @@ impl Surface {
             };
             // A successful layout Drop already consumed its gesture. All
             // other outcomes discard only the ghost, never the source files.
-            self.state.borrow_mut().desktop.cancel();
-            self.state.borrow_mut().committed_layout = false;
-            let drop_result = self.state.borrow_mut().drop_result.take();
-            if let Some(done) = drop_result {
-                self.finish_file(done, true)?;
-            }
+            self.finish_drop()?;
             result
         });
         true

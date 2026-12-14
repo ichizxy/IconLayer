@@ -120,7 +120,45 @@ fn entry(id: usize, label: &str) -> MenuEntry {
         key: key(id),
         label: label.into(),
         trail: vec![],
+        origin: Default::default(),
     }
+}
+
+#[test]
+fn collected_path_v1_roundtrip_and_restore() -> AppResult<()> {
+    let mut p = Preferences::default();
+    let roots = [key(1), key(2)];
+    let group = p.create_folder(File, &roots, None, "工具")?;
+    let nested = p.create_folder(File, &roots, Some(&group), "常用")?;
+    let leaf = MenuEntry {
+        origin: MenuOrigin::Leaf(vec![key(1), key(3)]),
+        trail: vec!["Archive".into(), "Extract".into()],
+        ..entry(4, "private.zip")
+    };
+    let old = store::encode(&p)?;
+    p.move_child(&leaf, Some(&nested), None)?;
+    let saved = store::encode(&p)?;
+    let line = format!("child {} {} {}", key(1), key(3), key(4));
+    assert!(saved.contains(&line));
+    assert!(!saved.contains("private") && !saved.contains("Archive"));
+    assert_eq!(store::decode(&saved)?, p);
+    for malformed in [
+        format!("child {}", key(4)),
+        format!("child {} 77", key(1)),
+        format!("child {} {}", key(4), key(4)),
+        format!("{line}\n{line}"),
+    ] {
+        assert!(store::decode(&saved.replace(&line, &malformed)).is_err());
+    }
+    let mut restored = p.clone();
+    restored.move_child(&leaf, None, None)?;
+    assert_eq!(store::encode(&restored)?, old);
+    assert_eq!(store::decode(&old)?, restored);
+    p.dissolve_folder(File, &nested)?;
+    assert!(store::encode(&p)?.contains(&line));
+    p.dissolve_folder(File, &group)?;
+    assert_eq!(p.tree(File, &roots), [item(1), item(2)]);
+    Ok(())
 }
 
 #[test]

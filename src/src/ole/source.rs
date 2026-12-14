@@ -29,6 +29,7 @@ pub(super) struct Outgoing {
     pub sources: Rc<Sources>,
     pub right: bool,
     pub epoch: u64,
+    pub finished_here: std::cell::Cell<bool>,
 }
 
 struct Active(Rc<Registration>);
@@ -237,6 +238,7 @@ impl Controller {
             sources,
             right,
             epoch,
+            finished_here: Default::default(),
         });
         if !state.valid(epoch) || !outgoing.sources.unchanged(&data) || !state.can_commit(epoch) {
             return Err("窗口布局已改变".into());
@@ -287,13 +289,16 @@ impl Controller {
         }
         let mut effect = DROPEFFECT_NONE;
         let result = unsafe { DoDragDrop(&drag.data, &drag.source, drag.allowed, &mut effect) };
+        let outgoing = self.0.source.borrow().clone();
         drop(drag);
         // A move result is not authority to unlink anything: optimized Shell
         // moves have already consumed the files. Re-enumerate on completion.
         if result == DRAGDROP_S_DROP
+            && let Some(source) = outgoing
+            && !source.finished_here.get()
             && let Some(host) = self.0.host.upgrade()
         {
-            host.refresh();
+            host.shell_drop(source.sources.shell_changed(effect, true));
         }
         result.ok().map_err(shell::error)
     }

@@ -24,60 +24,67 @@ pub(super) fn private(
         std::fs::create_dir(&path).map_err(|e| e.to_string())?;
         let item = Bound::directory(&path)?;
         let dir = Bound::directory(&out)?;
-        let class_name = HSTRING::from(format!("RustIconLayer.{name}"));
-        let hwnd = unsafe {
-            let class = WNDCLASSW {
-                hInstance: GetModuleHandleW(None).map_err(error)?.into(),
-                lpszClassName: PCWSTR(class_name.as_ptr()),
-                lpfnWndProc: Some(owner),
-                ..Default::default()
+        with_owner(name, |hwnd| {
+            let mut req = Request {
+                owner: hwnd,
+                layer: false,
+                dir: &dir,
+                at: POINT { x: 60, y: 50 },
+                ..request(&item)
             };
-            if RegisterClassW(&class) == 0 {
-                return Err(error(windows::core::Error::from_thread()));
-            }
-            let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                class.lpszClassName,
-                w!(""),
-                WS_POPUP,
-                24,
-                24,
-                200,
-                200,
-                None,
-                None,
-                Some(class.hInstance),
-                None,
-            )
-            .map_err(error)?;
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-            if !IsWindowVisible(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-            }
-            let _ = SetFocus(Some(hwnd));
-            hwnd
-        };
-        let mut req = Request {
-            owner: hwnd,
-            layer: false,
-            dir: &dir,
-            at: POINT { x: 60, y: 50 },
-            ..request(&item)
-        };
-        let result = test(&mut req, &out);
-        unsafe { DestroyWindow(hwnd) }.map_err(error)?;
-        unsafe {
-            UnregisterClassW(
-                &class_name,
-                Some(GetModuleHandleW(None).map_err(error)?.into()),
-            )
-        }
-        .map_err(error)?;
-        result?;
+            test(&mut req, &out)
+        })?;
         item.validate()?;
         assert!(path.read_dir().map_err(|e| e.to_string())?.next().is_none());
         Ok(())
     })
+}
+
+pub(super) fn with_owner(name: &str, test: impl FnOnce(HWND) -> AppResult<()>) -> AppResult<()> {
+    assert!(crate::check::isolated());
+    let class_name = HSTRING::from(format!("RustIconLayer.{name}"));
+    let hwnd = unsafe {
+        let class = WNDCLASSW {
+            hInstance: GetModuleHandleW(None).map_err(error)?.into(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            lpfnWndProc: Some(owner),
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return Err(error(windows::core::Error::from_thread()));
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class.lpszClassName,
+            w!(""),
+            WS_POPUP,
+            24,
+            24,
+            200,
+            200,
+            None,
+            None,
+            Some(class.hInstance),
+            None,
+        )
+        .map_err(error)?;
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
+        let _ = SetFocus(Some(hwnd));
+        hwnd
+    };
+    let result = test(hwnd);
+    unsafe { DestroyWindow(hwnd) }.map_err(error)?;
+    unsafe {
+        UnregisterClassW(
+            &class_name,
+            Some(GetModuleHandleW(None).map_err(error)?.into()),
+        )
+    }
+    .map_err(error)?;
+    result
 }
 
 const STYLES: [(Mode, presenter::Style); 2] = [
@@ -246,7 +253,7 @@ fn current_desktop_root() -> AppResult<()> {
         shell.layout.as_ref().unwrap().configure(&policy.view)?;
         let rows: Vec<_> = if mode == Mode::Native {
             let controls = files::Session::attach(&shell, &policy, true)?;
-            let group = manager::Group::attach(&shell, &req, false)?;
+            let group = manager::Group::attach(&shell, &req, Some(&policy.view), false)?;
             let mut filter = Filter::new(&req, &shell, group.menu, &controls, &policy);
             filter.init(shell.popup.0)?;
             let root = entries(&shell)?;

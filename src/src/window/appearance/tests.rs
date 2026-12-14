@@ -268,6 +268,7 @@ fn private_editor_group_roundtrip() -> AppResult<()> {
             key: format!("k{id:016x}"),
             label: label.into(),
             trail: vec![],
+            origin: Default::default(),
         };
         let entries = [
             command(1, "使用火绒安全解除占用"),

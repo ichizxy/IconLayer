@@ -14,6 +14,10 @@ pub(crate) struct Organization(pub(super) BTreeMap<MenuScope, Vec<MenuNode>>);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MenuNode {
     Item(String),
+    Child {
+        key: String,
+        parents: Vec<String>,
+    },
     Folder {
         key: String,
         name: String,
@@ -24,7 +28,7 @@ pub(crate) enum MenuNode {
 impl MenuNode {
     pub(crate) fn key(&self) -> &str {
         match self {
-            Self::Item(key) | Self::Folder { key, .. } => key,
+            Self::Item(key) | Self::Child { key, .. } | Self::Folder { key, .. } => key,
         }
     }
 }
@@ -174,6 +178,37 @@ pub(super) fn folder_key(key: &str) -> bool {
 }
 
 impl Preferences {
+    // A preference migration changes neither command identity nor the
+    // user's chosen order. Never merge unrelated already-known placements.
+    pub(super) fn migrate_key(&mut self, scope: MenuScope, old: &str, new: &str) -> bool {
+        let mut changed = false;
+        if let Some(nodes) = self.organization.0.get_mut(&scope)
+            && locate(nodes, new).is_none()
+            && let Some((siblings, i)) = locate(nodes, old)
+            && let MenuNode::Item(key) = &mut siblings[i]
+        {
+            *key = new.into();
+            changed = true;
+        }
+        if self.hidden.remove(&(scope, old.into())) {
+            self.hidden.insert((scope, new.into()));
+            changed = true;
+        }
+        changed
+    }
+
+    pub(super) fn split_history(&mut self) {
+        let scope = MenuScope::Desktop;
+        for (legacy, file, layout) in menu::history_keys() {
+            // A v1 explicit hide applied to both commands. A placement
+            // (including an inherited mask) belongs to the file command.
+            if self.hidden.contains(&(scope, legacy.clone())) {
+                self.hidden.insert((scope, layout));
+            }
+            self.migrate_key(scope, &legacy, &file);
+        }
+    }
+
     /// Only loose commands participate. Preserve the first command's position
     /// and never appropriate a user's existing folder, even a namesake.
     pub(crate) fn auto_group(
@@ -255,12 +290,48 @@ impl Preferences {
     ) -> AppResult<()> {
         let mut nodes = self.project(scope, roots, View::Edit);
         let (siblings, i) = locate(&mut nodes, key).ok_or(MISSING)?;
-        if matches!(&siblings[i], MenuNode::Item(k) if !roots.contains(k)) {
+        if matches!(&siblings[i], MenuNode::Child { .. })
+            || matches!(&siblings[i], MenuNode::Item(k) if !roots.contains(k))
+        {
             return Err(MISSING.into());
         }
         let moving = siblings.remove(i);
         place(&mut nodes, moving, parent, before)?;
         self.organization.0.insert(scope, nodes);
+        Ok(())
+    }
+
+    /// A native leaf has exactly one override, never a new top-level item.
+    /// Removing the override returns it to the provider's original position.
+    pub(crate) fn move_child(
+        &mut self,
+        entry: &MenuEntry,
+        parent: Option<&str>,
+        before: Option<&str>,
+    ) -> AppResult<()> {
+        let MenuOrigin::Leaf(parents) = &entry.origin else {
+            return Err(MISSING.into());
+        };
+        let mut nodes = self
+            .organization
+            .0
+            .get(&entry.scope)
+            .cloned()
+            .ok_or(MISSING)?;
+        if let Some((siblings, i)) = locate(&mut nodes, &entry.key) {
+            if !matches!(&siblings[i], MenuNode::Child { parents: old, .. } if old == parents) {
+                return Err(MISSING.into());
+            }
+            siblings.remove(i);
+        }
+        if parent.is_some() {
+            let node = MenuNode::Child {
+                key: entry.key.clone(),
+                parents: parents.clone(),
+            };
+            place(&mut nodes, node, parent, before)?;
+        }
+        self.organization.0.insert(entry.scope, nodes);
         Ok(())
     }
 
@@ -281,11 +352,15 @@ impl Preferences {
 
     pub(crate) fn dissolve_folder(&mut self, scope: MenuScope, key: &str) -> AppResult<()> {
         let nodes = self.organization.0.get_mut(&scope).ok_or(MISSING)?;
+        let root = nodes.iter().any(|n| n.key() == key);
         let (siblings, i) = locate(nodes, key).ok_or(MISSING)?;
         let MenuNode::Folder { children, .. } = &mut siblings[i] else {
             return Err(MISSING.into());
         };
-        let contents = std::mem::take(children);
+        let mut contents = std::mem::take(children);
+        if root {
+            contents.retain(|n| !matches!(n, MenuNode::Child { .. }));
+        }
         siblings.splice(i..=i, contents);
         self.hidden.remove(&(scope, key.into()));
         if nodes.is_empty() {
@@ -362,6 +437,11 @@ impl Preferences {
             let mut result = Vec::new();
             for node in nodes {
                 match node {
+                    MenuNode::Child { key, .. } => {
+                        if visible(key) {
+                            result.push(node.clone());
+                        }
+                    }
                     MenuNode::Item(key) => {
                         if (remaining.remove(key.as_str()) || view == View::Edit) && visible(key) {
                             result.push(node.clone());

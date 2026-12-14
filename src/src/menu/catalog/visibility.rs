@@ -1,7 +1,7 @@
 //! Keys are for presentation preferences, never for resolving a command.
 //! Neither file names nor changing shell command IDs are written to storage.
 use super::*;
-use crate::settings::{self, MenuEntry, MenuScope};
+use crate::settings::{self, MenuEntry, MenuOrigin, MenuScope};
 use std::collections::HashMap;
 
 pub(in crate::menu) fn scope(items: &[Bound]) -> MenuScope {
@@ -53,6 +53,9 @@ fn key(parent: &str, semantic: &str, occurrence: usize) -> String {
 pub(super) struct Path {
     pub key: String,
     pub trail: Vec<String>,
+    pub keys: Vec<String>,
+    fixed: bool,
+    legacy: Option<String>,
     subject: Option<String>,
 }
 
@@ -94,10 +97,25 @@ impl Path {
     pub fn child(&self, entry: &MenuEntry) -> Self {
         let mut trail = entry.trail.clone();
         trail.push(entry.label.clone());
+        let mut keys = self.keys.clone();
+        keys.push(entry.key.clone());
         Self {
             key: entry.key.clone(),
             trail,
+            keys,
+            fixed: !matches!(entry.origin, MenuOrigin::Branch(_)),
+            legacy: match &entry.origin {
+                MenuOrigin::Branch(old) => old.clone(),
+                _ => None,
+            },
             subject: self.subject.clone(),
+        }
+    }
+
+    pub fn root_path(&self) -> Self {
+        Self {
+            subject: self.subject.clone(),
+            ..Self::default()
         }
     }
 }
@@ -108,7 +126,40 @@ pub(super) fn standard(scope: MenuScope, verb: &str, label: &str) -> MenuEntry {
         key: key("", verb, 0),
         label: title(label),
         trail: vec![],
+        origin: MenuOrigin::Fixed,
     }
+}
+
+// These are preference namespaces, not Shell verbs. A NUL separator keeps
+// even an identically named extension out of the management namespace.
+pub(super) fn file_verb(verb: &str) -> &str {
+    match verb {
+        "undo" => "file\0undo",
+        "redo" => "file\0redo",
+        _ => verb,
+    }
+}
+
+fn layout_verb(verb: &str) -> String {
+    format!("layout\0{verb}")
+}
+
+pub(crate) fn history_keys() -> [(String, String, String); 2] {
+    ["undo", "redo"].map(|v| {
+        (
+            key("", v, 0),
+            key("", file_verb(v), 0),
+            key("", &layout_verb(v), 0),
+        )
+    })
+}
+
+pub(in crate::menu) fn observe_layout(verb: &str, label: &str) -> bool {
+    let mut entry = standard(MenuScope::Desktop, &layout_verb(verb), label);
+    entry.trail.push("桌面管理".into());
+    entry.origin = MenuOrigin::Management;
+    settings::observe_menu(std::slice::from_ref(&entry));
+    !hidden(&entry)
 }
 
 pub(crate) fn default_entries() -> Vec<MenuEntry> {
@@ -164,14 +215,29 @@ pub(super) fn describe(
     previous: Option<&mut Survivors>,
 ) -> Vec<Option<MenuEntry>> {
     let mut siblings = HashMap::<String, Vec<(usize, String)>>::new();
+    // A blank, disabled or owner-drawn alias still makes a verb ambiguous.
+    let mut verbs = HashMap::new();
+    let mut captions = HashMap::new();
+    let legacy_parent = if path.keys.is_empty() {
+        Some("")
+    } else {
+        path.legacy.as_deref()
+    };
+    let has_ansi = rows.iter().any(|item| item.ansi);
     let mut entries = vec![None; rows.len()];
     for (i, item) in rows.iter().enumerate() {
         if item.separator {
             continue;
         }
+        if let Some(verb) = item.raw.as_deref() {
+            *verbs.entry(verb).or_insert(0) += 1;
+        }
         let label = path.label(&item.name);
         if label.is_empty() {
             continue;
+        }
+        if has_ansi {
+            *captions.entry(label.to_lowercase()).or_insert(0) += 1;
         }
         let semantic = if item.id == EMPTY_BIN || item.verb == Some("empty") {
             "empty".to_string()
@@ -199,17 +265,75 @@ pub(super) fn describe(
                     .eq(positions.iter().map(|(i, _)| slot(*i)))
             });
         let track = previous.is_some() && (positions.len() > 1 || prior.is_some());
+        let unique = positions.len() == 1 && prior.is_none() && !path.fixed;
         let mut retained = Vec::new();
         for (index, (i, mut label)) in positions.into_iter().enumerate() {
             let n = prior.map_or(index, |old| old[index].ordinal);
             if n != 0 {
                 label.push_str(&format!(" ({})", n + 1));
             }
+            let item = &rows[i];
+            let reliable = unique
+                && !item.special
+                && n == 0
+                && item.raw.as_deref().is_none_or(|v| verbs[v] == 1);
+            let current = key(&path.key, &semantic, n);
+            // Before GCS_VERBA support these preferences used the caption
+            // fallback. Translate only a one-to-one match, including its
+            // old parent path. Never use the old key as a command binding.
+            let legacy = legacy_parent.filter(|_| reliable).and_then(|parent| {
+                if item.ansi {
+                    let caption = label.to_lowercase();
+                    if captions.get(&caption) != Some(&1)
+                        || files::prohibited(item.raw.as_deref(), true)
+                    {
+                        return None;
+                    }
+                    let kind = if item.child.is_invalid() {
+                        "leaf"
+                    } else {
+                        "group"
+                    };
+                    Some(key(parent, &format!("{kind}:{caption}"), 0))
+                } else if parent != path.key {
+                    Some(key(parent, &semantic, 0))
+                } else if !item.child.is_invalid() {
+                    Some(current.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(old) = &legacy
+                && *old != current
+            {
+                settings::migrate_key(scope, old, &current);
+            }
+            let origin = if !reliable {
+                MenuOrigin::Fixed
+            } else if !item.child.is_invalid() {
+                MenuOrigin::Branch(legacy)
+            } else if !path.keys.is_empty()
+                && item.raw.as_deref().is_some_and(|v| {
+                    // A label or a provider's numeric token is never enough.
+                    v.bytes().any(|b| b.is_ascii_alphabetic())
+                        && v.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-{}".contains(&b))
+                        && !v.starts_with("0x")
+                        && !files::prohibited(Some(v), true)
+                        && files::command(v).is_none()
+                        && !matches!(v, "open" | "groupby" | "view" | "arrange")
+                })
+            {
+                MenuOrigin::Leaf(path.keys.clone())
+            } else {
+                MenuOrigin::Fixed
+            };
             let entry = MenuEntry {
                 scope,
-                key: key(&path.key, &semantic, n),
+                key: current,
                 label,
                 trail: path.trail.clone(),
+                origin,
             };
             if track && !hidden(&entry) {
                 retained.push(Survivor {
@@ -245,6 +369,46 @@ pub(super) fn hidden(entry: &MenuEntry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unique_canonical_children_can_be_collected() {
+        let path = Path {
+            keys: vec![String::from("parent")],
+            ..Default::default()
+        };
+        let origin = |raw: &str| {
+            let mut entries = identify(
+                MenuScope::File,
+                &path,
+                &[Entry {
+                    name: "同名".into(),
+                    raw: Some(raw.into()),
+                    verb: known(raw),
+                    ..Default::default()
+                }],
+            );
+            entries.pop().unwrap().unwrap().origin
+        };
+        for raw in [
+            "123",
+            "0xf2",
+            "显示名称",
+            "execute me",
+            "open",
+            "rename",
+            "copy",
+            "paste",
+            "cut",
+            "delete",
+            "empty",
+            "emptyrecyclebin",
+            "undo",
+            "redo",
+        ] {
+            assert_eq!(origin(raw), MenuOrigin::Fixed, "{raw}");
+        }
+        assert_eq!(origin("vendor.unpack"), MenuOrigin::Leaf(path.keys));
+    }
     #[test]
     fn interpolated_archive_labels_do_not_key_on_the_current_file() {
         let caption = |subject: &str, label: &str| {

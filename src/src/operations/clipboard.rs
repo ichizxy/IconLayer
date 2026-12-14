@@ -29,11 +29,41 @@ pub(super) struct Offer {
     pub cut: bool,
     pub data: IDataObject,
     active: Rc<Cell<bool>>,
+    // A remaining subset is an internal retry lease. The OLE data object
+    // still describes the original selection; never acknowledge a subset
+    // as a successful move of that whole selection.
+    pub(super) remainder: bool,
     pub(super) sequence: Option<u32>,
     clock: fn() -> u32,
 }
 
 impl Clipboard {
+    pub(super) fn finish(&self, offer: &Offer, pending: Vec<Bound>, moved_all: bool) {
+        let current = offer.current();
+        offer.consume(current && moved_all && !offer.remainder);
+        if !current || pending.is_empty() {
+            return;
+        }
+        let mut next = offer.clone();
+        next.items = pending;
+        next.active = Rc::new(Cell::new(true));
+        next.remainder = true;
+        // Invalidate every clone of the previous offer, including its
+        // outbound IDataObject. Do not overwrite a newer clipboard owner.
+        let slot = if offer.sequence.is_some() {
+            &self.external
+        } else {
+            &self.owned
+        };
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|o| Rc::ptr_eq(&o.active, &offer.active))
+        {
+            *slot = Some(next);
+        }
+    }
+
     pub fn pending(&self) -> bool {
         let owned = self.owned.borrow().clone();
         owned.is_some_and(|o| o.validated().is_ok())
@@ -57,6 +87,19 @@ impl Clipboard {
 }
 
 impl Offer {
+    #[cfg(test)]
+    pub(super) fn private(items: &[Bound], cut: bool) -> AppResult<Self> {
+        Ok(Self {
+            items: items.to_vec(),
+            cut,
+            data: unsafe { SHCreateDataObject(None, None, None) }.map_err(shell::error)?,
+            sequence: None,
+            active: Rc::new(Cell::new(true)),
+            remainder: false,
+            clock: || 0,
+        })
+    }
+
     fn validated(self) -> AppResult<Self> {
         if !self.active.get() || !unique(&self.items) {
             return Err("源已改变，请重新选择".into());
@@ -116,6 +159,40 @@ pub(super) fn signal(data: &IDataObject, name: PCWSTR, value: u32) -> AppResult<
     Ok(())
 }
 
+// Recycling was performed by the target. A MOVE receipt could instruct
+// the source to delete the originals a second time.
+pub(crate) fn acknowledge_recycle(data: &IDataObject) -> AppResult<()> {
+    signal(data, CFSTR_PERFORMEDDROPEFFECT, DROPEFFECT_NONE.0)
+}
+
+#[test]
+fn recycle_acknowledges_none_only_on_the_supplied_object() -> AppResult<()> {
+    let _sta = shell::Apartment::enter()?;
+    unsafe {
+        let data = SHCreateDataObject(None, None, None).map_err(shell::error)?;
+        signal(&data, CFSTR_PREFERREDDROPEFFECT, DROPEFFECT_MOVE.0)?;
+        super::acknowledge_recycle(&data)?;
+        assert!(preferred(&data)?);
+        assert_ne!(data.QueryGetData(&format(CFSTR_PASTESUCCEEDED)?), S_OK);
+        let mut medium = data
+            .GetData(&format(CFSTR_PERFORMEDDROPEFFECT)?)
+            .map_err(shell::error)?;
+        let handle = medium.u.hGlobal;
+        let raw = GlobalLock(handle).cast::<u32>();
+        let value = if !raw.is_null() && GlobalSize(handle) >= 4 {
+            Some(raw.read_unaligned())
+        } else {
+            None
+        };
+        if !raw.is_null() {
+            let _ = GlobalUnlock(handle);
+        }
+        ReleaseStgMedium(&mut medium);
+        assert_eq!(value, Some(DROPEFFECT_NONE.0));
+    }
+    Ok(())
+}
+
 pub(super) fn preferred(data: &IDataObject) -> AppResult<bool> {
     let fmt = format(CFSTR_PREFERREDDROPEFFECT)?;
     unsafe {
@@ -146,6 +223,13 @@ pub(super) fn preferred(data: &IDataObject) -> AppResult<bool> {
 }
 
 impl Operations {
+    pub(super) fn offer_current(&self, offer: &Offer) -> bool {
+        (!self.live
+            || offer.sequence.is_some()
+            || unsafe { current_clipboard(offer.data.as_raw()) } == S_OK)
+            && offer.current()
+    }
+
     // Called only from an explicit menu/command. Never open or pull data
     // just to determine whether a paste action should be offered.
     pub(super) fn can_paste(&self) -> bool {
@@ -155,6 +239,11 @@ impl Operations {
         let saved = self.clip.owned.borrow().clone();
         if let Some(c) = saved
             && unsafe { current_clipboard(c.data.as_raw()) } == S_OK
+        {
+            return c.validated().is_ok();
+        }
+        if let Some(c) = self.clip.external.borrow().clone()
+            && c.sequence == Some(unsafe { GetClipboardSequenceNumber() })
         {
             return c.validated().is_ok();
         }
@@ -232,6 +321,7 @@ impl Operations {
                 cut,
                 data,
                 active,
+                remainder: false,
                 sequence: None,
                 clock: || 0,
             },
@@ -283,6 +373,7 @@ impl Operations {
             cut,
             data,
             active: Rc::new(Cell::new(true)),
+            remainder: false,
             sequence: Some(seq),
             clock,
         };

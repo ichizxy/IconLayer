@@ -39,6 +39,8 @@ impl Surface {
                     index,
                     name: s.items[index].name.clone(),
                     rect: client(r),
+                    native_image: s.desktop.native_pixels().then(|| client(f.icon)),
+                    layer: f.layer,
                     selected: f.selected,
                     focused: f.focused,
                     enabled: enabled && (available || s.placeholder(index)),

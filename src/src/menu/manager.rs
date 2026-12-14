@@ -1,7 +1,8 @@
 //! The application contributes exactly one root group. Its IDs are outside
 //! the range handed to QueryContextMenu and are checked against the live tree.
 use super::*;
-use windows::core::w;
+use crate::model::LayoutAction;
+use windows::core::{HSTRING, w};
 
 const SETTINGS: u32 = 0x8500;
 const SYSTEM: u32 = 0x8501;
@@ -12,15 +13,53 @@ pub(super) fn offers_icon(req: &Request<'_>) -> bool {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct History {
+    id: u32,
+    pub title: &'static str,
+    pub choice: Choice,
+}
+
+// Only layout history lives under Desktop Management. Visibility is
+// independent of the file history even when the shortcut is shared.
+pub(super) fn history(view: Option<&Arrangement>, complete: bool) -> [Option<History>; 2] {
+    let Some(view) = view else { return [None; 2] };
+    [
+        (
+            view.undo,
+            0x8503,
+            "撤销布局(&U)\tCtrl+Z",
+            LayoutAction::Undo,
+        ),
+        (
+            view.redo,
+            0x8504,
+            "重做布局(&D)\tCtrl+Y",
+            LayoutAction::Redo,
+        ),
+    ]
+    .map(|(available, id, title, action)| {
+        let choice = Choice::Application(Action::Layout(action));
+        (available && (complete || catalog::observe_layout(choice.tag(), title)))
+            .then_some(History { id, title, choice })
+    })
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Group {
     pub menu: HMENU,
     pub selector: HMENU,
     complete: bool,
     icon: bool,
+    history: [Option<History>; 2],
 }
 
 impl Group {
-    pub fn attach(native: &Native, req: &Request<'_>, complete: bool) -> AppResult<Self> {
+    pub fn attach(
+        native: &Native,
+        req: &Request<'_>,
+        view: Option<&Arrangement>,
+        complete: bool,
+    ) -> AppResult<Self> {
         let root = native.popup.0;
         let popup = if let Some(layout) = &native.layout {
             layout.management.take().ok_or("菜单组已使用")?
@@ -28,6 +67,11 @@ impl Group {
             Popup(unsafe { CreatePopupMenu() }.map_err(error)?)
         };
         let menu = popup.0;
+        let history = history(view.filter(|_| native.layout.is_some()), complete);
+        for row in history.iter().flatten() {
+            unsafe { AppendMenuW(menu, MF_STRING, row.id as _, &HSTRING::from(row.title)) }
+                .map_err(error)?;
+        }
         let icon = offers_icon(req);
         if icon {
             unsafe { AppendMenuW(menu, MF_STRING, ICON as _, w!("更改图标(&I)…")) }
@@ -52,12 +96,15 @@ impl Group {
             selector,
             complete,
             icon,
+            history,
         })
     }
 
     pub fn resolve(self, root: HMENU, id: u32) -> AppResult<Option<Choice>> {
         let (parent, choice) = if let Some(mode) = Mode::from_id(id) {
             (self.selector, Choice::Switch(mode))
+        } else if let Some(row) = self.history.iter().flatten().find(|row| row.id == id) {
+            (self.menu, row.choice)
         } else if id == ICON && self.icon {
             (self.menu, Choice::Application(Action::CustomizeIcon))
         } else if id == SETTINGS {

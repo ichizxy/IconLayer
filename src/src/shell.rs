@@ -18,7 +18,7 @@ use std::{
     ffi::OsString,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread,
@@ -148,6 +148,7 @@ pub struct Images {
     retry: bool,
     sources: Vec<Bound>,
     generation: Arc<AtomicU64>,
+    thumbnails: Arc<AtomicBool>,
     bin: Option<recycle::Watch>,
     tx: Option<SyncSender<(u64, Request)>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -244,6 +245,7 @@ impl Images {
             sources: vec![],
             bin: None,
             generation: Arc::new(AtomicU64::new(0)),
+            thumbnails: Arc::new(AtomicBool::new(false)),
             tx: None,
             worker: None,
             rx: mpsc::channel().1,
@@ -290,7 +292,9 @@ impl Images {
     }
 
     pub fn bound(sources: Vec<Bound>, thumbnails: bool) -> AppResult<Self> {
-        Self::with_previews(sources, move |_| thumbnails, recycle::occupied)
+        let images = Self::with_previews(sources, |_| true, recycle::occupied)?;
+        images.thumbnails.store(thumbnails, Ordering::Release);
+        Ok(images)
     }
 
     // Windows supplies the artwork for a populated folder as a thumbnail
@@ -315,6 +319,8 @@ impl Images {
     ) -> AppResult<Self> {
         let generation = Arc::new(AtomicU64::new(0));
         let current = generation.clone();
+        let thumbnails = Arc::new(AtomicBool::new(true));
+        let enabled = thumbnails.clone();
         let (tx, jobs) = mpsc::sync_channel::<(u64, Request)>(MAX_JOBS);
         let (send, rx) = mpsc::channel();
         let (started, init) = mpsc::channel();
@@ -324,16 +330,17 @@ impl Images {
                 let apartment = Apartment::enter();
                 let _ = started.send(apartment.as_ref().map(|_| ()).map_err(Clone::clone));
                 let Ok(_com) = apartment else { return };
+                let allow = |item: &Bound| enabled.load(Ordering::Acquire) && previews(item);
                 for (epoch, request) in jobs {
                     if epoch != current.load(Ordering::Acquire) {
                         continue;
                     }
                     let result = match request {
                         Request::Image(key, target) => Reply::Image(decode(&target, key, |name| {
-                            load(name, key, previews(&target))
+                            load(name, key, allow(&target))
                         })),
                         Request::Custom(key, target, full, art) => {
-                            custom::load(key, &target, full, art, previews(&target))
+                            custom::load(key, &target, full, art, allow(&target))
                         }
                         Request::BinIcon(key, full) => {
                             Reply::BinIcon(recycle::icon(key, full), full)
@@ -357,6 +364,7 @@ impl Images {
             sources,
             bin: None,
             generation,
+            thumbnails,
             tx: Some(tx),
             worker: Some(worker),
             rx,
@@ -371,15 +379,37 @@ impl Images {
 
     // One STA per surface. Revision checks both before decoding and
     // before installation protect even a reused (row, size) cache key.
-    pub fn replace(&mut self, sources: Vec<Bound>, mapping: &[Option<usize>]) {
+    fn cancel_requests(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.pending.clear();
+        self.retry = false;
+    }
+
+    // A fresh Shell read invalidates jobs, not the pixels currently on screen.
+    // Keep the configured artwork, badges and every DPI variant until replaced.
+    pub(crate) fn refresh(&mut self, thumbnails: Option<bool>) {
+        if self.tx.is_none() {
+            return;
+        }
+        self.cancel_requests();
+        if let Some(enabled) = thumbnails {
+            self.thumbnails.store(enabled, Ordering::Release);
+        }
+        if let Some(bin) = &mut self.bin {
+            bin.rebind(&self.sources);
+        }
+        for cached in self.ready.values_mut() {
+            cached.reload = true;
+        }
+    }
+
+    pub fn replace(&mut self, sources: Vec<Bound>, mapping: &[Option<usize>]) {
+        self.cancel_requests();
         if let Some(bin) = &mut self.bin {
             bin.rebind(&sources);
         }
-        self.pending.clear();
         self.visible.clear();
         self.bytes = 0;
-        self.retry = false;
         let mut old = std::mem::take(&mut self.ready);
         let mut remap = HashMap::new();
         for (id, prior) in mapping.iter().enumerate() {
@@ -408,7 +438,8 @@ impl Images {
         if self.pending.len() >= MAX_JOBS
             || self.ready.get(&key).is_some_and(|entry| !entry.reload)
             || self.pending.contains(&key)
-            || self.ready.len() + self.pending.len() >= MAX_IMAGES
+            || (self.ready.len() + self.pending.len() >= MAX_IMAGES
+                && !self.ready.contains_key(&key))
         {
             return;
         }
@@ -505,6 +536,7 @@ impl Images {
 
     pub fn poll(&mut self) -> bool {
         let mut changed = std::mem::take(&mut self.retry);
+        let saturated = self.pending.len() == MAX_JOBS;
         while let Ok((epoch, reply)) = self.rx.try_recv() {
             if epoch != self.generation.load(Ordering::Relaxed) {
                 continue;
@@ -538,11 +570,19 @@ impl Images {
                     continue;
                 }
             }
-            if let Some(old) = self.ready.remove(&entry.key) {
-                self.bytes -= old.value.bytes();
-            }
-            if self.bytes + entry.bytes() > IMAGE_BYTES {
+            let old_bytes = self
+                .ready
+                .get(&entry.key)
+                .map_or(0, |old| old.value.bytes());
+            if self.bytes - old_bytes + entry.bytes() > IMAGE_BYTES {
                 self.reclaim();
+            }
+            if let Some(old) = self.ready.get_mut(&entry.key) {
+                if self.bytes - old.value.bytes() + entry.bytes() > IMAGE_BYTES {
+                    old.reload = false;
+                    continue;
+                }
+                self.bytes -= old.value.bytes();
             }
             if self.bytes + entry.bytes() > IMAGE_BYTES {
                 entry.image = None;
@@ -566,7 +606,9 @@ impl Images {
             changed = true;
         }
         self.poll_bin();
-        changed
+        // A whole refresh batch may fail without changing any pixel. In
+        // that case prepare() still has to submit the next visible batch.
+        changed || (saturated && self.pending.len() < MAX_JOBS)
     }
 
     // Split cancellation from the COM-aware wait. The window must release
@@ -629,6 +671,7 @@ fn a_late_thumbnail_cannot_clear_a_new_request_or_overwrite_new_pixels() {
         tx: Some(tx),
         rx,
         generation: Arc::new(AtomicU64::new(0)),
+        thumbnails: Arc::new(AtomicBool::new(true)),
         worker: None,
     };
     cache.get(0, 72);

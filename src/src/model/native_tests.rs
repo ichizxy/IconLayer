@@ -39,6 +39,74 @@ fn exact(d: &Desktop, id: usize, p: Point) {
 }
 
 #[test]
+fn compact_gap_tracks_move_history_arrangement_and_title_metrics() -> Result<(), String> {
+    let panels = || {
+        vec![
+            screen("main", 0, 0, 230, 280, 144, 2),
+            screen("second", 230, 0, 460, 280, 96, 2),
+        ]
+    };
+    let a = point(20, 98);
+    let b = point(20, 206);
+    let mut d = import(native(vec![Some(b), Some(a)], false, false), panels());
+    let gap = point(57, 190);
+    let raised = d.icon_frame(1).label;
+    assert_eq!(raised.bottom, a.y);
+    assert_eq!(d.hit(gap), Some(0));
+    drag(&mut d, 0, point(350, 80));
+    assert_eq!(d.icon_frame(0).dpi, 96);
+    assert_eq!(d.hit(gap), Some(1));
+    d.apply(Undo)?;
+    exact(&d, 0, b);
+    assert_eq!(d.icon_frame(1).label, raised);
+    assert_eq!(d.hit(gap), Some(0));
+    d.apply(Redo)?;
+    assert_eq!(d.hit(gap), Some(1));
+    d.apply(Undo)?;
+    let labels = |dpi| {
+        Ok(MeasuredLabels {
+            line_px: px(dpi, 12),
+            labels: vec![vec!["a".into()], vec!["b".into()]],
+            titles: Vec::new(),
+        })
+    };
+    d.refresh_labels(labels)?;
+    assert!(d.icon_frame(1).label.top >= a.y + 74);
+    assert_eq!(d.hit(point(57, 180)), Some(1));
+    assert_eq!(d.hit(point(57, 200)), Some(0));
+    d.arrange(&[1, 0])?;
+    for id in 0..2 {
+        let center = d.center(d.cells[id]);
+        assert!(d.icon_frame(id).icon.contains(center));
+        assert_eq!(d.hit(center), Some(id));
+    }
+    println!("PASS compact gap: 144→96 DPI drag, undo/redo, remeasure, arrange");
+    Ok(())
+}
+
+#[test]
+fn compact_gap_never_moves_text_onto_another_image() {
+    let points = [point(20, 7), point(20, 98), point(20, 206)];
+    let mut d = import(
+        native(points.map(Some).into(), false, false),
+        vec![screen("main", 0, 0, 230, 280, 144, 3)],
+    );
+    let gap = point(57, 190);
+    assert!(d.icon_frame(1).lines.is_empty());
+    assert_eq!(d.hit(gap), Some(2));
+    d.move_to(point(57, 135));
+    assert_eq!(d.hit(gap), Some(1));
+    assert!(d.icon_frame(2).lines.is_empty());
+    d.key(Key::End, PLAIN);
+    assert_eq!(d.hit(gap), Some(2));
+    d.key(Key::Up, CTRL);
+    assert_eq!(d.hit(gap), Some(1));
+    for (id, p) in points.into_iter().enumerate() {
+        exact(&d, id, p);
+    }
+}
+
+#[test]
 fn label_changes_keep_native_homes_hits_and_undo_across_mixed_dpi() -> Result<(), String> {
     use crate::text::{Font, MAX_LABEL_PT};
     let points = [point(20, 7), point(20, 157), point(480, 7), point(480, 157)];

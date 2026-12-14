@@ -1,6 +1,6 @@
 //! Modal icon cropper on the surface STA. The tray owner stays enabled and
-//! the full thread queue is pumped throughout; only Save returns a change.
-use super::{Change, SIDE, codec};
+//! the full thread queue is pumped throughout; only explicit actions commit.
+use super::{Change, Pending, SIDE, codec};
 use crate::{AppResult, pixels::Image, shell::error, text::Font};
 use std::cell::{Cell, RefCell};
 use windows::{
@@ -35,7 +35,12 @@ const STAGE: i32 = 11;
 const ZOOM: i32 = 12;
 const RESET: i32 = 13;
 const RESTORE: i32 = 14;
-const CONTROLS: [i32; 7] = [SELECT, STAGE, ZOOM, RESET, RESTORE, SAVE, CANCEL];
+const CLEAN: i32 = 15;
+const CONFIRM: i32 = 16;
+const NOTICE: i32 = 17;
+const CONTROLS: [i32; 10] = [
+    SELECT, STAGE, ZOOM, RESET, RESTORE, CLEAN, NOTICE, CONFIRM, SAVE, CANCEL,
+];
 const PREVIEW: i32 = 20;
 const PERCENT: i32 = 21;
 const FOOTER: i32 = 22;
@@ -60,6 +65,8 @@ struct Dialog<'a> {
     layout: Cell<Layout>,
     font: RefCell<Font>,
     customized: bool,
+    count: usize,
+    prompt: Cell<Option<Prompt>>,
     picked: Cell<bool>,
     restore: Cell<bool>,
     image: RefCell<Image>,
@@ -68,6 +75,18 @@ struct Dialog<'a> {
     wheel: Cell<i32>,
     picker: RefCell<Option<IFileOpenDialog>>,
     result: RefCell<Option<AppResult<Option<Change>>>>,
+}
+
+#[derive(Clone, Copy)]
+enum Prompt {
+    Manual,
+    Full,
+}
+
+pub(crate) struct Options<'a> {
+    pub custom: bool,
+    pub count: usize,
+    pub prepare: &'a dyn Fn(Change) -> AppResult<Pending>,
 }
 
 #[cfg(test)]
@@ -90,12 +109,40 @@ pub(crate) fn edit(
     dpi: u32,
     title: &str,
     current: &Image,
-    customized: bool,
+    options: Options<'_>,
     check: &dyn Fn() -> AppResult<()>,
-) -> AppResult<Option<Change>> {
+) -> AppResult<Option<(Pending, bool)>> {
     check()?;
     let layout = Layout::monitor(dpi, anchor, None)?;
-    Dialog::open(owner, layout, title, current, customized, check)?.run(owner)
+    let dialog = Dialog::open(
+        owner,
+        layout,
+        title,
+        current,
+        options.custom,
+        options.count,
+        check,
+    )?;
+    // Retain the exact crop while offering cleanup. Neither the edit nor
+    // the removal reaches the store until both can be committed together.
+    let mut retry = None;
+    while let Some(change) = dialog.run(owner)? {
+        if matches!(change, Change::Clean) {
+            let pending = match dialog.prompt.get() {
+                Some(Prompt::Full) => retry.take().ok_or("没有待保存的图标")?,
+                Some(Prompt::Manual) => (options.prepare)(change)?,
+                None => return Err("清理未确认".into()),
+            };
+            return Ok(Some((pending, true)));
+        }
+        let pending = (options.prepare)(change)?;
+        if options.count == 0 || !pending.full() {
+            return Ok(Some((pending, false)));
+        }
+        retry = Some(pending);
+        dialog.show_prompt(Some(Prompt::Full))?;
+    }
+    Ok(None)
 }
 
 fn font(layout: Layout) -> AppResult<Font> {
@@ -130,6 +177,7 @@ impl<'a> Dialog<'a> {
         title: &str,
         current: &Image,
         customized: bool,
+        count: usize,
         check: &'a dyn Fn() -> AppResult<()>,
     ) -> AppResult<Box<Self>> {
         if current.w.min(current.h) <= 0
@@ -183,6 +231,8 @@ impl<'a> Dialog<'a> {
                 hwnd,
                 check,
                 customized,
+                count,
+                prompt: Cell::default(),
                 layout: Cell::new(layout),
                 font: RefCell::new(font),
                 image: RefCell::new(current.clone()),
@@ -207,6 +257,9 @@ impl<'a> Dialog<'a> {
                     ),
                     RESET => (WC_BUTTON, w!("重置裁剪"), 0),
                     RESTORE => (WC_BUTTON, w!("恢复原图"), 0),
+                    CLEAN => (WC_BUTTON, w!("清理旧图标"), 0),
+                    CONFIRM => (WC_BUTTON, w!("清理"), 0),
+                    NOTICE => (WC_STATIC, w!(""), 0),
                     SAVE => (WC_BUTTON, w!("保存"), BS_DEFPUSHBUTTON as u32),
                     _ => (WC_BUTTON, w!("取消"), 0),
                 };
@@ -214,7 +267,14 @@ impl<'a> Dialog<'a> {
                     WINDOW_EX_STYLE(0),
                     class,
                     text,
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(style),
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | if id == NOTICE {
+                            WINDOW_STYLE(0)
+                        } else {
+                            WS_TABSTOP
+                        }
+                        | WINDOW_STYLE(style),
                     0,
                     0,
                     0,
@@ -228,8 +288,7 @@ impl<'a> Dialog<'a> {
             }
             send(dialog.child(ZOOM), TBM_SETRANGEMAX, 1, 1000);
             send(dialog.child(ZOOM), TBM_SETPAGESIZE, 0, 30);
-            dialog.arrange()?;
-            dialog.restore_mode(false)?;
+            dialog.show_prompt(None)?;
             if SetTimer(Some(hwnd), 1, 250, None) == 0 {
                 return Err("无法启动图标编辑器".into());
             }
@@ -254,7 +313,7 @@ impl<'a> Dialog<'a> {
         let layout = self.layout.get();
         let font = self.font.borrow().0;
         for id in CONTROLS {
-            let r = layout.at(id);
+            let r = layout.control(id, self.prompt.get(), self.customized);
             let hwnd = self.child(id);
             send(hwnd, WM_SETFONT, font.0 as usize, 0);
             unsafe {
@@ -301,7 +360,7 @@ impl<'a> Dialog<'a> {
     // A system preview may already include a shortcut badge. Never bake it
     // into a new custom image. A previously saved crop is a clean source.
     fn editable(&self) -> bool {
-        !self.restore.get() && (self.customized || self.picked.get())
+        self.prompt.get().is_none() && !self.restore.get() && (self.customized || self.picked.get())
     }
 
     fn update(&self, crop: Crop) {
@@ -322,6 +381,7 @@ impl<'a> Dialog<'a> {
             let _ = EnableWindow(self.child(ZOOM), editing);
             let _ = EnableWindow(self.child(RESET), editing && dirty);
             let _ = EnableWindow(self.child(SAVE), save);
+            let _ = EnableWindow(self.child(CLEAN), !save);
         }
         invalidate(self.child(STAGE));
         invalidate(self.hwnd);
@@ -338,6 +398,14 @@ impl<'a> Dialog<'a> {
         self.end_drag();
         self.restore.set(restore);
         unsafe {
+            let _ = ShowWindow(
+                self.child(CLEAN),
+                if self.count > 0 && !restore {
+                    SW_SHOWNA
+                } else {
+                    SW_HIDE
+                },
+            );
             let _ = ShowWindow(
                 self.child(RESTORE),
                 if self.customized && !restore {
@@ -365,11 +433,67 @@ impl<'a> Dialog<'a> {
         Ok(())
     }
 
+    fn show_prompt(&self, prompt: Option<Prompt>) -> AppResult<()> {
+        self.end_drag();
+        self.prompt.set(prompt);
+        self.arrange()?;
+        unsafe {
+            for id in CONTROLS {
+                let visible = if prompt.is_some() {
+                    matches!(id, NOTICE | CONFIRM | CANCEL)
+                } else {
+                    !matches!(id, NOTICE | CONFIRM)
+                };
+                let _ = ShowWindow(self.child(id), if visible { SW_SHOWNA } else { SW_HIDE });
+            }
+            if let Some(reason) = prompt {
+                let (prefix, action) = match reason {
+                    Prompt::Manual => ("", w!("清理")),
+                    Prompt::Full => ("自定义图标空间已满。\r\n\r\n", w!("清理并保存")),
+                };
+                let notice = format!(
+                    "{prefix}清理已移出桌面的 {} 个自定义图标？\r\n\r\n不删除文件。移回桌面后将使用默认图标。",
+                    self.count
+                );
+                SetWindowTextW(self.child(NOTICE), &HSTRING::from(notice)).map_err(error)?;
+                SetWindowTextW(self.child(CONFIRM), action).map_err(error)?;
+                SetWindowTextW(self.child(CANCEL), w!("返回")).map_err(error)?;
+                let _ = SetFocus(Some(self.child(CANCEL)));
+            } else {
+                self.restore_mode(self.restore.get())?;
+                if !self.restore.get() && IsWindowVisible(self.hwnd).as_bool() {
+                    let _ = SetFocus(Some(self.child(if self.editable() {
+                        STAGE
+                    } else {
+                        SELECT
+                    })));
+                }
+            }
+        }
+        invalidate(self.hwnd);
+        Ok(())
+    }
+
     fn command(&self, id: i32) -> AppResult<()> {
         if self.done() || self.picker.borrow().is_some() {
             return Ok(());
         }
+        if self.prompt.get().is_some() {
+            match id {
+                CANCEL => self.show_prompt(None)?,
+                CONFIRM => self.finish(Ok(Some(Change::Clean))),
+                _ => {}
+            }
+            return Ok(());
+        }
         match id {
+            CLEAN
+                if self.count > 0
+                    && !self.restore.get()
+                    && unsafe { IsWindowEnabled(self.child(CLEAN)) }.as_bool() =>
+            {
+                self.show_prompt(Some(Prompt::Manual))?
+            }
             CANCEL if self.restore.get() => self.restore_mode(false)?,
             CANCEL => self.finish(Ok(None)),
             RESTORE if self.customized => self.restore_mode(true)?,
@@ -527,6 +651,11 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     Ok(())
                 }
                 WM_ERASEBKGND => return LRESULT(1),
+                WM_CTLCOLORSTATIC if HWND(l.0 as _) == d.child(NOTICE) => {
+                    SetBkColor(HDC(w.0 as _), COLORREF(GetSysColor(COLOR_WINDOW)));
+                    SetTextColor(HDC(w.0 as _), COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
+                    return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+                }
                 WM_PAINT | WM_PRINTCLIENT => return d.paint(hwnd, msg, w),
                 _ => return DefWindowProcW(hwnd, msg, w, l),
             };

@@ -94,6 +94,7 @@ enum Mode {
     Open,
     File,
     Rescan,
+    Display,
 }
 
 // Resolve input authority once; a supervised review has local layout
@@ -155,12 +156,14 @@ pub struct State {
     focused: bool,
     press: Option<Press>,
     rescan_at: Option<Instant>,
+    refresh_requested: bool,
     pub session: Option<Weak<crate::live::Session>>,
     inbound_fixture: Option<OsString>,
     files: Rc<crate::operations::Operations>,
     samples: bool,
-    committed_layout: bool,
-    drop_result: Option<AppResult<crate::operations::Outcome>>,
+    drop_result: Option<transfer::DropResult>,
+    external_result: Option<AppResult<crate::operations::Outcome>>,
+    drop_focus: transfer::DropFocus,
     was_shown: bool,
     suspended: bool,
     revision: u64,
@@ -268,6 +271,7 @@ impl State {
             focused: false,
             press: None,
             rescan_at: None,
+            refresh_requested: false,
             session: None,
             inbound_fixture: None,
             files: Rc::new(crate::operations::Operations::new(
@@ -275,8 +279,9 @@ impl State {
                 layer && !restricted,
             )?),
             samples,
-            committed_layout: false,
             drop_result: None,
+            external_result: None,
+            drop_focus: Default::default(),
             was_shown: false,
             suspended: false,
             revision: 0,
@@ -332,6 +337,17 @@ impl State {
 
     pub fn rescan_pending(&self) -> bool {
         self.rescan_at.is_some()
+    }
+
+    fn refresh_visuals(&mut self, same_rows: bool, thumbnails: Option<bool>) -> AppResult<()> {
+        // A relist already measured all rows. With an unchanged catalog the
+        // configured font can be identical while its Windows defaults changed.
+        if same_rows {
+            self.layout.refresh_labels(&self.items, &mut self.desktop)?;
+        }
+        self.canvas.refresh_labels();
+        self.images.refresh(thumbnails);
+        Ok(())
     }
 
     pub fn resize(&mut self, layout: Layout) -> AppResult<()> {
@@ -481,6 +497,9 @@ impl Surface {
     }
 
     fn rescan(&self, force: bool) -> AppResult<()> {
+        if force {
+            self.state.borrow_mut().refresh_requested = true;
+        }
         self.rescan_after(force, None)
     }
 
@@ -489,13 +508,15 @@ impl Surface {
         force: bool,
         outcome: Option<&crate::operations::Outcome>,
     ) -> AppResult<()> {
-        let (mut source, revision, previous, timing) = {
+        let (mut source, revision, previous, timing, refresh) = {
             let mut s = self.state.borrow_mut();
             if s.press.is_some() || self.controller.active() {
                 s.schedule();
                 return Ok(());
             }
+            let refresh = std::mem::take(&mut s.refresh_requested);
             let previous = (!force
+                && !refresh
                 && !s.source.incomplete()
                 && self
                     .watch
@@ -512,8 +533,11 @@ impl Surface {
             let timing =
                 (s.layered && !s.source.layer).then(|| (s.rescan_at.is_some(), Instant::now()));
             s.rescan_at = None;
-            (s.source.clone(), s.revision, previous, timing)
+            (s.source.clone(), s.revision, previous, timing, refresh)
         };
+        let force = force || refresh;
+        let thumbnails = (refresh && source.layer && !crate::check::isolated())
+            .then(|| shell::live_preferences().1);
         // Shell enumeration and registration may pump messages. Do not
         // borrow the model while making either call.
         let mut rows = match previous {
@@ -539,6 +563,7 @@ impl Surface {
             || s.press.is_some()
             || self.controller.active()
         {
+            s.refresh_requested |= refresh;
             s.schedule();
             return Ok(());
         }
@@ -573,7 +598,14 @@ impl Surface {
         let list = Listing::collect(rows);
         if !changed && list.items == s.items && list.stamps == s.stamps && list.parsing == s.parsing
         {
+            if refresh {
+                s.refresh_visuals(true, thumbnails)?;
+            }
             s.images.rescan_bin(force);
+            drop(s);
+            if refresh {
+                self.redraw();
+            }
             return Ok(());
         }
         let mut mapping = snapshot::mapping(&s.items, &s.stamps, &list.items, &list.stamps);
@@ -616,6 +648,9 @@ impl Surface {
             .map(|(id, old)| old.filter(|&prev| s.parsing[prev] == list.parsing[id]))
             .collect::<Vec<_>>();
         s.images.replace(list.bindings(&source), &images);
+        if refresh {
+            s.refresh_visuals(false, thumbnails)?;
+        }
         s.images.rescan_bin(force);
         s.items = list.items;
         s.stamps = list.stamps;
@@ -750,8 +785,27 @@ impl Surface {
                 return Err("屏幕变化，已停止试验".into());
             }
         }
+        self.observe_session()
+    }
+
+    fn observe_session(&self) -> AppResult<()> {
         let session = self.state.borrow().session()?;
         if let Some(guard) = session {
+            let mut submitted = false;
+            if self.trial.is_none() && self.state.borrow().source.layer {
+                let layout = Layout::physical()?;
+                let previous = {
+                    let s = self.state.borrow();
+                    (s.layout != layout).then_some(s.layout.bounds)
+                };
+                if let Some(before) = previous
+                    && guard.can_reframe(before, layout.bounds)
+                {
+                    self.submit_display(layout)?;
+                    submitted = true;
+                }
+            }
+            // Only the post-submit, strictly covered frame can resume input.
             if guard.exit_requested()? {
                 self.closed.set(true);
                 self.state.borrow_mut().suspended = true;
@@ -761,11 +815,29 @@ impl Surface {
             }
             if let Some(trial) = &self.trial {
                 trial.observe(self.hwnd)?;
-            } else if self.state.borrow().source.layer {
-                self.resize(Layout::physical()?)?;
+            } else if submitted && !self.closed.get() {
+                self.state.borrow_mut().suspended = false;
+                self.sync_access();
             }
         }
         Ok(())
+    }
+
+    // Invalidating the client alone leaves the old HWND size until WM_PAINT.
+    // Block OLE, UIA and re-entrant input while cancelling the old gesture
+    // and synchronously submitting the new layered bitmap. The caller must
+    // confirm the binding again before clearing suspended.
+    pub(crate) fn submit_display(&self, layout: Layout) -> AppResult<()> {
+        self.state.borrow_mut().suspended = true;
+        self.invalidate_operation();
+        let prior = self.mode.replace(Mode::Display);
+        let result = (|| {
+            self.state.borrow_mut().resize(layout)?;
+            self.refresh_cut();
+            self.paint(None)
+        })();
+        self.mode.set(prior);
+        result
     }
 
     fn revoke(&self) {
@@ -829,7 +901,8 @@ impl Surface {
                     {
                         let mut s = self.state.borrow_mut();
                         s.was_shown |= w.0 != 0;
-                        s.suspended = self.closed.get() || w.0 == 0;
+                        s.suspended =
+                            self.closed.get() || w.0 == 0 || self.mode.get() == Mode::Display;
                     }
                     if w.0 == 0 {
                         self.invalidate_operation();
@@ -856,8 +929,12 @@ impl Surface {
                     self.clipboard_dirty.set(true);
                 }
                 WM_TIMER if w.0 == 1 => {
+                    if self.mode.get() == Mode::Display {
+                        return Ok(Some(LRESULT(0)));
+                    }
                     self.observe()?;
                     if self.mode.get() == Mode::Idle && !self.closed.get() {
+                        self.finish_external_drop();
                         self.save_layout()?;
                         self.confirm_pending_rename();
                     }
@@ -899,12 +976,22 @@ impl Surface {
                         self.perform(Mode::Rescan, || self.rescan(false));
                     }
                 }
-                WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
+                WM_SYSCOLORCHANGE
+                | WM_SETTINGCHANGE
+                | WM_FONTCHANGE
+                | WM_THEMECHANGED
+                | tray::SYSTEM_CHANGE => {
                     let contrast = crate::render::Contrast::detect();
-                    self.state.borrow_mut().canvas.contrast = contrast;
-                    self.redraw();
-                    if msg == WM_SETTINGCHANGE {
-                        return self.settings_changed(msg, l);
+                    {
+                        // Broadcasts can arrive in a Shell modal loop. Coalesce
+                        // them and apply the new metrics once input is idle.
+                        let mut s = self.state.borrow_mut();
+                        s.canvas.contrast = contrast;
+                        s.refresh_requested = true;
+                        s.schedule();
+                    }
+                    if matches!(msg, WM_SETTINGCHANGE | tray::SYSTEM_CHANGE) {
+                        return self.settings_changed(WM_SETTINGCHANGE, LPARAM(0));
                     }
                 }
                 WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -927,7 +1014,6 @@ impl Surface {
             if msg == WM_SETTINGCHANGE && !crate::check::isolated() {
                 let single_click = shell::single_click();
                 self.state.borrow_mut().single_click = single_click;
-                self.state.borrow_mut().schedule();
             }
             if msg == WM_DPICHANGED && !layer && l.0 != 0 {
                 let r = *(l.0 as *const RECT);
@@ -943,7 +1029,18 @@ impl Surface {
                 .map_err(error)?;
             }
             if layer {
-                self.resize(Layout::physical()?)?;
+                // UpdateLayeredWindow itself can synchronously send WM_SIZE.
+                if !self.closed.get() && self.mode.get() != Mode::Display {
+                    let mounted = {
+                        let s = self.state.borrow();
+                        self.trial.is_none() && s.source.layer && s.session.is_some()
+                    };
+                    if mounted {
+                        self.observe_session()?;
+                    } else {
+                        self.resize(Layout::physical()?)?;
+                    }
+                }
             } else if !IsIconic(self.hwnd).as_bool() {
                 let layout = Layout::preview(self.hwnd)?;
                 if layout.bounds.right > 0 && layout.bounds.bottom > 0 {

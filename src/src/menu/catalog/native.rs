@@ -105,7 +105,7 @@ impl Filter {
                 if item.child == self.group {
                     item.name.clear();
                 } else if let Some(verb) = self.added.get(&item.id) {
-                    item.raw = Some((*verb).into());
+                    item.raw = Some(visibility::file_verb(verb).into());
                 }
             }
         }

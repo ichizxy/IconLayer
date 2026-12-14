@@ -251,7 +251,7 @@ impl Ticket {
             let result = hover
                 .native
                 .finish(&hover.trusted, keys, pt, DROPEFFECT_COPY);
-            return Some(result);
+            return Some(result.unwrap_or(DROPEFFECT_NONE));
         }
         if !hover.native.current()
             || self.current(pt)?.1 != at

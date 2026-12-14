@@ -1,5 +1,231 @@
 use super::*;
+use crate::snapshot::Source;
 use std::{fs, path::Path};
+
+// Populate the real v2 file without 8192 fsyncs. Each synthetic lifecycle
+// differs in creation time, and reuses the same valid lossless image.
+pub(crate) fn fill_fixture(root: &Path, item: &Bound, count: usize) -> AppResult<()> {
+    if !crate::check::isolated() || !root.starts_with(crate::fixture::target()?) {
+        return Err("仅用于隔离样本".into());
+    }
+    let mut store = Store::open(root.to_owned())?;
+    let rows = std::slice::from_ref(item);
+    let mut next = store.prepare(0, rows, None, sample(0xff132456))?;
+    let (key, art) = next.next.first_key_value().unwrap();
+    let (mut key, art) = (key.clone(), art.clone());
+    let index = key.identity.len() - 8;
+    for n in 1..count {
+        key.identity[index..].copy_from_slice(&(n as u64).to_le_bytes());
+        next.next.insert(key.clone(), art.clone());
+    }
+    assert_eq!(next.next.len(), count);
+    store.apply(0, rows, next, None)?;
+    Ok(())
+}
+
+#[test]
+fn cleanup_keeps_ambiguous_aliases_defaults_hidden_files_and_both_bin_states() -> AppResult<()> {
+    crate::check::isolate();
+    let root = crate::fixture::fresh_dir("sync-icon-clean")?;
+    let dir = root.join("desktop");
+    let public = root.join("public");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&public).unwrap();
+    let source = Source::isolated(&dir, &public, vec![])?;
+    let [a, b, c, d] = ["A", "B", "C", "D"].map(|name| dir.join(name));
+    let first = create(&a)?;
+    fs::hard_link(&a, &b).unwrap();
+    let bin = Bound::item("::{645FF040-5081-101B-9F08-00AA002F954E}".into(), None);
+    let removed = dir.join("removed");
+    let mut store = Store::open(root.clone())?;
+    let original = [
+        first,
+        source.root.child(&b)?,
+        create(&public.join("unlisted"))?,
+        bin.clone(),
+        create(&removed)?,
+    ];
+    for (id, full) in [
+        (0, None),
+        (2, None),
+        (3, Some(false)),
+        (3, Some(true)),
+        (4, None),
+    ] {
+        store.commit(id, &original, full, sample(0xff345678))?;
+    }
+    fs::rename(&a, &c).unwrap();
+    fs::rename(&b, &d).unwrap();
+    fs::rename(&removed, root.join("away")).unwrap();
+    let current = [source.root.child(&c)?, source.root.child(&d)?, bin.clone()];
+    store.bind(&current);
+    assert!(store.artwork(0, &current[0], None).is_none());
+    let plan = store.unbound(&current).unwrap().review(&source).unwrap();
+    assert_eq!(plan.count(), 1);
+    let next = store.prepare(0, &current, None, Change::Clean)?;
+    store.apply(0, &current, next, Some(plan.confirm(&source)?))?;
+    let mut store = Store::open(root)?;
+    assert_eq!(store.entries.len(), 5);
+    for full in [false, true] {
+        assert!(store.artwork(2, &bin, Some(full)).is_some());
+    }
+    fs::rename(&d, &b).unwrap();
+    let known = [
+        source.root.child(&c)?,
+        source.root.child(&b)?,
+        original[2].clone(),
+    ];
+    store.bind(&known);
+    assert!(store.artwork(0, &known[0], None).is_some());
+    assert!(store.artwork(1, &known[1], None).is_none());
+    assert!(store.artwork(2, &known[2], None).is_some());
+    assert!(store.unbound(&known).is_none());
+    Ok(())
+}
+
+// Force the collision seen when a directory timestamp has not advanced.
+// The old stamp-only publish check must fail this test even on a slow host.
+fn unchanged_directory_stamp(dir: &Path, change: impl FnOnce()) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
+
+    let before = crate::snapshot::stamp(dir.as_os_str()).unwrap();
+    let modified = dir.metadata().unwrap().modified().unwrap();
+    change();
+    fs::File::options()
+        .access_mode(FILE_WRITE_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(dir)
+        .and_then(|file| file.set_modified(modified))
+        .unwrap();
+    assert_eq!(crate::snapshot::stamp(dir.as_os_str()), Some(before));
+}
+
+#[test]
+fn cleanup_rechecks_sources_and_store_before_one_atomic_write() -> AppResult<()> {
+    crate::check::isolate();
+    let root = crate::fixture::fresh_dir("sync-icon-stale")?;
+    let dir = root.join("desktop");
+    let public = root.join("public");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&public).unwrap();
+    let source = Source::isolated(&dir, &public, vec![])?;
+    let away = root.join("away");
+    let original = dir.join("old");
+    fill_fixture(&root, &create(&original)?, 1)?;
+    let current = [create(&dir.join("active"))?];
+    let mut store = Store::open(root.clone())?;
+    let saved = root.join("IconLayer/icons.bin");
+    let bytes = fs::read(&saved).unwrap();
+    let review = |s: &Store| s.unbound(&current).unwrap().review(&source);
+    assert!(
+        review(&store).is_none(),
+        "incomplete display cannot prove absence"
+    );
+    fs::rename(&original, &away).unwrap();
+    let stale = Bound::item(original.clone().into_os_string(), None);
+    assert!(store.unbound(&[stale]).is_none());
+    let mut incomplete = source.clone();
+    incomplete.check_redirect(true, None)?;
+    incomplete.read();
+    incomplete.check_redirect(true, Some(&public))?;
+    assert!(
+        store
+            .unbound(&current)
+            .unwrap()
+            .review(&incomplete)
+            .is_none()
+    );
+    let plan = review(&store).unwrap();
+    source.check_redirect(true, None)?;
+    assert!(review(&store).is_none());
+    assert!(plan.confirm(&source).is_err());
+    source.check_redirect(true, Some(&public))?;
+    let plan = review(&store).unwrap();
+    fs::rename(&away, &original).unwrap();
+    assert!(plan.confirm(&source).is_err(), "returned during modal");
+    fs::rename(&original, &away).unwrap();
+    let submit = |s: &mut Store, proof| {
+        let pending = s.prepare(0, &current, None, sample(0xff123456))?;
+        s.apply(0, &current, pending, Some(proof))
+    };
+    let verified = review(&store).unwrap().confirm(&source)?;
+    unchanged_directory_stamp(&dir, || fs::rename(&away, &original).unwrap());
+    assert!(
+        submit(&mut store, verified).is_err(),
+        "returned before publish"
+    );
+    assert_eq!(fs::read(&saved).unwrap(), bytes);
+    assert_eq!(fs::read_dir(saved.parent().unwrap()).unwrap().count(), 1);
+    assert_eq!(store.entries.len(), 1);
+    assert!(store.artwork(0, &current[0], None).is_none());
+    fs::rename(&original, &away).unwrap();
+    let lock = root.join("IconLayer/icons.lock");
+    fs::write(&lock, b"busy").unwrap();
+    let verified = review(&store).unwrap().confirm(&source)?;
+    assert!(submit(&mut store, verified).is_err());
+    assert_eq!(fs::read(&lock).unwrap(), b"busy");
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(fs::read(&saved).unwrap(), bytes);
+    assert_eq!(store.entries.len(), 1);
+    assert!(store.artwork(0, &current[0], None).is_none());
+    let verified = review(&store).unwrap().confirm(&source)?;
+    let mut other = Store::open(root.clone())?;
+    other.commit(0, &current, None, sample(0xff987654))?;
+    let updated = fs::read(&saved).unwrap();
+    assert!(submit(&mut store, verified).is_err());
+    assert_eq!(fs::read(&saved).unwrap(), updated);
+    assert_eq!(store.entries.len(), 1);
+    assert_eq!(Store::open(root)?.entries.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn cleanup_rechecks_hidden_public_aliases_even_when_the_stamp_matches() -> AppResult<()> {
+    use windows::{
+        Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW,
+        },
+        core::HSTRING,
+    };
+
+    crate::check::isolate();
+    let root = crate::fixture::fresh_dir("sync-icon-alias")?;
+    let dir = root.join("desktop");
+    let public = root.join("public");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&public).unwrap();
+    let source = Source::isolated(&dir, &public, vec![])?;
+    let current = [create(&dir.join("active"))?];
+    let original = public.join("original");
+    let item = create(&original)?;
+    fill_fixture(&root, &item, 1)?;
+    let mut store = Store::open(root.clone())?;
+    assert!(
+        store
+            .unbound(&[item.with_attributes(FILE_ATTRIBUTE_OFFLINE)])
+            .is_none()
+    );
+    let away = root.join("away");
+    fs::rename(&original, &away).unwrap();
+    let plan = store.unbound(&current).unwrap().review(&source).unwrap();
+    let pending = store.prepare(0, &current, None, Change::Clean)?;
+    let verified = plan.confirm(&source)?;
+    let alias = public.join("different name");
+    unchanged_directory_stamp(&public, || {
+        fs::hard_link(&away, &alias).unwrap();
+        unsafe {
+            SetFileAttributesW(&HSTRING::from(alias.as_os_str()), FILE_ATTRIBUTE_HIDDEN).unwrap();
+        }
+    });
+    assert!(store.apply(0, &current, pending, Some(verified)).is_err());
+    assert!(store.unbound(&current).unwrap().review(&source).is_none());
+    let mut reopened = Store::open(root)?;
+    let returned = Bound::directory(&public)?.child(&alias)?;
+    reopened.bind(std::slice::from_ref(&returned));
+    assert!(reopened.artwork(0, &returned, None).is_some());
+    Ok(())
+}
 
 fn sample(color: u32) -> Change {
     Change::Replace(Image {

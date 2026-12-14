@@ -1,6 +1,7 @@
 //! The catalog is learned across popups: siblings need not be contiguous.
 //! Tree handles are transient. Hidden flags always use (scope, stable key).
 use super::*;
+use crate::settings::MenuOrigin;
 use std::collections::BTreeMap;
 use windows::core::PWSTR;
 
@@ -11,8 +12,28 @@ const HIDDEN: u32 = 1 << 12;
 pub(super) enum Kind {
     Folder,
     Command,
-    // A provider owns this branch. Visibility can change; ownership cannot.
+    // Provider subgroups and unidentified commands can only be hidden.
     NativeChild,
+    Management,
+    NativeLeaf,
+    Collected,
+}
+
+impl Kind {
+    pub fn native(self) -> bool {
+        matches!(
+            self,
+            Self::NativeChild | Self::NativeLeaf | Self::Management
+        )
+    }
+
+    pub fn fixed(self) -> bool {
+        matches!(self, Self::NativeChild | Self::Management)
+    }
+
+    pub fn leaf(self) -> bool {
+        matches!(self, Self::NativeLeaf | Self::Collected)
+    }
 }
 
 pub(super) struct Row {
@@ -20,6 +41,7 @@ pub(super) struct Row {
     pub label: String,
     pub parent: Option<usize>,
     pub kind: Kind,
+    pub origin: Option<String>,
     pub handle: isize,
     show: bool,
 }
@@ -31,6 +53,7 @@ impl Row {
             label,
             parent,
             kind,
+            origin: None,
             handle: 0,
             show: false,
         }
@@ -71,9 +94,18 @@ fn rows(entries: &[MenuEntry], scope: MenuScope, nodes: Vec<MenuNode>, query: &s
                     append(out, Some(i), children, native, paths);
                 }
                 MenuNode::Item(key) => {
-                    if let Some(e) = native.get(key.as_str()) {
+                    if let Some(e) = native.get(key.as_str()).filter(|e| e.trail.is_empty()) {
                         paths.insert(vec![e.label.clone()], i);
                         out.push(Row::new(key, e.label.clone(), parent, Kind::Command));
+                    }
+                }
+                MenuNode::Child { key, parents } => {
+                    if let Some(e) = native.get(key.as_str())
+                        && matches!(&e.origin, MenuOrigin::Leaf(path) if *path == parents)
+                    {
+                        let mut row = Row::new(key, e.label.clone(), parent, Kind::Collected);
+                        row.origin = parents.last().cloned();
+                        out.push(row);
                     }
                 }
             }
@@ -82,16 +114,36 @@ fn rows(entries: &[MenuEntry], scope: MenuScope, nodes: Vec<MenuNode>, query: &s
     // Graft the original dynamic submenus back onto their root. Folder
     // names are never part of the provider's path or command identity.
     let current = entries.iter().filter(|e| e.scope == scope);
-    let native = current
-        .clone()
-        .filter(|e| e.trail.is_empty())
-        .map(|e| (e.key.as_str(), e))
-        .collect();
+    let native = current.clone().map(|e| (e.key.as_str(), e)).collect();
     let mut paths = BTreeMap::new();
     let mut out = Vec::new();
     append(&mut out, None, nodes, &native, &mut paths);
+    let collected: std::collections::BTreeSet<_> = out
+        .iter()
+        .filter(|r| r.kind == Kind::Collected)
+        .map(|r| r.key.clone())
+        .collect();
     for e in current.filter(|e| !e.trail.is_empty()) {
-        let parent = paths.get(&e.trail).copied();
+        if collected.contains(&e.key) {
+            continue;
+        }
+        if e.origin == MenuOrigin::Management {
+            out.push(Row::new(
+                e.key.clone(),
+                format!("{}  ›  {}", e.trail.join("  ›  "), e.label),
+                None,
+                Kind::Management,
+            ));
+            continue;
+        }
+        let (parent, kind) = if let MenuOrigin::Leaf(keys) = &e.origin {
+            let parent = keys
+                .last()
+                .and_then(|k| out.iter().position(|r| r.key == *k));
+            (parent, Kind::NativeLeaf)
+        } else {
+            (paths.get(&e.trail).copied(), Kind::NativeChild)
+        };
         let mut path = e.trail.clone();
         path.push(e.label.clone());
         let label = if parent.is_none() {
@@ -100,7 +152,7 @@ fn rows(entries: &[MenuEntry], scope: MenuScope, nodes: Vec<MenuNode>, query: &s
             e.label.clone()
         };
         paths.insert(path, out.len());
-        out.push(Row::new(e.key.clone(), label, parent, Kind::NativeChild));
+        out.push(Row::new(e.key.clone(), label, parent, kind));
     }
     let query = query.trim().to_lowercase();
     for i in 0..out.len() {

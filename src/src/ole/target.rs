@@ -3,7 +3,7 @@ use super::{
     files::{Native, Sources},
     image::Preview,
 };
-use crate::model::Point;
+use crate::{model::Point, snapshot::Bound};
 use std::rc::{Rc, Weak};
 use windows::{
     Win32::{
@@ -12,7 +12,7 @@ use windows::{
         System::{Com::IDataObject, Ole::*, SystemServices::*},
         UI::WindowsAndMessaging::*,
     },
-    core::{IUnknown, Interface, Ref, Result, implement, w},
+    core::{IUnknown, Interface, PCWSTR, Ref, Result, implement, w},
 };
 
 pub(super) fn new(state: Weak<Registration>) -> IDropTarget {
@@ -30,6 +30,50 @@ fn client(hwnd: HWND, pt: POINTL) -> Option<Point> {
         .then_some(Point { x: p.x, y: p.y })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Blank {
+    Arrange,
+    Copy,
+    Link,
+}
+
+impl Blank {
+    fn intent(keys: MODIFIERKEYS_FLAGS) -> Self {
+        if keys.0 & MK_ALT != 0 || keys.contains(MK_CONTROL | MK_SHIFT) {
+            Self::Link
+        } else if keys.contains(MK_CONTROL) {
+            Self::Copy
+        } else {
+            Self::Arrange
+        }
+    }
+
+    fn effect(self, host: &dyn Host, files: bool, allowed: DROPEFFECT) -> DROPEFFECT {
+        match self {
+            Self::Arrange if host.can_arrange() => {
+                // A virtual icon can move in the view, never on disk.
+                allowed
+                    & if files {
+                        DROPEFFECT_MOVE
+                    } else {
+                        DROPEFFECT_LINK
+                    }
+            }
+            Self::Copy if files && host.can_create() => allowed & DROPEFFECT_COPY,
+            Self::Link if files && host.can_create() => allowed & DROPEFFECT_LINK,
+            _ => DROPEFFECT_NONE,
+        }
+    }
+
+    fn label(self) -> PCWSTR {
+        match self {
+            Self::Arrange => w!("移动图标到此处"),
+            Self::Copy => w!("复制到此处"),
+            Self::Link => w!("在此处创建快捷方式"),
+        }
+    }
+}
+
 pub(super) struct Incoming {
     host: Weak<dyn Host>,
     data: IDataObject,
@@ -39,6 +83,8 @@ pub(super) struct Incoming {
     right: bool,
     hit: Hit,
     native: Option<Native>,
+    external: Option<Vec<Bound>>,
+    blank: Option<Blank>,
     effect: DROPEFFECT,
     allowed: DROPEFFECT,
     keys: MODIFIERKEYS_FLAGS,
@@ -71,6 +117,8 @@ impl Incoming {
             right,
             hit: Hit::Reject,
             native: None,
+            external: None,
+            blank: None,
             effect: DROPEFFECT_NONE,
             allowed,
             keys,
@@ -82,8 +130,15 @@ impl Incoming {
         self.native.as_ref().is_some_and(|n| n.bin)
     }
 
+    fn bin_allowed(&self, host: &dyn Host, keys: MODIFIERKEYS_FLAGS) -> bool {
+        keys.0 & (MK_CONTROL.0 | MK_ALT) == 0
+            && (self.internal || self.external.is_some() && !keys.contains(MK_SHIFT))
+            && host.can_recycle(self.external.as_deref(), keys.contains(MK_SHIFT))
+    }
+
     fn hover(&mut self, state: &Registration, epoch: u64, event: &Event) {
         self.effect = DROPEFFECT_NONE;
+        self.blank = None;
         let Some(host) = self.host.upgrade() else {
             return;
         };
@@ -118,6 +173,13 @@ impl Incoming {
                     && state.valid(epoch)
                 {
                     self.native = Native::bind(state.dialog_owner, name, sources).ok();
+                    if !self.internal
+                        && self.over_bin()
+                        && self.external.is_none()
+                        && state.valid(epoch)
+                    {
+                        self.external = sources.recycle_files(&self.data);
+                    }
                 }
             }
         }
@@ -127,18 +189,35 @@ impl Incoming {
         self.keys = event.keys;
         if allowed != DROPEFFECT_NONE && state.valid(epoch) {
             if self.hit == Hit::Layout && self.internal {
-                self.effect = if allowed.contains(DROPEFFECT_MOVE) {
-                    DROPEFFECT_MOVE
-                } else {
-                    allowed & DROPEFFECT_LINK
-                };
+                let files = self
+                    .sources
+                    .as_ref()
+                    .is_some_and(|s| s.allowed() == EFFECTS);
+                let intent = Blank::intent(event.keys);
+                // A right drag can offer copies even when auto-arrange
+                // forbids moving icons. A left drag must never substitute.
+                for choice in [intent, Blank::Copy, Blank::Link, Blank::Arrange] {
+                    self.effect = choice.effect(host.as_ref(), files, allowed);
+                    if self.effect != DROPEFFECT_NONE {
+                        self.blank = Some(choice);
+                        break;
+                    }
+                    if !self.right {
+                        break;
+                    }
+                }
             } else if let Some(native) = &mut self.native {
                 if native.current() {
-                    self.effect = native.hover(&self.data, event.keys, event.pt, allowed);
+                    self.effect = if native.bin && !self.internal {
+                        // Never give the external object to the bin handler:
+                        // it could signal TARGETCLSID=RecycleBin to the source.
+                        allowed & DROPEFFECT_MOVE
+                    } else {
+                        native.hover(&self.data, event.keys, event.pt, allowed)
+                    };
                     if native.bin
                         && (self.effect != DROPEFFECT_MOVE
-                            || event.keys.0 & (MK_CONTROL.0 | MK_ALT) != 0
-                            || !host.can_recycle(self.internal, event.keys.contains(MK_SHIFT)))
+                            || !self.bin_allowed(host.as_ref(), event.keys))
                     {
                         self.effect = DROPEFFECT_NONE;
                     }
@@ -153,8 +232,10 @@ impl Incoming {
             return;
         }
         let accepted = self.effect != DROPEFFECT_NONE;
-        let layout = accepted && self.hit == Hit::Layout;
-        state.layout.set(layout);
+        let layout = accepted && self.hit == Hit::Layout && host.can_arrange();
+        state
+            .layout
+            .set(layout && self.blank == Some(Blank::Arrange));
         host.feedback(pos.filter(|_| accepted), self.internal);
         if self.sources.is_some() && state.valid(epoch) {
             self.preview.update(
@@ -187,18 +268,21 @@ impl Incoming {
         {
             return None;
         }
-        if self.internal
-            && self.hit == Hit::Layout
-            && self.right
-            && !confirm_layout(state.hwnd, screen(event.pt))
-        {
-            return None;
+        let files = sources.allowed() == EFFECTS;
+        let mut choice = self.blank;
+        if self.right && choice.is_some() {
+            let options = [Blank::Arrange, Blank::Copy, Blank::Link]
+                .into_iter()
+                .filter(|action| action.effect(host.as_ref(), files, allowed) != DROPEFFECT_NONE)
+                .collect::<Vec<_>>();
+            let labels = options.iter().map(|a| a.label()).collect::<Vec<_>>();
+            choice = Some(*options.get(popup(state.hwnd, screen(event.pt), &labels)?)?);
         }
         let permanent = event.keys.contains(MK_SHIFT);
         if self.over_bin() {
-            if !self.internal
-                || self.effect != DROPEFFECT_MOVE
-                || !host.can_recycle(true, permanent)
+            if self.effect != DROPEFFECT_MOVE
+                || !self.bin_allowed(host.as_ref(), event.keys)
+                || !state.can_commit(epoch)
             {
                 return None;
             }
@@ -210,10 +294,22 @@ impl Incoming {
             if self.right && !confirm(state.hwnd, screen(event.pt), label) {
                 return None;
             }
+            if let Some(items) = &self.external
+                && (!sources.still_offered(data, items)
+                    || !state.can_commit(epoch)
+                    || !host.confirm_recycle(items))
+            {
+                return None;
+            }
         }
         // Even a retained IDataObject can return different files at release.
         // Recheck after Shell calls and any popup's nested message loop.
-        if !sources.unchanged(data)
+        let current = match &self.external {
+            Some(items) if self.over_bin() => sources.still_offered(data, items),
+            _ => sources.unchanged(data),
+        };
+        if !current
+            || data.cast::<IUnknown>().ok()? != self.identity
             || !state.valid(epoch)
             || client(state.hwnd, event.pt) != Some(pos)
             || host.hit(pos, self.internal) != self.hit
@@ -221,10 +317,23 @@ impl Incoming {
             return None;
         }
         let effect = if self.internal && self.hit == Hit::Layout {
-            if !state.can_commit(epoch) || !host.commit(pos) {
+            let choice = choice?;
+            let effect = choice.effect(host.as_ref(), files, allowed);
+            if effect == DROPEFFECT_NONE || !state.can_commit(epoch) {
                 return None;
             }
-            self.effect
+            let done = match choice {
+                Blank::Arrange => host.commit(pos),
+                Blank::Copy | Blank::Link => {
+                    host.create(&sources.names(), pos, choice == Blank::Link, &|| {
+                        state.valid(epoch)
+                    })
+                }
+            };
+            if !done {
+                return None;
+            }
+            effect
         } else {
             let native = self.native.as_mut()?;
             let _root = match &self.hit {
@@ -237,20 +346,34 @@ impl Incoming {
             if let Hit::Root(bound) = &self.hit {
                 bound.validate().ok()?;
             }
-            // Shell negotiated the effect. Do not call its Drop for the
-            // Recycle Bin: only our guarded backend may commit this intent.
+            // Only our guarded backend may commit a recycle intent.
             if native.bin {
-                let done = host.recycle(&sources.names(), permanent, &|| state.valid(epoch));
+                let done = host.recycle(
+                    &sources.names(),
+                    self.external.as_deref(),
+                    permanent,
+                    &|| state.valid(epoch),
+                );
+                // Returning MOVE may authorize the external source to
+                // delete a replacement. The backend already did all work.
                 if !done {
+                    return None;
+                }
+                if !self.internal {
+                    // An unavailable feedback format cannot undo a committed
+                    // recycle. Still report NONE and never retry the operation.
+                    let _ = crate::operations::acknowledge_recycle(data);
                     return None;
                 }
                 DROPEFFECT_MOVE
             } else {
                 let result = native.finish(data, event.keys, event.pt, allowed);
                 if state.valid(epoch) {
-                    host.refresh();
+                    host.shell_drop(result.is_some_and(|effect| {
+                        sources.shell_changed(effect, self.effect == DROPEFFECT_MOVE)
+                    }));
                 }
-                result
+                result.unwrap_or(DROPEFFECT_NONE)
             }
         };
         self.preview.finish(data, screen(event.pt), effect);
@@ -269,15 +392,21 @@ impl Drop for Incoming {
 pub(crate) fn confirm_layout(hwnd: HWND, pt: POINT) -> bool {
     confirm(hwnd, pt, w!("移动图标到此处"))
 }
-fn confirm(hwnd: HWND, pt: POINT, label: windows::core::PCWSTR) -> bool {
+fn confirm(hwnd: HWND, pt: POINT, label: PCWSTR) -> bool {
+    popup(hwnd, pt, &[label]) == Some(0)
+}
+fn popup(hwnd: HWND, pt: POINT, labels: &[PCWSTR]) -> Option<usize> {
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return false;
-        };
-        let ok = (!crate::check::isolated() || crate::check::operations::cancel_right(hwnd))
-            && AppendMenuW(menu, MF_STRING, 1, label).is_ok()
-            && AppendMenuW(menu, MF_STRING, 2, w!("取消")).is_ok()
-            && TrackPopupMenu(
+        let menu = CreatePopupMenu().ok()?;
+        let selected = if !labels.is_empty()
+            && (!crate::check::isolated() || crate::check::operations::cancel_right(hwnd))
+            && labels
+                .iter()
+                .enumerate()
+                .all(|(i, label)| AppendMenuW(menu, MF_STRING, i + 1, *label).is_ok())
+            && AppendMenuW(menu, MF_STRING, labels.len() + 1, w!("取消")).is_ok()
+        {
+            TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
                 pt.x,
@@ -286,9 +415,14 @@ fn confirm(hwnd: HWND, pt: POINT, label: windows::core::PCWSTR) -> bool {
                 hwnd,
                 None,
             )
-            .0 == 1;
+            .0 as usize
+        } else {
+            0
+        };
         let _ = DestroyMenu(menu);
-        ok
+        selected
+            .checked_sub(1)
+            .filter(|&index| index < labels.len())
     }
 }
 
@@ -346,6 +480,11 @@ impl Target {
             Step::Over => {}
             Step::Finish(data) => {
                 if let (Some(mut incoming), Some(data)) = (current.take(), data) {
+                    if incoming.internal
+                        && let Some(source) = state.source.borrow().as_ref()
+                    {
+                        source.finished_here.set(true);
+                    }
                     result = incoming
                         .finish(&state, epoch, data, &event)
                         .unwrap_or_default();

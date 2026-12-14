@@ -3,6 +3,8 @@
 mod checks;
 mod clipboard;
 mod erase;
+mod history;
+mod paste;
 mod receipt;
 mod transfer;
 
@@ -12,10 +14,12 @@ use crate::{
     snapshot::{self, Bound},
 };
 pub use checks::check;
+pub(crate) use clipboard::acknowledge_recycle;
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     path::{Component, Path, Prefix},
+    rc::Rc,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -37,6 +41,8 @@ pub struct Outcome {
     pub completed: usize,
     pub renamed: usize,
     pub failed: usize,
+    // Failed moves with a verified copy are still disk mutations.
+    pub copied_only: usize,
     pub uncertain: usize,
     pub cancelled: bool,
 }
@@ -54,6 +60,10 @@ enum ResultItem {
 }
 
 impl Outcome {
+    pub(crate) fn changed(&self) -> bool {
+        self.completed + self.uncertain + self.copied_only > 0
+    }
+
     fn done(n: usize) -> Self {
         Self {
             completed: n,
@@ -80,15 +90,6 @@ impl Outcome {
 }
 
 type Validate<'a> = &'a dyn Fn() -> AppResult<()>;
-
-#[derive(Clone, PartialEq)]
-struct Rename {
-    item: Bound,
-    // Exact version, including for a directory (Bound.valid intentionally
-    // ignores changes to its contents when used as a destination).
-    previous: String,
-    redo: bool,
-}
 
 fn local_path(path: &Path) -> bool {
     let mut parts = path.components();
@@ -123,20 +124,14 @@ fn unique(items: &[Bound]) -> bool {
         })
 }
 
-impl Rename {
-    fn valid(&self) -> bool {
-        local(&self.item)
-            && snapshot::stamp(&self.item.source) == self.item.version
-            && vacant(&Path::new(&self.item.source).with_file_name(&self.previous))
-    }
-}
-
 pub struct Operations {
     hwnd: HWND,
     live: bool,
     busy: Cell<bool>,
     clip: clipboard::Clipboard,
-    history: RefCell<Option<Rename>>,
+    paste_report: RefCell<Option<paste::Report>>,
+    history: RefCell<Option<Rc<history::Batch>>>,
+    invalidated: Cell<bool>,
     substitute: RefCell<Option<erase::Substitute>>,
 }
 
@@ -157,7 +152,9 @@ impl Operations {
             live,
             busy: Cell::new(false),
             clip: Default::default(),
+            paste_report: RefCell::new(None),
             history: RefCell::new(None),
+            invalidated: Cell::new(false),
             substitute: RefCell::new(None),
         })
     }
@@ -192,47 +189,13 @@ impl Operations {
         if self.busy.replace(true) {
             return Err("操作正在进行中".into());
         }
+        self.invalidated.set(false);
         Ok(Running(&self.busy))
     }
 
     pub fn clear_history(&self) {
+        self.invalidated.set(true);
         self.history.take();
-    }
-
-    fn forget(&self, observed: &Rename) {
-        let mut current = self.history.borrow_mut();
-        if current.as_ref() == Some(observed) {
-            current.take();
-        }
-    }
-
-    fn history_for(&self, cmd: Command) -> Option<Rename> {
-        let h = self.history.borrow().clone()?;
-        if !h.valid() {
-            self.forget(&h);
-            return None;
-        }
-        (self.history.borrow().as_ref() == Some(&h) && h.redo == (cmd == Command::Redo))
-            .then_some(h)
-    }
-
-    pub fn observe_history(&self, snapshot: &[crate::snapshot::Entry]) {
-        let Some(h) = self.history.borrow().clone() else {
-            return;
-        };
-        // A missing row is evidence even if the file is already back by
-        // the time this notification runs. Never revive an invalid token.
-        let previous = Path::new(&h.item.source).with_file_name(&h.previous);
-        if !snapshot
-            .iter()
-            .any(|e| e.item.source == h.item.source && e.version == h.item.version)
-            || snapshot
-                .iter()
-                .any(|e| Path::new(&e.item.source) == previous)
-            || !h.valid()
-        {
-            self.forget(&h);
-        }
     }
 
     pub fn execute(
@@ -245,43 +208,30 @@ impl Operations {
     ) -> AppResult<Outcome> {
         use Command::*;
         let _running = self.enter()?;
+        self.paste_report.take();
         if !self.can_execute(cmd, items, dir) {
             return Err("当前选择或位置不可操作".into());
         }
-        check()?;
-        let result = match cmd {
-            Copy | Cut => self.publish(items, cmd == Cut, check),
-            Paste | PasteLink => self.paste(dir, cmd == PasteLink, check),
-            Recycle | Permanent => self.erase(items, cmd == Permanent, check),
-            Rename => self.rename(&items[0], rename.ok_or("未指定名称")?, false, check),
-            Undo | Redo => {
-                let h = self.history_for(cmd).ok_or("没有可恢复的改名")?;
-                self.rename(&h.item, &h.previous, !h.redo, &|| {
-                    check()?;
-                    if self.history_for(cmd).as_ref() != Some(&h) {
-                        return Err("改名记录已失效".into());
-                    }
-                    Ok(())
-                })
-            }
-        };
-        if matches!(cmd, Paste | PasteLink | Recycle | Permanent)
-            && result
-                .as_ref()
-                .is_ok_and(|out| out.completed + out.uncertain > 0)
-        {
-            self.clear_history()
+        let gate = || self.validate_operation(check);
+        gate()?;
+        match cmd {
+            Copy | Cut => self.publish(items, cmd == Cut, &gate),
+            Paste | PasteLink => self.paste(dir, cmd == PasteLink, &gate),
+            Recycle | Permanent => self.erase(items, cmd == Permanent, &gate),
+            Rename => self.rename(&items[0], rename.ok_or("未指定名称")?, &gate),
+            Undo | Redo => self.replay(cmd, &gate),
         }
-        result
     }
 
-    fn rename(
-        &self,
-        item: &Bound,
-        name: &str,
-        redo: bool,
-        check: Validate<'_>,
-    ) -> AppResult<Outcome> {
+    fn validate_operation(&self, check: Validate<'_>) -> AppResult<()> {
+        check()?;
+        if self.invalidated.get() {
+            return Err("操作已失效".into());
+        }
+        Ok(())
+    }
+
+    fn rename(&self, item: &Bound, name: &str, check: Validate<'_>) -> AppResult<Outcome> {
         let parent = item.parent_directory()?;
         let _ancestors = transfer::guard_directory(&parent)?;
         let path = Path::new(&item.source);
@@ -311,11 +261,14 @@ impl Operations {
                 ..Default::default()
             });
         }
-        self.history.replace(Some(Rename {
-            item: after,
-            previous: previous.into(),
-            redo,
-        }));
+        let mut batch = history::Batch::default();
+        batch.add(history::Step::relocate(
+            Command::Rename,
+            after,
+            parent,
+            path,
+        ));
+        self.remember(batch);
         Ok(Outcome::done(1))
     }
 }

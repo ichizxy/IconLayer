@@ -1,7 +1,7 @@
 //! Custom pixels use the same generation, preview queue, LRU and overlay
 //! pipeline as Shell artwork. No file reads or resizing in the paint path.
 use super::*;
-use crate::icon::{Change, SIDE};
+use crate::icon::{Change, Cleanup, Confirmed, Pending, SIDE};
 
 pub(super) fn load(
     key: Key,
@@ -112,11 +112,43 @@ impl Images {
         Ok((full, art.map(|a| a.scaled(SIDE)).transpose()?))
     }
 
+    pub(crate) fn icon_cleanup(&self) -> Option<Cleanup> {
+        self.custom.as_ref()?.as_ref().ok()?.unbound(&self.sources)
+    }
+
+    pub(crate) fn prepare_icon(
+        &self,
+        id: usize,
+        full: Option<bool>,
+        change: Change,
+    ) -> AppResult<Pending> {
+        if self.occupancy(id)? != full {
+            return Err("回收站状态已改变，请重新选择".into());
+        }
+        self.custom
+            .as_ref()
+            .ok_or("仅支持日常桌面")?
+            .as_ref()
+            .map_err(Clone::clone)?
+            .prepare(id, &self.sources, full, change)
+    }
+
+    #[cfg(test)]
     pub(crate) fn edit_icon(
         &mut self,
         id: usize,
         full: Option<bool>,
         change: Change,
+    ) -> AppResult<()> {
+        self.apply_icon(id, full, self.prepare_icon(id, full, change)?, None)
+    }
+
+    pub(crate) fn apply_icon(
+        &mut self,
+        id: usize,
+        full: Option<bool>,
+        pending: Pending,
+        cleanup: Option<Confirmed>,
     ) -> AppResult<()> {
         if self.occupancy(id)? != full {
             return Err("回收站状态已改变，请重新选择".into());
@@ -127,7 +159,10 @@ impl Images {
             .ok_or("仅支持日常桌面")?
             .as_mut()
             .map_err(|e| e.clone())?;
-        let affected = store.commit(id, &self.sources, full, change)?;
+        let affected = store.apply(id, &self.sources, pending, cleanup)?;
+        if affected.is_empty() {
+            return Ok(());
+        }
 
         // Reject every older reply, including an in-flight thumbnail at a
         // different zoom level. Leave unrelated ready images untouched.

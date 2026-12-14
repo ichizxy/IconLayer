@@ -1,3 +1,4 @@
+use super::paste::{Commit, Progress};
 use super::*;
 use crate::shell;
 use std::{
@@ -11,7 +12,6 @@ use std::{
         io::AsRawHandle,
     },
     path::PathBuf,
-    time::{Duration, Instant},
 };
 use windows::{
     Win32::{Foundation::HANDLE, Storage::FileSystem::*, System::Com::*, UI::Shell::*},
@@ -82,9 +82,31 @@ pub(super) fn move_entry(
     path: &Path,
     check: Validate<'_>,
 ) -> AppResult<ResultItem> {
+    Ok(move_bound(src, dir, path, check)?.status())
+}
+
+pub(super) fn move_bound(
+    src: &Bound,
+    dir: &Bound,
+    path: &Path,
+    check: Validate<'_>,
+) -> AppResult<Commit> {
     // An atomic rename by handle cannot replace an existing destination.
     // It also refuses cross-volume copy+delete, which has no such guarantee.
     let file = pin(src, true)?;
+    rename_locked(&file, path, &|| {
+        check()?;
+        dir.validate()?;
+        src.validate()
+    })?;
+    drop(file);
+    Ok(match dir.child(path) {
+        Ok(dst) if vacant(Path::new(&src.source)) && same(src, &dst) => Commit::Done(dst),
+        _ => Commit::Uncertain("无法核对新位置".into()),
+    })
+}
+
+pub(super) fn rename_locked(file: &File, path: &Path, check: Validate<'_>) -> AppResult<()> {
     let wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
     let bytes = wide.len() * 2;
     let size = size_of::<FILE_RENAME_INFO>() + bytes;
@@ -98,8 +120,6 @@ pub(super) fn move_entry(
             wide.len(),
         );
         check()?;
-        dir.validate()?;
-        src.validate()?;
         SetFileInformationByHandle(
             HANDLE(file.as_raw_handle()),
             FileRenameInfo,
@@ -108,14 +128,7 @@ pub(super) fn move_entry(
         )
         .map_err(shell::error)?;
     }
-    drop(file);
-    Ok(
-        if vacant(Path::new(&src.source)) && dir.child(path).is_ok_and(|dst| same(src, &dst)) {
-            ResultItem::Complete
-        } else {
-            ResultItem::Uncertain
-        },
-    )
+    Ok(())
 }
 
 fn shortcut(src: &Bound) -> AppResult<Vec<u8>> {
@@ -166,35 +179,6 @@ pub(super) fn read_link(path: &Path) -> AppResult<PathBuf> {
     }
 }
 
-fn destination(src: &Path, folder: &Path, duplicate: bool, link: bool) -> AppResult<PathBuf> {
-    let name = src.file_name().ok_or("无效的源")?;
-    if !duplicate && !link {
-        return Ok(folder.join(name));
-    }
-    for n in 1..1000 {
-        let mut leaf = if link {
-            name.to_owned()
-        } else {
-            src.file_stem().unwrap_or(name).to_owned()
-        };
-        leaf.push(if link { " - 快捷方式" } else { " - 副本" });
-        if n > 1 {
-            leaf.push(format!(" ({n})"))
-        }
-        if link {
-            leaf.push(".lnk")
-        } else if let Some(ext) = src.extension() {
-            leaf.push(".");
-            leaf.push(ext);
-        }
-        let target = folder.join(leaf);
-        if vacant(&target) {
-            return Ok(target);
-        }
-    }
-    Err("重名冲突".into())
-}
-
 fn io_error(_: std::io::Error) -> String {
     "目录不可访问".into()
 }
@@ -208,17 +192,11 @@ struct Inventory {
 }
 
 impl Inventory {
-    fn read(path: &Path, check: Validate<'_>) -> AppResult<Self> {
+    fn read(path: &Path, progress: &Progress) -> AppResult<Self> {
         let mut out = Self::default();
         let mut next = vec![path.to_owned()];
-        let start = Instant::now();
         while let Some(item) = next.pop() {
-            if out.locks.len().is_multiple_of(16) {
-                check()?;
-                if start.elapsed() > Duration::from_millis(400) {
-                    return Err("目录检查超时".into());
-                }
-            }
+            progress.tick("正在检查文件夹", path, out.locks.len() as u64, 0)?;
             let bound = Bound::capture(&item)?;
             if !local(&bound) {
                 return Err("目录含无法安全复制的项目".into());
@@ -231,9 +209,12 @@ impl Inventory {
             if meta.is_dir() {
                 out.folders.push(bound);
                 for child in fs::read_dir(&item).map_err(io_error)? {
-                    if out.locks.len() + next.len() >= 4096 {
-                        return Err("目录过大，无法安全锁定全部子项".into());
-                    }
+                    progress.tick(
+                        "正在检查文件夹",
+                        path,
+                        (out.locks.len() + next.len()) as u64,
+                        0,
+                    )?;
                     next.push(child.map_err(io_error)?.path());
                 }
             }
@@ -246,10 +227,19 @@ impl Inventory {
         Ok(out)
     }
 
-    fn current(&self) -> bool {
-        self.folders
-            .iter()
-            .all(|d| snapshot::stamp(&d.source) == d.version)
+    fn current(&self, progress: &Progress) -> AppResult<bool> {
+        for (index, d) in self.folders.iter().enumerate() {
+            progress.tick(
+                "正在核对目录",
+                Path::new(&d.source),
+                index as u64,
+                self.folders.len() as u64,
+            )?;
+            if snapshot::stamp(&d.source) != d.version {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -262,7 +252,10 @@ pub(super) enum Performed {
     Aborted,
     Unconfirmed,
 }
-fn perform(op: &IFileOperation, _sink: &IFileOperationProgressSink) -> AppResult<Performed> {
+pub(super) fn perform(
+    op: &IFileOperation,
+    _sink: &IFileOperationProgressSink,
+) -> AppResult<Performed> {
     unsafe {
         let result = op.PerformOperations();
         Ok(match op.GetAnyOperationsAborted() {
@@ -274,20 +267,19 @@ fn perform(op: &IFileOperation, _sink: &IFileOperationProgressSink) -> AppResult
 }
 
 pub(super) fn copy_folder(
-    owner: Option<HWND>,
     src: &Bound,
     dir: &Bound,
     path: &Path,
-    check: Validate<'_>,
+    progress: &Progress,
     run: impl FnOnce(&IFileOperation, &IFileOperationProgressSink) -> AppResult<Performed>,
-) -> AppResult<ResultItem> {
-    let before = Inventory::read(Path::new(&src.source), check)?;
+) -> AppResult<Commit> {
+    let before = Inventory::read(Path::new(&src.source), progress)?;
     let receipt = receipt::Receipt::default();
     let sink = receipt.sink(Path::new(&src.source), Path::new(&dir.source));
     unsafe {
         let op: IFileOperation =
             CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER).map_err(shell::error)?;
-        let dialog = if let Some(hwnd) = owner {
+        let dialog = if let Some(hwnd) = progress.owner {
             op.SetOwnerWindow(hwnd).map_err(shell::error)?;
             FILEOPERATION_FLAGS(0)
         } else {
@@ -311,209 +303,73 @@ pub(super) fn copy_folder(
             &sink,
         )
         .map_err(shell::error)?;
-        check()?;
-        src.validate()?;
-        dir.validate()?;
-        if !vacant(path) || !before.current() {
+        progress.check()?;
+        if !vacant(path) || !before.current(progress)? {
             return Err("目标已存在或目录已变化".into());
         }
-        match run(&op, &sink)? {
-            Performed::Finished => {}
-            Performed::Aborted => return Ok(ResultItem::Aborted),
-            Performed::Unconfirmed => return Ok(ResultItem::Uncertain),
+        progress.pause(); // The Shell owns progress and Cancel while copying.
+        progress.check()?;
+        src.validate()?;
+        dir.validate()?;
+        match run(&op, &sink) {
+            Ok(Performed::Finished) => {}
+            Ok(Performed::Aborted) => return Ok(Commit::Aborted),
+            _ => return Ok(Commit::Uncertain("未收到文件夹复制回执".into())),
         }
     }
-    let Some(created) = receipt.take() else {
-        return Ok(ResultItem::Uncertain);
-    };
-    // Account for Shell's actual output, never a competing entry that
-    // happens to occupy the originally requested name.
-    Ok(
-        if dir.valid()
-            && src.valid()
-            && before.current()
-            && created.current()
-            && dir.child(&created.path).is_ok_and(|dst| !same(src, &dst))
-            && Inventory::read(&created.path, check)
-                .is_ok_and(|after| after.entries == before.entries)
-            && created.current()
-        {
-            if created.path == path {
-                ResultItem::Complete
-            } else {
-                ResultItem::Renamed
-            }
+    // Never credit a competing entry at the originally requested name.
+    if let Some(created) = receipt.take()
+        && dir.valid()
+        && src.valid()
+        && created.current()
+        && before.current(progress).unwrap_or(false)
+        && let Ok(dst) = dir.child(&created.path)
+        && !same(src, &dst)
+        && Inventory::read(&created.path, progress)
+            .is_ok_and(|after| after.entries == before.entries)
+        && created.current()
+    {
+        return Ok(if created.path == path {
+            Commit::Done(dst)
         } else {
-            ResultItem::Uncertain
-        },
-    )
-}
-
-pub(super) fn batch(
-    items: &[Bound],
-    mut execute: impl FnMut(&Bound) -> AppResult<ResultItem>,
-) -> Outcome {
-    let mut out = Outcome::default();
-    for src in items {
-        let result = execute(src).unwrap_or(ResultItem::Failed);
-        out.add(result);
-        if matches!(result, ResultItem::Aborted | ResultItem::Uncertain) {
-            break;
-        }
+            Commit::Renamed(dst)
+        });
     }
-    out
+    Ok(if progress.stopped() {
+        Commit::Aborted
+    } else {
+        Commit::Uncertain("未能核对文件夹副本".into())
+    })
 }
 
-fn transfer(
-    owner: Option<HWND>,
+pub(super) fn link(
     src: &Bound,
     dir: &Bound,
-    cut: bool,
-    link: bool,
-    check: Validate<'_>,
-) -> AppResult<ResultItem> {
-    let parent = src.parent_directory()?;
-    let _parent = guard_directory(&parent)?;
-    let _dst = guard_directory(dir)?;
-    let from = Path::new(&src.source);
-    let folder = Path::new(&dir.source);
-    let here = same(&parent, dir);
-    if here && cut {
-        return Err("目标与源相同".into());
-    }
-    let path = destination(from, folder, here, link)?;
-    if !vacant(&path) {
-        return Err("目标已存在".into());
-    }
-    if !link && src.version.is_some_and(|v| v.is_directory()) {
-        for ancestor in folder.ancestors() {
-            if same(src, &Bound::directory(ancestor)?) {
-                return Err("不能传输至自身".into());
-            }
-        }
-        if !cut {
-            return copy_folder(owner, src, dir, &path, check, perform);
-        }
-    }
-    if cut {
-        return move_entry(src, dir, &path, check);
-    }
-    let source = pin(src, false)?;
-    let bytes = if link { Some(shortcut(src)?) } else { None };
-    check()?;
+    path: &Path,
+    progress: &Progress,
+) -> AppResult<Commit> {
+    let _source = pin(src, false)?;
+    let bytes = shortcut(src)?;
+    progress.check()?;
     src.validate()?;
     dir.validate()?;
-    let success = if let Some(bytes) = bytes {
-        let mut out = File::options()
-            .create_new(true)
-            .write(true)
-            .share_mode(FILE_SHARE_READ.0)
-            .open(&path)
-            .map_err(io_error)?;
-        let ok = out.write_all(&bytes).is_ok() && out.flush().is_ok();
-        drop(out);
-        ok && dir
-            .child(&path)
-            .and_then(|entry| pin(&entry, false))
-            .is_ok_and(|_guard| read_link(&path).is_ok_and(|p| p == from))
-    } else {
-        let size = source.metadata().map_err(io_error)?.len();
-        let result = unsafe {
-            CopyFileW(
-                &HSTRING::from(&src.source),
-                &HSTRING::from(path.as_os_str()),
-                true,
-            )
-        };
-        if result.is_err() && vacant(&path) {
-            return Ok(ResultItem::Failed);
-        }
-        result.is_ok() && path.symlink_metadata().is_ok_and(|m| m.len() == size)
-    };
-    Ok(
-        if success && src.valid() && dir.child(&path).is_ok_and(|dst| !same(src, &dst)) {
-            ResultItem::Complete
-        } else {
-            ResultItem::Uncertain
-        },
-    )
-}
-
-impl Operations {
-    pub(super) fn paste(&self, dir: &Bound, link: bool, check: Validate<'_>) -> AppResult<Outcome> {
-        self.paste_with_volume(dir, link, check, &volume)
+    let mut out = File::options()
+        .create_new(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let ok = out.write_all(&bytes).is_ok() && out.flush().is_ok();
+    let created = dir.child(path);
+    drop(out);
+    if ok
+        && let Ok(entry) = created
+        && let Ok(_guard) = pin(&entry, false)
+        && read_link(path).is_ok_and(|p| p == Path::new(&src.source))
+        && src.valid()
+        && !same(src, &entry)
+    {
+        return Ok(Commit::Done(entry));
     }
-
-    pub(super) fn paste_with_volume(
-        &self,
-        dir: &Bound,
-        link: bool,
-        check: Validate<'_>,
-        volume: &dyn Fn(&Bound) -> AppResult<u64>,
-    ) -> AppResult<Outcome> {
-        let offer = self.offer()?;
-        self.paste_offer(&offer, dir, link, check, volume, &|text| {
-            self.prompt("确认移动", text)
-        })
-    }
-
-    pub(super) fn paste_offer(
-        &self,
-        offer: &clipboard::Offer,
-        dir: &Bound,
-        link: bool,
-        check: Validate<'_>,
-        volume: &dyn Fn(&Bound) -> AppResult<u64>,
-        confirm: &dyn Fn(&str) -> bool,
-    ) -> AppResult<Outcome> {
-        let cut = offer.cut && !link;
-        let ready = || {
-            check()?;
-            if !offer.current() {
-                return Err("剪贴板已改变".into());
-            }
-            dir.validate()
-        };
-        ready()?;
-        if cut {
-            let target = volume(dir)?;
-            for src in &offer.items {
-                if volume(src)? != target {
-                    return Err("不支持跨卷剪切，请使用复制。源文件未移动。".into());
-                }
-            }
-            // The first CF_HDROP only proves a path. Its current occupant
-            // may not be the one the other program placed on the clipboard.
-            if offer.sequence.is_some() {
-                let text = Self::with_names(
-                    format!(
-                        "剪切后原项目可能已更换。移动以下路径当前的 {} 项？\n",
-                        offer.items.len()
-                    ),
-                    &offer.items,
-                )?;
-                let text =
-                    Self::with_names(format!("{text}\n\n移至："), std::slice::from_ref(dir))?;
-                if !confirm(&text) {
-                    return Ok(Outcome {
-                        cancelled: true,
-                        ..Default::default()
-                    });
-                }
-                ready()?;
-                if !unique(&offer.items) {
-                    return Err("确认期间源已变化，请重新选择".into());
-                }
-            }
-        }
-        let owner = self.live.then_some(self.hwnd);
-        let out = batch(&offer.items, |src| {
-            ready()?;
-            transfer(owner, src, dir, cut, link, &ready)
-        });
-        if cut && out.completed + out.uncertain > 0 {
-            offer.consume(out.completed == offer.items.len())
-        }
-        Ok(out)
-    }
+    Ok(Commit::Uncertain("未能核对快捷方式".into()))
 }

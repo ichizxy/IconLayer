@@ -238,7 +238,7 @@ impl Desktop {
             // Signed residuals place even a straddling image exactly. Using
             // the whole desktop for titles avoids flipping at a vertical seam.
             let c = g.at_image(s.screen, image);
-            let mut f = self.frame_in(s.id, c, true, area);
+            let mut f = self.frame_in(s.id, c, true, area, None);
             f.image_size = s.image_size;
             if s.size != g.m.icon {
                 let left = s.center.x - s.size / 2;
@@ -292,5 +292,72 @@ impl Desktop {
         for ((_, screen), (desired, members)) in groups {
             self.place_group(cells, &members, screen, desired);
         }
+    }
+
+    // Freeze the actual projected centers before rescan retires the gesture
+    // and renumbers the rows. The receipt and selection share source order.
+    pub(crate) fn copy_centers(&self, release: Point) -> Vec<Point> {
+        let Some((id, origin)) = self.drag_origin() else {
+            return Vec::new();
+        };
+        let mut cells = self.cells.clone();
+        self.drop_groups(&mut cells, id, origin, release);
+        self.selection().map(|i| self.center(cells[i])).collect()
+    }
+
+    pub(crate) fn place_created(&mut self, created: &[(usize, Point)]) {
+        let Some(&(first, _)) = created.first() else {
+            return;
+        };
+        if !self.view.visible || created.iter().any(|&(i, _)| i >= self.cells.len()) {
+            return;
+        }
+        self.cancel();
+        self.select_item(first);
+        self.selected.extend(created.iter().map(|&(id, _)| id));
+        if self.view.auto {
+            return;
+        }
+        // A rescan only provisionally places the new rows. Unreserve the
+        // entire batch, then give exact hits priority over fallback slots.
+        let mut cells: Vec<_> = self.cells.iter().copied().map(Some).collect();
+        for &(id, _) in created {
+            cells[id] = None;
+        }
+        let fits = |cells: &[Option<Cell>], cell: Cell| {
+            let grid = &self.grids[cell.screen];
+            let bounds = grid.footprint(cell);
+            cells
+                .iter()
+                .flatten()
+                .all(|&c| c.screen != cell.screen || !bounds.overlaps(grid.footprint(c)))
+        };
+        for &(id, at) in created {
+            let Some(screen) = self.nearest_grid(at) else {
+                continue;
+            };
+            let free = self.grids[screen].free(screen, at);
+            if (!self.view.grid || (free.dx == 0 && free.dy == 0)) && fits(&cells, free) {
+                cells[id] = Some(free);
+            }
+        }
+        for &(id, at) in created {
+            if cells[id].is_some() {
+                continue;
+            }
+            let preferred = self.nearest_grid(at);
+            cells[id] = slots(&self.grids)
+                .filter(|&c| fits(&cells, c))
+                .min_by_key(|&c| (preferred != Some(c.screen), distance(self.center(c), at)));
+        }
+        // An imported free layout can be denser than its grid. If exact
+        // placements exhausted all slots, keep the original valid batch.
+        let Some(cells) = cells.into_iter().collect::<Option<Vec<_>>>() else {
+            return;
+        };
+        self.commit_drag(cells);
+        // The single undoable operation is the file creation, not an
+        // artificial layout move of its freshly inserted rows.
+        self.clear_history();
     }
 }

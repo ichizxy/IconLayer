@@ -27,6 +27,8 @@ macro_rules! require {
     };
 }
 
+#[cfg(test)]
+pub(super) mod drops;
 mod guards;
 mod motion;
 mod private;
@@ -255,10 +257,10 @@ impl Host for Site {
         true
     }
     // The probe only enters and leaves the bin. Host::recycle defaults to refusal.
-    fn can_recycle(&self, _: bool, _: bool) -> bool {
+    fn can_recycle(&self, _: Option<&[Bound]>, _: bool) -> bool {
         true
     }
-    fn refresh(&self) {}
+    fn shell_drop(&self, _: bool) {}
     fn drag_image(&self) -> Option<(Image, Point)> {
         None
     }
@@ -459,11 +461,15 @@ fn verify_link(dir: &Path, expected: &Path) -> AppResult<()> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(io)?;
     require!(files.len() == 1);
+    verify_link_path(&files[0].path(), expected)
+}
+
+fn verify_link_path(path: &Path, expected: &Path) -> AppResult<()> {
     unsafe {
         let shortcut: IShellLinkW =
             CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(shell::error)?;
         let file: IPersistFile = shortcut.cast().map_err(shell::error)?;
-        file.Load(&HSTRING::from(files[0].path().as_path()), STGM_READ)
+        file.Load(&HSTRING::from(path), STGM_READ)
             .map_err(shell::error)?;
         let mut buf = vec![0u16; 32768];
         shortcut

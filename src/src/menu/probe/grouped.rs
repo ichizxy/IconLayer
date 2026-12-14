@@ -47,15 +47,23 @@ impl Route {
             self.finished.set(true);
             return unsafe { EndMenu() }.map_err(error);
         };
-        let state = unsafe { GetMenuState(menu, pos as u32, MF_BYPOSITION) };
-        if state == u32::MAX || state & (MF_GRAYED | MF_DISABLED | MF_SEPARATOR).0 != 0 {
+        // GetMenuState packs a popup's child count into the high byte,
+        // where a count of 8–15 can be mistaken for MF_SEPARATOR.
+        let mut item = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_STATE | MIIM_FTYPE | MIIM_SUBMENU,
+            ..Default::default()
+        };
+        unsafe { GetMenuItemInfoW(menu, pos as u32, true, &mut item) }.map_err(error)?;
+        if item.fType.contains(MFT_SEPARATOR) || item.fState.0 & (MFS_GRAYED | MFS_DISABLED).0 != 0
+        {
             return Err("预期位置不可用".into());
         }
-        if state & MF_HILITE.0 == 0 {
+        if !item.fState.contains(MFS_HILITE) {
             return key(VK_DOWN);
         }
         capture(hwnd, &png)?;
-        let child = unsafe { GetSubMenu(menu, pos as i32) };
+        let child = item.hSubMenu;
         if !child.is_invalid() {
             self.depth.set(depth + 1);
             self.menu.set(child);

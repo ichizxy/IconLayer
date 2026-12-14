@@ -41,7 +41,21 @@ struct DropSite {
 
 fn site(rows: &[Row], source: usize, i: usize, y: i32, bounds: RECT) -> Option<DropSite> {
     let row = &rows[i];
-    if row.kind == Kind::NativeChild || descendant(rows, Some(i), source) {
+    if descendant(rows, Some(i), source) {
+        return None;
+    }
+    if rows[source].origin.as_ref() == Some(&row.key) {
+        return Some(DropSite {
+            dest: Destination {
+                parent: None,
+                before: None,
+            },
+            highlight: row.handle,
+            line: 0,
+            after: false,
+        });
+    }
+    if row.kind.native() {
         return None;
     }
     let margin = (bounds.bottom - bounds.top) / 4;
@@ -55,6 +69,9 @@ fn site(rows: &[Row], source: usize, i: usize, y: i32, bounds: RECT) -> Option<D
             line: 0,
             after: false,
         });
+    }
+    if rows[source].kind.leaf() && row.parent.is_none() {
+        return None;
     }
     let after = y >= (bounds.top + bounds.bottom) / 2;
     let before = if after { next(rows, i) } else { Some(i) };
@@ -106,8 +123,8 @@ impl Dialog {
         let Some(i) = self.index(handle) else {
             return Ok(());
         };
-        if self.rows.borrow()[i].kind == Kind::NativeChild {
-            return self.message("原生子菜单只能整体移动".into());
+        if self.rows.borrow()[i].kind.fixed() {
+            return self.message("此项的位置由原菜单管理".into());
         }
         let tree = child(self.hwnd, TREE);
         send(tree, TVM_SELECTITEM, TVGN_CARET as usize, handle);
@@ -173,11 +190,14 @@ impl Dialog {
         let handle = hit(tree, pt);
         let rows = self.rows.borrow();
         if handle == 0 {
+            if rows[source].kind.leaf() {
+                return None;
+            }
             // The empty part of the control is the end of the menu root.
             let last = rows
                 .iter()
                 .rev()
-                .find(|r| r.parent.is_none() && r.handle != 0)?;
+                .find(|r| r.parent.is_none() && !r.kind.native() && r.handle != 0)?;
             if pt.y < item_rect(tree, last.handle)?.bottom {
                 return None;
             }

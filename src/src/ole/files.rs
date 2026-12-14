@@ -1,5 +1,5 @@
-//! File operations belong to the selected Shell object. We verify the objects
-//! before hand-off; never resolve a command, retry a Drop, or delete a source.
+//! Verify both sides before a Shell hand-off. Recycle Bin drops instead
+//! require a guarded, explicitly confirmed operation on the bound sources.
 use super::EFFECTS;
 use crate::{
     AppResult, shell,
@@ -8,12 +8,13 @@ use crate::{
 use std::{
     ffi::{OsStr, OsString},
     os::windows::ffi::OsStringExt,
-    path::Path,
+    path::{Component, Path, Prefix},
 };
 use windows::{
     Win32::{
         Foundation::*,
-        System::{Com::*, Ole::*, SystemServices::*},
+        Storage::FileSystem::GetDriveTypeW,
+        System::{Com::*, DataExchange::RegisterClipboardFormatW, Ole::*, SystemServices::*},
         UI::Shell::*,
     },
     core::{HSTRING, Interface},
@@ -90,6 +91,10 @@ impl Sources {
     }
 
     pub fn read(data: &IDataObject) -> AppResult<Self> {
+        Self::extract(data, false)
+    }
+
+    fn extract(data: &IDataObject, recycle: bool) -> AppResult<Self> {
         // SHCreateShellItemArrayFromDataObject requires Shell IDList Array
         // on Windows 10. Ordinary applications often offer only CF_HDROP.
         // Check both representations if offered; the recipient may use either.
@@ -102,11 +107,24 @@ impl Sources {
             tymed: TYMED_HGLOBAL.0 as u32,
             ..Default::default()
         };
+        if recycle {
+            // A path-only offer or virtual export is not a Shell file
+            // selection. Require both independent representations.
+            let ids = FORMATETC {
+                cfFormat: unsafe { RegisterClipboardFormatW(CFSTR_SHELLIDLIST) } as u16,
+                ..format
+            };
+            if shell.is_none() || ids.cfFormat == 0 || unsafe { data.QueryGetData(&ids) } != S_OK {
+                return Err("拖放源没有提供 Shell 文件列表".into());
+            }
+        }
         let paths = if unsafe { data.QueryGetData(&format) } == S_OK {
             let mut medium = unsafe { data.GetData(&format) }.map_err(shell::error)?;
             let result = hdrop(&medium);
             unsafe { ReleaseStgMedium(&mut medium) };
             Some(result?)
+        } else if recycle {
+            return Err("拖放源没有提供文件路径".into());
         } else {
             None
         };
@@ -120,13 +138,58 @@ impl Sources {
             }
             let mut items = Vec::new();
             for i in 0..count {
-                items.push(Entry::read(&array.GetItemAt(i).map_err(shell::error)?)?);
+                let item = array.GetItemAt(i).map_err(shell::error)?;
+                if recycle {
+                    let required = SFGAO_FILESYSTEM | SFGAO_CANDELETE | SFGAO_CANMOVE;
+                    if !item
+                        .GetAttributes(required)
+                        .map_err(shell::error)?
+                        .contains(required)
+                    {
+                        return Err("不是可回收的本地文件".into());
+                    }
+                }
+                items.push(Entry::read(&item)?);
             }
             if paths.is_some_and(|paths| paths.0 != items) {
                 return Err("文件列表与 Shell 项目不一致".into());
             }
             Ok(Self(items))
         }
+    }
+
+    pub fn recycle_files(&self, data: &IDataObject) -> Option<Vec<Bound>> {
+        if Self::extract(data, true).ok()? != *self {
+            return None;
+        }
+        self.0
+            .iter()
+            .map(|entry| {
+                let path = Path::new(&entry.name);
+                let Component::Prefix(prefix) = path.components().next()? else {
+                    return None;
+                };
+                let Prefix::Disk(letter) = prefix.kind() else {
+                    return None;
+                };
+                let drive = [letter as u16, b':' as u16, b'\\' as u16, 0];
+                let version = entry.stamp?;
+                if version.is_directory()
+                    || !version.local()
+                    || unsafe { GetDriveTypeW(windows::core::PCWSTR(drive.as_ptr())) } != 3
+                // DRIVE_FIXED
+                {
+                    return None;
+                }
+                let parent = Bound::directory(path.parent()?).ok()?;
+                let item = parent.child(path).ok()?;
+                (item.version == entry.stamp).then_some(item)
+            })
+            .collect()
+    }
+
+    pub fn still_offered(&self, data: &IDataObject, items: &[Bound]) -> bool {
+        Self::extract(data, true).is_ok_and(|now| now == *self) && items.iter().all(Bound::valid)
     }
 
     pub fn names(&self) -> Vec<OsString> {
@@ -138,6 +201,19 @@ impl Sources {
 
     pub fn unchanged(&self, data: &IDataObject) -> bool {
         Self::read(data).is_ok_and(|other| other == *self)
+    }
+
+    // Check only after a successful Shell call. An optimized move can
+    // return NONE; access-denied and transient I/O errors prove nothing.
+    pub fn shell_changed(&self, effect: DROPEFFECT, moving: bool) -> bool {
+        matches!(effect, DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK)
+            || moving
+                && self.0.iter().any(|item| {
+                    item.stamp.is_some()
+                        && Path::new(&item.name)
+                            .symlink_metadata()
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                })
     }
 
     pub fn allowed(&self) -> DROPEFFECT {
@@ -255,6 +331,8 @@ pub(super) struct Native {
 impl Native {
     pub fn bind(owner: HWND, name: &OsStr, sources: &Sources) -> AppResult<Self> {
         let (chain, bin) = destination(name, sources)?;
+        #[cfg(test)]
+        let bin = bin || super::checks::drops::substitute(name);
         let target = shell::drop_target(name, owner)?;
         Ok(Self {
             target,
@@ -300,9 +378,9 @@ impl Native {
         keys: MODIFIERKEYS_FLAGS,
         point: POINTL,
         allowed: DROPEFFECT,
-    ) -> DROPEFFECT {
+    ) -> Option<DROPEFFECT> {
         if self.bin {
-            return DROPEFFECT_NONE;
+            return None;
         }
         self.entered = false;
         let mut effect = allowed;
@@ -316,11 +394,7 @@ impl Native {
                 &mut effect,
             )
         };
-        if result == S_OK {
-            effect & allowed
-        } else {
-            DROPEFFECT_NONE
-        }
+        (result == S_OK).then_some(effect & allowed)
     }
 }
 

@@ -54,7 +54,7 @@ fn drag(d: &mut Desktop, id: usize, p: Point) {
     if d.view.grid {
         assert_eq!((d.cells[id].dx, d.cells[id].dy), (0, 0));
     } else {
-        assert_eq!(d.frame(id, d.cells[id], false).icon, preview.icon);
+        assert_eq!(d.icon_frame(id).icon, preview.icon);
     }
 }
 fn nonoverlap(d: &Desktop) {

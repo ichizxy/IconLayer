@@ -104,9 +104,10 @@ fn session(owner: HWND) -> AppResult<()> {
         h: 48,
         data: vec![0xff2057ab; 48 * 48],
     };
-    let d = Dialog::open(owner, layout, "山海集", &current, false, &|| Ok(()))?;
+    let d = Dialog::open(owner, layout, "山海集", &current, false, 0, &|| Ok(()))?;
     assert!(!unsafe { IsWindowEnabled(d.child(SAVE)) }.as_bool());
     assert!(!unsafe { IsWindowVisible(d.child(RESTORE)) }.as_bool());
+    assert!(!unsafe { IsWindowVisible(d.child(CLEAN)) }.as_bool());
     click(d.child(SELECT)); // Cancelled picker
     assert!(!d.done() && !d.editable());
     choose_fixture(d.hwnd, source.clone())?;
@@ -166,7 +167,13 @@ fn session(owner: HWND) -> AppResult<()> {
     let work = rect(0, 0, 522, 540);
     let narrow = Layout::on(144, work, None)?;
     assert!(narrow.area.right <= work.right && narrow.area.bottom <= work.bottom);
-    let d = Dialog::open(owner, narrow, "回收站（满）", &saved, true, &|| Ok(()))?;
+    let d = Dialog::open(owner, narrow, "回收站（满）", &saved, true, 12, &|| Ok(()))?;
+    capture(&d, "history-narrow")?;
+    click(d.child(CLEAN));
+    capture(&d, "confirm-narrow")?;
+    assert_eq!(unsafe { GetFocus() }, d.child(CANCEL));
+    click(d.child(CANCEL));
+    assert!(!d.done() && d.prompt.get().is_none());
     assert!(!unsafe { IsWindowEnabled(d.child(SAVE)) }.as_bool());
     send(d.child(STAGE), WM_KEYDOWN, VK_ADD.0 as usize, 0);
     assert!(unsafe { IsWindowEnabled(d.child(SAVE)) }.as_bool());
@@ -182,7 +189,13 @@ fn session(owner: HWND) -> AppResult<()> {
     println!("narrow screen: adjusted custom image; restore, back, restore + confirm");
     drop(d);
 
-    let open = || Dialog::open(owner, layout, "山海集", &saved, true, &|| Ok(()));
+    let open = || Dialog::open(owner, layout, "山海集", &saved, true, 0, &|| Ok(()));
+    let d = Dialog::open(owner, layout, "山海集", &saved, true, 8192, &|| Ok(()))?;
+    capture(&d, "history-144")?;
+    d.show_prompt(Some(Prompt::Full))?;
+    capture(&d, "capacity-144")?;
+    click(d.child(CANCEL));
+    drop(d);
     let d = open()?;
     send(d.child(STAGE), WM_KEYDOWN, VK_ADD.0 as usize, 0);
     let selected = d.crop.get();
@@ -219,7 +232,7 @@ fn session(owner: HWND) -> AppResult<()> {
     .map_err(error)?;
     assert!(d.run(owner)?.is_none());
     drop(d);
-    let d = Dialog::open(owner, layout, "失效", &saved, true, &|| {
+    let d = Dialog::open(owner, layout, "失效", &saved, true, 0, &|| {
         Err("stale".into())
     })?;
     send(d.hwnd, WM_TIMER, 1, 0);

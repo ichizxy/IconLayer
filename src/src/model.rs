@@ -1,6 +1,7 @@
 //! Screen-space layout and input. All coordinates are physical pixels; item IDs
 //! are indices into the same snapshot on every screen, not grid positions.
 use crate::text::LabelFont;
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 
 #[path = "model/layout.rs"]
@@ -126,6 +127,28 @@ pub(crate) struct NativeTitle {
     pub compact_lines: usize,
 }
 
+/// A lone selection is drawn last within its layer. Only a title that
+/// actually unfolded owns the image pixels beneath its panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Layer {
+    Cell,
+    Front,
+    Unfolded,
+}
+
+impl Layer {
+    pub(crate) fn rank(
+        self,
+        id: usize,
+        bounds: Rect,
+        native_image: Option<Rect>,
+        p: Point,
+    ) -> Option<(bool, bool, Self, usize)> {
+        let image = native_image.is_some_and(|r| r.contains(p));
+        (image || bounds.contains(p)).then_some((self == Self::Unfolded, image, self, id))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub id: usize,
@@ -133,6 +156,7 @@ pub struct Frame {
     /// Shell image cache key. A moving ghost can temporarily draw this
     /// bitmap at an intermediate size while crossing a DPI boundary.
     pub(crate) image_size: i32,
+    pub(crate) layer: Layer,
     pub bounds: Rect,
     pub icon: Rect,
     pub label: Rect,
@@ -188,6 +212,9 @@ pub struct Desktop {
     label_font: LabelFont,
     hide_labels: bool,
     cells: Vec<Cell>,
+    // Static placement only. Hover, selection and the unfolded panel are
+    // resolved on top of this table, never cached with the measurements.
+    compact_titles: OnceCell<Vec<layout::CompactTitle>>,
     view: View,
     native: Option<NativeGrid>,
     items: Vec<LayoutItem>,
@@ -202,6 +229,9 @@ pub struct Desktop {
     focus: Option<usize>,
     anchor: Option<usize>,
     hot: Option<usize>,
+    // A bottom-row click may otherwise move the title above the icon,
+    // leaving the second click (or even the first release) over empty space.
+    pinned_title: Option<Rect>,
     // The focus can survive Escape, a relayout or a cancelled gesture.
     // A transient caption belongs to the interaction, not to saved focus.
     reading_focus: bool,
@@ -283,7 +313,7 @@ impl Desktop {
     }
 
     fn expanded(&self) -> Option<usize> {
-        if self.native.is_some() && self.marquee().is_some() {
+        if self.pinned_title.is_some() || self.native.is_some() && self.marquee().is_some() {
             return None;
         }
         if self.selected.len() == 1 {
@@ -356,14 +386,15 @@ impl Desktop {
     }
 
     pub(crate) fn icon_frame(&self, id: usize) -> Frame {
-        self.frame(id, self.cells[id], false)
+        self.frame(id, self.unfolded_panel())
     }
 
     pub fn frames(&self) -> Vec<Frame> {
         if !self.view.visible {
             return Vec::new();
         }
-        let mut frames: Vec<_> = self.order().map(|i| self.icon_frame(i)).collect();
+        let panel = self.unfolded_panel();
+        let mut frames: Vec<_> = self.order().map(|i| self.frame(i, panel)).collect();
         if !self.hide_preview
             && !self.view.auto
             && let Some(Gesture::Item {
@@ -387,18 +418,19 @@ impl Desktop {
         {
             return Some(id);
         }
-        // An overlapping label must not intercept an imported image.
-        if self.native.is_some()
-            && let Some(id) = self
-                .order()
-                .rev()
-                .find(|&id| self.geometry(id, self.cells[id]).icon.contains(p))
-        {
-            return Some(id);
-        }
-        self.order()
-            .rev()
-            .find(|&i| self.geometry(i, self.cells[i]).bounds.contains(p))
+        // Imported images can share a compact label area. Use the same
+        // stack as the renderer and the provider, not UIA reading order.
+        let panel = self.unfolded_panel();
+        self.cells
+            .iter()
+            .enumerate()
+            .filter_map(|(id, &cell)| {
+                let g = self.geometry(id, cell, panel);
+                g.layer
+                    .rank(id, g.bounds, self.native_pixels().then_some(g.icon), p)
+            })
+            .max()
+            .map(|(_, _, _, id)| id)
     }
 
     pub fn in_work_area(&self, p: Point) -> bool {
@@ -445,15 +477,23 @@ impl Desktop {
     /// Right-button drag must not collapse an existing multi-selection, or
     /// turn a checkbox into a left click. Blank clicks target the background.
     pub fn right_down(&mut self, p: Point) {
+        let hit = self.hit(p).map(|id| {
+            (
+                id,
+                self.geometry(id, self.cells[id], self.unfolded_panel())
+                    .label,
+            )
+        });
         self.cancel();
         if !self.view.visible {
             return;
         }
-        if let Some(id) = self.hit(p) {
+        if let Some((id, label)) = hit {
             if !self.selected.contains(&id) {
                 self.select(id, Mods::default());
             }
             self.focus = Some(id);
+            self.pin_if_flipped(id, p, label);
             self.gesture = Some(Gesture::Item {
                 id,
                 origin: p,
@@ -485,6 +525,21 @@ impl Desktop {
 
     pub fn leave(&mut self) {
         self.hot = None;
+        self.pinned_title = None;
+    }
+
+    fn pin_if_flipped(&mut self, id: usize, point: Point, label: Rect) {
+        if label.contains(point)
+            && self.expanded() == Some(id)
+            && !self
+                .geometry(id, self.cells[id], None)
+                .label
+                .contains(point)
+        {
+            // Keep the real compact text under the pointer, not a second,
+            // invisible rename target. Moving off it unfolds the full name.
+            self.pinned_title = Some(label);
+        }
     }
 
     pub fn cancel(&mut self) {
@@ -547,14 +602,18 @@ impl Desktop {
     }
 
     pub(crate) fn focus_item(&mut self, id: usize) {
+        self.pinned_title = None;
         self.focus = Some(id);
         self.reading_focus = true;
-        if self.compressed(id) && self.hot != Some(id) {
+        if self.hot != Some(id)
+            && (self.compressed(id) || self.hot.is_some_and(|hot| self.share_title(id, hot)))
+        {
             self.leave();
         }
     }
 
     pub(crate) fn set_selected(&mut self, id: usize, selected: bool) {
+        self.pinned_title = None;
         if selected {
             self.selected.insert(id);
             self.anchor.get_or_insert(id);
@@ -572,7 +631,7 @@ impl Desktop {
             self.cancel();
         }
         let Some(id) = self.hit(p) else {
-            self.hot = None;
+            self.leave();
             let base = self.selected.clone();
             if !mods.ctrl && !mods.shift {
                 self.selected.clear();
@@ -586,9 +645,10 @@ impl Desktop {
             });
             return;
         };
-        let checkbox = self.frame(id, self.cells[id], false).checkbox;
+        let frame = self.icon_frame(id);
+        self.pinned_title = None;
         self.hot = Some(id);
-        if checkbox.is_some_and(|r| r.contains(p))
+        if frame.checkbox.is_some_and(|r| r.contains(p))
             && !self.caption_hit_area().is_some_and(|(_, r)| r.contains(p))
         {
             self.select(
@@ -614,6 +674,7 @@ impl Desktop {
             self.select(id, mods);
             None
         };
+        self.pin_if_flipped(id, p, frame.label);
         self.gesture = Some(Gesture::Item {
             id,
             origin: p,
@@ -623,6 +684,9 @@ impl Desktop {
     }
 
     pub fn move_to(&mut self, p: Point) {
+        if self.pinned_title.is_some_and(|r| !r.contains(p)) {
+            self.pinned_title = None;
+        }
         let Some(mut gesture) = self.gesture.take() else {
             self.hot = self.hit(p);
             return;
@@ -641,6 +705,7 @@ impl Desktop {
                     || origin.x.abs_diff(p.x).max(origin.y.abs_diff(p.y)) >= threshold
                 {
                     *preview = Some(p);
+                    self.pinned_title = None;
                 } else {
                     self.hot = Some(*id);
                 }
@@ -798,6 +863,7 @@ impl Desktop {
         if self.cells.is_empty() || !self.view.visible {
             return;
         }
+        self.pinned_title = None;
         match key {
             Key::All => {
                 self.selected = (0..self.cells.len()).collect();

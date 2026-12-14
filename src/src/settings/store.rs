@@ -153,6 +153,9 @@ fn write_nodes(text: &mut String, nodes: &[MenuNode]) {
     for node in nodes {
         match node {
             MenuNode::Item(key) => text.push_str(&format!("{key}\n")),
+            MenuNode::Child { key, parents } => {
+                text.push_str(&format!("child {} {key}\n", parents.join(" ")));
+            }
             MenuNode::Folder {
                 key,
                 name,
@@ -188,6 +191,12 @@ fn read_nodes<'a>(
                     name: name.into(),
                     children: read_nodes(lines, depth + 1)?,
                 }
+            } else if let Some(route) = line.strip_prefix("child ") {
+                let (parents, key) = route.rsplit_once(' ').ok_or(INVALID)?;
+                MenuNode::Child {
+                    key: key.into(),
+                    parents: parents.split(' ').map(String::from).collect(),
+                }
             } else if valid(line) {
                 MenuNode::Item(line.into())
             } else {
@@ -216,6 +225,13 @@ fn validate(prefs: &Preferences) -> AppResult<()> {
             }
             match node {
                 MenuNode::Item(key) if valid(key) => (),
+                MenuNode::Child { key, parents }
+                    if depth > 0
+                        && valid(key)
+                        && (1..12).contains(&parents.len())
+                        && parents.iter().all(|k| valid(k))
+                        && parents.iter().chain([key]).collect::<BTreeSet<_>>().len()
+                            == parents.len() + 1 => {}
                 MenuNode::Folder {
                     key,
                     name,

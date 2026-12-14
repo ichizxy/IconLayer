@@ -47,6 +47,26 @@ fn fragment(shared: &Arc<Shared>, id: Id) -> Result<IRawElementProviderFragment>
     simple(shared, id).cast()
 }
 
+#[cfg(test)]
+impl Surface {
+    /// Resolve an owned window's client point through the actual COM root.
+    pub(crate) fn provider_name(&self, at: crate::model::Point) -> String {
+        let _lifetime = self.check_access_lifetime();
+        let root: IRawElementProviderFragmentRoot =
+            simple(&self.access.shared, ROOT).cast().unwrap();
+        let mut pt = POINT { x: at.x, y: at.y };
+        unsafe {
+            ClientToScreen(self.hwnd, &mut pt).ok().unwrap();
+            let hit = root
+                .ElementProviderFromPoint(pt.x.into(), pt.y.into())
+                .unwrap();
+            let item: IRawElementProviderSimple = hit.cast().unwrap();
+            let name = item.GetPropertyValue(UIA_NamePropertyId).unwrap();
+            windows::core::BSTR::try_from(&name).unwrap().to_string()
+        }
+    }
+}
+
 fn array(
     kind: VARENUM,
     len: usize,
@@ -219,24 +239,21 @@ impl IRawElementProviderFragmentRoot_Impl for List_Impl {
         {
             return fragment(&self.shared, tree.order[i]);
         }
-        // The expanded label of a lone selection is painted last.
-        let expanded = tree
+        // Reading order is independent of paint order. A single selection
+        // may still be compact during a marquee or Ctrl+arrow navigation.
+        let hit = tree
             .view
             .icons
             .iter()
-            .filter(|i| i.selected)
-            .take(2)
-            .count()
-            == 1;
-        let hit = tree
-            .slots
-            .iter()
-            .filter(|(_, i)| tree.view.icons[**i].rect.contains(point))
-            .max_by_key(|(_, i)| {
-                let icon = &tree.view.icons[**i];
-                (expanded && icon.selected, icon.index)
+            .zip(&tree.order)
+            .filter_map(|(icon, &id)| {
+                let rank = icon
+                    .layer
+                    .rank(icon.index, icon.rect, icon.native_image, point)?;
+                Some((rank, id))
             })
-            .map_or(ROOT, |(id, _)| *id);
+            .max()
+            .map_or(ROOT, |(_, id)| id);
         fragment(&self.shared, hit)
     }
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {

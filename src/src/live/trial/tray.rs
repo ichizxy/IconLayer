@@ -22,6 +22,7 @@ const ICON: u32 = 1;
 const EXIT: u32 = 1;
 const SETTINGS: u32 = 2;
 pub(crate) const OPEN_SETTINGS: u32 = WM_APP + 0x5a4;
+pub(crate) const SYSTEM_CHANGE: u32 = WM_APP + 0x5a5;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 
 // TrackPopupMenu runs a nested pump. The surface timer continues polling
@@ -211,12 +212,20 @@ fn activation(w: WPARAM, l: LPARAM) -> Option<POINT> {
 
 unsafe extern "system" fn callback(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
-        // Broadcasts target top-level windows. Tell the mounted child to
-        // re-read Shell's click preference, not to retain a transient pointer.
-        WM_SETTINGCHANGE if super::is_class(hwnd, DAILY) => unsafe {
+        // Broadcasts target top-level windows. WM_SETTINGCHANGE is a
+        // synchronous message even with a null string. Post a pointer-free
+        // private notification to the child, not the broadcast itself.
+        WM_SETTINGCHANGE | WM_FONTCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED
+        | WM_DISPLAYCHANGE
+            if super::is_class(hwnd, DAILY) =>
+        unsafe {
             let surface = HWND(GetPropW(hwnd, TARGET).0);
             if GetWindowThreadProcessId(surface, None) == GetCurrentThreadId() {
-                let _ = PostMessageW(Some(surface), msg, w, LPARAM(0));
+                let _ = if msg == WM_DISPLAYCHANGE {
+                    PostMessageW(Some(surface), msg, w, l)
+                } else {
+                    PostMessageW(Some(surface), SYSTEM_CHANGE, WPARAM(msg as _), LPARAM(0))
+                };
             }
             LRESULT(0)
         },

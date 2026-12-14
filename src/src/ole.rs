@@ -8,7 +8,7 @@ mod source;
 mod target;
 pub(crate) mod trial;
 
-use crate::{AppResult, model::Point, pixels::Image, shell};
+use crate::{AppResult, model::Point, pixels::Image, shell, snapshot::Bound};
 pub use checks::check;
 pub(crate) use checks::{desktop_folder_round_trip, set_paths};
 pub(crate) use data::clipboard_outbound;
@@ -42,11 +42,35 @@ pub trait Host {
     fn hit(&self, client: Point, internal: bool) -> Hit;
     fn feedback(&self, client: Option<Point>, internal: bool);
     fn commit(&self, client: Point) -> bool;
-    fn can_recycle(&self, internal: bool, permanent: bool) -> bool;
-    fn recycle(&self, _names: &[OsString], _permanent: bool, _alive: &dyn Fn() -> bool) -> bool {
+    fn can_arrange(&self) -> bool {
+        true
+    }
+    fn can_create(&self) -> bool {
         false
     }
-    fn refresh(&self);
+    fn create(
+        &self,
+        _names: &[OsString],
+        _pos: Point,
+        _link: bool,
+        _alive: &dyn Fn() -> bool,
+    ) -> bool {
+        false
+    }
+    fn can_recycle(&self, external: Option<&[Bound]>, permanent: bool) -> bool;
+    fn confirm_recycle(&self, _external: &[Bound]) -> bool {
+        false
+    }
+    fn recycle(
+        &self,
+        _names: &[OsString],
+        _external: Option<&[Bound]>,
+        _permanent: bool,
+        _alive: &dyn Fn() -> bool,
+    ) -> bool {
+        false
+    }
+    fn shell_drop(&self, changed: bool);
     /// Bitmap and original grab point relative to its upper-left corner.
     fn drag_image(&self) -> Option<(Image, Point)>;
 }

@@ -63,6 +63,7 @@ impl State {
 
 impl Surface {
     pub(super) fn customize_icon(&self, revision: u64) -> AppResult<()> {
+        use crate::icon::editor;
         self.check_operation(revision)?;
         let (id, target, title, mut anchor, dpi, full, current, custom) = {
             let s = self.state.borrow();
@@ -96,19 +97,35 @@ impl Surface {
             )
         };
         target.validate()?;
+        let cleanup = {
+            let s = self.state.borrow();
+            s.images.icon_cleanup().map(|plan| (plan, s.source.clone()))
+        };
+        let cleanup =
+            cleanup.and_then(|(plan, source)| plan.review(&source).map(|plan| (plan, source)));
         unsafe { ClientToScreen(self.hwnd, &mut anchor) }
             .ok()
             .map_err(error)?;
         self.check_operation(revision)?;
         let previous = self.mode.replace(Mode::Settings);
         self.state.borrow_mut().settings_open = true;
-        let answer = crate::icon::editor::edit(
+        let answer = editor::edit(
             self.dialog_owner(),
             anchor,
             dpi,
             &title,
             &current,
-            custom,
+            editor::Options {
+                custom,
+                count: cleanup.as_ref().map_or(0, |(plan, _)| plan.count()),
+                prepare: &|change| {
+                    let s = self.state.borrow();
+                    if !s.desktop.selection().eq([id]) || s.bind(id) != target {
+                        return Err("项目已改变，请重新选择".into());
+                    }
+                    s.images.prepare_icon(id, full, change)
+                },
+            },
             &|| {
                 // settings_open deliberately makes OLE can_commit() false.
                 // The full guard is rechecked after the modal loop unwinds.
@@ -117,13 +134,29 @@ impl Surface {
                 }
                 Ok(())
             },
-        );
+        )
+        .and_then(|answer| {
+            let Some((pending, clean)) = answer else {
+                return Ok(None);
+            };
+            let verified = if clean {
+                let (plan, source) = cleanup.ok_or("没有可清理的图标")?;
+                let verified = plan.confirm(&source)?;
+                if source.origin_changed(&self.state.borrow().source) {
+                    return Err("桌面已改变，请刷新后重试".into());
+                }
+                Some(verified)
+            } else {
+                None
+            };
+            Ok(Some((pending, verified)))
+        });
         self.state.borrow_mut().settings_open = false;
         self.mode.set(previous);
         if self.closed.get() {
             return Ok(());
         }
-        let Some(change) = answer? else {
+        let Some((pending, cleanup)) = answer? else {
             return Ok(());
         };
         target.validate()?;
@@ -136,7 +169,7 @@ impl Surface {
             if !state.desktop.selection().eq([id]) || state.bind(id) != target {
                 return Err("项目已改变，请重新选择".into());
             }
-            state.images.edit_icon(id, full, change)?;
+            state.images.apply_icon(id, full, pending, cleanup)?;
         }
         self.redraw();
         Ok(())

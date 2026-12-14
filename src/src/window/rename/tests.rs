@@ -246,7 +246,12 @@ pub(super) fn before_close(surface: &Surface, hwnd: HWND) -> AppResult<()> {
         let left = rect.left - origin.x;
         let top = rect.top - origin.y;
         let mid = (frame.label.left + frame.label.right) / 2 - canvas.left;
-        let dy = top - frame.label.top + canvas.top;
+        let above = frame.label.top < frame.icon.top;
+        let dy = if above {
+            top + h - frame.label.bottom + canvas.top
+        } else {
+            top - frame.label.top + canvas.top
+        };
         println!(
             "EDIT {}: {}x{} lines={lines}, first={first}, format={format:?}, dx={} dy={dy} line_px={}",
             path.display(),
@@ -273,8 +278,8 @@ pub(super) fn before_close(surface: &Surface, hwnd: HWND) -> AppResult<()> {
             crop.w,
             crop.h,
             Some(scene.dc),
-            mid - crop.w / 2,
-            frame.icon.top - canvas.top - 32,
+            (mid - crop.w / 2).clamp(0, (scene.w - crop.w).max(0)),
+            ((frame.icon.top - canvas.top).min(top) - 32).clamp(0, (scene.h - crop.h).max(0)),
             SRCCOPY,
         )
         .map_err(error)?;
@@ -296,7 +301,7 @@ pub(super) fn before_close(surface: &Surface, hwnd: HWND) -> AppResult<()> {
         if first != 0
             || h != lines * frame.line_px + 4
             || (left + w / 2 - mid).abs() > 1
-            || dy != -1
+            || dy != if above { 2 } else { -1 }
             || format.bottom - format.top < frame.line_px * lines
         {
             return Err("editor clipped or detached from label".into());
@@ -441,6 +446,336 @@ pub(in crate::window) fn check_label_actions(
     assert!(app.state.borrow().canvas.editing.is_none());
     assert_eq!(unsafe { GetFocus() }, app.hwnd);
     app.check_error()
+}
+
+fn install_native(
+    app: &Window,
+    monitors: Vec<crate::screens::Monitor>,
+    seed: NativeLayout,
+    points: Option<u8>,
+    small: bool,
+    visible: bool,
+) -> AppResult<()> {
+    let mut s = app.state.borrow_mut();
+    let rows = s
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| s.bind(i).layout_item(&item.name, &s.parsing[i]))
+        .collect();
+    let mut d = Desktop::listed_native(rows, seed)?;
+    let layout = Layout {
+        bounds: s.layout.bounds,
+        monitors,
+    };
+    layout.reflow(&s.items, true, &mut d)?;
+    if small {
+        d.set_icon_size(Some(crate::model::IconSize::Small))?;
+    }
+    layout.apply_labels(
+        &s.items,
+        &mut d,
+        &crate::text::LabelFont {
+            family: None,
+            points,
+        },
+        visible,
+    )?;
+    s.desktop = d;
+    Ok(())
+}
+
+#[test]
+fn native_click_targets_in_a_private_window() -> AppResult<()> {
+    use crate::{
+        model::Layer,
+        ole::{Hit, Host},
+        screens::Monitor,
+    };
+    fixture::project_target()?;
+    check::menus::process::private_test(|| {
+        const A: &str = "年度项目技术资料归档修订说明及相关附件汇总清单最终确认版.pdf";
+        const B: &str = "年终报告修订版";
+        let dir = fixture::fresh_dir("native-click")?;
+        let evidence = fixture::fresh_dir("native-click-images")?;
+        let app = preview(&dir, &[(A, A), (B, B)])?;
+        let p = |x, y| Point { x, y };
+        let monitor = |left: i32, right, bottom, dpi| Monitor {
+            id: left.to_string(),
+            dpi,
+            work: Rect {
+                left,
+                top: 0,
+                right,
+                bottom,
+            },
+        };
+        let install = |monitors, seed, points, small, visible| {
+            install_native(&app, monitors, seed, points, small, visible)
+        };
+        let grid = |a, b| NativeLayout {
+            points: vec![Some(a), Some(b)],
+            icon: 74,
+            step: p(115, 150),
+            grid: true,
+            auto: false,
+        };
+        let frame = |i| app.state.borrow().desktop.icon_frame(i);
+        let paint = || app.paint(None);
+
+        for pt in [None, Some(24)] {
+            install(
+                vec![monitor(0, 230, 1360, 144)],
+                grid(p(20, 7), p(20, 157)),
+                pt,
+                false,
+                true,
+            )?;
+            let under = p(57, 194);
+            let origin = p(57, 44);
+            assert_eq!(app.provider_name(under), B);
+            click(&app, WM_LBUTTONDOWN, origin)?;
+            paint()?;
+            assert_eq!(frame(0).layer, Layer::Unfolded);
+            assert!(frame(0).label.contains(under));
+            assert_eq!(app.provider_name(under), A);
+            for (msg, flags) in [(WM_LBUTTONDOWN, 1), (WM_RBUTTONDOWN, 2)] {
+                button(&app, WM_MOUSEMOVE, 0, under);
+                button(&app, msg, flags, under);
+                assert_eq!(app.state.borrow().desktop.pressed(), Some(0));
+                if msg == WM_LBUTTONDOWN {
+                    assert!(matches!(
+                        app.state.borrow().press.as_ref().unwrap().click,
+                        Some(Click::Rename(_))
+                    ));
+                }
+                app.cancel(); // No Shell dispatch or popup.
+            }
+            button(&app, WM_LBUTTONDOWN, 1, origin);
+            app.state.borrow_mut().desktop.move_to(under);
+            assert!(app.state.borrow().desktop.dragging());
+            assert_eq!(app.state.hit(under, true), Hit::Layout); // never Shell(B)
+            app.cancel();
+            println!("PASS {pt:?} (57,194) compact=B expanded=A: UIA, left, right, layout drag");
+        }
+
+        // An imported image can overlap a compact label. The image wins
+        // even when the other item is the lone selection but focus moved.
+        let mut free = grid(p(20, 7), p(20, 85));
+        free.grid = false;
+        install(vec![monitor(0, 230, 480, 144)], free, None, false, true)?;
+        click(&app, WM_LBUTTONDOWN, p(57, 44))?;
+        app.state.borrow_mut().desktop.focus_item(1);
+        let overlap = p(57, 122);
+        assert!(frame(0).label.contains(overlap) && frame(1).icon.contains(overlap));
+        assert_eq!(app.provider_name(overlap), B);
+        assert_eq!(app.state.borrow().desktop.hit(overlap), Some(1));
+
+        // The bottom item's panel intersects only the far right of A's
+        // title. The rest of the erased text is ordinary desktop, not A.
+        let mut offset = grid(p(20, 7), p(114, 157));
+        offset.grid = false;
+        install(
+            vec![monitor(0, 460, 280, 144)],
+            offset,
+            Some(12),
+            false,
+            true,
+        )?;
+        let empty = p(57, 110);
+        let origin = p(151, 194);
+        let first = frame(0);
+        assert!(first.label.contains(empty));
+        assert_eq!(app.provider_name(empty), A);
+        click(&app, WM_LBUTTONDOWN, origin)?;
+        paint()?;
+        let panel = frame(1).bounds;
+        assert!(panel.left > empty.x && panel.left < first.label.right);
+        assert_eq!(frame(1).layer, Layer::Unfolded);
+        println!(
+            "partial overlap A={:?} B={panel:?} blank={empty:?} hit={:?} UIA={}",
+            first.label,
+            app.state.borrow().desktop.hit(empty),
+            app.provider_name(empty)
+        );
+        assert_eq!(app.state.borrow().desktop.hit(empty), None);
+        assert_eq!(app.provider_name(empty), "桌面");
+        assert_eq!(frame(0).icon, first.icon);
+        assert_eq!(app.provider_name(center(first.icon)), A);
+        assert_eq!(app.provider_name(center(frame(1).label)), B);
+        for (msg, flags) in [(WM_RBUTTONDOWN, 2), (WM_LBUTTONDOWN, 1)] {
+            button(&app, msg, flags, empty);
+            assert!(app.state.borrow().desktop.pressed().is_none());
+            assert!(app.state.borrow().press.as_ref().unwrap().click.is_none());
+            app.cancel();
+        }
+        button(&app, WM_LBUTTONDOWN, 1, origin);
+        app.state.borrow_mut().desktop.move_to(empty);
+        assert_eq!(app.state.hit(empty, true), Hit::Layout);
+        app.cancel();
+        check::send_owned(app.hwnd, WM_KEYDOWN, VK_ESCAPE.0 as usize, 1);
+        assert_eq!(app.provider_name(empty), A);
+        assert_eq!(app.state.borrow().desktop.hit(empty), Some(0));
+
+        // Keep exactly the coordinates from before selection, including
+        // when a real paint is interleaved before the next button message.
+        for (second, name) in [(WM_LBUTTONDBLCLK, "fast"), (WM_LBUTTONDOWN, "slow")] {
+            install(
+                vec![monitor(0, 460, 280, 144)],
+                grid(p(250, 7), p(250, 157)),
+                Some(12),
+                false,
+                true,
+            )?;
+            let at = p(287, 249);
+            let before = frame(1);
+            assert!(before.label.contains(at));
+            button(&app, WM_MOUSEMOVE, 0, at);
+            click(&app, WM_LBUTTONDOWN, at)?;
+            paint()?;
+            assert_eq!(frame(1).label, before.label);
+            assert_eq!(app.provider_name(at), B);
+            INPUT.set(Some(Input {
+                initial: B,
+                selected: B.encode_utf16().count(),
+                typed: "",
+                key: Some(VK_ESCAPE),
+            }));
+            CAPTURE.set(Some(evidence.join(format!("{name}.png"))));
+            click(&app, second, at)?;
+            assert!(CAPTURE.take().is_none());
+            assert_eq!(frame(1).icon, before.icon);
+            assert_eq!(fs::read(dir.join(B)).unwrap(), B.as_bytes());
+            println!("PASS {name} (287,249) twice -> native EDIT -> Esc, same image and file");
+        }
+        for dpi in [144, 240] {
+            for visible in [true, false] {
+                install(
+                    vec![monitor(0, 230, 190, 96), monitor(230, 460, 190, dpi)],
+                    NativeLayout {
+                        points: vec![Some(p(14, 4)), Some(p(244, 4))],
+                        icon: 48,
+                        step: p(77, 100),
+                        grid: true,
+                        auto: false,
+                    },
+                    None,
+                    true,
+                    visible,
+                )?;
+                let at = p(268, 20);
+                assert_eq!(center(frame(1).icon), at);
+                button(&app, WM_MOUSEMOVE, 0, at);
+                let checkbox = frame(1).checkbox.unwrap();
+                assert!(!checkbox.contains(at));
+                click(&app, WM_LBUTTONDOWN, at)?;
+                button(&app, WM_LBUTTONDBLCLK, 1, at);
+                assert!(matches!(
+                    app.state.borrow().press.as_ref().unwrap().click,
+                    Some(Click::Open(_))
+                ));
+                app.cancel(); // never launch
+                button(&app, WM_LBUTTONDOWN, 1, center(checkbox));
+                assert!(app.state.borrow().desktop.pressed().is_none());
+                button(&app, WM_LBUTTONUP, 0, center(checkbox));
+                assert!(!frame(1).selected);
+                // Use the pressure fixture's local-only drag gate.
+                app.state.borrow_mut().layered = true;
+                button(&app, WM_MOUSEMOVE, 0, at);
+                button(&app, WM_LBUTTONDOWN, 1, at);
+                button(&app, WM_MOUSEMOVE, 1, p(298, 50));
+                assert!(app.state.borrow().desktop.dragging());
+                app.cancel();
+                app.state.borrow_mut().layered = false;
+                println!("PASS 96→{dpi} labels={visible} open intent, corner toggle, centre drag");
+            }
+        }
+        app.check_error()
+    })
+}
+
+#[test]
+fn compact_gap_clicks_in_a_private_window() -> AppResult<()> {
+    fixture::project_target()?;
+    check::menus::process::private_test(|| {
+        let evidence = fixture::fresh_dir("gap-edit")?;
+        let p = |x, y| Point { x, y };
+        for (grid, y, pt, names) in [
+            (false, [98, 206], 12, ["报告.txt", "记录.txt"]),
+            (true, [7, 157], 24, ["甲", "乙"]),
+        ] {
+            let dir = fixture::fresh_dir("gap-files")?;
+            let app = preview(&dir, &names.map(|s| (s, s)))?;
+            let frame = |i| app.state.borrow().desktop.icon_frame(i);
+            let seed = NativeLayout {
+                points: y.map(|top| Some(p(20, top))).into(),
+                icon: 74,
+                step: p(115, 150),
+                grid,
+                auto: false,
+            };
+            let monitor = crate::screens::Monitor {
+                id: "gap".into(),
+                work: Rect {
+                    left: 0,
+                    right: 230,
+                    top: 0,
+                    bottom: y[1] + 74,
+                },
+                dpi: 144,
+            };
+            for (second, speed) in [(WM_LBUTTONDBLCLK, "fast"), (WM_LBUTTONDOWN, "slow")] {
+                install_native(
+                    &app,
+                    vec![monitor.clone()],
+                    seed.clone(),
+                    Some(pt),
+                    false,
+                    true,
+                )?;
+                for (id, name) in names.into_iter().enumerate() {
+                    if grid {
+                        button(&app, WM_MOUSEMOVE, 0, center(frame(id).icon));
+                        app.paint(None)?;
+                        let empty = p(57, if id == 0 { 152 } else { 89 });
+                        assert_eq!(app.provider_name(empty), "桌面");
+                    }
+                    let before = frame(id);
+                    let at = p(57, if grid { 115 } else { [82, 190][id] });
+                    assert_eq!(before.lines.concat(), name);
+                    assert!(before.label.contains(at));
+                    button(&app, WM_MOUSEMOVE, 0, at);
+                    assert_eq!(app.provider_name(at), name);
+                    click(&app, WM_LBUTTONDOWN, at)?;
+                    app.paint(None)?;
+                    assert_eq!(frame(id).label, before.label);
+                    assert_eq!(app.provider_name(at), name);
+                    button(&app, second, 1, at);
+                    assert!(matches!(
+                        app.state.borrow().press.as_ref().unwrap().click,
+                        Some(Click::Rename(_))
+                    ));
+                    INPUT.set(Some(Input {
+                        initial: name,
+                        selected: if grid { 1 } else { 2 },
+                        typed: "",
+                        key: Some(VK_ESCAPE),
+                    }));
+                    CAPTURE.set(Some(evidence.join(format!("{pt}-{id}-{speed}.png"))));
+                    button(&app, WM_LBUTTONUP, 0, at);
+                    app.check_error()?;
+                    assert!(INPUT.take().is_none() && CAPTURE.take().is_none());
+                    assert!(app.state.borrow().canvas.editing.is_none());
+                    assert_eq!(frame(id).icon, before.icon);
+                    assert_eq!(fs::read(dir.join(name)).unwrap(), name.as_bytes());
+                    println!(
+                        "PASS {pt}pt {speed} {at:?} twice: UIA={name}, EDIT → Esc, same image and file"
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 #[test]

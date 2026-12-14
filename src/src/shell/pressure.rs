@@ -34,6 +34,7 @@ fn cache(n: usize) -> (Images, Requests, Replies) {
         tx: Some(tx),
         rx,
         generation: Arc::new(AtomicU64::new(0)),
+        thumbnails: Arc::new(AtomicBool::new(true)),
         worker: None,
     };
     (images, requests, replies)
@@ -50,11 +51,13 @@ fn reply(key: Key) -> Reply {
 
 #[test]
 fn recycle_bin_reloads_on_transition_and_f5_without_touching_namesakes() -> AppResult<()> {
+    crate::check::menus::process::private_test(bin_transition)
+}
+
+fn bin_transition() -> AppResult<()> {
     use crate::{check, fixture, window::Window};
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_F5;
 
-    let _sta = Apartment::enter()?;
-    check::isolate();
     let root = fixture::fresh_dir("bin-fix-icon")?;
     let local = root.join("回收站");
     std::fs::write(&local, b"fixture").map_err(|e| e.to_string())?;
@@ -143,6 +146,174 @@ fn recycle_bin_reloads_on_transition_and_f5_without_touching_namesakes() -> AppR
     assert_eq!(window.state.borrow().images.bytes, 12);
     assert!(requests.try_recv().is_err());
     window.check_error()
+}
+
+#[test]
+fn refresh_retries_failures_and_preserves_good_pixels_until_the_latest_reply() {
+    let (mut images, requests, replies) = cache(2);
+    let pixels = |images: &mut Images, id| images.get(id, 48).data[0];
+    let respond = |id, color: Option<u32>| {
+        let (epoch, Request::Image(key, _)) = requests.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(key, (id, 48));
+        replies
+            .send((
+                epoch,
+                Reply::Image(Loaded {
+                    key,
+                    image: color.map(image),
+                    badge: Default::default(),
+                    kind: if color.is_some() {
+                        Kind::Icon
+                    } else {
+                        Kind::Fallback
+                    },
+                }),
+            ))
+            .unwrap();
+    };
+    pixels(&mut images, 0);
+    pixels(&mut images, 1);
+    respond(0, Some(1));
+    respond(1, None);
+    assert!(images.poll());
+    assert_eq!(images.kind(1, 48), Some(Kind::Fallback));
+    images.refresh(Some(false));
+    assert!(!images.thumbnails.load(Ordering::Acquire));
+    assert_eq!(pixels(&mut images, 0), 1);
+    images.refresh(Some(true));
+    assert!(images.thumbnails.load(Ordering::Acquire));
+    assert_eq!(pixels(&mut images, 0), 1);
+    pixels(&mut images, 1);
+    respond(0, Some(2));
+    assert!(!images.poll());
+    assert_eq!(pixels(&mut images, 0), 1);
+    respond(0, None);
+    respond(1, Some(3));
+    assert!(images.poll());
+    assert_eq!(pixels(&mut images, 0), 1);
+    assert_eq!(pixels(&mut images, 1), 3);
+    assert!(requests.try_recv().is_err());
+    assert_eq!(images.bytes, 8);
+}
+
+#[test]
+fn refresh_same_catalog_via_f5_and_daily_tray() -> AppResult<()> {
+    use crate::{check, live::trial::tray, window::Window};
+    use windows::Win32::{Foundation::*, UI::Input::KeyboardAndMouse::VK_F5};
+    check::menus::process::private_test(|| {
+        let dir = crate::fixture::fresh_dir("same-catalog")?;
+        let file = dir.join("item.txt");
+        std::fs::write(&file, b"fixture").map_err(|e| e.to_string())?;
+        let window = Window::new(
+            vec![Item {
+                name: "item.txt".into(),
+                source: file.into_os_string(),
+            }],
+            false,
+        )?;
+        let (mut images, requests, replies) = cache(1);
+        images.sources[0] = window.state.borrow().bind(0);
+        let frame = || window.state.borrow().desktop.icon_frame(0);
+        let original = frame();
+        let px = original.image_size;
+        let generation = window.state.borrow().sync_status();
+        {
+            let mut s = window.state.borrow_mut();
+            s.images = images;
+            let at = Point {
+                x: (original.icon.left + original.icon.right) / 2,
+                y: (original.icon.top + original.icon.bottom) / 2,
+            };
+            s.desktop.down(at, Mods::default());
+            s.desktop.up(Point {
+                x: at.x,
+                y: at.y + 160,
+            });
+            // Simulate an obsolete system-font measurement while keeping
+            // the very same saved LabelFont, source and stamps.
+            s.desktop.refresh_labels(|_| {
+                Ok(crate::model::MeasuredLabels {
+                    labels: vec![vec!["stale".into()]],
+                    line_px: 11,
+                    titles: vec![],
+                })
+            })?;
+        }
+        let moved = frame().icon;
+        assert_ne!(original.icon, moved);
+        assert_ne!(frame().lines, original.lines);
+        // Read the painted icon, not just Images::peek(). A stale retained
+        // scene would otherwise pass even if the new pixels never appeared.
+        let bounds = window.state.borrow().canvas.bounds;
+        let target = Dib::new(bounds.right, bounds.bottom)?;
+        let pixel = || {
+            check::send_owned(window.hwnd, WM_PRINTCLIENT, target.dc.0 as usize, 0);
+            let mut s = window.state.borrow_mut();
+            let dib = &mut s.canvas.dib;
+            let at = (moved.top + moved.bottom) / 2 * dib.w + (moved.left + moved.right) / 2;
+            dib.pixels()[at as usize]
+        };
+        let respond = |color| {
+            let (epoch, Request::Image(key, _)) = requests.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(key, (0, px));
+            let Reply::Image(mut entry) = reply(key) else {
+                unreachable!()
+            };
+            entry.image = Some(image(color));
+            replies.send((epoch, Reply::Image(entry))).unwrap();
+            assert!(window.state.borrow_mut().images.poll());
+        };
+        pixel();
+        const RED: u32 = 0xffed4031;
+        const BLUE: u32 = 0xff2455ef;
+        const GREEN: u32 = 0xff228844;
+        respond(RED);
+        check::send_owned(window.hwnd, WM_KEYDOWN, VK_F5.0 as usize, 1);
+        assert_eq!(pixel(), RED);
+        respond(BLUE);
+        assert_eq!(frame().lines, original.lines);
+        assert_eq!(frame().icon, moved);
+        assert_eq!(pixel(), BLUE);
+        let tray = tray::Tray::new(window.hwnd, tray::Purpose::Daily)?;
+        for msg in [WM_SETTINGCHANGE, WM_FONTCHANGE] {
+            let mut forwarded = MSG::default();
+            unsafe {
+                SendMessageW(tray.owner(), msg, Some(WPARAM(0)), Some(LPARAM(0)));
+                let notice = tray::SYSTEM_CHANGE;
+                assert!(
+                    PeekMessageW(&mut forwarded, Some(window.hwnd), notice, notice, PM_REMOVE)
+                        .as_bool()
+                );
+                assert_eq!(forwarded.wParam.0, msg as usize);
+                assert_eq!(forwarded.lParam.0, 0);
+                DispatchMessageW(&forwarded);
+            }
+        }
+        assert!(window.state.borrow().rescan_pending());
+        std::thread::sleep(std::time::Duration::from_millis(165));
+        check::send_owned(window.hwnd, WM_TIMER, 1, 0);
+        assert_eq!(pixel(), BLUE);
+        respond(GREEN);
+        assert_eq!(pixel(), GREEN);
+        assert!(requests.try_recv().is_err());
+        assert_eq!(window.state.borrow().sync_status(), generation);
+        assert_eq!(frame().icon, moved);
+        assert!(window.state.borrow().desktop.selection().eq([0]));
+        window
+            .state
+            .borrow_mut()
+            .desktop
+            .apply(LayoutAction::Undo)?;
+        assert_eq!(frame().icon, original.icon);
+        println!(
+            "F5 + tray setting/font: stale metrics replaced, painted=red->blue->green, same listing/position/selection/undo"
+        );
+        window.check_error()
+    })
 }
 
 #[test]

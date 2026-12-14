@@ -10,7 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_FLAG_OPEN_REPARSE_POINT,
 };
 
 const NAME: &str = "icons.bin";
@@ -21,16 +22,16 @@ const IMAGE_LIMIT: usize = 512 << 10;
 const BYTES: usize = (SIDE * SIDE * 4) as usize;
 const INVALID: &str = "自定义图标数据损坏或版本不兼容，未覆盖原文件";
 const IO: &str = "无法读写自定义图标，未应用更改";
-const CONFLICT: &str = "图标已在其他窗口更改，请重新启动后再试";
+pub(super) const CONFLICT: &str = "图标已在其他窗口更改，请重新启动后再试";
 const CAPACITY: &str = "自定义图标已达到容量上限";
 
 // Empty v2 payloads reserve the names of unmodified hard links. They are
 // identity evidence only; they never represent an image or a restore action.
-type Entries = BTreeMap<ObjectKey, Option<Artwork>>;
+pub(super) type Entries = BTreeMap<ObjectKey, Option<Artwork>>;
 
 pub(crate) struct Store {
     root: PathBuf,
-    version: Option<Stamp>,
+    pub(super) version: Option<Stamp>,
     pub(super) entries: Entries,
     pub(super) bound: HashMap<usize, ObjectKey>,
 }
@@ -127,18 +128,77 @@ fn decode(bytes: &[u8]) -> AppResult<Entries> {
     Ok(entries)
 }
 
+fn full(entries: &Entries) -> bool {
+    // Three length-prefixed fields per record, plus the header and final CRC.
+    entries.len() > 8192
+        || entries.iter().fold(MAGIC.len() + 4, |bytes, (key, art)| {
+            bytes + 12 + key.identity.len() + key.leaf.len() + art.as_ref().map_or(0, |a| a.0.len())
+        }) > LIMIT
+}
+
+#[test]
+fn byte_limit_counts_lengths_and_crc_and_v1_still_opens() -> AppResult<()> {
+    let art = Artwork::encode(Image {
+        w: SIDE,
+        h: SIDE,
+        data: vec![0xff112233; BYTES / 4],
+    })?;
+    let key = ObjectKey {
+        identity: vec![1; 32],
+        leaf: vec![65, 0],
+    };
+    let mut entries = Entries::from([(key.clone(), Some(art))]);
+    let mut old = encode(&entries)?;
+    old[..V1.len()].copy_from_slice(V1);
+    let end = old.len() - 4;
+    let crc = crc32fast::hash(&old[..end]);
+    old[end..].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(
+        decode(&old)?[&key].as_ref().unwrap().image()?.data[0],
+        0xff112233
+    );
+
+    let block = Artwork(vec![1; IMAGE_LIMIT].into());
+    entries.clear();
+    for i in 0..127 {
+        entries.insert(
+            ObjectKey {
+                identity: vec![i],
+                leaf: vec![],
+            },
+            Some(block.clone()),
+        );
+    }
+    let remaining = LIMIT - MAGIC.len() - 4 - 127 * IMAGE_LIMIT - 128 * 13;
+    let last = ObjectKey {
+        identity: vec![127],
+        leaf: vec![],
+    };
+    entries.insert(last.clone(), Some(Artwork(vec![1; remaining].into())));
+    assert!(!full(&entries));
+    entries.insert(last, Some(Artwork(vec![1; remaining + 1].into())));
+    assert_eq!(encode(&entries).unwrap_err(), CAPACITY);
+    Ok(())
+}
+
+impl Pending {
+    pub(super) fn full(&self) -> bool {
+        full(&self.next)
+    }
+}
+
 fn encode(entries: &Entries) -> AppResult<Vec<u8>> {
-    let mut bytes = MAGIC.to_vec();
-    if entries.len() > 8192 {
+    if full(entries) {
         return Err(CAPACITY.into());
     }
+    let mut bytes = MAGIC.to_vec();
     for (key, art) in entries {
         for (field, limit) in [
             (&key.identity[..], 4096),
             (&key.leaf, 1024),
             (art.as_ref().map_or(&[][..], |art| &art.0), IMAGE_LIMIT),
         ] {
-            if field.len() > limit || bytes.len() + field.len() + 8 > LIMIT {
+            if field.len() > limit {
                 return Err(CAPACITY.into());
             }
             bytes.extend((field.len() as u32).to_le_bytes());
@@ -206,7 +266,12 @@ impl Store {
         Ok(store)
     }
 
-    pub(super) fn save(&mut self, entries: &Entries, item: &Bound) -> AppResult<()> {
+    pub(super) fn save(
+        &mut self,
+        entries: &Entries,
+        item: &Bound,
+        cleanup: Option<&Confirmed>,
+    ) -> AppResult<()> {
         let bytes = encode(entries)?;
         let _root = pin(&self.root)?;
         let dir = self.root.join("IconLayer");
@@ -231,8 +296,26 @@ impl Store {
             if !crate::snapshot::current(&item.source, item.version) {
                 return Err("项目已改变，请重新选择".into());
             }
+            // Serialize the compare-and-replace across windows. No persistent
+            // lock file and no removal of a pre-existing file on failure.
+            let _writer = File::options()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+                .open(dir.join("icons.lock"))
+                .map_err(|e| {
+                    if e.kind() == ErrorKind::AlreadyExists {
+                        CONFLICT
+                    } else {
+                        IO
+                    }
+                })?;
             if version(&path)? != self.version {
                 return Err(CONFLICT.into());
+            }
+            if let Some(cleanup) = cleanup {
+                cleanup.validate()?;
             }
             fs::rename(&stage, &path).map_err(|_| IO)?;
             self.version = Some(next);

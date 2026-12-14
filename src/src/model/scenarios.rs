@@ -387,7 +387,7 @@ fn topology() -> Result<(), String> {
             let pitch = metrics(expected[0].1);
             require!(dx.abs() <= pitch.step_x / 2 && dy.abs() <= pitch.step_y / 2);
             for (i, (icon, scale)) in expected.into_iter().enumerate() {
-                let frame = d.frame(i, d.cells[i], false);
+                let frame = d.icon_frame(i);
                 require!(frame.dpi == scale && d.cells[i].dx == 0 && d.cells[i].dy == 0);
                 require!(frame.icon.left == icon.left + dx && frame.icon.top == icon.top + dy);
                 require!(

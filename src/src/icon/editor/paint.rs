@@ -126,7 +126,10 @@ impl Dialog<'_> {
         use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
         let id = draw.hdr.idFrom as i32;
         if draw.dwDrawStage != CDDS_PREPAINT
-            || !matches!(id, SELECT | RESET | RESTORE | SAVE | CANCEL)
+            || !matches!(
+                id,
+                SELECT | RESET | RESTORE | CLEAN | CONFIRM | SAVE | CANCEL
+            )
         {
             return false;
         }
@@ -151,7 +154,7 @@ impl Dialog<'_> {
             let dc = draw.hdc;
             let hot = draw.uItemState.contains(CDIS_HOT);
             let down = draw.uItemState.contains(CDIS_SELECTED);
-            let primary = id == SAVE || id == SELECT && !self.editable();
+            let primary = matches!(id, SAVE | CONFIRM) || id == SELECT && !self.editable();
             let (bg, border, ink) = if !IsWindowEnabled(button).as_bool() {
                 (0xf4f6f8, 0xe3e7ed, 0x8a95a2)
             } else if primary {
@@ -225,6 +228,9 @@ impl Dialog<'_> {
         let paper = unsafe { GetSysColor(COLOR_WINDOW) }.swap_bytes() >> 8;
         let ink = COLORREF(unsafe { GetSysColor(COLOR_WINDOWTEXT) });
         fill(dc, layout.at(0), paper);
+        if self.prompt.get().is_some() {
+            return Ok(());
+        }
         let footer = layout.at(FOOTER);
         fill(
             dc,

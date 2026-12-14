@@ -627,8 +627,8 @@ impl Ui<'_> {
             },
         )?;
         self.case(
-            "stale-history",
-            "no global undo after paste",
+            "preview-history",
+            "without a recovery container, no global undo after paste",
             &[],
             None,
             || {
@@ -770,7 +770,7 @@ impl Ui<'_> {
         )?;
         self.case(
             "partial-cut",
-            "folder paste moves one, preserves conflict and target selection, no replay",
+            "folder paste leaves the conflict staged, names it and never replays the completed item",
             &[Cut, Paste],
             None,
             || {
@@ -791,10 +791,12 @@ impl Ui<'_> {
                     Paste,
                     Some(self.id(&folder)?),
                 );
-                verify!(result.is_err_and(|e| e == "已完成 1 项，失败 1 项，结果未确认 0 项。"));
+                verify!(result.is_err_and(|e| e.contains("已跳过重名项") && e.contains("见证.txt")
+                    && e.contains("已移动") && e.contains("用于移动.txt") && e.contains("未执行的 1 项")));
                 self.selected(&folder)?;
+                verify!(p.window.state.borrow().canvas.cut == [self.id(&other)?]);
+                self.key(VK_ESCAPE, &[])?;
                 verify!(p.window.state.borrow().canvas.cut.is_empty());
-                verify!(self.key(VK_V, ctrl).is_err());
                 verify!(
                     bytes(&other)? == b"witness"
                         && bytes(&keep)? == b"occupied"
@@ -1006,6 +1008,72 @@ pub fn run() -> AppResult<()> {
         r#"{{"operations":"ui_environment","hwnd":"owned_preview","input":"private_queue","clipboard":"in_process","recycle":"substitute","permanent":"substitute","properties":"identified_not_launched","ime":"unicode_text_only"}}"#
     );
     Ui { p, root }.go()
+}
+
+#[cfg(test)]
+pub(crate) fn history_fixture(ops: &crate::operations::Operations, bin: &Bound) -> AppResult<()> {
+    verify!(isolated() && !active());
+    TRACE.set(Some(Trace {
+        bin: Some(bin.clone()),
+        ..Default::default()
+    }));
+    let result = ops.fixture(bin, false);
+    TRACE.take();
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn history_keys_on_private_desktop() -> AppResult<()> {
+    crate::check::menus::process::private_test(|| {
+        fixture::project_target()?;
+        let dir = fixture::fresh_dir("operations")?;
+        let _lease = Bound::directory(&dir)?.lock_directory()?;
+        let desktop = dir.join("items");
+        let target = dir.join("private-bin");
+        fs::create_dir(&desktop).map_err(io)?;
+        fs::create_dir(&target).map_err(io)?;
+        let path = desktop.join("项目.txt");
+        fs::write(&path, b"history").map_err(io)?;
+        let item = Bound::capture(&path)?;
+        let bin = Bound::directory(&target)?;
+        let window = Window::new(
+            vec![Item {
+                name: "项目.txt".into(),
+                source: item.source.clone(),
+            }],
+            false,
+        )?;
+        let ui = Ui {
+            p: Probe { window, dir: &dir },
+            root: desktop,
+        };
+        ui.p.show()?;
+        ui.p.ready()?;
+        ui.p.click(ui.id(&path)?, 0);
+        let parked = target.join("回收/项目.txt");
+        ui.case(
+            "history-keys",
+            "Ctrl+Z/Y: exact private receipt",
+            &[Recycle, Undo, Redo, Undo],
+            None,
+            || {
+                TRACE.with_borrow_mut(|t| t.as_mut().unwrap().bin = Some(bin.clone()));
+                let files = &ui.p.window.files;
+                files.fixture(&bin, false)?;
+                ui.key(VK_DELETE, &[])?;
+                for (key, cmd) in [(VK_Z, Undo), (VK_Y, Redo), (VK_Z, Undo)] {
+                    verify!(files.history_kind(cmd) == Some(Recycle));
+                    ui.key(key, &[VK_CONTROL])?;
+                    let restored = cmd == Undo;
+                    verify!(item.valid() == restored && ui.id(&path).is_ok() == restored);
+                    verify!(bytes(if restored { &path } else { &parked })? == b"history");
+                    verify!(parked.try_exists().map_err(io)? != restored);
+                }
+                Ok(())
+            },
+        )
+    })
 }
 
 #[cfg(test)]

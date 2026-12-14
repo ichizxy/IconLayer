@@ -7,13 +7,14 @@ use std::collections::{HashMap, HashSet};
 
 // One stock image per popup. Both presenters borrow it; release it only
 // after the last window and HMENU have closed, just like provider bitmaps.
-pub(super) fn folder_icon(rows: &mut [Row], owner: HWND) -> Option<Dib> {
-    fn assign(rows: &mut [Row], bitmap: HBITMAP) {
-        for row in rows.iter_mut().filter(|r| r.folder) {
-            row.bitmap = bitmap;
-            assign(&mut row.children, bitmap);
-        }
+pub(super) fn assign(rows: &mut [Row], bitmap: HBITMAP) {
+    for row in rows.iter_mut().filter(|r| r.folder) {
+        row.bitmap = bitmap;
+        assign(&mut row.children, bitmap);
     }
+}
+
+pub(super) fn folder_icon(rows: &mut [Row], owner: HWND) -> Option<Dib> {
     if !rows.iter().any(|r| r.folder) {
         return None;
     }
@@ -57,7 +58,12 @@ impl Rows {
         }
     }
 
-    pub(super) fn finish(mut self, root: bool, scope: MenuScope) -> Vec<Row> {
+    pub(super) fn finish(
+        mut self,
+        root: bool,
+        scope: MenuScope,
+        projection: &mut project::Projection,
+    ) -> Vec<Row> {
         if self.0.last().is_some_and(|(_, r)| r.separator()) {
             self.0.pop();
         }
@@ -70,13 +76,18 @@ impl Rows {
                 .map(|(k, _)| k.clone())
                 .collect::<Vec<_>>();
             if let Some(tree) = settings::arrangement(scope, &keys) {
-                return self.arrange(&tree);
+                return self.arrange(&tree, scope, projection);
             }
         }
         self.0.into_iter().map(|(_, r)| r).collect()
     }
 
-    fn arrange(self, tree: &[MenuNode]) -> Vec<Row> {
+    fn arrange(
+        self,
+        tree: &[MenuNode],
+        scope: MenuScope,
+        projection: &mut project::Projection,
+    ) -> Vec<Row> {
         let mut slots = Slots::new();
         let mut section = 0;
         for (key, row) in self.0 {
@@ -92,7 +103,7 @@ impl Rows {
         // a user folder the chosen order defines one continuous section.
         let mut rows = vec![];
         let mut previous = None;
-        for (section, row) in place(tree, &mut slots) {
+        for (section, row) in place(tree, &mut slots, scope, projection, &mut Vec::new()) {
             if previous.replace(section) != Some(section) {
                 separator(&mut rows);
             }
@@ -104,7 +115,13 @@ impl Rows {
 
 type Slots = HashMap<String, Vec<(usize, Row)>>;
 
-fn place(tree: &[MenuNode], slots: &mut Slots) -> Vec<(usize, Row)> {
+fn place(
+    tree: &[MenuNode],
+    slots: &mut Slots,
+    scope: MenuScope,
+    projection: &mut project::Projection,
+    insertions: &mut Vec<(usize, String)>,
+) -> Vec<(usize, Row)> {
     let mut rows = Vec::new();
     for node in tree {
         match node {
@@ -113,15 +130,23 @@ fn place(tree: &[MenuNode], slots: &mut Slots) -> Vec<(usize, Row)> {
                     rows.extend(items);
                 }
             }
+            MenuNode::Child { key, parents } => {
+                if projection.collect(scope, key, parents) {
+                    insertions.push((rows.len(), key.clone()));
+                }
+            }
             MenuNode::Folder { name, children, .. } => {
-                let children = place(children, slots);
-                if let Some(&(section, _)) = children.first() {
+                let mut pending = Vec::new();
+                let children = place(children, slots, scope, projection, &mut pending);
+                if !children.is_empty() || !pending.is_empty() {
+                    let section = children.first().map_or(0, |(section, _)| *section);
                     let mut folder = group(
                         &name.replace('&', "&&"),
                         "\u{e8b7}",
                         children.into_iter().map(|(_, row)| row).collect(),
                     );
                     folder.folder = true;
+                    projection.defer(&mut folder, pending);
                     rows.push((section, folder));
                 }
             }

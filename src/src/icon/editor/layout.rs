@@ -67,6 +67,33 @@ impl Layout {
         (dip * self.dpi + 48) / 96
     }
 
+    // A second click at Save / Clean must never confirm removal.
+    pub(super) fn control(self, id: i32, prompt: Option<Prompt>, customized: bool) -> RECT {
+        if let Some(prompt) = prompt {
+            let x = self.w / 2;
+            let y = self.h / 2;
+            let offset = if matches!(prompt, Prompt::Manual) {
+                24
+            } else {
+                0
+            };
+            let inset = ((self.w - 342) / 2).max(12);
+            let (l, t, r, b) = match id {
+                NOTICE => (inset, y - 94 + offset, self.w - inset, y + 40 - offset),
+                CONFIRM => (x - 119, y + 46 - offset, x - 5, y + 80 - offset),
+                CANCEL => (x + 5, y + 46 - offset, x + 119, y + 80 - offset),
+                _ => return self.at(id),
+            };
+            return rect(self.px(l), self.px(t), self.px(r), self.px(b));
+        }
+        if id == CLEAN && !customized {
+            let mut r = self.at(RESTORE);
+            r.right = r.left + self.px(114);
+            return r;
+        }
+        self.at(id)
+    }
+
     pub fn at(self, id: i32) -> RECT {
         let margin = if self.w >= 470 && self.h >= 370 {
             20
@@ -79,7 +106,10 @@ impl Layout {
         let bottom = footer - margin;
         let first = (bottom - 140).min(margin + 142);
         let mid = footer + margin;
-        let button = (self.w / 5).min(92);
+        let button = ((self.w - 210) / 2).min(self.w / 5).min(92);
+        let available = end - 2 * button - 10 - margin;
+        let restore = (available - 96).min(102);
+        let clean = (available - restore - 14).min(114);
         let (l, t, r, b) = match id {
             STAGE => (margin, margin, start - margin, bottom),
             PREVIEW => (start, margin, end, first - 12),
@@ -87,7 +117,14 @@ impl Layout {
             PERCENT => (start, bottom - 96, end, bottom - 72),
             ZOOM => (start, bottom - 72, end, bottom - 44),
             RESET => (start, bottom - 34, end, bottom),
-            RESTORE => (margin, mid, margin + 102, mid + 34),
+            RESTORE => (margin, mid, margin + restore, mid + 34),
+            CLEAN => (
+                margin + restore + 6,
+                mid,
+                margin + restore + 6 + clean,
+                mid + 34,
+            ),
+            NOTICE | CONFIRM => (0, 0, 0, 0),
             SAVE => (end - 2 * button - 10, mid, end - button - 10, mid + 34),
             CANCEL => (end - button, mid, end, mid + 34),
             FOOTER => (0, footer, self.w, self.h),

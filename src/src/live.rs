@@ -1,12 +1,15 @@
 //! Only explicit takeover and read-only desktop review enumerate Shell items.
 //! Timed trials still use their independently sealed, generated samples.
 //! The guard and the off-screen fixtures never enumerate personal files.
+#[cfg(test)]
+mod expansion;
 mod guard;
 mod probe;
 pub(crate) mod trial;
 
 use crate::{
     AppResult, Item,
+    model::Rect,
     snapshot::{self, Entry, Visibility},
 };
 use guard::{Signals, child, ended};
@@ -482,6 +485,35 @@ impl Binding {
             && unsafe { GetParent(self.layer).ok() == Some(self.host.view) }
     }
 
+    // Only the previously submitted surface can lag a growing desktop.
+    // Explorer must already cover all *new* work areas. The child may have
+    // moved with its parent when a monitor appeared on the left or above.
+    // This is solely a repaint permission, never an input/operation gate.
+    fn old_frame(self, old: Rect, now: Rect) -> bool {
+        let mut client = RECT::default();
+        !matches!(self.host.scope, Scope::Probe(_))
+            && old.right > old.left
+            && old.bottom > old.top
+            && now.right > now.left
+            && now.bottom > now.top
+            && (now.left < old.left
+                || now.top < old.top
+                || now.right > old.right
+                || now.bottom > old.bottom)
+            && self.host.available()
+            && self.armed()
+            && !visible(self.host.native)
+            && self.managed_layer()
+            && unsafe {
+                GetParent(self.layer).ok() == Some(self.host.view)
+                    && IsWindowEnabled(self.layer).as_bool()
+                    && IsWindowVisible(self.layer).as_bool()
+                    && GetClientRect(self.layer, &mut client).is_ok()
+            }
+            && client.right == old.right - old.left
+            && client.bottom == old.bottom - old.top
+    }
+
     fn quiet(self) -> bool {
         self.host.clean()
             && (self.layer.is_invalid()
@@ -738,6 +770,10 @@ impl Session {
 
     fn stopping(&self) -> bool {
         self.signals.stop.set() || self.guard.as_ref().is_none_or(ended)
+    }
+
+    pub(crate) fn can_reframe(&self, old: Rect, now: Rect) -> bool {
+        self.check().is_ok() || (!self.stopping() && self.binding.old_frame(old, now))
     }
 
     pub fn check(&self) -> AppResult<()> {

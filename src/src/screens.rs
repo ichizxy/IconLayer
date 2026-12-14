@@ -190,6 +190,12 @@ impl Layout {
         })
     }
 
+    pub(crate) fn refresh_labels(&self, items: &[Item], desktop: &mut Desktop) -> AppResult<()> {
+        let width = desktop.native_title_width();
+        let font = desktop.label_font().clone();
+        desktop.refresh_labels(|dpi| text::measure_labels(items, dpi, &font, width))
+    }
+
     pub fn reflow(
         &self,
         items: &[Item],

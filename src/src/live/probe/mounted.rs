@@ -5,7 +5,7 @@ use crate::{check::send_owned, screens::Layout, snapshot::Bound, window::Window 
 use std::{cell::Cell, fs};
 use windows::Win32::{
     System::{Ole::RevokeDragDrop, Threading::GetCurrentThreadId},
-    UI::Input::KeyboardAndMouse::{GetCapture, GetFocus, VK_ESCAPE},
+    UI::Input::KeyboardAndMouse::{GetCapture, GetFocus, VK_ESCAPE, VK_HOME},
 };
 
 thread_local! {
@@ -43,6 +43,10 @@ fn menu(surface: &Surface, at: POINT, native: HWND) -> AppResult<()> {
 
 fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) -> AppResult<()> {
     unsafe { SetWindowPos(hwnd, Some(HWND_TOP), x, y, w, h, SWP_SHOWWINDOW) }.map_err(error)
+}
+
+unsafe extern "system" fn close_timeout(_: HWND, _: u32, _: usize, _: u32) {
+    unsafe { PostQuitMessage(ERROR_TIMEOUT.0 as i32) };
 }
 
 pub(super) fn run() -> AppResult<()> {
@@ -158,6 +162,7 @@ pub(super) fn run() -> AppResult<()> {
         let pos =
             ((at.x - bounds.left) as u16 as u32) | (((at.y - bounds.top) as u16 as u32) << 16);
         let mut exercised = false;
+        let mut deadline = 0;
         let result = surface.run_session_with(Some(session), || {
             send_owned(hwnd, WM_LBUTTONDOWN, 1, pos as isize);
             require!(unsafe { GetFocus() } == hwnd && unsafe { GetCapture() } == hwnd);
@@ -172,7 +177,33 @@ pub(super) fn run() -> AppResult<()> {
                 );
             }
             match case {
-                "focused_esc" => send_owned(hwnd, WM_KEYDOWN, VK_ESCAPE.0.into(), 1),
+                "focused_esc" => {
+                    // The first Escape released capture. A fresh Escape
+                    // clears selection; another, on empty space, is inert.
+                    require!(surface.state.borrow().desktop.selection().eq([0]));
+                    let quit_pending = || {
+                        let mut pending = MSG::default();
+                        unsafe { PeekMessageW(&mut pending, None, WM_QUIT, WM_QUIT, PM_NOREMOVE) }
+                            .as_bool()
+                    };
+                    for _ in 0..2 {
+                        send_owned(hwnd, WM_KEYDOWN, VK_ESCAPE.0.into(), 1);
+                        require!(surface.state.borrow().desktop.selection().next().is_none());
+                        require!(!quit_pending() && unsafe { GetFocus() } == hwnd);
+                        require!(!visible(native.0) && hit(at) == hwnd && hit(blank) == hwnd);
+                    }
+                    send_owned(hwnd, WM_KEYDOWN, VK_HOME.0.into(), 1);
+                    require!(surface.state.borrow().desktop.selection().eq([0]));
+                    // PostQuitMessage can be deferred behind queued work.
+                    // Let the normal pump receive it. A missed close must
+                    // fail the fixture instead of waiting for user input.
+                    deadline = unsafe { SetTimer(Some(hwnd), 18, 3000, Some(close_timeout)) };
+                    require!(deadline != 0);
+                    send_owned(hwnd, WM_CLOSE, 0, 0);
+                    println!(
+                        r#"{{"case":"focused_esc","cleared":true,"idle_alive":true,"home_selected":true,"close":"WM_CLOSE"}}"#
+                    );
+                }
                 "nonzero_quit" => unsafe { PostQuitMessage(17) },
                 "capture_loss" => unsafe {
                     let _ = ShowWindow(native.0, SW_SHOWNOACTIVATE);
@@ -198,6 +229,9 @@ pub(super) fn run() -> AppResult<()> {
             exercised = true;
             Ok(())
         });
+        if deadline != 0 {
+            unsafe { KillTimer(Some(hwnd), deadline) }.map_err(error)?;
+        }
         let expected_ok = case == "focused_esc";
         println!(
             r#"{{"case":"{case}","exercised":{exercised},"expected_ok":{expected_ok},"actual_ok":{},"native_visible":{},"layer_visible":{},"capture_released":{}}}"#,

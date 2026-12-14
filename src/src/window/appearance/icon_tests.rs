@@ -13,6 +13,9 @@ enum Step {
     Apply(PathBuf),
     Cancel,
     Restore,
+    Clean(bool),
+    Full(PathBuf, bool),
+    Answer(bool),
 }
 
 thread_local! {
@@ -37,6 +40,7 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
             return;
         }
         let Some(step) = PLAN.take() else { return };
+        let retry = matches!(step, Step::Full(..));
         let result = (|| -> AppResult<()> {
             let click = |id| -> AppResult<()> {
                 let button = GetDlgItem(Some(dialog), id).map_err(error)?;
@@ -47,6 +51,40 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
                 Ok(())
             };
             match step {
+                Step::Clean(confirm) => {
+                    click(15)?;
+                    if confirm {
+                        click(16)
+                    } else {
+                        click(IDCANCEL.0)?;
+                        click(IDCANCEL.0)
+                    }
+                }
+                Step::Full(path, confirm) => {
+                    crate::icon::editor::choose_fixture(dialog, path)?;
+                    click(10)?;
+                    SendMessageW(dialog, WM_MOUSEWHEEL, Some(WPARAM(120 << 16)), None);
+                    PLAN.set(Some(Step::Answer(confirm)));
+                    click(IDOK.0)
+                }
+                Step::Answer(confirm) => {
+                    let mut buf = [0u16; 128];
+                    let notice = GetDlgItem(Some(dialog), 17).map_err(error)?;
+                    let n = GetWindowTextW(notice, &mut buf);
+                    let message = String::from_utf16_lossy(&buf[..n as usize]);
+                    if !message.contains("已满")
+                        || !message.contains("8192")
+                        || !IsWindowVisible(notice).as_bool()
+                    {
+                        return Err("没有进入满额清理确认".into());
+                    }
+                    if confirm {
+                        click(16)
+                    } else {
+                        click(IDCANCEL.0)?;
+                        click(IDCANCEL.0)
+                    }
+                }
                 Step::Cancel => click(IDCANCEL.0),
                 Step::Apply(path) => {
                     crate::icon::editor::choose_fixture(dialog, path)?;
@@ -60,9 +98,65 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
                 }
             }
         })();
+        if retry && result.is_ok() {
+            return;
+        }
         RESULT.set(Some(result));
         let _ = PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
+}
+
+#[test]
+fn custom_icon_cleanup_cancel_confirm_and_retry_at_limit() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        for count in [1, 8192] {
+            let root = crate::fixture::fresh_dir("icon-history")?;
+            println!("history {count}: {}", crate::fixture::evidence(&root));
+            let dir = root.join("desktop");
+            let folder = dir.join("旅行相册");
+            fs::create_dir_all(&folder).unwrap();
+            let old = dir.join("old");
+            fs::write(&old, b"fixture").unwrap();
+            crate::icon::fill_fixture(&root, &Bound::directory(&dir)?.child(&old)?, count)?;
+            let moved = root.join("away");
+            fs::rename(old, &moved).unwrap();
+            let source = root.join("isolated-source.png");
+            art(&source)?;
+            let saved = root.join("IconLayer/icons.bin");
+            let original = fs::read(&saved).unwrap();
+            let app = open(&root, &folder)?;
+            let before = capture(&app, &root, "before")?;
+            let command = |yes| {
+                if count == 1 {
+                    Step::Clean(yes)
+                } else {
+                    Step::Full(source.clone(), yes)
+                }
+            };
+            invoke(&app, command(false))?;
+            assert!(fs::read(&saved).unwrap() == original);
+            assert!(before == capture(&app, &root, "cancelled")?);
+            invoke(&app, command(true))?;
+            assert!(fs::metadata(&saved).unwrap().len() < original.len() as u64);
+            assert!(app.state.borrow().images.icon_cleanup().is_none());
+            let after = capture(&app, &root, "applied")?;
+            assert_eq!(before == after, count == 1);
+            drop(app);
+            let app = open(&root, &folder)?;
+            assert!(capture(&app, &root, "restart")? == after);
+            assert!(app.state.borrow().images.icon_cleanup().is_none());
+            if count == 1 {
+                invoke(&app, Step::Apply(source))?;
+                assert!(capture(&app, &root, "next")? != before);
+            } else {
+                invoke(&app, Step::Restore)?;
+                assert!(capture(&app, &root, "restored")? == before);
+            }
+            assert_eq!(fs::read(&moved).unwrap(), b"fixture");
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+        }
+        Ok(())
+    })
 }
 
 fn invoke(app: &Window, step: Step) -> AppResult<()> {

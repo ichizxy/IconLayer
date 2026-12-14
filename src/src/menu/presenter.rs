@@ -35,7 +35,8 @@ pub struct Row {
     pub checked: bool,
     pub(in crate::menu) default_item: bool,
     pub children: Vec<Row>,
-    /// A session-local submenu key, mutually exclusive with children and command.
+    /// A session-local submenu key. User folders retain their static
+    /// children for shortcuts; expanding loads the complete, ordered page.
     pub lazy: Option<usize>,
     pub command: Option<usize>,
 }

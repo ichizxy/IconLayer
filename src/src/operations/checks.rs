@@ -27,6 +27,65 @@ fn folder(path: PathBuf) -> AppResult<Bound> {
     Bound::directory(&path)
 }
 
+fn folder_aborted(base: &Path) -> AppResult<bool> {
+    use paste::Commit;
+    let ops = Operations::new(HWND::default(), false)?;
+    let dir = folder(base.join("aborted"))?;
+    let nested = base.join("nested");
+    let tree = folder(nested.clone())?;
+    folder(nested.join("children"))?;
+    let leaf = nested.join("children/leaf.txt");
+    put(&leaf, b"child")?;
+    let later = put(&base.join("later.txt"), b"must not run")?;
+    let mut calls = 0;
+    let out = ops.drop_copy_with(
+        &[tree.clone(), later.clone()],
+        &dir,
+        false,
+        &|| Ok(()),
+        |plan, dir, progress, _| {
+            calls += 1;
+            if plan.source != tree {
+                return Err("取消后仍执行了下一项".into());
+            }
+            transfer::copy_folder(&plan.source, dir, &plan.target, progress, |_, _| {
+                Ok(transfer::Performed::Aborted)
+            })
+        },
+    )?;
+    let report = ops.paste_report.take().ok_or("缺少复制报告")?;
+    let expected = Outcome {
+        cancelled: true,
+        uncertain: 1,
+        ..Default::default()
+    };
+    Ok(out == expected
+        && calls == 1
+        && matches!(
+            report.items.as_slice(),
+            [(first, Commit::Aborted), (next, Commit::Cancelled)]
+                if first.source == tree && first.target == base.join("aborted/nested")
+                    && next.source == later
+                    && next.target == base.join("aborted/later.txt")
+        )
+        && tree.valid()
+        && has(&leaf, b"child")
+        && later.valid()
+        && has(&base.join("later.txt"), b"must not run")
+        && absent(&base.join("aborted/nested"))
+        && absent(&base.join("aborted/later.txt")))
+}
+
+#[test]
+fn folder_aborted_stops_batch() -> AppResult<()> {
+    let _sta = crate::shell::Apartment::enter()?;
+    crate::fixture::project_target()?;
+    let base = crate::fixture::fresh_dir("folder-aborted")?;
+    println!("folder-aborted={}", base.display());
+    assert!(folder_aborted(&base)?);
+    Ok(())
+}
+
 // Independent of the interactive checks: no system bin or delete operation.
 #[test]
 fn recycle_receipt() -> AppResult<()> {
@@ -236,9 +295,16 @@ pub fn check() -> AppResult<()> {
     )?;
     test(
         "once",
-        "partial move cannot replay",
-        run(Paste, &[], &target).is_err() && busy.valid() && absent(&b.join("held.txt")),
+        "only skipped and locked sources may be retried; moved source is retired",
+        ops.cut_items() == [replacement.clone(), busy.clone()]
+            && run(Paste, &[], &target)?.completed == 1
+            && ops.cut_items() == [replacement.clone()]
+            && has(&b.join("held.txt"), b"locked")
+            && has(&b.join("ok.txt"), b"move")
+            && !busy.valid(),
     )?;
+    ops.cancel_cut()?;
+    let busy = put(&a.join("held.txt"), b"locked")?;
 
     let branch = a.join("nested");
     let tree = folder(branch.clone())?;
@@ -253,36 +319,10 @@ pub fn check() -> AppResult<()> {
             && has(&b.join("nested/children/leaf.txt"), b"child")
             && has(&branch.join("children/leaf.txt"), b"child"),
     )?;
-    let stopped = folder(base.join("aborted"))?;
-    let after_cancel = put(&a.join("later.txt"), b"must not run")?;
-    let todo = [tree.clone(), after_cancel.clone()];
-    let mut calls = 0;
-    let cancelled = transfer::batch(&todo, |src| {
-        calls += 1;
-        if src == &tree {
-            transfer::copy_folder(
-                None,
-                src,
-                &stopped,
-                &base.join("aborted/nested"),
-                &|| Ok(()),
-                |_, _| Ok(transfer::Performed::Aborted),
-            )
-        } else {
-            put(&base.join("aborted/later.txt"), b"ran")?;
-            Ok(ResultItem::Complete)
-        }
-    });
     test(
         "folder-aborted",
         "simulated Shell abort: stop before next item, preserve both sources",
-        cancelled.cancelled
-            && cancelled.uncertain == 1
-            && cancelled.completed + cancelled.failed == 0
-            && calls == 1
-            && has(&branch.join("children/leaf.txt"), b"child")
-            && after_cancel.valid()
-            && absent(&base.join("aborted/later.txt")),
+        folder_aborted(&base)?,
     )?;
     // Inject the collision only after validation. Both trees have identical
     // relative paths and lengths; only a post-copy receipt distinguishes them.
@@ -295,8 +335,12 @@ pub fn check() -> AppResult<()> {
         let dest = folder(dir.clone())?;
         let expected = dir.join("nested");
         let actual = dir.join("nested (2)");
-        let result =
-            transfer::copy_folder(None, &tree, &dest, &expected, &|| Ok(()), |_, sink| {
+        let result = transfer::copy_folder(
+            &tree,
+            &dest,
+            &expected,
+            &paste::Progress::new(None, &|| Ok(())),
+            |_, sink| {
                 folder(expected.clone())?;
                 folder(expected.join("children"))?;
                 put(&expected.join("children/leaf.txt"), b"other")?;
@@ -317,7 +361,9 @@ pub fn check() -> AppResult<()> {
                     }
                 }
                 Ok(transfer::Performed::Finished)
-            })?;
+            },
+        )?
+        .status();
         println!(
             r#"{{"shell_receipt":"simulated","acknowledged":{acknowledge},"result":"{result:?}"}}"#
         );
@@ -360,8 +406,8 @@ pub fn check() -> AppResult<()> {
     });
     test(
         "volume",
-        "simulated volume mismatch before first move",
-        rejected.is_err_and(|e| e.contains("跨卷"))
+        "declining a cross-volume move leaves the original cut staged",
+        rejected.is_ok_and(|out| out.cancelled)
             && has(&a.join("vol-one.txt"), b"one")
             && has(&a.join("vol-two.txt"), b"two")
             && absent(&b.join("vol-one.txt"))
@@ -589,9 +635,9 @@ pub fn check() -> AppResult<()> {
     let result = run(Recycle, victim_slice, &source)?;
     let bin = base.join("回收/recover.txt");
     test(
-        "history-ended",
-        "new irreversible operation ends rename history",
-        run(Undo, &[], &source).is_err() && has(&a.join("prior.txt"), b"last"),
+        "recycle-history",
+        "verified recycle supersedes the previous rename",
+        ops.history_kind(Undo) == Some(Recycle) && has(&a.join("prior.txt"), b"last"),
     )?;
     test(
         "recycle",
@@ -601,16 +647,13 @@ pub fn check() -> AppResult<()> {
             && has(&bin, b"recoverable")
             && same(&victim, &Bound::capture(&bin)?),
     )?;
-    let restore = transfer::move_entry(
-        &Bound::capture(&bin)?,
-        &source,
-        &a.join("recover.txt"),
-        &|| Ok(()),
-    )?;
+    let restore = run(Undo, &[], &source)?;
     test(
         "restore",
         "restore same id exact bytes",
-        restore == ResultItem::Complete
+        restore == Outcome::done(1)
+            && ops.history_kind(Redo) == Some(Recycle)
+            && absent(&bin)
             && victim.valid()
             && has(&a.join("recover.txt"), b"recoverable"),
     )?;
@@ -724,6 +767,7 @@ pub fn check() -> AppResult<()> {
             && absent(&dest),
     )?;
     let changed = a.join("foreign-changed.txt");
+    let foreign = ops.read_external(|| 73, || Err("同一剪贴板不能重新绑定路径".into()))?;
     let yes = |text: &str| {
         text.contains("当前的 1 项")
             && text.contains(path.to_str().unwrap())

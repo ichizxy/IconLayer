@@ -2,7 +2,10 @@
 //! a view-specific verb to the embedded view or to a covered desktop.
 use super::*;
 use crate::model::{Desktop, IconSize, LayoutAction as L, Sort, View};
-use std::{cell::Cell, collections::HashSet};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+};
 use windows::core::HSTRING;
 
 pub(super) struct OptionRow {
@@ -254,6 +257,7 @@ pub(super) struct Layout {
     pub sort: bool,
     denied: HashSet<u32>,
     retained: Tree,
+    root_verbs: HashMap<u32, String>,
     // RemoveMenu doesn't release the subtree. Keep it alive for the
     // lifetime of the original Shell menu, then release it exactly once.
     removed: Vec<Popup>,
@@ -266,6 +270,7 @@ struct Groups {
     sort: Option<Item>,
     group: Option<Item>,
     refresh: Option<Item>,
+    root_verbs: HashMap<u32, String>,
 }
 impl Groups {
     fn identify(native: &Native, tree: &Tree, view: bool, layer: bool) -> AppResult<Self> {
@@ -282,12 +287,20 @@ impl Groups {
             let Ok(offset) = native.offset(item.id) else {
                 continue;
             };
-            let (slot, leaf) = match catalog::verb(&native.context, offset) {
+            let verb = catalog::canonical(&native.context, offset);
+            let (slot, leaf) = match verb.as_deref() {
                 Some("view") => (&mut g.view, false),
                 Some("arrange") => (&mut g.sort, false),
                 Some("groupby") => (&mut g.group, false),
                 Some("refresh") => (&mut g.refresh, true),
-                _ => continue,
+                _ => {
+                    if item.leaf()
+                        && let Some(verb) = verb
+                    {
+                        g.root_verbs.insert(item.id, verb);
+                    }
+                    continue;
+                }
             };
             tree.unique(item.id)?;
             require(item.leaf() == leaf && item.plain && slot.replace(item).is_none())?;
@@ -386,6 +399,7 @@ impl Layout {
             sort,
             denied,
             retained,
+            root_verbs: groups.root_verbs,
             removed,
             highlighted: Cell::new(None),
         })
@@ -518,8 +532,14 @@ impl Layout {
         self.shell(&item)
     }
 
-    pub fn verify_shell(&self, id: u32) -> AppResult<()> {
-        self.shell(&self.current(id)?)
+    pub fn verify_shell(&self, id: u32, verb: Option<&str>) -> AppResult<()> {
+        let item = self.current(id)?;
+        // Root background leaves need a canonical identity on the original
+        // query and again after all native callbacks, even in complete mode.
+        if item.parent == self.root {
+            require(verb.is_some() && self.root_verbs.get(&id).map(String::as_str) == verb)?;
+        }
+        self.shell(&item)
     }
 }
 
@@ -552,6 +572,7 @@ fn reserved_replaced_and_lazy_commands_require_proof() {
         refresh: true,
         sort: true,
         denied: HashSet::from([13]),
+        root_verbs: HashMap::new(),
         retained: Tree {
             items: vec![parent, leaf],
             ..Default::default()

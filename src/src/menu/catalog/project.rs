@@ -1,7 +1,7 @@
 //! Lazily project one popup at a time. All handles, offsets, command tokens
 //! and menu bitmaps are borrowed from one query, never cached across clicks.
 use super::*;
-use crate::settings::{self, MenuScope};
+use crate::settings::{self, MenuEntry, MenuOrigin, MenuScope};
 use std::collections::{HashMap, HashSet};
 use visibility::{Path, hidden, standard};
 
@@ -20,6 +20,7 @@ impl Link {
         // USER32 slot again after the callback, not just its return value.
         let mut after = Entry::read(self.parent, self.pos, shell.count)?;
         after.raw.clone_from(&current.raw);
+        after.ansi = current.ansi;
         after.verb = current.verb;
         if self.item != current || after != current {
             return Err("菜单项已改变，请重新打开菜单".into());
@@ -46,16 +47,93 @@ impl Branch {
         }
         Ok(())
     }
+
+    // An added sibling can invalidate uniqueness without changing any
+    // original slot. Recheck the whole route, then the actual slots again.
+    fn verify_collected(&self, shell: &Native, scope: MenuScope) -> AppResult<()> {
+        let mut path = self.path.root_path();
+        for (link, key) in self.chain.iter().zip(&self.path.keys) {
+            let rows = level(link.parent, &shell.context, shell.count)?;
+            let entries = visibility::identify(scope, &path, &rows);
+            let entry = entries
+                .get(link.pos as usize)
+                .and_then(Option::as_ref)
+                .filter(|e| e.key == *key && e.origin != MenuOrigin::Fixed)
+                .ok_or("收纳的菜单路径已改变或不再唯一")?;
+            path = path.child(entry);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum Page {
+    Native(Branch),
+    Folder {
+        fixed: Vec<Row>,
+        insertions: Vec<(usize, String)>,
+    },
+}
+
+struct Pick {
+    parents: Vec<String>,
+    scope: MenuScope,
+    row: Option<Row>,
 }
 
 #[derive(Default)]
 pub(super) struct Projection {
-    branches: Vec<Branch>,
+    pages: Vec<Page>,
+    loaded: HashMap<usize, Vec<Row>>,
+    branches: HashMap<String, usize>,
+    picks: HashMap<String, Pick>,
     proofs: HashMap<usize, Branch>,
     opened: Vec<HMENU>,
     consumed: usize,
     provider: Option<Provider>,
     folder_icon: Option<crate::pixels::Dib>,
+}
+
+impl Projection {
+    pub(super) fn collect(&mut self, scope: MenuScope, key: &str, parents: &[String]) -> bool {
+        if !parents
+            .first()
+            .is_some_and(|k| self.branches.contains_key(k))
+        {
+            return false;
+        }
+        self.picks.insert(
+            key.into(),
+            Pick {
+                parents: parents.to_vec(),
+                scope,
+                row: None,
+            },
+        );
+        true
+    }
+
+    pub(super) fn defer(&mut self, folder: &mut Row, insertions: Vec<(usize, String)>) {
+        if !insertions.is_empty() {
+            folder.lazy = Some(self.pages.len());
+            self.pages.push(Page::Folder {
+                fixed: folder.children.clone(),
+                insertions,
+            });
+        }
+    }
+
+    fn take_child(&mut self, entry: &MenuEntry, row: &Row) -> bool {
+        if let Some(pick) = self.picks.get_mut(&entry.key)
+            && let MenuOrigin::Leaf(parents) = &entry.origin
+            && pick.parents == *parents
+        {
+            pick.row = Some(row.clone());
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Drop for Projection {
@@ -102,6 +180,12 @@ impl Catalog {
             let mut refresh = this.app("刷新(&F)\tF5", "\u{e72c}", Action::Refresh);
             refresh.enabled = layout.refresh;
             manage.push(refresh);
+            for item in manager::history(Some(&policy.view), false)
+                .into_iter()
+                .flatten()
+            {
+                manage.push(this.row(item.title, glyph(item.choice.tag()), item.choice));
+            }
             manage.push(this.new_items());
         }
         if manager::offers_icon(req) {
@@ -121,13 +205,45 @@ impl Catalog {
         shell: &Native,
         policy: &files::Policy,
     ) -> AppResult<Vec<Row>> {
-        let branch = self
+        if let Some(rows) = self.projection.loaded.get(&index) {
+            return Ok(rows.clone());
+        }
+        let page = self
             .projection
-            .branches
+            .pages
             .get(index)
             .cloned()
             .ok_or("子菜单索引无效")?;
-        self.project(req, shell, policy, &branch)
+        let rows = match page {
+            Page::Native(branch) => self.project(req, shell, policy, &branch)?,
+            Page::Folder {
+                mut fixed,
+                insertions,
+            } => {
+                // Load only ancestors of the requested leaves. The provider
+                // and this folder share one projection regardless of which
+                // opens first, including a single INIT / UNINIT per HMENU.
+                for (at, key) in insertions.into_iter().rev() {
+                    for parent in self.projection.picks[&key].parents.clone() {
+                        let Some(&page) = self.projection.branches.get(&parent) else {
+                            break;
+                        };
+                        if !self.projection.loaded.contains_key(&page) {
+                            self.load(page, req, shell, policy)?;
+                        }
+                    }
+                    if let Some(row) = &self.projection.picks[&key].row {
+                        fixed.insert(at, row.clone());
+                    }
+                }
+                if let Some(icon) = &self.projection.folder_icon {
+                    organization::assign(&mut fixed, icon.bitmap);
+                }
+                fixed
+            }
+        };
+        self.projection.loaded.insert(index, rows.clone());
+        Ok(rows)
     }
 
     fn project(
@@ -205,7 +321,11 @@ impl Catalog {
             let Some(description) = description else {
                 continue;
             };
-            if hidden(&description) {
+            // A hidden provider is not a visible row, but its unambiguous
+            // path may still be needed by a leaf in a separate user folder.
+            let show = !hidden(&description);
+            let source = item.enabled && matches!(description.origin, MenuOrigin::Branch(_));
+            if !show && !source {
                 continue;
             }
             let link = Link {
@@ -236,8 +356,16 @@ impl Catalog {
                 // owner-supplied callback data ourselves.
                 self.row(name, "", Choice::Compatible)
             } else if child {
-                let index = self.projection.branches.len();
-                self.projection.branches.push(next.clone());
+                let index = self.projection.pages.len();
+                if source {
+                    self.projection
+                        .branches
+                        .insert(description.key.clone(), index);
+                }
+                self.projection.pages.push(Page::Native(next.clone()));
+                if !show {
+                    continue;
+                }
                 Row {
                     label: name.clone(),
                     enabled: true,
@@ -251,7 +379,7 @@ impl Catalog {
                     if !root || unique(&items, pos).is_none() {
                         continue;
                     }
-                    let Some((cmd, enabled)) = policy.replacement(cmd, item.enabled) else {
+                    let Some(enabled) = policy.replacement_enabled(cmd, item.enabled) else {
                         continue;
                     };
                     let mut row = self.app(policy.title(cmd), glyph(verb), Action::File(cmd));
@@ -290,6 +418,9 @@ impl Catalog {
             row.default_item = item.default_item;
             row.enabled &= item.enabled;
             row.bitmap = item.bitmap;
+            if proof && self.projection.take_child(&description, &row) {
+                continue;
+            }
             rows.push(description.key, row);
         }
         if root {
@@ -316,7 +447,7 @@ impl Catalog {
                 rows.push(key, row);
             }
         }
-        let mut rows = rows.finish(root, scope);
+        let mut rows = rows.finish(root, scope, &mut self.projection);
         if !root && rows.is_empty() && items.iter().all(|e| e.name.is_empty() || e.special) {
             rows.push(self.row("完整原生菜单", "\u{e8a9}", Choice::Compatible));
         }
@@ -330,6 +461,11 @@ impl Catalog {
             let entry = &link.item;
             if !entry.child.is_invalid() || entry.special {
                 return Err("不是可用的菜单命令".into());
+            }
+            if let Some(pick) = self.projection.picks.get(&proof.path.key)
+                && pick.row.as_ref().is_some_and(|row| row.command == Some(id))
+            {
+                proof.verify_collected(shell, pick.scope)?;
             }
             if let Some(verb) = entry.verb {
                 let rows = level(link.parent, &shell.context, shell.count)?;
@@ -373,8 +509,12 @@ impl Catalog {
     }
 }
 
-fn observe_standard(scope: MenuScope, verb: &str, label: &str) -> Option<String> {
-    let entry = standard(scope, verb, label);
+pub(in crate::menu) fn observe_standard(
+    scope: MenuScope,
+    verb: &str,
+    label: &str,
+) -> Option<String> {
+    let entry = standard(scope, visibility::file_verb(verb), label);
     settings::observe_menu(std::slice::from_ref(&entry));
     (!hidden(&entry)).then_some(entry.key)
 }

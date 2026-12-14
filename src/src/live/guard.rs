@@ -237,11 +237,60 @@ pub(super) fn wait_exit(guard: &Child) -> AppResult<()> {
     Ok(())
 }
 
+fn virtual_bounds() -> Rect {
+    unsafe {
+        let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        Rect {
+            left,
+            top,
+            right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    }
+}
+
+// The guard ticks every 200 ms; the owner polls every 250 ms and may be
+// submitting the new bitmap. A stalled owner cannot extend this deadline
+// with another display change. Startup, trials and stop requests bypass it.
+pub(super) struct Coverage {
+    pub(super) bounds: Rect,
+    pub(super) since: Option<std::time::Instant>,
+}
+
+impl Coverage {
+    pub(super) fn check(
+        &mut self,
+        b: Binding,
+        daily: bool,
+        bounds: Rect,
+        now: std::time::Instant,
+    ) -> bool {
+        if !b.intact() {
+            if daily && b.old_frame(self.bounds, bounds) {
+                return now.duration_since(*self.since.get_or_insert(now))
+                    < Duration::from_millis(800);
+            }
+            // An in-progress UpdateLayeredWindow may have just finished.
+            if !daily || !b.intact() {
+                return false;
+            }
+        }
+        self.bounds = bounds;
+        self.since = None;
+        true
+    }
+}
+
 fn guard(scope: Scope, owner: u32) -> AppResult<()> {
     let signals = Signals::open(scope)?;
     let host = Host::find(scope)?;
     let layer = find_child(host.view, scope.layer()).ok_or("找不到已挂靠的自绘层")?;
     let b = Binding { host, owner, layer };
+    let mut coverage = Coverage {
+        bounds: virtual_bounds(),
+        since: None,
+    };
     if !b.intact()
         || signals.ready.set()
         || signals.stop.set()
@@ -267,9 +316,15 @@ fn guard(scope: Scope, owner: u32) -> AppResult<()> {
         if matches!(scope, Scope::Probe(_)) && probe::abandon_guard(host) {
             return Ok(());
         }
+        let settled = signals.settled.set();
         if watcher.as_ref().is_some_and(|w| w.lost(started.elapsed()))
-            || !b.intact()
-            || (signals.settled.set() && (!b.armed() || !visible(layer) || visible(host.native)))
+            || (settled && (!b.armed() || !visible(layer) || visible(host.native)))
+            || !coverage.check(
+                b,
+                settled && watcher.is_none(),
+                virtual_bounds(),
+                std::time::Instant::now(),
+            )
         {
             break;
         }

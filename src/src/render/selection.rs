@@ -147,6 +147,44 @@ impl Theme {
 }
 
 #[test]
+fn mixed_dpi_checkbox_keeps_all_four_edges_on_partial_repaint() {
+    let area = Rect {
+        left: 252,
+        top: 4,
+        right: 265,
+        bottom: 17,
+    };
+    let mut mask = Image {
+        w: 33,
+        h: 33,
+        data: vec![0xffffffff; 33 * 33],
+    };
+    for i in 0..33 {
+        for index in [i, 32 * 33 + i, i * 33, i * 33 + 32] {
+            mask.data[index] = 0xff303030;
+        }
+    }
+    let mut data = [0; 13 * 13];
+    for x in area.left..area.right {
+        let clip = Rect {
+            left: x,
+            right: x + 1,
+            ..area
+        };
+        Paint {
+            area,
+            clip,
+            data: &mut data,
+        }
+        .check(area, false, Some(&mask));
+    }
+    for (i, pixel) in data.into_iter().enumerate() {
+        let edge = matches!(i / 13, 0 | 12) || matches!(i % 13, 0 | 12);
+        assert_eq!(pixel, if edge { 0xff303030 } else { 0xffffffff });
+    }
+}
+
+#[test]
 fn desktop_selection_survives_band_and_focus_changes() -> crate::AppResult<()> {
     use super::{Background, Canvas, Images, fade, over, system_color};
     use crate::model::{Desktop, Mods, Point, Screen};

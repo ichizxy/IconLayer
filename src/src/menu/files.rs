@@ -45,14 +45,15 @@ pub(super) fn label(cmd: Command) -> &'static str {
         Rename => "重命名(&A)\tF2",
         Recycle => "删除(&D)\tDel",
         Permanent => "永久删除\tShift+Del",
-        Undo => "撤销重命名(&U)\tCtrl+Z",
-        Redo => "重做重命名(&D)\tCtrl+Y",
+        Undo => "撤销(&U)\tCtrl+Z",
+        Redo => "重做(&D)\tCtrl+Y",
     }
 }
 
 pub(super) struct Policy {
     pub view: Arrangement,
     pub choices: Vec<(Command, bool)>,
+    file_history: Option<(Command, String)>,
     strict: bool,
     blank: bool,
 }
@@ -75,43 +76,60 @@ impl Policy {
                 choices.push((cmd, ops.available(cmd, &[], parent)));
             }
         }
-        if blank {
-            for cmd in [Undo, Redo] {
-                if (cmd == Undo && view.undo)
-                    || (cmd == Redo && view.redo)
-                    || ops.available(cmd, &[], req.dir)
-                {
-                    choices.push((cmd, true))
-                }
-            }
-        }
-        Self {
+        let mut policy = Self {
             choices,
             view,
+            file_history: None,
             strict: !req.layer,
             blank,
+        };
+        policy.offer_history(|cmd| ops.history_kind(cmd));
+        policy
+    }
+    // The private file history has one direction. Use a single observation
+    // for availability and caption; layout takes priority per shortcut.
+    pub(super) fn offer_history(&mut self, kind: impl Fn(Command) -> Option<Command>) {
+        if !self.blank || self.file_history.is_some() {
+            return;
+        }
+        for (cmd, layout) in [(Undo, self.view.undo), (Redo, self.view.redo)] {
+            if layout {
+                continue;
+            }
+            let noun = match kind(cmd) {
+                Some(Rename) => "重命名",
+                Some(Cut) => "移动",
+                Some(Copy) => "复制",
+                Some(PasteLink) => "粘贴快捷方式",
+                Some(Recycle) => "移入回收站",
+                Some(Paste) => "粘贴",
+                _ => continue,
+            };
+            let title = if cmd == Undo {
+                format!("撤销{noun}(&U)\tCtrl+Z")
+            } else {
+                format!("重做{noun}(&D)\tCtrl+Y")
+            };
+            self.file_history = Some((cmd, title));
+            self.choices.push((cmd, true));
+            break;
         }
     }
-    pub fn title(&self, cmd: Command) -> &'static str {
-        match cmd {
-            Undo if self.view.undo => "撤销布局(&U)\tCtrl+Z",
-            Redo if self.view.redo => "重做布局(&D)\tCtrl+Y",
+    pub fn title(&self, cmd: Command) -> &str {
+        match &self.file_history {
+            Some((direction, title)) if *direction == cmd => title,
             _ => label(cmd),
         }
     }
     pub fn history(&self) -> Option<Command> {
         [Undo, Redo].into_iter().find(|&cmd| self.enabled(cmd))
     }
-    pub fn replacement(&self, cmd: Command, source_enabled: bool) -> Option<(Command, bool)> {
-        let cmd = match cmd {
-            Undo | Redo => self.history()?,
-            other => other,
-        };
+    pub fn replacement_enabled(&self, cmd: Command, source_enabled: bool) -> Option<bool> {
+        if matches!(cmd, Undo | Redo) {
+            return None;
+        }
         let (_, allowed) = self.choices.iter().find(|&&(c, _)| c == cmd)?;
-        Some((
-            cmd,
-            *allowed && (source_enabled || matches!(cmd, Paste | PasteLink | Undo | Redo)),
-        ))
+        Some(*allowed && (source_enabled || matches!(cmd, Paste | PasteLink)))
     }
     pub fn enabled(&self, cmd: Command) -> bool {
         self.choices.contains(&(cmd, true))
@@ -151,7 +169,7 @@ pub(super) fn verify_empty(
 }
 
 // A shell history verb targets the global undo stack; it never authorizes
-// the application-owned rename history, even if displayed text matches.
+// the application-owned file history, even if displayed text matches.
 pub(super) fn prohibited(verb: Option<&str>, strict: bool) -> bool {
     match verb {
         Some("undo" | "redo" | "empty" | "emptyrecyclebin" | "deletepermanently") => true,
@@ -203,7 +221,7 @@ impl Session {
             let cmd = verb.as_deref().and_then(command);
             if matches!(cmd, Some(Undo | Redo)) {
                 // Never expose another application's undo text or reuse its
-                // offset. Only our session token can name a rename history.
+                // offset. Only our session token can name a file history.
                 result.blocked.push(id);
                 histories.push((pos, id));
                 continue;
@@ -216,8 +234,8 @@ impl Session {
             } else if let Some(cmd) = cmd {
                 result.redirected.push((id, cmd));
                 policy
-                    .replacement(cmd, info.fState.0 & (MFS_DISABLED | MFS_GRAYED).0 == 0)
-                    .is_some_and(|(_, enabled)| enabled)
+                    .replacement_enabled(cmd, info.fState.0 & (MFS_DISABLED | MFS_GRAYED).0 == 0)
+                    .unwrap_or(false)
             } else {
                 continue;
             };
@@ -337,13 +355,18 @@ impl Session {
 
 pub(super) fn guard(shell: &Native, offset: u32, policy: &Policy) -> AppResult<()> {
     let verb = catalog::canonical(&shell.context, offset);
+    if let Some(layout) = &shell.layout {
+        layout.verify_shell(FIRST + offset, verb.as_deref())?;
+    }
     if shell
         .empty
         .as_ref()
         .is_some_and(|bin| bin.source == FIRST + offset)
         || prohibited(verb.as_deref(), policy.strict)
         || verb.as_deref().and_then(command).is_some()
-        || (policy.blank && verb.is_none() && layout::root_leaf(shell.popup.0, FIRST + offset)?)
+        || (policy.blank
+            && shell.layout.is_none()
+            && layout::root_leaf(shell.popup.0, FIRST + offset)?)
     {
         return Err("文件操作必须由桌面确认".into());
     }

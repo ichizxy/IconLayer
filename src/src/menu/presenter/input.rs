@@ -251,24 +251,16 @@ impl<'a> Session<'a> {
             } else if let Some(index) = accelerator(&panel.rows, shortcut) {
                 return self.choose(level, index, true, valid);
             }
-            if level == 0 && matches!(shortcut, "Ctrl+Alt+M" | "F5") {
-                // Only the application group opts in. Keep disabled ancestors
-                // and children inert and never walk an extension's submenu.
-                let mut groups = panel.rows.iter().enumerate().filter(|(_, row)| {
-                    row.forward_accelerators && row.enabled() && !row.children.is_empty()
-                });
-                if let Some((parent, group)) = groups.next()
-                    && groups.next().is_none()
-                    && let Some(index) = accelerator(&group.children, shortcut)
-                {
-                    if let Some(command) = group.children[index].command {
-                        return Ok(Break(Some(command)));
-                    }
-                    if let flow @ Break(_) = self.expand(level, parent, true, valid)? {
-                        return Ok(flow);
-                    }
-                    return self.choose(level + 1, index, true, valid);
+            if level == 0
+                && let Some((parent, index)) = Row::forwarded(&panel.rows, shortcut)
+            {
+                if let Some(command) = panel.rows[parent].children[index].command {
+                    return Ok(Break(Some(command)));
                 }
+                if let flow @ Break(_) = self.expand(level, parent, true, valid)? {
+                    return Ok(flow);
+                }
+                return self.choose(level + 1, index, true, valid);
             }
             return Ok(Continue(()));
         }

@@ -3,9 +3,135 @@
 use super::*;
 use windows::core::PWSTR;
 
+// TreeView's in-place EDIT can leave a text-service thread attached to
+// the desktop after the STA exits. Keep the full edit session in one worker.
+fn edit_session(scenarios: fn(HWND) -> AppResult<()>) -> AppResult<()> {
+    crate::check::menus::process::private_test(|| with_owner(scenarios))
+}
+
 #[test]
 fn private_tree_editor() -> AppResult<()> {
-    private_session(organize)
+    edit_session(organize)
+}
+
+#[test]
+fn private_management_history_is_fixed() -> AppResult<()> {
+    use crate::settings::{MenuOrigin, MenuScope::Desktop, Session};
+    private_session(|owner| {
+        let [(legacy, file, layout), _] = crate::menu::history_keys();
+        let root = crate::fixture::fresh_dir("history-tree")?;
+        let dir = root.join("IconLayer");
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        let old = format!(
+            "IconLayer 1\nmode day\nsize system\nbadges true\ncheckboxes true\nhide desktop {legacy}\nmenu desktop\ng0001 常用\n{legacy}\nend\nend\n"
+        );
+        std::fs::write(dir.join("settings.txt"), old).map_err(|e| e.to_string())?;
+        let session = Session::fixture(root.clone());
+        let mut managed = entry(Desktop, &layout, "撤销布局", &["桌面管理"]);
+        managed.origin = MenuOrigin::Management;
+        let operation = entry(Desktop, &file, "撤销复制", &[]);
+        let directory = session.in_menu(|| {
+            crate::settings::menu_scope(Desktop);
+            for e in [&managed, &operation, &managed] {
+                crate::settings::observe_menu(std::slice::from_ref(e));
+            }
+            crate::settings::catalog::directory(&session.catalog)
+        });
+        let d = super::super::open(
+            owner,
+            &session.current(),
+            directory,
+            Placement::on(144, layout::rect(0, 0, 1440, 1000), None)?,
+        )?;
+        assert!(checked(d.hwnd, MENUS));
+        assert_eq!(parent(&d, &file), handle(&d, "常用"));
+        assert_eq!(parent(&d, &layout), 0);
+        assert!(!shown(&d, &file) && !shown(&d, &layout));
+        select(&d, &file);
+        assert!(unsafe { IsWindowEnabled(child(d.hwnd, MOVE)) }.as_bool());
+        select(&d, &layout);
+        assert!(!unsafe { IsWindowEnabled(child(d.hwnd, MOVE)) }.as_bool());
+        toggle(&d, &layout);
+        capture(d.hwnd, "history-fixed")?;
+        assert_eq!(d.draft.borrow().hidden, [(Desktop, file.clone())].into());
+        assert!(shown(&d, &layout));
+        assert!(!shown(&d, &file), "file history was changed");
+        click(child(d.hwnd, SAVE));
+        let saved = d.run(owner)?.ok_or("未保存管理命令的显隐")?;
+        session.commit(saved.clone())?;
+        assert_eq!(Session::fixture(root).current(), saved);
+        println!(
+            "v1 hide applied to both; layout fixed and independently shown; file placement preserved on reopen"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn private_collect_native_leaf() -> AppResult<()> {
+    use crate::settings::{MenuOrigin, MenuScope::Folder};
+    edit_session(|owner| {
+        let mut leaf = entry(Folder, "unpack", "解压到此处", &["压缩工具"]);
+        leaf.origin = MenuOrigin::Leaf(vec!["archive".into()]);
+        let d = super::super::open(
+            owner,
+            &Preferences::default(),
+            Directory {
+                initial: Some(Folder),
+                entries: vec![
+                    entry(Folder, "archive", "压缩工具", &[]),
+                    leaf,
+                    entry(Folder, "dynamic", "更多格式", &["压缩工具"]),
+                    entry(Folder, "scan", "扫描文件", &[]),
+                ],
+                observed: [Folder].into(),
+                unknown: Default::default(),
+            },
+            Placement::on(144, layout::rect(0, 0, 1440, 1000), None)?,
+        )?;
+        let tree = child(d.hwnd, TREE);
+        let ctrl = |id| child(d.hwnd, id);
+        click(ctrl(NEW_FOLDER));
+        rename(&d, "常用")?;
+        send(
+            tree,
+            TVM_EXPAND,
+            TVE_EXPAND.0 as usize,
+            handle(&d, "archive"),
+        );
+        select(&d, "dynamic");
+        assert!(!unsafe { IsWindowEnabled(ctrl(MOVE)) }.as_bool());
+        select(&d, "unpack");
+        assert!(unsafe { IsWindowEnabled(ctrl(MOVE)) }.as_bool());
+        drag(&d, "unpack", "常用", 50, false)?;
+        assert_eq!(parent(&d, "unpack"), handle(&d, "常用"));
+        assert_eq!(parent(&d, "dynamic"), handle(&d, "archive"));
+        assert_eq!(send(tree, TVM_GETCOUNT, 0, 0), 5);
+        capture(d.hwnd, "collected-leaf")?;
+        toggle(&d, "unpack");
+        assert!(!shown(&d, "unpack"));
+        drag(&d, "unpack", "archive", 50, false)?;
+        assert_eq!(parent(&d, "unpack"), handle(&d, "archive"));
+        assert!(!shown(&d, "unpack"));
+        toggle(&d, "unpack");
+        choose(&d, MOVE, &[VK_UP]);
+        assert_eq!(parent(&d, "unpack"), handle(&d, "常用"));
+        choose(&d, MOVE, &[VK_DOWN]);
+        assert_eq!(parent(&d, "unpack"), handle(&d, "archive"));
+        choose(&d, MOVE, &[VK_UP]);
+        choose(&d, MORE, &[VK_UP, VK_UP]); // Ctrl+Left action
+        assert_eq!(parent(&d, "unpack"), handle(&d, "archive"));
+        choose(&d, MOVE, &[VK_UP]);
+        choose(&d, MORE, &[VK_UP]); // reset
+        assert_eq!(parent(&d, "unpack"), handle(&d, "archive"));
+        assert_eq!(send(tree, TVM_GETCOUNT, 0, 0), 4);
+        click(ctrl(SAVE));
+        assert_eq!(d.run(owner)?, Some(Preferences::default()));
+        println!(
+            "leaf: drag in/back, toggle, Move to in/back, move out, reset; fixed sibling retained"
+        );
+        Ok(())
+    })
 }
 
 fn dialog(owner: HWND, prefs: &Preferences, work: RECT) -> AppResult<Box<Dialog>> {
@@ -56,12 +182,23 @@ fn select(d: &Dialog, key: &str) {
 }
 
 fn shown(d: &Dialog, key: &str) -> bool {
-    send(
-        child(d.hwnd, TREE),
-        TVM_GETITEMSTATE,
-        handle(d, key) as usize,
-        TVIS_STATEIMAGEMASK.0 as isize,
-    ) == 2 << 12
+    // Query only the state image, independently of caret/highlight bits.
+    let mut item = TVITEMW {
+        mask: TVIF_STATE,
+        hItem: HTREEITEM(handle(d, key)),
+        stateMask: TVIS_STATEIMAGEMASK,
+        ..Default::default()
+    };
+    assert_ne!(
+        send(
+            child(d.hwnd, TREE),
+            TVM_GETITEMW,
+            0,
+            (&raw mut item) as isize
+        ),
+        0
+    );
+    item.state.0 & TVIS_STATEIMAGEMASK.0 == 2 << 12
 }
 
 fn toggle(d: &Dialog, key: &str) {

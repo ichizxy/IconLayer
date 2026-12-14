@@ -18,13 +18,29 @@ impl Row {
     pub(in crate::menu) fn enabled(&self) -> bool {
         self.enabled
             && (self.command.is_some() ^ self.submenu())
-            && (self.lazy.is_none() || self.children.is_empty())
+            && (self.lazy.is_none() || self.folder || self.children.is_empty())
     }
 
     pub(in crate::menu) fn parts(&self) -> (&str, &str) {
         self.label
             .split_once('\t')
             .unwrap_or((&self.label, self.accelerator))
+    }
+
+    // A root shortcut can enter only the single, enabled management group.
+    // Do not load Shell submenus or infer bindings from caption text.
+    pub(in crate::menu) fn forwarded(rows: &[Self], shortcut: &str) -> Option<(usize, usize)> {
+        if !matches!(shortcut, "Ctrl+Alt+M" | "F5" | "Ctrl+Z" | "Ctrl+Y") {
+            return None;
+        }
+        let mut groups = rows.iter().enumerate().filter(|(_, row)| {
+            row.forward_accelerators && row.enabled() && !row.children.is_empty()
+        });
+        let (parent, group) = groups.next()?;
+        if groups.next().is_some() {
+            return None;
+        }
+        Some((parent, accelerator(&group.children, shortcut)?))
     }
 
     // Windows uses && for a literal ampersand. Captions are never command IDs.

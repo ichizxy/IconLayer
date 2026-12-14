@@ -7,7 +7,7 @@ mod layout;
 mod manager;
 mod mirror;
 mod mode;
-pub(crate) use catalog::default_entries;
+pub(crate) use catalog::{default_entries, history_keys};
 pub mod probe;
 pub use catalog::Action;
 use catalog::{Catalog, Choice};
@@ -325,7 +325,7 @@ impl Native {
             self.popup.0,
             unsafe { GetMenuItemCount(Some(self.popup.0)) } - 1,
         );
-        let group = manager::Group::attach(self, req, complete)?;
+        let group = manager::Group::attach(self, req, policy.map(|p| &p.view), complete)?;
         let selector = group.selector;
         let filter =
             controls
@@ -705,18 +705,20 @@ impl Request<'_> {
             let valid = || check().is_ok();
             let rows = std::mem::take(&mut catalog.rows);
             let plan = if let Some((expected, png)) = probe::plan() {
-                let enabled = |cmd| {
+                let enabled = |action| {
                     catalog
                         .choices
                         .iter()
-                        .position(|&c| c == Choice::Application(Action::File(cmd)))
+                        .position(|&c| c == Choice::Application(action))
                         .map(|id| manager::enabled(&rows, id))
                 };
                 use crate::operations::Command;
                 crate::check::operations::menu_state(
-                    enabled(Command::Paste),
-                    enabled(Command::PasteLink),
-                    enabled(Command::Undo).unwrap_or(false),
+                    enabled(Action::File(Command::Paste)),
+                    enabled(Action::File(Command::PasteLink)),
+                    enabled(Action::Layout(crate::model::LayoutAction::Undo))
+                        .or_else(|| enabled(Action::File(Command::Undo)))
+                        .unwrap_or(false),
                 );
                 let target = expected
                     .map(|tag| {
@@ -873,9 +875,6 @@ impl Request<'_> {
                     ..Default::default()
                 };
                 validate()?;
-                if let Some(layout) = &shell.layout {
-                    layout.verify_shell(FIRST + offset)?;
-                }
                 files::guard(&shell, offset, &policy)?;
                 if let Some((catalog, index)) = &projection
                     && catalog.resolve(&shell, *index)? != choice

@@ -17,6 +17,7 @@ fn popup_context_is_scoped_to_its_owner_and_latest_query() {
         key: key.into(),
         label: key.into(),
         trail: Vec::new(),
+        origin: Default::default(),
     };
     a.in_menu(|| {
         menu_scope(folder);
@@ -182,6 +183,7 @@ fn settings_are_lazy_private_atomic_and_reopened_without_paths() -> AppResult<()
         key: KEY.into(),
         label: "Open private.txt".into(),
         trail: vec!["Sensitive folder".into()],
+        origin: Default::default(),
     };
     first.in_menu(|| observe_menu(std::slice::from_ref(&item)));
     assert!(!path.parent().unwrap().exists());

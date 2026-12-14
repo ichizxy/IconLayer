@@ -12,8 +12,9 @@ mod tests;
 mod visibility;
 pub(super) use bin::{EMPTY_BIN, EmptyBin};
 pub(super) use native::Filter;
-pub(crate) use visibility::default_entries;
+pub(super) use visibility::observe_layout;
 pub(super) use visibility::scope;
+pub(crate) use visibility::{default_entries, history_keys};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -79,22 +80,58 @@ impl Choice {
 }
 
 pub(super) fn canonical(context: &IContextMenu, offset: u32) -> Option<String> {
-    let mut verb = [0u16; 96];
-    let code = unsafe {
+    canonical_source(context, offset).map(|(verb, _)| verb)
+}
+
+// Remember ANSI-only provenance for matching pre-ANSI presentation
+// preferences. Invocation and authorization always use the actual verb.
+fn canonical_source(context: &IContextMenu, offset: u32) -> Option<(String, bool)> {
+    const CAP: usize = 96;
+    let query = |kind, buffer: &mut [u16; CAP]| unsafe {
         (context.vtable().GetCommandString)(
             context.as_raw(),
             offset as usize,
-            GCS_VERBW,
+            kind,
             std::ptr::null_mut(),
-            PSTR(verb.as_mut_ptr().cast()),
-            verb.len() as u32,
+            PSTR(buffer.as_mut_ptr().cast()),
+            CAP as u32,
         )
     };
-    if code != S_OK {
+    // A nonzero sentinel distinguishes an actual terminator from a partial
+    // write. Do not reinterpret malformed or contradictory W output as ANSI.
+    let mut wide = [u16::MAX; CAP];
+    let code = query(GCS_VERBW, &mut wide);
+    if code == S_OK && wide[0] != 0 && wide[0] != u16::MAX {
+        let end = wide.iter().position(|&u| u == 0)?;
+        let verb = String::from_utf16(&wide[..end]).ok()?;
+        return (end < CAP - 1 && verb.trim() == verb && !verb.chars().any(char::is_control))
+            .then(|| (verb.to_ascii_lowercase(), false));
+    }
+    if !matches!(code, S_OK | S_FALSE | E_NOTIMPL | E_INVALIDARG | E_FAIL)
+        || wide.iter().any(|&u| !matches!(u, 0 | u16::MAX))
+    {
         return None;
     }
-    let verb = String::from_utf16(&verb[..verb.iter().position(|&u| u == 0)?]).ok()?;
-    (!verb.is_empty()).then(|| verb.to_ascii_lowercase())
+    // Some older providers implement only GCS_VERBA. Keep a wide-sized,
+    // aligned buffer in case a handler ignores the requested encoding.
+    let mut ansi = [u16::MAX; CAP];
+    if query(GCS_VERBA, &mut ansi) != S_OK {
+        return None;
+    }
+    let bytes = ansi.map(u16::to_ne_bytes);
+    let bytes = bytes.as_flattened();
+    let end = bytes[..CAP].iter().position(|&b| b == 0)?;
+    let token = &bytes[..end];
+    if end >= CAP - 1
+        || !token.iter().any(u8::is_ascii_alphabetic)
+        || !token
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-{}".contains(b))
+        || bytes[end..].iter().any(|&b| !matches!(b, 0 | u8::MAX))
+    {
+        return None;
+    }
+    Some((std::str::from_utf8(token).ok()?.to_ascii_lowercase(), true))
 }
 
 pub(super) fn verb(context: &IContextMenu, offset: u32) -> Option<&'static str> {
@@ -178,6 +215,8 @@ fn glyph(verb: &str) -> &'static str {
         "cmd" | "powershell" => "\u{e756}",
         "copyaspath" => "\u{e8c8}",
         "rename" => "\u{e8ac}",
+        "undo" => "\u{e7a7}",
+        "redo" => "\u{e7a6}",
         "pin" | "unpin" => "\u{e718}",
         _ => "",
     }
@@ -208,6 +247,7 @@ impl Catalog {
             enabled: true,
             accelerator: match choice {
                 Choice::Application(Action::Refresh) => "F5",
+                Choice::Application(Action::Layout(_)) => shortcut(choice.tag()),
                 Choice::Application(Action::File(cmd)) => shortcut(files::tag(cmd)),
                 Choice::Native { verb, .. } => shortcut(verb),
                 _ => "",
@@ -305,6 +345,7 @@ struct Entry {
     offset: Option<u32>,
     verb: Option<&'static str>,
     raw: Option<String>,
+    ansi: bool,
     name: String,
     child: HMENU,
     bitmap: HBITMAP,
@@ -371,7 +412,12 @@ impl Entry {
     }
 
     fn identify(&mut self, context: &IContextMenu) {
-        self.raw = self.offset.and_then(|i| canonical(context, i));
+        let (raw, ansi) = self
+            .offset
+            .and_then(|i| canonical_source(context, i))
+            .unzip();
+        self.raw = raw;
+        self.ansi = ansi.unwrap_or(false);
         self.verb = self.raw.as_deref().and_then(known);
     }
 }

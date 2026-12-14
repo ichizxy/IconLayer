@@ -67,6 +67,27 @@ const SAMPLE: [&str; 8] = [
 ];
 
 fn native_grid(layout: &Layout, items: &[Item]) -> AppResult<Desktop> {
+    native_at(
+        layout,
+        items,
+        (0..items.len() as i32)
+            .map(|i| {
+                Some(Point {
+                    x: 20 + i % 4 * 115,
+                    y: 7 + i / 4 * 150,
+                })
+            })
+            .collect(),
+        true,
+    )
+}
+
+fn native_at(
+    layout: &Layout,
+    items: &[Item],
+    points: Vec<Option<Point>>,
+    grid: bool,
+) -> AppResult<Desktop> {
     let rows = items
         .iter()
         .map(|item| LayoutItem {
@@ -81,17 +102,10 @@ fn native_grid(layout: &Layout, items: &[Item]) -> AppResult<Desktop> {
     let mut d = Desktop::listed_native(
         rows,
         NativeLayout {
-            points: (0..items.len() as i32)
-                .map(|i| {
-                    Some(Point {
-                        x: 20 + i % 4 * 115,
-                        y: 7 + i / 4 * 150,
-                    })
-                })
-                .collect(),
+            points,
             icon: 74,
             step: Point { x: 115, y: 150 },
-            grid: true,
+            grid,
             auto: false,
         },
     )?;
@@ -222,12 +236,162 @@ fn compact_last_row_stays_below_its_icon_and_hit_stays_on_its_own_row() -> AppRe
             assert!(last.clipped && last.lines.len() == 1);
             if pt == 12 {
                 assert_eq!(last.label.bottom - last.label.top, last.line_px);
+                let at = Point { x: 287, y: 249 };
+                d.down(at, Mods::default());
+                d.up(at);
+                assert_eq!(d.hit(at), Some(6));
+                assert_eq!(d.icon_frame(6).label, last.label);
+                save(draw(&mut canvas, &d, &mut images)?, &dir.join("pinned.png"))?;
+                // Moving off the title releases the pin. No fragments of
+                // the previous row's letters may remain through the panel.
+                d.move_to(Point { x: 287, y: 194 });
+                let f = d.icon_frame(6);
+                assert!(f.label.top < f.icon.top && f.lines.concat() == items[6].name);
+                let expanded = draw(&mut canvas, &d, &mut images)?;
+                save(expanded.clone(), &dir.join("up.png"))?;
+                let strip = Point { x: 287, y: 89 };
+                assert!(initial[2].label.contains(strip) && !f.bounds.contains(strip));
+                assert_eq!(d.hit(strip), None, "erased title above the unfolded panel");
+                assert_eq!(d.hit(Point { x: 287, y: 44 }), Some(2));
+                assert!(d.icon_frame(2).lines.is_empty());
+                let mut other = items.clone();
+                other[2] = item("X");
+                let mut control = native_grid(&layout, &other)?;
+                layout.apply_labels(&other, &mut control, &spec, true)?;
+                control.select_item(6);
+                control.move_to(Point { x: 287, y: 194 });
+                assert!(expanded.data == draw(&mut canvas, &control, &mut images)?.data);
             }
         }
         d.select_item(6);
         let expanded = d.icon_frame(6);
         assert!(expanded.label.top < expanded.icon.top);
         assert_eq!(expanded.lines.concat(), items[6].name);
+        Ok(())
+    })
+}
+
+#[test]
+fn compact_titles_sharing_the_last_gap() -> AppResult<()> {
+    crate::fixture::project_target()?;
+    crate::check::menus::private(|| {
+        let dir = crate::fixture::fresh_dir("compact-gap")?;
+        println!("Evidence: {}", crate::fixture::evidence(&dir));
+        let mut images = Images::stock()?;
+        for (mode, y, pt, names, probe) in [
+            ("free", [98, 206], 12, ["报告.txt", "记录.txt"], 190),
+            ("grid", [7, 157], 24, ["甲", "乙"], 115),
+        ] {
+            let layout = panel(230, y[1] + 74);
+            let items = names.map(item);
+            let points = y.map(|y| Some(Point { x: 20, y }));
+            let grid = mode == "grid";
+            let mut d = native_at(&layout, &items, points.into(), grid)?;
+            let font = LabelFont {
+                family: None,
+                points: Some(pt),
+            };
+            layout.apply_labels(&items, &mut d, &font, true)?;
+            let mut canvas = Canvas::new(layout.bounds, Background::Transparent)?;
+            let at = Point { x: 57, y: probe };
+            for (state, active) in [("idle", None), ("upper", Some(0)), ("lower", Some(1))] {
+                if let Some(id) = active {
+                    d.select_item(id);
+                }
+                let frame = draw(&mut canvas, &d, &mut images)?;
+                save(frame.clone(), &dir.join(format!("{mode}-{state}.png")))?;
+                let labels = [0, 1].map(|id| d.icon_frame(id).label);
+                println!(
+                    "{mode} {state} labels={labels:?} probe={at:?} hit={:?}",
+                    d.hit(at)
+                );
+                assert!(labels[0].bottom <= labels[1].top || labels[1].top == labels[1].bottom);
+                assert_eq!(d.hit(at), Some(if grid { active.unwrap_or(1) } else { 1 }));
+                for id in 0..2 {
+                    let f = d.icon_frame(id);
+                    assert_eq!((f.icon.left, f.icon.top), (20, y[id]));
+                    if grid && active.unwrap_or(1) != id {
+                        assert!(f.lines.is_empty());
+                        let strip = Point {
+                            x: 57,
+                            y: if id == 0 { 89 } else { 152 },
+                        };
+                        assert_eq!(d.hit(strip), None);
+                        continue;
+                    }
+                    assert_eq!(f.lines.concat(), names[id]);
+                    let r = f.label;
+                    if !grid {
+                        assert_eq!(r.bottom, f.icon.top);
+                    }
+                    assert_eq!(r.bottom - r.top, f.line_px);
+                    for y in r.top..r.bottom {
+                        assert_eq!(d.hit(Point { x: 57, y }), Some(id));
+                    }
+                    // White glyphs, not just the focus plate.
+                    assert!((r.top..r.bottom).any(|y| (r.left..r.right).any(|x| {
+                        frame.data[(y * frame.w + x) as usize] & 0xffffff == 0xffffff
+                    })));
+                }
+            }
+            layout.apply_labels(&items, &mut d, &font, false)?;
+            only_icons(&draw(&mut canvas, &d, &mut images)?, &d);
+            assert_eq!(d.hit(at), None);
+            layout.apply_labels(&items, &mut d, &font, true)?;
+            draw(&mut canvas, &d, &mut images)?;
+            assert_eq!(d.hit(at), Some(1));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn custom_labels_at_free_bottom_edge_stay_legible() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let layout = panel(230, 280);
+        let items = [item("记录.txt")];
+        let mut canvas = Canvas::new(layout.bounds, Background::Transparent)?;
+        let mut images = Images::stock()?;
+        for gap in 0..=7 {
+            let top = 206 - gap;
+            let mut d = native_at(&layout, &items, vec![Some(Point { x: 20, y: top })], false)?;
+            d.focus_item(0); // Escape preserves focus but clears selection.
+            for font in [
+                LabelFont {
+                    family: None,
+                    points: Some(12),
+                },
+                LabelFont {
+                    family: Some("Microsoft YaHei UI".into()),
+                    points: None,
+                },
+            ] {
+                layout.apply_labels(&items, &mut d, &font, true)?;
+                let frame = d.icon_frame(0);
+                assert_eq!(frame.icon.top, top);
+                assert_eq!(frame.lines.concat(), items[0].name);
+                assert_eq!(frame.label.bottom, top);
+                assert_eq!(
+                    frame.label.bottom - frame.label.top,
+                    frame.line_px * frame.lines.len() as i32
+                );
+                let at = Point {
+                    x: 57,
+                    y: top - frame.line_px / 2,
+                };
+                assert_eq!(d.hit(at), Some(0));
+                let before = draw(&mut canvas, &d, &mut images)?;
+                assert!(
+                    before.data[..(top * before.w) as usize]
+                        .iter()
+                        .any(|&v| v != 0x01000000)
+                );
+                d.select_item(0);
+                draw(&mut canvas, &d, &mut images)?;
+                d.key(crate::model::Key::Escape, Mods::default());
+                assert!(draw(&mut canvas, &d, &mut images)?.data == before.data);
+            }
+        }
         Ok(())
     })
 }

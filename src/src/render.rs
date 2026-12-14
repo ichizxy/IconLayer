@@ -10,7 +10,7 @@ pub(crate) use labels::LabelStyle;
 
 use crate::{
     AppResult,
-    model::{Desktop, Frame, Rect},
+    model::{Desktop, Frame, Layer, Rect},
     pixels::{Dib, Image, fade, over},
     shell::Images,
     text,
@@ -177,6 +177,13 @@ struct Scene {
     contrast: Option<Contrast>,
     label_style: LabelStyle,
     focused: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum Pass {
+    Cell,
+    Image,
+    Whole,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -397,6 +404,7 @@ impl Scene {
             frame.focused = false;
             frame.hot = false;
             frame.checkbox = None;
+            frame.layer = Layer::Front;
         }
         Ok(Self {
             caption: if canvas.editing.is_some() {
@@ -479,6 +487,14 @@ impl Scene {
 }
 
 impl Canvas {
+    pub(crate) fn refresh_labels(&mut self) {
+        self.labels = Labels::default();
+        if let Some(themes) = &mut self.desktop_theme {
+            themes.clear();
+        }
+        self.previous = None;
+    }
+
     pub(crate) fn caption(&self) -> Option<&Caption> {
         self.previous.as_ref()?.caption.as_ref()
     }
@@ -574,14 +590,36 @@ impl Canvas {
             data: self.dib.pixels(),
         };
         out.restore(clip, &self.backdrop);
-        for f in &scene.frames {
-            if intersection(extent(f), clip).is_none() {
-                continue;
-            }
+        // Native images can be closer than one cell. Keep every compact
+        // title below every image, then draw an unfolded panel and ghosts
+        // above both. Generated layouts need just the single whole pass.
+        let split = if scene.native {
+            scene
+                .frames
+                .partition_point(|f| !f.ghost && f.layer != Layer::Unfolded)
+        } else {
+            0
+        };
+        let (cells, top) = scene.frames.split_at(split);
+        for (f, pass) in cells
+            .iter()
+            .map(|f| (f, Pass::Cell))
+            .chain(cells.iter().map(|f| (f, Pass::Image)))
+            .chain(top.iter().map(|f| (f, Pass::Whole)))
+        {
             let r = f.bounds;
-            if f.selected && f.lines.len() > 2 && !f.ghost {
-                // An unfolded label can cover the next grid row. Its hit area
-                // belongs to the topmost item, and its pixels must too.
+            let area = if pass == Pass::Image {
+                f.icon
+            } else {
+                extent(f)
+            };
+            let Some(part) = intersection(area, clip) else {
+                continue;
+            };
+            out.clip = part;
+            if pass == Pass::Image || f.layer == Layer::Unfolded && !f.ghost {
+                // Rebuild this region over the original background, even
+                // through the transparent corners of an imported image.
                 out.restore(r, &self.backdrop);
             }
             let ink = self
@@ -617,13 +655,18 @@ impl Canvas {
                 }
             }
             let alpha = if f.ghost { 148 } else { 255 };
-            let image = images.peek(f.id, f.image_size);
-            out.icon(
-                image,
-                f.icon,
-                if self.cut.contains(&f.id) { 107 } else { alpha },
-            );
-            if !f.lines.is_empty() && scene.caption.as_ref().is_none_or(|c| !c.replaces(f)) {
+            if pass != Pass::Cell {
+                let image = images.peek(f.id, f.image_size);
+                out.icon(
+                    image,
+                    f.icon,
+                    if self.cut.contains(&f.id) { 107 } else { alpha },
+                );
+            }
+            if pass != Pass::Image
+                && !f.lines.is_empty()
+                && scene.caption.as_ref().is_none_or(|c| !c.replaces(f))
+            {
                 let width = f.label.right - f.label.left + 4;
                 let plate = scene.label_style.plate(f.dpi, f.label.left - r.left);
                 let key = (
@@ -678,19 +721,14 @@ impl Canvas {
                     alpha,
                 );
             }
-            if let Some(box_rect) = f.checkbox {
-                if let Some(mask) = theme.and_then(|t| t.checkbox(f.selected)) {
-                    out.image(
-                        mask,
-                        box_rect.left,
-                        box_rect.top,
-                        box_rect.right - box_rect.left,
-                        box_rect.bottom - box_rect.top,
-                        255,
-                    );
-                } else {
-                    out.check(box_rect, f.selected);
-                }
+            if pass != Pass::Cell
+                && let Some(box_rect) = f.checkbox
+            {
+                out.check(
+                    box_rect,
+                    f.selected,
+                    theme.and_then(|t| t.checkbox(f.selected)),
+                );
             }
             if f.focused && scene.focused {
                 if let Some(ink) = ink {
@@ -710,6 +748,7 @@ impl Canvas {
                 }
             }
         }
+        out.clip = clip;
         if let Some(c) = &scene.caption
             && intersection(c.rect, clip).is_some()
         {
@@ -889,13 +928,30 @@ impl Paint<'_> {
             }
         }
     }
-    fn check(&mut self, r: Rect, checked: bool) {
+    fn check(&mut self, r: Rect, checked: bool, mask: Option<&Image>) {
+        let side = r.right - r.left;
+        if let Some(mask) = mask {
+            if side >= mask.w {
+                self.image(mask, r.left, r.top, side, side, 255);
+            } else if let Some(part) = intersection(r, self.clip) {
+                // The theme has a one-pixel outline. Map both endpoints
+                // when shrinking it, or the right and bottom edges vanish.
+                let last = (side - 1).max(1);
+                let sample = |n: i32| (n * (mask.w - 1) + last / 2) / last;
+                for y in part.top..part.bottom {
+                    let row = sample(y - r.top) * mask.w;
+                    for x in part.left..part.right {
+                        self.dot(x, y, mask.data[(row + sample(x - r.left)) as usize]);
+                    }
+                }
+            }
+            return;
+        }
         self.fill(r, 0xffffffff);
         self.edge(r, 0xff606060);
         if !checked {
             return;
         }
-        let side = r.right - r.left;
         for x in side / 6..side - side / 6 {
             let y = side * 7 / 10 - (x - side * 2 / 5).abs();
             for offset in 0..(side / 10).max(1) {

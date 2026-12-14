@@ -52,7 +52,14 @@ impl Tree {
                 item.hbmpItem = row.bitmap;
             }
             let child = if row.submenu() {
-                let popup = self.build(&row.children, enabled)?;
+                // A lazy user folder's complete page includes its static
+                // children. Append it once, not on top of those children.
+                let children = if row.lazy.is_some() {
+                    &[][..]
+                } else {
+                    &row.children
+                };
+                let popup = self.build(children, enabled)?;
                 if enabled && let Some(key) = row.lazy {
                     self.pending.push((popup.0, key));
                 }

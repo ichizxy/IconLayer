@@ -332,7 +332,7 @@ fn real_menu(mode: Mode, shift: bool, query: impl Fn() -> Option<bool>) -> AppRe
     }
     // Also covers the explicit "system menu" path from either presenter.
     let controls = Session::attach(&native, &policy, false)?;
-    let group = manager::Group::attach(&native, &request, false)?;
+    let group = manager::Group::attach(&native, &request, Some(&policy.view), false)?;
     let (id, enabled, after) = read(&native)?;
     println!(
         "mode={mode:?} shift={shift} occupied={occupied:?} source={source} shell_enabled={initial} mapped={id} enabled={enabled} label={:?} position={} has_bitmap={}",

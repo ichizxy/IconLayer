@@ -33,19 +33,20 @@ pub(super) fn descendant(rows: &[Row], mut child: Option<usize>, ancestor: usize
 }
 
 pub(super) fn next(rows: &[Row], i: usize) -> Option<usize> {
-    (i + 1..rows.len())
-        .find(|&j| rows[j].parent == rows[i].parent && rows[j].kind != Kind::NativeChild)
+    (i + 1..rows.len()).find(|&j| rows[j].parent == rows[i].parent && !rows[j].kind.native())
 }
 
 fn step(rows: &[Row], i: usize, key: VIRTUAL_KEY) -> Option<Action> {
     let row = &rows[i];
-    if row.kind == Kind::NativeChild {
+    if row.kind.native() {
         return None;
     }
     let parent = row.parent;
     let dest = match key {
         VK_UP => {
-            let previous = (0..i).rev().find(|&j| rows[j].parent == parent)?;
+            let previous = (0..i)
+                .rev()
+                .find(|&j| rows[j].parent == parent && !rows[j].kind.native())?;
             Destination {
                 parent,
                 before: Some(previous),
@@ -140,8 +141,8 @@ impl Dialog {
         let movable = {
             let rows = self.rows.borrow();
             current.is_some_and(|i| {
-                rows[i].kind != Kind::NativeChild
-                    && (rows[i].parent.is_some()
+                !rows[i].kind.fixed()
+                    && ((!rows[i].kind.native() && rows[i].parent.is_some())
                         || rows
                             .iter()
                             .enumerate()
@@ -162,7 +163,17 @@ impl Dialog {
                 before: None,
             }))
         };
-        menu.add("菜单顶层", destination(None))?;
+        if rows[i].kind.leaf() {
+            menu.add(
+                "移回原菜单",
+                (rows[i].kind == Kind::Collected).then_some(Action::Move(Destination {
+                    parent: None,
+                    before: None,
+                })),
+            )?;
+        } else {
+            menu.add("菜单顶层", destination(None))?;
+        }
         for (j, row) in rows.iter().enumerate() {
             if row.kind != Kind::Folder || descendant(&rows, Some(j), i) {
                 continue;
@@ -197,7 +208,7 @@ impl Dialog {
         }
         if context {
             let enabled = unsafe { IsWindowEnabled(child(self.hwnd, MOVE)) }.as_bool();
-            menu.add("移动到…", enabled.then_some(Action::Choose))?;
+            menu.add("移动到…\tCtrl+→", enabled.then_some(Action::Choose))?;
         }
         if i.is_some() {
             menu.add("", None)?;
@@ -279,6 +290,9 @@ impl Dialog {
         let action = match key {
             VK_F2 => Some(Action::Rename),
             VK_N if ctrl && shift => Some(Action::New(None)),
+            VK_RIGHT if ctrl && unsafe { IsWindowEnabled(child(self.hwnd, MOVE)) }.as_bool() => {
+                Some(Action::Choose)
+            }
             VK_UP | VK_DOWN | VK_LEFT if ctrl => {
                 current.and_then(|i| step(&self.rows.borrow(), i, key))
             }
@@ -399,9 +413,9 @@ impl Dialog {
     }
 
     pub(super) fn move_row(&self, i: usize, dest: Destination) -> AppResult<()> {
-        let (source, parent, before) = {
+        let (source, kind, parent, before) = {
             let rows = self.rows.borrow();
-            if rows[i].kind == Kind::NativeChild
+            if rows[i].kind.fixed()
                 || dest.before == Some(i)
                 || descendant(&rows, dest.parent, i)
                 || (rows[i].parent == dest.parent && dest.before == next(&rows, i))
@@ -409,16 +423,33 @@ impl Dialog {
                 return Ok(());
             }
             let key = |j: usize| rows[j].key.clone();
-            (key(i), dest.parent.map(key), dest.before.map(key))
+            (
+                key(i),
+                rows[i].kind,
+                dest.parent.map(key),
+                dest.before.map(key),
+            )
         };
         let scope = self.scope();
-        let result = self.draft.borrow_mut().move_node(
-            scope,
-            &self.directory.roots(scope),
-            &source,
-            parent.as_deref(),
-            before.as_deref(),
-        );
+        let result = if kind.leaf() {
+            let entry = self
+                .directory
+                .entries
+                .iter()
+                .find(|e| e.scope == scope && e.key == source)
+                .ok_or("子命令已不可用")?;
+            self.draft
+                .borrow_mut()
+                .move_child(entry, parent.as_deref(), before.as_deref())
+        } else {
+            self.draft.borrow_mut().move_node(
+                scope,
+                &self.directory.roots(scope),
+                &source,
+                parent.as_deref(),
+                before.as_deref(),
+            )
+        };
         match result {
             Ok(()) => self.rebuild(Some(&source)),
             Err(message) => self.message(message),

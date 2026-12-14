@@ -66,6 +66,20 @@ pub(crate) fn hidden(scope: MenuScope, key: &str) -> bool {
     })
 }
 
+// Upgrade an unambiguous v1 presentation preference in the session.
+// Opening a menu never writes settings; the next explicit save persists it.
+pub(crate) fn migrate_key(scope: MenuScope, old: &str, new: &str) {
+    ACTIVE.with_borrow(|active| {
+        let Some(visit) = active else { return };
+        let mut catalog = visit.catalog.borrow_mut();
+        if !catalog.index.contains_key(&(scope, old.into()))
+            && catalog.current.migrate_key(scope, old, new)
+        {
+            catalog.masked = catalog.current.masked();
+        }
+    });
+}
+
 pub(crate) fn organized(scope: MenuScope) -> bool {
     ACTIVE.with_borrow(|active| {
         active

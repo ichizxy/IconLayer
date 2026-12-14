@@ -1,12 +1,16 @@
 //! Per-object artwork belongs only to the daily surface. Shell sources and
 //! file associations never change; the original remains the fallback.
+mod cleanup;
 pub(crate) mod codec;
 pub(crate) mod editor;
 mod store;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::fill_fixture;
 
 use crate::{AppResult, model::ObjectKey, pixels::Image, shell::recycle, snapshot::Bound};
+pub(crate) use cleanup::{Cleanup, Confirmed};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -23,6 +27,14 @@ pub(crate) const SIDE: i32 = 256;
 pub(crate) enum Change {
     Replace(Image),
     Restore,
+    Clean,
+}
+
+pub(crate) struct Pending {
+    next: store::Entries,
+    affected: HashSet<usize>,
+    version: Option<crate::snapshot::Stamp>,
+    clean_only: bool,
 }
 
 // The immutable payload can travel with a thumbnail job. Decoding, resizing
@@ -109,16 +121,24 @@ impl Store {
         self.entries.get(self.bound.get(&id)?)?.as_ref()
     }
 
-    pub(crate) fn commit(
-        &mut self,
+    pub(crate) fn prepare(
+        &self,
         id: usize,
         sources: &[Bound],
         full: Option<bool>,
         change: Change,
-    ) -> AppResult<HashSet<usize>> {
+    ) -> AppResult<Pending> {
         let item = &sources[id];
         let current = key(item, full).ok_or("无法确认图标身份，请刷新后重试")?;
         let mut next = self.entries.clone();
+        if matches!(change, Change::Clean) {
+            return Ok(Pending {
+                next,
+                affected: HashSet::new(),
+                version: self.version,
+                clean_only: true,
+            });
+        }
         let mut affected = HashSet::from([id]);
         // Persist only the edited object's siblings. Without a record for
         // unmodified B, moving A away would look exactly like renaming A to B.
@@ -144,6 +164,7 @@ impl Store {
             }
         }
         let replacement = match change {
+            Change::Clean => unreachable!(),
             Change::Restore => None,
             Change::Replace(image) => Some(Artwork::encode(image)?),
         };
@@ -156,9 +177,41 @@ impl Store {
         {
             next.retain(|k, _| k.identity != current.identity);
         }
-        self.save(&next, item)?;
-        self.entries = next;
+        Ok(Pending {
+            next,
+            affected,
+            version: self.version,
+            clean_only: false,
+        })
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        id: usize,
+        sources: &[Bound],
+        mut pending: Pending,
+        cleanup: Option<Confirmed>,
+    ) -> AppResult<HashSet<usize>> {
+        if pending.version != self.version || pending.clean_only && cleanup.is_none() {
+            return Err(store::CONFLICT.into());
+        }
+        if let Some(verified) = &cleanup {
+            verified.prune(&mut pending.next, sources, self.version)?;
+        }
+        self.save(&pending.next, &sources[id], cleanup.as_ref())?;
+        self.entries = pending.next;
         self.bind(sources);
-        Ok(affected)
+        Ok(pending.affected)
+    }
+
+    #[cfg(test)]
+    fn commit(
+        &mut self,
+        id: usize,
+        sources: &[Bound],
+        full: Option<bool>,
+        change: Change,
+    ) -> AppResult<HashSet<usize>> {
+        self.apply(id, sources, self.prepare(id, sources, full, change)?, None)
     }
 }

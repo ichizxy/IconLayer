@@ -118,6 +118,9 @@ impl Surface {
         }
         if !self.files.available(cmd, items, dir) {
             self.refresh_cut();
+            if matches!(cmd, Command::Undo | Command::Redo) {
+                return Err(self.files.history_error(cmd).into());
+            }
             return Err("当前项目不支持此操作".into());
         }
         if cmd == Command::Rename {
@@ -232,17 +235,30 @@ impl Surface {
         let result = self
             .files
             .execute(cmd, items, dir, rename, &|| self.check_operation(revision));
-        self.finish_file(result, !matches!(cmd, Command::Copy | Command::Cut))
+        if matches!(cmd, Command::Paste | Command::PasteLink) {
+            self.finish_paste(result)
+        } else {
+            self.finish_file(result, !matches!(cmd, Command::Copy | Command::Cut))
+        }
+    }
+
+    pub(super) fn finish_paste(&self, result: AppResult<Outcome>) -> AppResult<()> {
+        self.finish_file_with(result, true, true)
     }
 
     // A disk operation and the following reflow have distinct outcomes. Pass
     // the receipt through before a fatal scan retires the interactive surface.
     pub(super) fn finish_file(&self, result: AppResult<Outcome>, sync: bool) -> AppResult<()> {
-        if sync
-            && result
-                .as_ref()
-                .is_ok_and(|out| out.completed + out.uncertain > 0)
-        {
+        self.finish_file_with(result, sync, false)
+    }
+
+    fn finish_file_with(
+        &self,
+        result: AppResult<Outcome>,
+        sync: bool,
+        paste: bool,
+    ) -> AppResult<()> {
+        if sync && result.as_ref().is_ok_and(Outcome::changed) {
             self.state.borrow_mut().desktop.clear_history();
         }
         self.refresh_cut();
@@ -251,6 +267,9 @@ impl Surface {
             self.rescan_after(true, result.as_ref().ok())?;
         }
         let outcome = result?;
+        if paste && !self.closed.get() && self.files.show_paste_report(&outcome)? {
+            return Ok(());
+        }
         if outcome.failed != 0 || outcome.uncertain != 0 {
             return Err(format!("{}。", Self::file_summary(&outcome)));
         }

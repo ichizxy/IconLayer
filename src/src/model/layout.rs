@@ -61,11 +61,73 @@ pub(super) struct Grid {
     offset: Point,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Geometry {
+    pub layer: Layer,
     pub bounds: Rect,
     pub icon: Rect,
-    label: Rect,
+    pub label: Rect,
     visible: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CompactTitle {
+    geometry: Geometry,
+    shared: bool,
+}
+
+impl Geometry {
+    // Include the raster margin. The native image pass covers the last
+    // four pixels of a title immediately above its own image.
+    fn ink(self) -> Rect {
+        Rect {
+            left: self.label.left - 2,
+            top: self.label.top,
+            right: self.label.right + 2,
+            bottom: self.label.bottom + 4,
+        }
+    }
+
+    fn other_side(mut self, screen: &Screen) -> Option<Self> {
+        let height = self.label.bottom - self.label.top;
+        if self.label.top < self.icon.top {
+            // A two-line title can have room for one ordinary line below.
+            // Use it rather than displacing a neighbour with nowhere to go.
+            let below = self.icon.bottom + px(screen.dpi, 3);
+            let room = screen.work.bottom - (below + 4).max(self.bounds.bottom);
+            let rows = room / screen.line_px;
+            if rows < 1 {
+                return None;
+            }
+            self.visible = self.visible.min(rows as usize);
+            self.label.top = below;
+            self.label.bottom = below + self.visible as i32 * screen.line_px;
+            self.bounds.top += height;
+            self.bounds.bottom += self.label.bottom - below;
+        } else {
+            if self.icon.top - height < screen.work.top {
+                return None;
+            }
+            self.label.top = self.icon.top - height;
+            self.label.bottom = self.icon.top;
+            self.bounds.top = (self.bounds.top - height).max(screen.work.top);
+            // Do not let the old padding steal the next title's first pixels.
+            self.bounds.bottom = self.icon.bottom;
+        }
+        Some(self)
+    }
+
+    fn hide_title(&mut self) {
+        // No fragments of text or invisible title hits behind a panel.
+        // Preserve the ordinary cell width around the visible image.
+        if self.label.top < self.icon.top {
+            self.bounds.top = self.icon.top;
+        } else {
+            self.bounds.bottom = self.label.top.max(self.icon.bottom);
+        }
+        self.label.bottom = self.label.top;
+        self.visible = 0;
+    }
 }
 
 fn distance(a: Point, b: Point) -> u64 {
@@ -391,6 +453,11 @@ fn fill_gaps(
 }
 
 impl Desktop {
+    pub(super) fn replace_cells(&mut self, cells: Vec<Cell>) -> Vec<Cell> {
+        self.compact_titles.take();
+        std::mem::replace(&mut self.cells, cells)
+    }
+
     // A free Explorer arrangement may contain more images than canonical
     // slots on one display. Sorting cannot silently move its overflow offscreen.
     pub(super) fn can_pack(&self) -> bool {
@@ -428,6 +495,7 @@ impl Desktop {
     }
 
     pub(super) fn pack(&mut self, order: &[usize]) {
+        self.compact_titles.take();
         let mut next = vec![0; self.grids.len()];
         for &id in order {
             let screen = self.cells[id].screen;
@@ -539,6 +607,7 @@ impl Desktop {
         let cell = slots(&self.grids)
             .find(|&c| center(&self.grids, c) == point)
             .ok_or("试验格位与屏幕不符")?;
+        self.compact_titles.take();
         if let Some(index) = self.cells.iter().position(|c| *c == cell) {
             self.cells.swap(0, index);
         } else {
@@ -553,36 +622,52 @@ impl Desktop {
         &mut self,
         font: &LabelFont,
         visible: bool,
-        mut measure: impl FnMut(u32) -> Result<MeasuredLabels, String>,
+        measure: impl FnMut(u32) -> Result<MeasuredLabels, String>,
     ) -> Result<(), String> {
         font.validate()?;
         if self.label_font == *font && self.labels_visible() == visible {
             return Ok(());
         }
         if self.label_font != *font {
-            // Stage all displays first so a failed second measurement cannot
-            // leave the first panel using a different font from the renderer.
-            let mut by_dpi = BTreeMap::new();
-            for grid in &self.grids {
-                let dpi = grid.screen.dpi;
-                if let std::collections::btree_map::Entry::Vacant(slot) = by_dpi.entry(dpi) {
-                    let text = measure(dpi)?;
-                    if text.labels.len() != self.cells.len() {
-                        return Err("桌面文字与项目清单不匹配".into());
-                    }
-                    slot.insert(text);
-                }
-            }
-            for grid in &mut self.grids {
-                let text = &by_dpi[&grid.screen.dpi];
-                grid.screen.line_px = text.line_px;
-                grid.screen.labels.clone_from(&text.labels);
-                grid.titles.clone_from(&text.titles);
-            }
+            self.refresh_labels(measure)?;
             self.label_font.clone_from(font);
         }
         self.hide_labels = !visible;
         self.painted_caption = None;
+        self.pinned_title = None;
+        Ok(())
+    }
+
+    /// The installed face and system metrics can change without changing
+    /// the saved font. Stage all DPIs before replacing any live measurements.
+    pub(crate) fn refresh_labels(
+        &mut self,
+        mut measure: impl FnMut(u32) -> Result<MeasuredLabels, String>,
+    ) -> Result<(), String> {
+        let mut by_dpi = BTreeMap::new();
+        for grid in &self.grids {
+            let dpi = grid.screen.dpi;
+            if let std::collections::btree_map::Entry::Vacant(slot) = by_dpi.entry(dpi) {
+                let text = measure(dpi)?;
+                if text.labels.len() != self.cells.len()
+                    || !(1..=2048).contains(&text.line_px)
+                    || text.labels.iter().any(Vec::is_empty)
+                    || !text.titles.is_empty() && text.titles.len() != self.cells.len()
+                {
+                    return Err("桌面文字与项目清单不匹配".into());
+                }
+                slot.insert(text);
+            }
+        }
+        for grid in &mut self.grids {
+            let text = &by_dpi[&grid.screen.dpi];
+            grid.screen.line_px = text.line_px;
+            grid.screen.labels.clone_from(&text.labels);
+            grid.titles.clone_from(&text.titles);
+        }
+        self.compact_titles.take();
+        self.painted_caption = None;
+        self.pinned_title = None;
         Ok(())
     }
 
@@ -720,7 +805,7 @@ impl Desktop {
         if let Some(native) = &mut self.native
             && let Ok(cells) = native.place(&self.grids, &mut self.homes)
         {
-            self.cells = cells;
+            self.replace_cells(cells);
             self.update_order();
         } else {
             // The requested zoom may fit only after regular grid packing.
@@ -799,7 +884,7 @@ impl Desktop {
                 }
             }
         }
-        self.cells = cells;
+        self.replace_cells(cells);
         self.update_order();
     }
 
@@ -830,16 +915,136 @@ impl Desktop {
         center(&self.grids, cell)
     }
 
-    pub(super) fn geometry(&self, id: usize, c: Cell) -> Geometry {
-        self.geometry_in(id, c, self.grids[c.screen].screen.work)
+    // Give trapped titles the gap first, then work bottom-up so an upper
+    // item's title can move above its image when it fits.
+    // Only the static layout visits spatial buckets; every hit, frame and
+    // UIA lookup then needs just its own entry and the active one.
+    fn compact_titles(&self) -> &[CompactTitle] {
+        self.compact_titles.get_or_init(|| {
+            let m = self.grids[0].m;
+            let buckets = |r: Rect| {
+                let cols = r.left.div_euclid(m.step_x)..=(r.right - 1).div_euclid(m.step_x);
+                let rows = r.top.div_euclid(m.step_y)..=(r.bottom - 1).div_euclid(m.step_y);
+                cols.flat_map(move |x| rows.clone().map(move |y| (x, y)))
+            };
+            type Index = BTreeMap<(i32, i32), Vec<Rect>>;
+            let reserve = |index: &mut Index, r| {
+                for key in buckets(r) {
+                    index.entry(key).or_default().push(r);
+                }
+            };
+            let clear = |index: &Index, r| {
+                buckets(r).all(|key| {
+                    index
+                        .get(&key)
+                        .is_none_or(|group| group.iter().all(|other| !r.overlaps(*other)))
+                })
+            };
+            let mut images = Index::new();
+            let mut titles = Index::new();
+            let mut entries = Vec::with_capacity(self.cells.len());
+            for (id, &cell) in self.cells.iter().enumerate() {
+                let work = self.grids[cell.screen].screen.work;
+                let geometry = self.geometry_in(id, cell, work, false);
+                reserve(&mut images, geometry.icon);
+                entries.push(CompactTitle {
+                    geometry,
+                    shared: false,
+                });
+            }
+            let mut order: Vec<_> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.geometry.visible > 0)
+                .map(|(id, e)| {
+                    let other = e
+                        .geometry
+                        .other_side(self.screen(id))
+                        .filter(|g| clear(&images, g.label));
+                    (id, other)
+                })
+                .collect();
+            order.sort_unstable_by_key(|&(i, other)| {
+                let icon = entries[i].geometry.icon;
+                (other.is_some(), std::cmp::Reverse(icon.top), icon.left, i)
+            });
+            for (i, other) in order {
+                let entry = &mut entries[i];
+                if !clear(&titles, entry.geometry.ink()) {
+                    if let Some(other) = other.filter(|g| clear(&titles, g.ink())) {
+                        entry.geometry = other;
+                    } else {
+                        entry.shared = true;
+                        continue;
+                    }
+                }
+                reserve(&mut titles, entry.geometry.ink());
+            }
+            entries
+        })
     }
 
-    fn geometry_in(&self, id: usize, c: Cell, area: Rect) -> Geometry {
+    pub(super) fn share_title(&self, a: usize, b: usize) -> bool {
+        if self.hide_labels || self.native.is_none() {
+            return false;
+        }
+        let slots = self.compact_titles();
+        (slots[a].shared || slots[b].shared)
+            && slots[a].geometry.ink().overlaps(slots[b].geometry.ink())
+    }
+
+    /// There is at most one expanded panel. Resolve it directly, once
+    /// per hit or frame list, never by searching the other items.
+    pub(super) fn unfolded_panel(&self) -> Option<Rect> {
+        let id = self.expanded()?;
+        let front = self.geometry(id, self.cells[id], None);
+        (front.layer == Layer::Unfolded).then_some(front.bounds)
+    }
+
+    pub(super) fn geometry(&self, id: usize, c: Cell, panel: Option<Rect>) -> Geometry {
+        let front = self.expanded() == Some(id);
+        let mut g = if self.native.is_none() || self.hide_labels {
+            self.geometry_in(id, c, self.screen(id).work, front)
+        } else {
+            let slots = self.compact_titles();
+            let mut g = slots[id].geometry;
+            if front {
+                let mut expanded = self.geometry_in(id, c, self.screen(id).work, true);
+                if expanded.layer == Layer::Unfolded || expanded.visible > g.visible {
+                    expanded.layer = Layer::Unfolded;
+                    return expanded;
+                }
+                // Selecting a short name must not move it back into the
+                // other title's space, even for the first button-up.
+                g.layer = Layer::Front;
+            }
+            let active = self
+                .hot
+                .or(self.focus)
+                .or_else(|| self.selected.first().copied());
+            if active != Some(id)
+                && (slots[id].shared
+                    || active.is_some_and(|a| {
+                        slots[a].shared && slots[a].geometry.ink().overlaps(g.ink())
+                    }))
+            {
+                g.hide_title();
+            }
+            g
+        };
+        if !front && panel.is_some_and(|r| r.overlaps(g.label)) {
+            g.hide_title();
+        }
+        g
+    }
+
+    fn geometry_in(&self, id: usize, c: Cell, area: Rect, front: bool) -> Geometry {
         let grid = &self.grids[c.screen];
         let screen = &grid.screen;
         let p = grid.origin(c);
         let icon = grid.icon(c);
         let line = screen.line_px;
+        let mut layer = if front { Layer::Front } else { Layer::Cell };
         if self.hide_labels {
             // Keep a zero-area EDIT/IME anchor. The old caption and all its
             // padding must be ordinary desktop, even for a selected icon.
@@ -851,6 +1056,7 @@ impl Desktop {
                 icon.top - gap
             };
             return Geometry {
+                layer,
                 bounds: icon,
                 icon,
                 label: Rect {
@@ -869,26 +1075,41 @@ impl Desktop {
             p.y + grid.m.icon + px(screen.dpi, 4)
         };
         let title = grid.titles.get(id);
-        let mut visible = screen.labels[id].len();
-        let compact = self.expanded() != Some(id);
-        let mut row = line;
-        if compact {
-            visible = visible.min(title.map_or(2, |t| t.compact_lines));
-            if self.label_font != LabelFont::default() {
-                // Keep both the hit box and the four-pixel shadow inside
-                // this row, including a partial last row. Fold to one line
-                // before fitting the whole mask; never borrow the row above.
-                let end = (p.y + grid.m.step_y).min(area.bottom);
-                let space = (end - (below + 4).max(p.y + grid.m.icon + pad)).max(0);
-                row = line.min(space.max(1));
-                visible = visible.min((space / row) as usize);
+        let full = screen.labels[id].len();
+        let mut compact = full.min(title.map_or(2, |t| t.compact_lines));
+        let mut compact_row = line;
+        if self.label_font != LabelFont::default() {
+            // Fold to one line before fitting the mask into a partial row.
+            // A free icon can sit flush with the bottom: in that case let
+            // the ordinary upward placement use full-size lines instead.
+            let end = (p.y + grid.m.step_y).min(area.bottom);
+            let space = (end - (below + 4).max(p.y + grid.m.icon + pad)).max(0);
+            if space >= px(screen.dpi, 12) || p.y - area.top < line {
+                compact_row = line.min(space.max(1));
+                compact = compact.min((space / compact_row) as usize);
             }
         }
-        let available = ((area.bottom - p.y - grid.m.icon - pad) / row).max(0);
-        let above = ((p.y - area.top) / row).max(0);
-        // At the bottom prefer unfolding upwards to moving the icon under the pointer.
-        let upwards = visible > available as usize && above > available;
-        visible = visible.min(if upwards { above } else { available } as usize);
+        // At the bottom prefer unfolding upwards to moving the icon under
+        // the pointer. A short name already above a free icon is compact.
+        let fit = |lines: usize, row: i32| {
+            let available = ((area.bottom - p.y - grid.m.icon - pad) / row).max(0) as usize;
+            let above = ((p.y - area.top) / row).max(0) as usize;
+            let upwards = lines > available && above > available;
+            (
+                lines.min(if upwards { above } else { available }),
+                row,
+                upwards,
+            )
+        };
+        let mut placement = fit(compact, compact_row);
+        if front {
+            let expanded = fit(full, line);
+            if expanded.0 > 0 && expanded != placement {
+                placement = expanded;
+                layer = Layer::Unfolded;
+            }
+        }
+        let (visible, row, upwards) = placement;
         let height = row * visible as i32;
         let top = if upwards { p.y - height } else { p.y };
         let width = title.map_or(grid.m.text_width, |t| t.width);
@@ -916,6 +1137,7 @@ impl Desktop {
             bottom: y + height,
         };
         Geometry {
+            layer,
             bounds,
             icon,
             label,
@@ -923,23 +1145,32 @@ impl Desktop {
         }
     }
 
-    pub(super) fn frame(&self, id: usize, c: Cell, ghost: bool) -> Frame {
-        self.frame_in(id, c, ghost, self.grids[c.screen].screen.work)
+    pub(super) fn frame(&self, id: usize, panel: Option<Rect>) -> Frame {
+        let c = self.cells[id];
+        self.frame_in(id, c, false, self.grids[c.screen].screen.work, panel)
     }
 
-    fn frame_in(&self, id: usize, c: Cell, ghost: bool, area: Rect) -> Frame {
+    fn frame_in(&self, id: usize, c: Cell, ghost: bool, area: Rect, panel: Option<Rect>) -> Frame {
         let screen = &self.grids[c.screen].screen;
         let Geometry {
+            layer,
             bounds,
             icon,
             label,
             visible,
-        } = self.geometry_in(id, c, area);
+        } = if ghost {
+            self.geometry_in(id, c, area, self.expanded() == Some(id))
+        } else {
+            self.geometry(id, c, panel)
+        };
         let text = &screen.labels[id];
         let selected = self.selected.contains(&id);
         let hot = self.hot == Some(id) && !ghost;
         let checkbox = (screen.checkboxes && !ghost && (hot || selected)).then(|| {
-            let size = px(screen.dpi, 20);
+            // Explorer uses one physical image size across monitors. A
+            // higher-DPI monitor must not scale the checkbox through the
+            // centre. Keep the usual small-icon ratio (20px on 48px).
+            let size = px(screen.dpi, 20).min(((icon.right - icon.left) * 5 / 12).max(1));
             let top = icon.top;
             let left = icon.left;
             Rect {
@@ -951,6 +1182,7 @@ impl Desktop {
         });
         Frame {
             id,
+            layer,
             dpi: screen.dpi,
             image_size: icon.right - icon.left,
             bounds,

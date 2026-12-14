@@ -418,7 +418,7 @@ impl Desktop {
             return;
         }
         let prior = self.plan();
-        let before = std::mem::replace(&mut self.cells, cells);
+        let before = self.replace_cells(cells);
         self.view.sort = None;
         // Displacement can be temporary; promoting just the moved selection
         // leaves a guest's original monitor and the other homes recoverable.
@@ -471,7 +471,7 @@ impl Desktop {
         let native = self.native.as_mut().unwrap();
         match native.place(&self.grids, &mut self.homes) {
             Ok(cells) => {
-                self.cells = cells;
+                self.replace_cells(cells);
                 self.update_order();
             }
             Err(_) if self.fits_size(measured, true) => self.reproject(),
@@ -532,7 +532,7 @@ impl Desktop {
                 self.pending = next.pending;
                 self.priority = next.priority;
                 if let Some(cells) = next.projection {
-                    self.cells = cells;
+                    self.replace_cells(cells);
                 } else {
                     self.reproject();
                 }

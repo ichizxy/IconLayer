@@ -32,6 +32,7 @@ fn entry(scope: MenuScope, key: &str, label: &str, trail: &[&str]) -> MenuEntry 
         key: key.into(),
         label: label.into(),
         trail: trail.iter().map(|s| s.to_string()).collect(),
+        origin: Default::default(),
     }
 }
 
@@ -99,7 +100,11 @@ fn private_window_session() -> AppResult<()> {
 }
 
 pub(crate) fn private_session(scenarios: fn(HWND) -> AppResult<()>) -> AppResult<()> {
-    crate::check::menus::private(move || unsafe {
+    crate::check::menus::private(move || with_owner(scenarios))
+}
+
+fn with_owner(scenarios: fn(HWND) -> AppResult<()>) -> AppResult<()> {
+    unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let owner = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -122,7 +127,7 @@ pub(crate) fn private_session(scenarios: fn(HWND) -> AppResult<()>) -> AppResult
             DestroyWindow(owner).map_err(error)?;
         }
         result
-    })
+    }
 }
 
 fn scenarios(owner: HWND) -> AppResult<()> {

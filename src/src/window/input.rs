@@ -186,6 +186,9 @@ impl Surface {
             let mut s = self.state.borrow_mut();
             let press = s.press.take().unwrap();
             let clicked = !s.desktop.dragging() && s.desktop.pressed() == s.desktop.hit(point);
+            // Releasing capture may unpin a bottom title or dismiss a
+            // caption. Resolve the context target while it is still shown.
+            let popup = (right && clicked).then(|| s.desktop.pressed().is_none());
             let click = press.click.filter(|action| {
                 clicked
                     && flags & 12 == 0
@@ -207,10 +210,10 @@ impl Surface {
             } else {
                 s.layout_up(point);
             }
-            (right && clicked, click)
+            (popup, click)
         };
         self.release();
-        if popup {
+        if let Some(blank) = popup {
             let mut at = POINT {
                 x: client.x,
                 y: client.y,
@@ -218,7 +221,6 @@ impl Surface {
             unsafe { ClientToScreen(self.hwnd, &mut at) }
                 .ok()
                 .map_err(error)?;
-            let blank = self.state.borrow().desktop.hit(point).is_none();
             self.popup(
                 Some(at),
                 Mods {
@@ -232,7 +234,10 @@ impl Surface {
                 Click::Open(name) => self.activate(vec![name]),
                 Click::Rename(item) => {
                     let (root, revision) = {
-                        let s = self.state.borrow();
+                        let mut s = self.state.borrow_mut();
+                        // The EDIT needs room for every line, even if the
+                        // compact title was pinned below the last icon.
+                        s.desktop.dismiss_caption();
                         (s.root(), s.revision)
                     };
                     self.perform(Mode::File, || {
@@ -390,12 +395,8 @@ impl Surface {
                 self.cancel();
                 return true;
             }
-            VK_ESCAPE if self.state.borrow().layered && self.state.borrow().session.is_some() => {
-                self.closed.set(true);
-                self.state.borrow_mut().suspended = true;
-                unsafe { PostQuitMessage(0) };
-                return true;
-            }
+            // Read-only sessions handle exit in trial_filter. The daily
+            // desktop owns selection here; closing it goes through WM_CLOSE.
             VK_ESCAPE => Key::Escape,
             _ => return false,
         };
@@ -448,7 +449,11 @@ impl Surface {
                 WM_GETDLGCODE if self.tray.is_some() => {
                     return Ok(Some(LRESULT(4))); // DLGC_WANTALLKEYS
                 }
-                WM_SETFOCUS => self.state.borrow_mut().focused = true,
+                WM_SETFOCUS => {
+                    let mut s = self.state.borrow_mut();
+                    s.focused = true;
+                    s.drop_focus.regained();
+                }
                 WM_KEYDOWN | WM_SYSKEYDOWN
                     if self.mode.get() == Mode::Drag && VIRTUAL_KEY(w.0 as u16) == VK_ESCAPE =>
                 {
@@ -464,9 +469,15 @@ impl Surface {
                         state.focused = false;
                         state.desktop.dismiss_caption();
                     }
+                    let owned = self.state.borrow_mut().drop_focus.own_modal(
+                        msg,
+                        HWND(w.0 as _),
+                        self.dialog_owner(),
+                    );
                     if self.state.borrow().press.is_some()
-                        || msg == WM_CANCELMODE
-                        || msg == WM_KILLFOCUS && self.mode.get() == Mode::Drag
+                        || !owned
+                            && (msg == WM_CANCELMODE
+                                || msg == WM_KILLFOCUS && self.mode.get() == Mode::Drag)
                     {
                         self.cancel();
                     }
@@ -747,6 +758,8 @@ fn review_layout_drag_in_private_window() -> AppResult<()> {
         send(WM_LBUTTONUP, 0, Point { x: 560, y: 410 });
         assert!(app.state.borrow().desktop.selection().next().is_none());
         assert!(!app.controller.active() && app.save_layout()? == 0);
+        check::send_owned(hwnd, WM_KEYDOWN, VK_ESCAPE.0 as usize, 1);
+        assert!(app.closed.get(), "read-only review still exits on Escape");
         app.check_error()
     })
 }

@@ -8,7 +8,9 @@ use crate::{AppResult, menu, model::IconSize, render::LabelStyle, text::LabelFon
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 use windows::Win32::Foundation::HWND;
 
-pub(crate) use catalog::{arrangement, hidden, menu_material, menu_scope, observe_menu, organized};
+pub(crate) use catalog::{
+    arrangement, hidden, menu_material, menu_scope, migrate_key, observe_menu, organized,
+};
 pub(crate) use organization::{MenuNode, Organization};
 #[cfg(test)]
 pub(crate) use ui::tests::{EditorCase, inspect_editor, private_session};
@@ -51,6 +53,18 @@ pub(crate) struct MenuEntry {
     pub key: String,
     pub label: String,
     pub trail: Vec<String>,
+    pub origin: MenuOrigin,
+}
+
+/// Only leaves with a unique canonical verb on an unambiguous path can
+/// leave their native group. The path contains opaque ancestor keys only.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) enum MenuOrigin {
+    #[default]
+    Fixed,
+    Branch(Option<String>),
+    Leaf(Vec<String>),
+    Management,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -124,7 +138,7 @@ impl Session {
     }
 
     fn open(store: Option<AppResult<store::Store>>, checkboxes: bool) -> Self {
-        let current = match &store {
+        let mut current = match &store {
             Some(Ok(store)) => store.record().cloned(),
             _ => None,
         }
@@ -132,6 +146,7 @@ impl Session {
             checkboxes,
             ..Default::default()
         });
+        current.split_history();
         Self {
             catalog: Rc::new(RefCell::new(catalog::Catalog::new(current))),
             store: RefCell::new(store),
@@ -154,7 +169,8 @@ impl Session {
         ui::show(owner, current, catalog::directory(&self.catalog))
     }
 
-    pub(crate) fn commit(&self, prefs: Preferences) -> AppResult<()> {
+    pub(crate) fn commit(&self, mut prefs: Preferences) -> AppResult<()> {
+        prefs.split_history();
         if let Some(store) = self.store.borrow_mut().as_mut() {
             let store = store.as_mut().map_err(|e| e.clone())?;
             // Compare against what the user saw, but keep the stored intent
