@@ -8,6 +8,64 @@ const SETTINGS: u32 = 0x8500;
 const SYSTEM: u32 = 0x8501;
 const ICON: u32 = 0x8502;
 
+pub(super) const SHELF_TITLE: &str = "收纳盒与 Dock(&B)";
+
+pub(super) struct ShelfItem {
+    id: u32,
+    pub title: &'static str,
+    pub icon: &'static str,
+    pub action: ShelfAction,
+}
+
+// Background clicks can leave the old selection highlighted. Only the
+// bindings carried by this request belong in a newly created container.
+pub(super) fn shelf_items(req: &Request<'_>, live: bool) -> &'static [ShelfItem] {
+    use ShelfAction::*;
+    const BOX: ShelfItem = ShelfItem {
+        id: 0x8510,
+        title: "新建收纳盒(&B)",
+        icon: "\u{e710}",
+        action: CreateBox,
+    };
+    const DOCK: ShelfItem = ShelfItem {
+        id: 0x8511,
+        title: "新建 Dock(&D)",
+        icon: "\u{e710}",
+        action: CreateDock,
+    };
+    if !req.layer || !live {
+        &[]
+    } else if req.items.is_empty() {
+        &[
+            BOX,
+            DOCK,
+            ShelfItem {
+                id: 0x8512,
+                title: "管理收纳盒(&M)…",
+                icon: "\u{e713}",
+                action: Manage,
+            },
+        ]
+    } else {
+        &[
+            ShelfItem {
+                id: 0x8513,
+                title: "收纳到(&C)…",
+                icon: "\u{e8de}",
+                action: Collect,
+            },
+            ShelfItem {
+                title: "新建收纳盒并放入(&B)",
+                ..BOX
+            },
+            ShelfItem {
+                title: "新建 Dock 并放入(&D)",
+                ..DOCK
+            },
+        ]
+    }
+}
+
 pub(super) fn offers_icon(req: &Request<'_>) -> bool {
     req.layer && matches!(req.items, [item] if crate::icon::supported(item))
 }
@@ -48,6 +106,7 @@ pub(super) fn history(view: Option<&Arrangement>, complete: bool) -> [Option<His
 pub(super) struct Group {
     pub menu: HMENU,
     pub selector: HMENU,
+    pub shelf: Option<(HMENU, &'static [ShelfItem])>,
     complete: bool,
     icon: bool,
     history: [Option<History>; 2],
@@ -57,7 +116,7 @@ impl Group {
     pub fn attach(
         native: &Native,
         req: &Request<'_>,
-        view: Option<&Arrangement>,
+        policy: Option<&files::Policy>,
         complete: bool,
     ) -> AppResult<Self> {
         let root = native.popup.0;
@@ -67,6 +126,7 @@ impl Group {
             Popup(unsafe { CreatePopupMenu() }.map_err(error)?)
         };
         let menu = popup.0;
+        let view = policy.map(|p| &p.view);
         let history = history(view.filter(|_| native.layout.is_some()), complete);
         for row in history.iter().flatten() {
             unsafe { AppendMenuW(menu, MF_STRING, row.id as _, &HSTRING::from(row.title)) }
@@ -77,7 +137,28 @@ impl Group {
             unsafe { AppendMenuW(menu, MF_STRING, ICON as _, w!("更改图标(&I)…")) }
                 .map_err(error)?;
         }
-        let selector = mode::attach(menu, req.mode, native.layout.is_none() && !icon)?;
+        let items = shelf_items(req, policy.is_some_and(|p| p.live));
+        let shelf = if items.is_empty() {
+            None
+        } else {
+            let child = Popup(unsafe { CreatePopupMenu() }.map_err(error)?);
+            unsafe {
+                for row in items {
+                    AppendMenuW(child.0, MF_STRING, row.id as _, &HSTRING::from(row.title))
+                        .map_err(error)?;
+                }
+                AppendMenuW(menu, MF_POPUP, child.0.0 as _, &HSTRING::from(SHELF_TITLE))
+                    .map_err(error)?;
+            }
+            let handle = child.0;
+            std::mem::forget(child);
+            Some((handle, items))
+        };
+        let selector = mode::attach(
+            menu,
+            req.mode,
+            native.layout.is_none() && !icon && shelf.is_none(),
+        )?;
         unsafe {
             AppendMenuW(menu, MF_STRING, SETTINGS as _, w!("设置(&S)")).map_err(error)?;
             if !complete {
@@ -94,6 +175,7 @@ impl Group {
         Ok(Self {
             menu,
             selector,
+            shelf,
             complete,
             icon,
             history,
@@ -105,6 +187,10 @@ impl Group {
             (self.selector, Choice::Switch(mode))
         } else if let Some(row) = self.history.iter().flatten().find(|row| row.id == id) {
             (self.menu, row.choice)
+        } else if let Some((menu, items)) = self.shelf
+            && let Some(row) = items.iter().find(|row| row.id == id)
+        {
+            (menu, Choice::Application(Action::Shelf(row.action)))
         } else if id == ICON && self.icon {
             (self.menu, Choice::Application(Action::CustomizeIcon))
         } else if id == SETTINGS {

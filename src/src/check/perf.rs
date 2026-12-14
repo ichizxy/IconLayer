@@ -1,6 +1,8 @@
 //! Pressure protocol v1. This parent prepares two fresh directories before
 //! each process starts. The child owns a transparent HWND, not a live session.
 //! Deliberately keep failed trials and the exact samples used by each.
+#[cfg(test)]
+mod containers;
 mod measure;
 mod workload;
 

@@ -2,8 +2,12 @@
 //! are indices into the same snapshot on every screen, not grid positions.
 use crate::text::LabelFont;
 use std::cell::OnceCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+mod attachment;
+#[cfg(test)]
+mod attachment_tests;
+pub(crate) mod board;
 #[path = "model/layout.rs"]
 mod layout;
 #[path = "model/memory.rs"]
@@ -196,6 +200,8 @@ enum Gesture {
         pending: Option<Selection>,
         // Pointer in physical desktop pixels, not the prospective grid cells.
         preview: Option<Point>,
+        // Freeze actual positions on press, before a Dock can shrink or fold.
+        slots: BTreeMap<usize, board::Slot>,
     },
     Band {
         origin: Point,
@@ -208,6 +214,7 @@ enum Gesture {
 
 #[derive(Clone, Default)]
 pub struct Desktop {
+    pub(crate) board: board::Board,
     grids: Vec<Grid>,
     label_font: LabelFont,
     hide_labels: bool,
@@ -218,7 +225,12 @@ pub struct Desktop {
     view: View,
     native: Option<NativeGrid>,
     items: Vec<LayoutItem>,
+    // LayoutItem.name is the case-folded search/sort key.
+    display_names: OnceCell<Vec<String>>,
     homes: Vec<Option<Home>>,
+    // Auto-sort re-packs after every rename. Only retry newly created
+    // entries that needed a fallback, remapped like the selection.
+    created_spills: BTreeSet<usize>,
     pending: Pending,
     // Preferred positions can conflict after a temporary capacity change.
     // Most recent explicit moves reserve their position first.
@@ -226,6 +238,7 @@ pub struct Desktop {
     history: History,
     revision: u64,
     selected: Selection,
+    arriving: Option<attachment::Arrival>,
     focus: Option<usize>,
     anchor: Option<usize>,
     hot: Option<usize>,
@@ -322,6 +335,7 @@ impl Desktop {
             self.selected
                 .first()
                 .copied()
+                .filter(|&id| self.board.owner(id).is_none())
                 .filter(|id| self.focus.is_none_or(|f| f == *id))
                 // In a compressed grid a tall label would swallow entire
                 // neighbouring icons. Keep its hit/UIA cell at normal depth.
@@ -332,10 +346,21 @@ impl Desktop {
     }
 
     pub(crate) fn screen(&self, id: usize) -> &Screen {
+        if let Some(slot) = self.board.slot(id)
+            && let Some(g) = self
+                .grids
+                .iter()
+                .find(|g| g.screen.work.contains(slot.icon.middle()))
+        {
+            return &g.screen;
+        }
         &self.grids[self.cells[id].screen].screen
     }
 
     fn compressed(&self, id: usize) -> bool {
+        if self.board.owner(id).is_some() {
+            return false;
+        }
         let screen = self.screen(id);
         screen.dpi < screen.physical_dpi
     }
@@ -364,8 +389,13 @@ impl Desktop {
     }
 
     pub(crate) fn caption_hit_area(&self) -> Option<(usize, Rect)> {
-        self.painted_caption.filter(|_| {
-            !self.hide_labels && self.view.visible && !self.dragging() && !self.hide_preview
+        self.painted_caption.filter(|&(id, _)| {
+            !self.hide_labels
+                && self.view.visible
+                && !self.dragging()
+                && !self.hide_preview
+                && self.board.owner(id).is_none()
+                && self.can_target(id)
         })
     }
 
@@ -380,13 +410,29 @@ impl Desktop {
         if !self.view.visible {
             return Vec::new();
         }
-        let mut ids: Vec<_> = (0..self.cells.len()).collect();
+        let mut ids: Vec<_> = self.targets().collect();
         ids.sort_unstable_by_key(|&i| self.reading_order(i));
         ids
     }
 
     pub(crate) fn icon_frame(&self, id: usize) -> Frame {
-        self.frame(id, self.unfolded_panel())
+        if let Some(slot) = self.board.slot(id) {
+            return self.slot_frame(slot);
+        }
+        let mut frame = self.frame(id, self.unfolded_panel());
+        if self.board.owner(id).is_some() {
+            // A dormant page has no physical target. Never hand an EDIT,
+            // automation or drag caller the reserved desktop position.
+            frame.bounds = Rect::default();
+            frame.icon = Rect::default();
+            frame.label = Rect::default();
+            frame.checkbox = None;
+            frame.lines.clear();
+            frame.selected = false;
+            frame.hot = false;
+            frame.focused = false;
+        }
+        frame
     }
 
     pub fn frames(&self) -> Vec<Frame> {
@@ -394,15 +440,22 @@ impl Desktop {
             return Vec::new();
         }
         let panel = self.unfolded_panel();
-        let mut frames: Vec<_> = self.order().map(|i| self.frame(i, panel)).collect();
+        let mut frames: Vec<_> = self
+            .order()
+            .filter(|&id| self.board.owner(id).is_none())
+            .map(|i| self.frame(i, panel))
+            .collect();
+        for container in self.board.frames().iter().filter(|p| !p.collapsed) {
+            frames.extend(container.slots.iter().map(|slot| self.slot_frame(slot)));
+        }
         if !self.hide_preview
-            && !self.view.auto
             && let Some(Gesture::Item {
                 id,
                 origin,
                 preview: Some(p),
                 ..
             }) = self.gesture
+            && (!self.view.auto || self.held_slots().is_some() || self.board.hit(p).is_some())
         {
             self.drag_frames(&mut frames, id, origin, p);
         }
@@ -412,6 +465,12 @@ impl Desktop {
     pub fn hit(&self, p: Point) -> Option<usize> {
         if !self.view.visible {
             return None;
+        }
+        if let Some(hit) = self.board.hit(p) {
+            return match hit.part {
+                board::Part::Item(id) if self.can_target(id) => Some(id),
+                _ => None,
+            };
         }
         if let Some((id, rect)) = self.caption_hit_area()
             && rect.contains(p)
@@ -424,10 +483,13 @@ impl Desktop {
         self.cells
             .iter()
             .enumerate()
+            .filter(|&(id, _)| self.board.owner(id).is_none())
             .filter_map(|(id, &cell)| {
                 let g = self.geometry(id, cell, panel);
-                g.layer
-                    .rank(id, g.bounds, self.native_pixels().then_some(g.icon), p)
+                let rank = g
+                    .layer
+                    .rank(id, g.bounds, self.native_pixels().then_some(g.icon), p)?;
+                self.exposed(g.icon, g.label).then_some(rank)
             })
             .max()
             .map(|(_, _, _, id)| id)
@@ -438,11 +500,15 @@ impl Desktop {
     }
 
     pub fn selection(&self) -> impl Iterator<Item = usize> + '_ {
-        self.selected.iter().copied().filter(|_| self.view.visible)
+        self.selected
+            .iter()
+            .copied()
+            .filter(|&id| self.view.visible && (self.dragging() || self.can_target(id)))
     }
 
     pub(crate) fn selection_anchor(&self) -> Option<usize> {
         self.anchor
+            .filter(|&id| self.dragging() || self.can_target(id))
     }
 
     pub fn pressed(&self) -> Option<usize> {
@@ -468,23 +534,24 @@ impl Desktop {
         if !self.view.visible {
             return None;
         }
-        let focus = self.focus.filter(|id| self.selected.contains(id));
+        let focus = self.focus().filter(|id| self.selected.contains(id));
         focus
-            .or_else(|| self.selected.first().copied())
-            .map(|id| self.center(self.cells[id]))
+            .or_else(|| self.selection().next())
+            .map(|id| self.projected_center(id))
     }
 
     /// Right-button drag must not collapse an existing multi-selection, or
     /// turn a checkbox into a left click. Blank clicks target the background.
     pub fn right_down(&mut self, p: Point) {
-        let hit = self.hit(p).map(|id| {
-            (
-                id,
-                self.geometry(id, self.cells[id], self.unfolded_panel())
-                    .label,
-            )
-        });
-        self.cancel();
+        self.arriving = None;
+        let hit = self.hit(p).map(|id| (id, self.icon_frame(id).label));
+        if self.gesture.is_some() {
+            self.cancel();
+        }
+        self.hide_preview = false;
+        self.hot = None;
+        self.pinned_title = None;
+        self.reading_focus = false;
         if !self.view.visible {
             return;
         }
@@ -499,6 +566,7 @@ impl Desktop {
                 origin: p,
                 pending: None,
                 preview: None,
+                slots: self.pressed_slots(),
             });
         } else {
             self.selected.clear();
@@ -514,18 +582,26 @@ impl Desktop {
         self.hot = None;
         if let Some(p) = point {
             let hit = self.hit(p);
-            if internal && hit.is_none_or(|id| self.selected.contains(&id)) {
+            if internal
+                && self.dragging()
+                && (self.shelf_drag(p) || hit.is_none_or(|id| self.selected.contains(&id)))
+            {
                 self.move_to(p);
                 self.hide_preview = false;
-            } else {
+                return;
+            } else if self.board.hit(p).is_none() {
                 self.hot = hit;
             }
         }
+        self.board.drop_feedback(None);
+        self.sync_board();
     }
 
     pub fn leave(&mut self) {
+        self.board.leave();
         self.hot = None;
         self.pinned_title = None;
+        self.sync_board();
     }
 
     fn pin_if_flipped(&mut self, id: usize, point: Point, label: Rect) {
@@ -544,6 +620,9 @@ impl Desktop {
 
     pub fn cancel(&mut self) {
         self.hide_preview = false;
+        if self.board.enabled() {
+            self.board.cancel();
+        }
         if let Some(Gesture::Band { base, focus, .. }) = self.gesture.take() {
             self.selected = base;
             self.focus = focus;
@@ -565,12 +644,12 @@ impl Desktop {
     fn range(&self, id: usize) -> Selection {
         // The desktop-style control spans the rectangle's opposite corners
         // in *column-major* order, including intervening columns in full.
-        let a = self.center(self.cells[self.anchor.or(self.focus).unwrap_or(id)]);
-        let b = self.center(self.cells[id]);
+        let a = self.projected_center(self.selection_anchor().or(self.focus()).unwrap_or(id));
+        let b = self.projected_center(id);
         let span = (a.x.min(b.x), a.y.min(b.y))..=(a.x.max(b.x), a.y.max(b.y));
-        (0..self.cells.len())
+        self.targets()
             .filter(|&i| {
-                let p = self.center(self.cells[i]);
+                let p = self.projected_center(i);
                 span.contains(&(p.x, p.y))
             })
             .collect()
@@ -598,10 +677,16 @@ impl Desktop {
     }
 
     pub(crate) fn select_item(&mut self, id: usize) {
-        self.select(id, Mods::default());
+        if self.can_target(id) {
+            self.select(id, Mods::default());
+        }
     }
 
     pub(crate) fn focus_item(&mut self, id: usize) {
+        if !self.can_target(id) {
+            return;
+        }
+        self.arriving = None;
         self.pinned_title = None;
         self.focus = Some(id);
         self.reading_focus = true;
@@ -613,6 +698,10 @@ impl Desktop {
     }
 
     pub(crate) fn set_selected(&mut self, id: usize, selected: bool) {
+        if !self.can_target(id) {
+            return;
+        }
+        self.arriving = None;
         self.pinned_title = None;
         if selected {
             self.selected.insert(id);
@@ -626,11 +715,15 @@ impl Desktop {
         if !self.view.visible {
             return;
         }
+        self.arriving = None;
         self.hide_preview = false;
         if self.gesture.is_some() {
             self.cancel();
         }
         let Some(id) = self.hit(p) else {
+            if self.board.hit(p).is_some() {
+                return;
+            }
             self.leave();
             let base = self.selected.clone();
             if !mods.ctrl && !mods.shift {
@@ -680,14 +773,29 @@ impl Desktop {
             origin: p,
             pending,
             preview: None,
+            slots: self.pressed_slots(),
         });
     }
 
     pub fn move_to(&mut self, p: Point) {
+        if !self.view.visible {
+            return;
+        }
         if self.pinned_title.is_some_and(|r| !r.contains(p)) {
             self.pinned_title = None;
         }
         let Some(mut gesture) = self.gesture.take() else {
+            if self.board.enabled() {
+                let over = self
+                    .board
+                    .frames()
+                    .iter()
+                    .any(|f| f.hot.is_some() || f.bounds.contains(p));
+                self.board.move_to(p);
+                if over {
+                    self.sync_board();
+                }
+            }
             self.hot = self.hit(p);
             return;
         };
@@ -697,15 +805,21 @@ impl Desktop {
                 id,
                 origin,
                 preview,
+                slots,
                 ..
             } => {
-                let dpi = self.grids[self.cells[*id].screen].screen.dpi;
+                let dpi = slots
+                    .get(id)
+                    .map_or_else(|| self.screen(*id).dpi, |slot| slot.dpi);
                 let threshold = px(dpi, 6).max(2) as u32;
                 if preview.is_some()
                     || origin.x.abs_diff(p.x).max(origin.y.abs_diff(p.y)) >= threshold
                 {
                     *preview = Some(p);
                     self.pinned_title = None;
+                    // Moving across plain desktop must not relayout every
+                    // container on every OLE DragOver.
+                    self.board.drop_feedback(self.board.hit(p).map(|_| p));
                 } else {
                     self.hot = Some(*id);
                 }
@@ -720,9 +834,16 @@ impl Desktop {
                 let band = Rect::between(*origin, p);
                 if rect.is_some() || origin.x.abs_diff(p.x).max(origin.y.abs_diff(p.y)) >= 3 {
                     *rect = Some(band);
-                    self.selected = (0..self.cells.len())
+                    self.selected = self
+                        .targets()
                         .filter(|&i| {
-                            let inside = band.contains(self.center(self.cells[i]));
+                            let center = self.projected_center(i);
+                            let inside = band.contains(center)
+                                && (self.board.frames().is_empty()
+                                    || self
+                                        .board
+                                        .hit(center)
+                                        .is_none_or(|hit| hit.part == board::Part::Item(i)));
                             if mods.ctrl {
                                 inside ^ base.contains(&i)
                             } else {
@@ -750,20 +871,23 @@ impl Desktop {
     pub fn up(&mut self, p: Point) {
         self.hide_preview = false;
         self.move_to(p);
+        if let Some((id, origin)) = self.drag_origin() {
+            // Logical drops go through the host's transaction. Never move
+            // hidden desktop reservations via the plain layout path.
+            if self.held_slots().is_none() && self.board.hit(p).is_none() {
+                self.commit_drag(self.drag_cells(id, origin, p));
+            }
+            self.board.drop_feedback(None);
+        }
         match self.gesture.take() {
             Some(Gesture::Item {
-                id,
-                origin,
-                preview: Some(at),
-                ..
-            }) => {
-                self.commit_drag(self.drag_cells(id, origin, at));
-                if self.focus.is_some_and(|id| self.compressed(id)) {
-                    self.dismiss_caption();
-                    return;
-                }
+                preview: Some(_), ..
+            }) if self.focus.is_some_and(|id| self.compressed(id)) => {
+                self.dismiss_caption();
+                return;
             }
             Some(Gesture::Item {
+                preview: None,
                 pending: Some(next),
                 ..
             }) => self.selected = next,
@@ -780,16 +904,17 @@ impl Desktop {
             }
             _ => {}
         }
+        self.sync_board();
         self.hot = self.hit(p);
     }
 
     fn reading_order(&self, id: usize) -> (i32, i32, usize) {
-        let p = self.center(self.cells[id]);
+        let p = self.projected_center(id);
         (p.x, p.y, id)
     }
 
     fn first(&self) -> Option<usize> {
-        (0..self.cells.len()).min_by_key(|&i| self.reading_order(i))
+        self.targets().min_by_key(|&i| self.reading_order(i))
     }
 
     /// Display labels may be identical. Start a new search just after
@@ -803,7 +928,7 @@ impl Desktop {
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| item.name.starts_with(text))
+            .filter(|(id, item)| item.name.starts_with(text) && self.can_target(*id))
             .map(|(id, _)| id)
             .min_by_key(|&id| {
                 let key = self.reading_order(id);
@@ -818,16 +943,16 @@ impl Desktop {
 
     fn next(&self, key: Key) -> Option<usize> {
         if key == Key::End {
-            return (0..self.cells.len()).max_by_key(|&i| self.reading_order(i));
+            return self.targets().max_by_key(|&i| self.reading_order(i));
         }
         if key == Key::Home || self.focus.is_none() {
             return self.first();
         }
         let current = self.focus?;
-        let p = self.center(self.cells[current]);
-        (0..self.cells.len())
+        let p = self.projected_center(current);
+        self.targets()
             .filter_map(|i| {
-                let q = self.center(self.cells[i]);
+                let q = self.projected_center(i);
                 let (x, y) = (
                     i64::from(q.x) - i64::from(p.x),
                     i64::from(q.y) - i64::from(p.y),
@@ -863,10 +988,12 @@ impl Desktop {
         if self.cells.is_empty() || !self.view.visible {
             return;
         }
+        self.arriving = None;
+        self.sync_board();
         self.pinned_title = None;
         match key {
             Key::All => {
-                self.selected = (0..self.cells.len()).collect();
+                self.selected = self.targets().collect();
                 self.focus = self.focus.or_else(|| self.first());
             }
             Key::Escape => {

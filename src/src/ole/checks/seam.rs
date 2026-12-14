@@ -56,7 +56,7 @@ fn crop(app: &Window, path: &Path) -> AppResult<()> {
     .save(path)
 }
 
-pub(super) fn native_pair(app: &Window, origin: i32, grid: bool) -> AppResult<()> {
+pub(super) fn native_pair(app: &Window, origin: i32, grid: bool) -> AppResult<Layout> {
     let bounds = Rect {
         left: origin,
         top: 0,
@@ -98,7 +98,7 @@ pub(super) fn native_pair(app: &Window, origin: i32, grid: bool) -> AppResult<()
     )?;
     layout.reflow(&s.items, false, &mut desktop)?;
     s.desktop = desktop;
-    Ok(())
+    Ok(layout)
 }
 
 #[test]

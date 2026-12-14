@@ -33,6 +33,7 @@ pub(crate) fn tag(action: Model) -> Option<&'static str> {
         | Model::File(_)
         | Model::Layout(_)
         | Model::Settings
+        | Model::Shelf(_)
         | Model::CustomizeIcon => None,
     }
 }

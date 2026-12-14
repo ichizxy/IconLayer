@@ -10,18 +10,6 @@ fn mods() -> Mods {
     }
 }
 
-fn on_label(desktop: &Desktop, id: usize, at: Point) -> bool {
-    if !desktop.labels_visible() {
-        return false;
-    }
-    if let Some((caption, rect)) = desktop.caption_hit_area()
-        && rect.contains(at)
-    {
-        return caption == id;
-    }
-    desktop.icon_frame(id).label.contains(at)
-}
-
 impl Surface {
     pub(super) fn activate(&self, names: Vec<Bound>) {
         let revision = self.state.borrow().revision;
@@ -56,7 +44,8 @@ impl Surface {
     }
 
     fn popup(&self, pos: Option<POINT>, keys: Mods, background: bool) {
-        let revision = self.state.borrow().revision;
+        let ctx = self.shelf_context();
+        let revision = ctx.revision;
         let (items, preview, mut at) = {
             let s = self.state.borrow();
             let bounds = s.layout.bounds;
@@ -102,7 +91,9 @@ impl Surface {
                     &self.files,
                     arrangement,
                     &|| self.check_operation(revision),
-                    |command, dir| self.execute(command, dir, revision),
+                    |command, dir| {
+                        self.execute_request(command, dir, revision, Some((ctx, &items, at)))
+                    },
                 )
             });
             if self.closed.get() || result.is_err() {
@@ -130,6 +121,20 @@ impl Surface {
         }
         let mut s = self.state.borrow_mut();
         s.focused = unsafe { GetFocus() } == self.hwnd;
+        if let Some(panel) = s.panel_at(point) {
+            if unsafe { GetCapture() } == self.hwnd {
+                if !right {
+                    s.desktop.board.down(point);
+                    s.desktop.sync_board();
+                }
+                s.press = Some(Press {
+                    right,
+                    click: None,
+                    panel: Some(panel),
+                });
+            }
+            return;
+        }
         let keys = Mods {
             ctrl: flags & 8 != 0,
             shift: flags & 4 != 0,
@@ -156,7 +161,7 @@ impl Surface {
                 && unsafe { GetKeyState(VK_MENU.0 as i32) } >= 0
                 && s.stamps[id].is_some_and(|v| v.local())
                 && !s.source.disconnected(&s.items[id].source)
-                && on_label(&s.desktop, id, point)
+                && s.desktop.on_label(id, point)
             {
                 // Both a slow second DOWN and the fast DBLCLK go
                 // through the same drag/capture gate on button-up.
@@ -167,7 +172,11 @@ impl Surface {
                 None
             }
         });
-        s.press = Some(Press { right, click });
+        s.press = Some(Press {
+            right,
+            click,
+            panel: None,
+        });
     }
 
     fn button_up(&self, point: Point, client: Point, right: bool, flags: usize) -> AppResult<()> {
@@ -176,10 +185,19 @@ impl Surface {
             if s.press.as_ref().is_none_or(|press| press.right != right) {
                 return Ok(());
             }
+            if let Some(id) = s.press.as_ref().and_then(|press| press.panel) {
+                drop(s);
+                self.panel_up(id, point, client, right);
+                return Ok(());
+            }
             // A coalesced move may first cross the threshold on button-up.
             s.desktop.move_to(point);
         }
         if self.controls == Controls::Interactive && self.start_drag(client, Some(flags)) {
+            return Ok(());
+        }
+        if self.state.borrow().desktop.shelf_drag(point) {
+            self.local_shelf_up(point);
             return Ok(());
         }
         let (popup, click) = {
@@ -188,7 +206,8 @@ impl Surface {
             let clicked = !s.desktop.dragging() && s.desktop.pressed() == s.desktop.hit(point);
             // Releasing capture may unpin a bottom title or dismiss a
             // caption. Resolve the context target while it is still shown.
-            let popup = (right && clicked).then(|| s.desktop.pressed().is_none());
+            let popup = (right && clicked && s.panel_at(point).is_none())
+                .then(|| s.desktop.pressed().is_none());
             let click = press.click.filter(|action| {
                 clicked
                     && flags & 12 == 0
@@ -199,7 +218,7 @@ impl Surface {
                                 && unsafe { GetKeyState(VK_MENU.0 as i32) } >= 0
                                 && s.desktop
                                     .pressed()
-                                    .is_some_and(|id| on_label(&s.desktop, id, point))
+                                    .is_some_and(|id| s.desktop.on_label(id, point))
                         }
                     }
             });
@@ -349,6 +368,9 @@ impl Surface {
             self.typing.take();
         }
         let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+        if key == VK_TAB && keys.ctrl && !alt && self.cycle_shelf(keys.shift) {
+            return true;
+        }
         if !held && self.file_key(key, keys, alt, repeated) {
             return true;
         }
@@ -493,6 +515,10 @@ impl Surface {
                     return Ok(control_input.then_some(LRESULT(0)));
                 }
                 WM_MOUSEWHEEL if w.0 & 8 != 0 => self.zoom((w.0 >> 16) as i16 as i32),
+                WM_MOUSEWHEEL if self.shelf_wheel(client, (w.0 >> 16) as i16 as i32) => {}
+                WM_SETCURSOR if l.0 as u16 == HTCLIENT as u16 && self.shelf_cursor() => {
+                    return Ok(Some(LRESULT(1)));
+                }
                 WM_IME_STARTCOMPOSITION => {
                     self.place_composition();
                     return Ok(None);
@@ -508,6 +534,14 @@ impl Surface {
                             hwndTrack: self.hwnd,
                             dwHoverTime: 0,
                         });
+                    }
+                    if self.state.borrow().desktop.board.capturing() {
+                        let mut s = self.state.borrow_mut();
+                        s.desktop.board.move_to(point);
+                        s.desktop.sync_board();
+                        drop(s);
+                        self.redraw();
+                        return Ok(Some(LRESULT(0)));
                     }
                     self.state.borrow_mut().desktop.move_to(point);
                     match self.controls {
@@ -528,6 +562,10 @@ impl Surface {
                     self.button_up(point, client, msg == WM_RBUTTONUP, w.0)?
                 }
                 WM_CONTEXTMENU => {
+                    if self.state.borrow().press.is_some() {
+                        self.cancel();
+                        return Ok(Some(LRESULT(0)));
+                    }
                     if l.0 == -1 {
                         self.popup(None, mods(), false);
                     } else {
@@ -540,6 +578,11 @@ impl Surface {
                         let blank = {
                             let mut s = self.state.borrow_mut();
                             let p = s.point(Point { x: p.x, y: p.y });
+                            if let Some(id) = s.panel_at(p) {
+                                drop(s);
+                                self.panel_menu(id, screen);
+                                return Ok(Some(LRESULT(0)));
+                            }
                             let blank = s.desktop.hit(p).is_none();
                             if !blank {
                                 s.desktop.right_down(p);

@@ -1,0 +1,352 @@
+use super::*;
+use crate::{
+    model::{LayoutAction, LayoutItem, ObjectKey, Point, Screen, View, board::Board},
+    render::{Background, Canvas},
+    screens::Monitor,
+    shelf::{Placement, Workspace},
+};
+use std::time::Duration;
+
+fn center(r: Rect) -> Point {
+    Point {
+        x: r.left + w(r) / 2,
+        y: r.top + h(r) / 2,
+    }
+}
+
+fn monitor(work: Rect, dpi: u32) -> Monitor {
+    Monitor {
+        id: format!("monitor-{dpi}"),
+        work,
+        dpi,
+    }
+}
+
+fn placement(m: &Monitor, x: i32, y: i32, width: i32, height: i32) -> Placement {
+    Placement {
+        screen: m.id.clone(),
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn sample(ms: &[Monitor], names: &[&str]) -> AppResult<Desktop> {
+    let rows = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| LayoutItem {
+            key: Some(ObjectKey {
+                identity: i.to_le_bytes().to_vec(),
+                leaf: name.as_bytes().to_vec(),
+            }),
+            unresolved_leaf: None,
+            name: (*name).to_owned(),
+            kind: String::new(),
+            size: None,
+            modified: None,
+        })
+        .collect();
+    let screens = ms
+        .iter()
+        .map(|m| Screen {
+            id: m.id.clone(),
+            work: m.work,
+            physical_dpi: m.dpi,
+            dpi: m.dpi,
+            line_px: dp(m.dpi, 16),
+            checkboxes: false,
+            labels: names.iter().map(|name| vec![name.to_string()]).collect(),
+        })
+        .collect();
+    let mut desktop = Desktop::listed(rows, View::default());
+    desktop.reflow(screens)?;
+    Ok(desktop)
+}
+
+#[test]
+fn opacity_and_contour_have_no_residual_tint() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let bounds = rect(-130, 0, 540, 380);
+        let m = monitor(bounds, 96);
+        let mut desktop = sample(std::slice::from_ref(&m), &[])?;
+        let mut ws = Workspace::default();
+        let id = ws.create(Layout::Grid, "收纳盒", placement(&m, 50, 40, 356, 236))?;
+        let mut canvas = Canvas::new(bounds, Background::Transparent)?;
+        let mut images = Images::stock()?;
+        for material in [Material::Glass, Material::Mist, Material::Solid] {
+            for (percent, alpha) in [(0, 255), (50, 128), (100, 1)] {
+                let style = &mut ws.panel_mut(id).unwrap().style;
+                style.transparency = percent;
+                style.material = material;
+                desktop.board = Board::new(ws.clone(), &[], std::slice::from_ref(&m), false);
+                canvas.draw(&desktop, &mut images, true)?;
+                let pixels = canvas.dib.pixels();
+                let at = |x, y| pixels[(y * w(bounds) + x) as usize];
+                assert_eq!(at(125, 108) >> 24, alpha);
+                if percent == 100 {
+                    // Header and actionable title remain visible; the entire
+                    // shape, including the shadow beyond its bounds, is gone.
+                    assert!(pixels[..80 * 540].iter().any(|&p| p != 0x01000000));
+                    assert!(pixels[222 * 540..].iter().all(|&p| p == 0x01000000));
+                    assert_eq!(at(50, 40), 0x01000000);
+                }
+                assert!(pixels.iter().all(|p| {
+                    p.to_be_bytes()[1..]
+                        .iter()
+                        .all(|&v| u32::from(v) <= p >> 24)
+                }));
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn empty_board_preserves_desktop_and_partial_patches_clip_the_foreground() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let area = rect(-32, -20, 660, 460);
+        let ms = [monitor(area, 120)];
+        let mut d = sample(&ms, &["Alpha", "New 设计.key"])?;
+        let mut images = Images::stock()?;
+        let mut canvas = Canvas::new(area, Background::Transparent)?;
+        d.select_item(1);
+        canvas.draw(&d, &mut images, true)?;
+        let baseline = canvas.dib.image();
+        d.board = Board::new(Workspace::default(), d.layout_items(), &ms, false);
+        canvas.previous = None;
+        canvas.draw(&d, &mut images, true)?;
+        assert_eq!(canvas.dib.pixels(), baseline.data);
+        let mut ws = Workspace::default();
+        let panel = ws.create(Layout::List, "设计", placement(&ms[0], 50, 56, 328, 178))?;
+        let p = ws.panel_mut(panel).unwrap();
+        p.style.radius = 48;
+        p.style.header = Header::Classic;
+        let active = p.active;
+        ws.move_items(d.layout_items(), &[1], Some(active), 0)?;
+        d.board = Board::new(ws, d.layout_items(), &ms, false);
+        let slot = *d.board.slot(1).unwrap();
+        d.board.drop_feedback(Some(center(slot.icon)));
+        canvas.draw(&d, &mut images, true)?;
+        let r = d.board.frames()[0].bounds;
+        let patches = [
+            rect(r.left - 5, r.top, 2, 30),
+            rect(r.left + 1, r.top, 3, h(r)),
+            rect(slot.icon.left + 4, r.top - 5, 1, h(r) + 14),
+            rect(slot.icon.right - 14, slot.icon.top, 80, 11),
+            rect(r.right - 56, r.top + 8, 54, 26),
+            rect(r.left, r.bottom - 4, w(r), 10),
+        ];
+        canvas.check_patches(&d, &images, true, &patches)?;
+        let scene = canvas.previous.as_ref().unwrap();
+        assert_eq!(scene.frames.iter().filter(|f| f.id == 1).count(), 1);
+        assert!(scene.damage(scene, area).is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn restacking_skips_bystanders_and_preserves_overlaps() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let area = rect(0, 0, 1130, 670);
+        let ms = [monitor(area, 96)];
+        let mut d = sample(&ms, &["灵感", "工作", "常用"])?;
+        let mut ws = Workspace::default();
+        let a = ws.create(Layout::Grid, "灵感", placement(&ms[0], 44, 70, 290, 226))?;
+        let b = ws.create(Layout::Grid, "工作", placement(&ms[0], 520, 70, 290, 226))?;
+        let dock = ws.create(Layout::Dock, "常用", placement(&ms[0], 440, 500, 450, 96))?;
+        for (i, id) in [a, b, dock].into_iter().enumerate() {
+            let tab = ws.panel(id).unwrap().active;
+            ws.move_items(d.layout_items(), &[i], Some(tab), 0)?;
+        }
+        let mut images = Images::stock()?;
+        let mut canvas = Canvas::new(area, Background::Transparent)?;
+        let mut full = Canvas::new(area, Background::Transparent)?;
+        let mut draw = |d: &Desktop, images: &mut Images| -> AppResult<Vec<Rect>> {
+            canvas.draw(d, images, true)?;
+            let before = full.previous.take();
+            full.draw(d, images, true)?;
+            assert!(canvas.dib.pixels() == full.dib.pixels());
+            let current = canvas.previous.as_ref().unwrap();
+            Ok(before.map_or_else(Vec::new, |old| current.damage(&old, area)))
+        };
+
+        d.board = Board::new(ws.clone(), d.layout_items(), &ms, false);
+        draw(&d, &mut images)?;
+        let first = &d.board.frames()[0];
+        let from = center(first.grip);
+        let to = center(d.board.frames()[1].grip);
+        let source = extent(first);
+        let target = extent(&d.board.frames()[1]);
+        assert!(d.board.down(from));
+        d.board.move_to(Point {
+            x: from.x + 18,
+            ..from
+        });
+        let moved = extent(d.board.frames().last().unwrap());
+        let swept = crate::render::enclosing(source, moved);
+        assert_eq!(draw(&d, &mut images)?, [swept]);
+        d.board.cancel();
+        assert_eq!(draw(&d, &mut images)?, [swept]);
+
+        assert!(d.board.down(from));
+        d.board.move_to(to);
+        assert_eq!(d.board.hint().unwrap().kind, HintKind::Merge);
+        draw(&d, &mut images)?;
+        d.board.up(to)?;
+        assert_eq!(d.board.frames().len(), 2);
+        assert_eq!(draw(&d, &mut images)?, [target]);
+
+        // Restore the third panel, then move only disjoint layers in Z.
+        d.board = Board::new(ws.clone(), d.layout_items(), &ms, false);
+        draw(&d, &mut images)?;
+        ws.raise(a)?;
+        d.board = Board::new(ws.clone(), d.layout_items(), &ms, false);
+        assert!(draw(&d, &mut images)?.is_empty());
+        // A thumbnail can arrive in the same frame as a raise.
+        ws.raise(b)?;
+        d.board = Board::new(ws.clone(), d.layout_items(), &ms, false);
+        images = Images::copy_sample_folder(1, d.board.slot(1).unwrap().image_size)?;
+        assert_eq!(draw(&d, &mut images)?, [target]);
+
+        // First only shadows reach the neighbouring panel; then a transparent
+        // panel's labels and icons cross the other panel's body.
+        for (x, transparency) in [(340, 16), (100, 100)] {
+            ws.panel_mut(b).unwrap().placement.x = x;
+            ws.panel_mut(a).unwrap().style.transparency = transparency;
+            ws.raise(b)?;
+            d.board = Board::new(ws.clone(), d.layout_items(), &ms, false);
+            draw(&d, &mut images)?;
+            let f = d.board.frames();
+            let overlap = intersection(extent(&f[1]), extent(&f[2])).unwrap();
+            ws.raise(a)?;
+            d.board = Board::new(ws.clone(), d.layout_items(), &ms, false);
+            assert_eq!(draw(&d, &mut images)?, [overlap]);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn animation_reorder_drop_and_reload_match_full_redraw() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let ms = [
+            monitor(rect(0, 0, 780, 610), 144),
+            monitor(rect(-650, 0, 650, 610), 96),
+        ];
+        let area = rect(-650, 0, 1430, 610);
+        let mut d = sample(
+            &ms,
+            &[
+                "旅行",
+                "Studio",
+                "后期方案-第三稿.txt",
+                "Sketch",
+                "Á-1",
+                "Samples",
+            ],
+        )?;
+        let mut ws = Workspace::default();
+        let a = ws.create(Layout::Grid, "项目", placement(&ms[0], 45, 38, 330, 205))?;
+        let b = ws.create(Layout::Dock, "Dock", placement(&ms[1], 68, 380, 455, 84))?;
+        let active = ws.panel(a).unwrap().active;
+        let dock = ws.panel(b).unwrap().active;
+        let tab = ws.add_tab(a, "下载")?;
+        ws.move_items(d.layout_items(), &[0, 1, 2], Some(active), 0)?;
+        ws.move_items(d.layout_items(), &[3, 4], Some(dock), 0)?;
+        ws.move_items(d.layout_items(), &[5], Some(tab), 0)?;
+        ws.activate(active)?;
+        d.board = Board::new(ws.clone(), d.layout_items(), &ms, true);
+        let mut canvas = Canvas::new(area, Background::Transparent)?;
+        let mut images = Images::stock()?;
+        let compare =
+            |d: &Desktop, canvas: &mut Canvas, images: &mut Images, focused| -> AppResult<()> {
+                canvas.draw(d, images, focused)?;
+                canvas.check_patches(d, images, focused, &[area])?;
+                Ok(())
+            };
+        compare(&d, &mut canvas, &mut images, true)?;
+        let old = canvas.dib.image();
+        let slot = *d.board.slot(0).unwrap();
+        images = Images::copy_sample_folder(0, slot.image_size)?;
+        compare(&d, &mut canvas, &mut images, true)?;
+        assert_ne!(
+            old.data,
+            canvas.dib.pixels(),
+            "changed serial must redraw the loaded icon"
+        );
+        d.select_item(0);
+        compare(&d, &mut canvas, &mut images, true)?;
+        compare(&d, &mut canvas, &mut images, false)?;
+        canvas.editing = Some(0);
+        compare(&d, &mut canvas, &mut images, true)?;
+        let edited = canvas.dib.image();
+        canvas.editing = None;
+        compare(&d, &mut canvas, &mut images, true)?;
+        assert_ne!(edited.data, canvas.dib.pixels());
+        let p = center(d.board.slot(4).unwrap().icon);
+        d.board.move_to(p);
+        for dt in [8, 14, 21, 60] {
+            d.board.tick(Duration::from_millis(dt));
+            assert_eq!(slot.image_size, d.board.slot(0).unwrap().image_size);
+            compare(&d, &mut canvas, &mut images, true)?;
+        }
+        d.board.drop_feedback(Some(center(slot.bounds)));
+        compare(&d, &mut canvas, &mut images, true)?;
+        d.board.drop_feedback(None);
+        let f = &d.board.frames()[0];
+        let (start, to) = (center(f.tabs[0].bounds), center(f.tabs[1].bounds));
+        assert!(d.board.down(start));
+        for p in [to, Point { x: -240, y: 110 }, Point { x: -350, y: 535 }] {
+            d.board.move_to(p);
+            compare(&d, &mut canvas, &mut images, true)?;
+        }
+        d.board.cancel();
+        let f = &d.board.frames()[0];
+        let origin = Point {
+            x: f.bounds.left + dp(f.dpi, 12),
+            y: center(f.grip).y,
+        };
+        assert!(d.board.down(origin));
+        let landing = Point { x: -485, y: 172 };
+        for p in [Point { x: 20, y: 119 }, Point { x: -123, y: 120 }, landing] {
+            d.board.move_to(p);
+            compare(&d, &mut canvas, &mut images, true)?;
+        }
+        d.board.up(landing)?;
+        for dt in [10, 16, 250] {
+            d.board.tick(Duration::from_millis(dt));
+            compare(&d, &mut canvas, &mut images, true)?;
+        }
+        ws.panel_mut(a).unwrap().style.header = Header::Minimal;
+        ws.panel_mut(a).unwrap().style.radius = 48;
+        ws.panel_mut(a).unwrap().placement = placement(&ms[1], 40, 390, 330, 190);
+        ws.raise(a)?;
+        let rows = d.layout_items().to_vec();
+        d.board.replace(ws.clone(), &rows);
+        for dt in [6, 24, 75, 200] {
+            d.board.tick(Duration::from_millis(dt));
+            compare(&d, &mut canvas, &mut images, true)?;
+        }
+        ws.raise(b)?;
+        d.board.replace(ws.clone(), &rows);
+        compare(&d, &mut canvas, &mut images, true)?;
+        canvas.contrast = Some(Contrast {
+            window: 0xff000000,
+            text: 0xffffffff,
+            highlight: 0xffffff00,
+            active_text: 0xff000000,
+        });
+        ws.panel_mut(a).unwrap().collapsed = true;
+        d.board.replace(ws, &rows);
+        for dt in [10, 50, 200] {
+            d.board.tick(Duration::from_millis(dt));
+            compare(&d, &mut canvas, &mut images, true)?;
+        }
+        d.apply(LayoutAction::Visible)?;
+        compare(&d, &mut canvas, &mut images, true)?;
+        assert!(canvas.dib.pixels().iter().all(|&p| p == 0x01000000));
+        Ok(())
+    })
+}

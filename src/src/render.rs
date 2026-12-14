@@ -1,4 +1,5 @@
 //! One renderer for the normal preview, DWM layer, and reference capture.
+mod containers;
 #[cfg(test)]
 mod label_tests;
 mod labels;
@@ -158,6 +159,7 @@ pub struct Canvas {
     backdrop: Vec<u32>,
     desktop_theme: Option<HashMap<u32, selection::Theme>>,
     labels: Labels,
+    containers: containers::Cache,
     previous: Option<Scene>,
     pub(crate) contrast: Option<Contrast>,
     pub(crate) label_style: LabelStyle,
@@ -168,6 +170,7 @@ pub struct Canvas {
 // can all change pixels without changing the stored arrangement.
 struct Scene {
     frames: Vec<Frame>,
+    panels: containers::Projection,
     native: bool,
     font: text::LabelFont,
     caption: Option<Caption>,
@@ -406,12 +409,19 @@ impl Scene {
             frame.checkbox = None;
             frame.layer = Layer::Front;
         }
+        let panels = containers::Projection::capture(desktop, &mut frames, canvas.editing);
         Ok(Self {
             caption: if canvas.editing.is_some() {
                 None
             } else {
-                Caption::measure(desktop, &frames, focused, &mut canvas.labels)?
+                Caption::measure(
+                    desktop,
+                    &frames[..panels.start],
+                    focused,
+                    &mut canvas.labels,
+                )?
             },
+            panels,
             native: desktop.native_pixels(),
             font: desktop.label_font().clone(),
             frames,
@@ -460,17 +470,21 @@ impl Scene {
             for scene in [old, self] {
                 if let Some(c) = &scene.caption {
                     include(c.rect);
-                    for f in scene.frames.iter().filter(|f| c.replaces(f)) {
+                    for f in scene.frames[..scene.panels.start]
+                        .iter()
+                        .filter(|f| c.replaces(f))
+                    {
                         include(extent(f));
                     }
                 }
             }
         }
-        for i in 0..self.frames.len().max(old.frames.len()) {
-            let a = old.frames.get(i);
-            let b = self.frames.get(i);
+        for i in 0..self.panels.start.max(old.panels.start) {
+            let a = old.frames[..old.panels.start].get(i);
+            let b = self.frames[..self.panels.start].get(i);
             if a != b
-                || old.textures.get(i) != self.textures.get(i)
+                || old.textures[..old.panels.start].get(i)
+                    != self.textures[..self.panels.start].get(i)
                 || self.focused != old.focused && a.is_some_and(|f| f.focused)
             {
                 if let Some(f) = a {
@@ -481,6 +495,7 @@ impl Scene {
                 }
             }
         }
+        containers::damage(old, self, &mut include);
         band_damage(old.band, self.band, include);
         dirty
     }
@@ -489,6 +504,7 @@ impl Scene {
 impl Canvas {
     pub(crate) fn refresh_labels(&mut self) {
         self.labels = Labels::default();
+        self.containers = containers::Cache::default();
         if let Some(themes) = &mut self.desktop_theme {
             themes.clear();
         }
@@ -555,6 +571,7 @@ impl Canvas {
             cut: Vec::new(),
             editing: None,
             labels: Labels::default(),
+            containers: containers::Cache::default(),
             previous: None,
             contrast: None,
             label_style: LabelStyle::Native,
@@ -590,17 +607,79 @@ impl Canvas {
             data: self.dib.pixels(),
         };
         out.restore(clip, &self.backdrop);
+        let frames = &scene.frames[..scene.panels.start];
+        let split = if scene.panels.is_empty() {
+            frames.len()
+        } else {
+            frames.partition_point(|f| !f.ghost)
+        };
+        self.paint_items(scene, images, clip, &frames[..split])?;
+        let mut out = Paint {
+            area: self.bounds,
+            clip,
+            data: self.dib.pixels(),
+        };
+        if let Some(c) = &scene.caption
+            && intersection(c.rect, clip).is_some()
+        {
+            let (background, ink) = self.contrast.map_or((0xff142536, 0xffffffff), |palette| {
+                (palette.window, palette.text)
+            });
+            let r = c.rect;
+            let plate = scene.label_style.plate(c.dpi, 0);
+            let label = text::raster_width(
+                self.labels.font(c.dpi, false)?,
+                r.bottom - r.top - 4,
+                std::slice::from_ref(&c.text),
+                false,
+                Some(plate.map_or(ink, |p| p.ink)),
+                r.right - r.left,
+            )?;
+            let label = if let Some(p) = plate {
+                p.mount(label, c.dpi, r.bottom - r.top)
+            } else {
+                out.fill(r, background);
+                label
+            };
+            out.image(&label, r.left, r.top, label.w, label.h, 255);
+        }
+        self.containers.paint(&mut out, scene, images)?;
+        if split < frames.len() {
+            self.paint_items(scene, images, clip, &frames[split..])?;
+        }
+        if let Some(band) = scene.band {
+            let mut out = Paint {
+                area: self.bounds,
+                clip,
+                data: self.dib.pixels(),
+            };
+            out.fill(band.rect, band.fill);
+            out.edge(band.rect, band.edge);
+        }
+        Ok(())
+    }
+
+    fn paint_items(
+        &mut self,
+        scene: &Scene,
+        images: &Images,
+        clip: Rect,
+        frames: &[Frame],
+    ) -> AppResult<()> {
+        let mut out = Paint {
+            area: self.bounds,
+            clip,
+            data: self.dib.pixels(),
+        };
         // Native images can be closer than one cell. Keep every compact
         // title below every image, then draw an unfolded panel and ghosts
         // above both. Generated layouts need just the single whole pass.
         let split = if scene.native {
-            scene
-                .frames
-                .partition_point(|f| !f.ghost && f.layer != Layer::Unfolded)
+            frames.partition_point(|f| !f.ghost && f.layer != Layer::Unfolded)
         } else {
             0
         };
-        let (cells, top) = scene.frames.split_at(split);
+        let (cells, top) = frames.split_at(split);
         for (f, pass) in cells
             .iter()
             .map(|f| (f, Pass::Cell))
@@ -747,35 +826,6 @@ impl Canvas {
                     out.focus(r);
                 }
             }
-        }
-        out.clip = clip;
-        if let Some(c) = &scene.caption
-            && intersection(c.rect, clip).is_some()
-        {
-            let (background, ink) = self.contrast.map_or((0xff142536, 0xffffffff), |palette| {
-                (palette.window, palette.text)
-            });
-            let r = c.rect;
-            let plate = scene.label_style.plate(c.dpi, 0);
-            let label = text::raster_width(
-                self.labels.font(c.dpi, false)?,
-                r.bottom - r.top - 4,
-                std::slice::from_ref(&c.text),
-                false,
-                Some(plate.map_or(ink, |p| p.ink)),
-                r.right - r.left,
-            )?;
-            let label = if let Some(p) = plate {
-                p.mount(label, c.dpi, r.bottom - r.top)
-            } else {
-                out.fill(r, background);
-                label
-            };
-            out.image(&label, r.left, r.top, label.w, label.h, 255);
-        }
-        if let Some(band) = scene.band {
-            out.fill(band.rect, band.fill);
-            out.edge(band.rect, band.edge);
         }
         Ok(())
     }

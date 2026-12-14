@@ -1,9 +1,17 @@
 //! UI Automation providers use process-local snapshot IDs, never HWND-backed
 //! references to Surface, shell objects or the STA's mutable desktop model.
 mod events;
+#[cfg(test)]
+mod projection_tests;
 mod provider;
 
-use crate::{model::Rect, window::Surface};
+use crate::{
+    model::{
+        Point, Rect,
+        board::{PanelFrame, Part},
+    },
+    window::Surface,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -30,6 +38,8 @@ pub(crate) struct View {
     pub enabled: bool,
     pub visible: bool,
     pub caption: Option<(usize, Rect)>,
+    pub origin: Point,
+    pub panels: Vec<PanelFrame>,
     pub icons: Vec<Icon>,
 }
 
@@ -40,6 +50,7 @@ pub(crate) struct Icon {
     pub rect: Rect,
     pub native_image: Option<Rect>,
     pub layer: crate::model::Layer,
+    pub in_panel: bool,
     pub selected: bool,
     pub focused: bool,
     pub enabled: bool,
@@ -80,6 +91,74 @@ struct Tree {
 }
 
 impl Tree {
+    fn project(view: View, bounds: Rect, focused: bool, ids: &mut HashMap<usize, Id>) -> Self {
+        let mut order = Vec::with_capacity(view.icons.len());
+        let mut slots = HashMap::with_capacity(view.icons.len());
+        let mut focus = focused.then_some(ROOT);
+        for (i, item) in view.icons.iter().enumerate() {
+            let id = *ids
+                .entry(item.index)
+                .or_insert_with(|| NEXT_ID.fetch_add(1, Relaxed));
+            if item.focused && focused {
+                focus = Some(id);
+            }
+            slots.insert(id, i);
+            order.push(id);
+        }
+        // A provider for an inactive tab must not come back to life when
+        // the user later returns to that tab, even in the same listing.
+        ids.retain(|_, id| slots.contains_key(id));
+        Self {
+            view,
+            bounds,
+            focus,
+            order,
+            slots,
+        }
+    }
+
+    fn at(&self, point: Point) -> Id {
+        let id_of = |index| {
+            self.view
+                .icons
+                .iter()
+                .position(|i| i.index == index)
+                .map_or(ROOT, |i| self.order[i])
+        };
+        // Board geometry stays in physical desktop coordinates. Translate
+        // the probe once; reuse its exact rounded clipping and stack order.
+        let global = Point {
+            x: point.x - self.bounds.left + self.view.origin.x,
+            y: point.y - self.bounds.top + self.view.origin.y,
+        };
+        if let Some(hit) = self.view.panels.iter().rev().find_map(|f| f.hit(global)) {
+            return match hit.part {
+                Part::Item(index) => id_of(index),
+                _ => ROOT,
+            };
+        }
+        if let Some((index, rect)) = self.view.caption
+            && rect.contains(point)
+        {
+            return id_of(index);
+        }
+        // Reading order is independent of paint order. A single selection
+        // may still be compact during a marquee or Ctrl+arrow navigation.
+        self.view
+            .icons
+            .iter()
+            .zip(&self.order)
+            .filter(|(icon, _)| !icon.in_panel)
+            .filter_map(|(icon, &id)| {
+                let rank = icon
+                    .layer
+                    .rank(icon.index, icon.rect, icon.native_image, point)?;
+                Some((rank, id))
+            })
+            .max()
+            .map_or(ROOT, |(_, id)| id)
+    }
+
     fn item(&self, id: Id) -> Result<&Icon> {
         let &index = self.slots.get(&id).ok_or(STALE)?;
         Ok(&self.view.icons[index])
@@ -287,31 +366,12 @@ impl Surface {
         {
             return;
         }
-        let mut ids = bridge.ids.borrow_mut();
-        let mut order = Vec::with_capacity(view.icons.len());
-        let mut slots = HashMap::with_capacity(view.icons.len());
-        let mut focus = focused.then_some(ROOT);
-        for (i, item) in view.icons.iter().enumerate() {
-            let id = *ids
-                .entry(item.index)
-                .or_insert_with(|| NEXT_ID.fetch_add(1, Relaxed));
-            if item.focused && focused {
-                focus = Some(id);
-            }
-            slots.insert(id, i);
-            order.push(id);
-        }
-        if order.is_empty() {
-            ids.clear();
-        }
-        drop(ids);
-        let tree = Arc::new(Tree {
+        let tree = Arc::new(Tree::project(
             view,
             bounds,
-            focus,
-            order,
-            slots,
-        });
+            focused,
+            &mut bridge.ids.borrow_mut(),
+        ));
         {
             let mut state = bridge.shared.lock();
             state.generation = Some(tree.view.generation);

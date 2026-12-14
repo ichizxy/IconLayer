@@ -191,6 +191,14 @@ impl Catalog {
         if manager::offers_icon(req) {
             manage.push(this.app("更改图标(&I)…", "\u{eb9f}", Action::CustomizeIcon));
         }
+        let shelf = manager::shelf_items(req, policy.live);
+        if !shelf.is_empty() {
+            let items = shelf
+                .iter()
+                .map(|row| this.app(row.title, row.icon, Action::Shelf(row.action)))
+                .collect();
+            manage.push(group(manager::SHELF_TITLE, "\u{e8fd}", items));
+        }
         let manager = this.management(req.mode, manage, true);
         separator(&mut rows);
         rows.push(manager);

@@ -41,6 +41,7 @@ impl Surface {
                     rect: client(r),
                     native_image: s.desktop.native_pixels().then(|| client(f.icon)),
                     layer: f.layer,
+                    in_panel: s.desktop.board.owner(index).is_some(),
                     selected: f.selected,
                     focused: f.focused,
                     enabled: enabled && (available || s.placeholder(index)),
@@ -54,6 +55,15 @@ impl Surface {
             enabled,
             visible,
             caption: s.desktop.caption_hit_area().map(|(id, r)| (id, client(r))),
+            origin: Point {
+                x: bounds.left,
+                y: bounds.top,
+            },
+            panels: if s.desktop.view().visible {
+                s.desktop.board.frames().to_vec()
+            } else {
+                Vec::new()
+            },
             icons,
         })
     }
@@ -75,11 +85,12 @@ impl Surface {
                 && self.state.try_borrow().is_ok_and(|s| {
                     !s.suspended
                         && s.press.is_none()
+                        && !s.desktop.board.capturing()
                         && s.generation == req.generation
                         && req.revision == s.revision
                         && req
                             .index
-                            .is_none_or(|i| s.desktop.view().visible && i < s.items.len())
+                            .is_none_or(|i| i < s.items.len() && s.desktop.can_target(i))
                 })
         };
         if !current() || req.index.is_none() && req.action != Action::Focus {

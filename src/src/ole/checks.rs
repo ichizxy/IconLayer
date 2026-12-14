@@ -252,7 +252,7 @@ impl Host for Site {
             }
         }
     }
-    fn commit(&self, _: Point) -> bool {
+    fn commit(&self, _: Point, _: &Hit, _: &[OsString]) -> bool {
         self.commits.set(self.commits.get() + 1);
         true
     }

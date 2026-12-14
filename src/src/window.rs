@@ -3,6 +3,7 @@
 mod access;
 mod appearance;
 mod commands;
+mod containers;
 mod native;
 mod preferences;
 use preferences::Preferences;
@@ -45,6 +46,7 @@ use windows::{
 
 // Path-bearing Shell details belong in the local dialog, not logs.
 const RECOVERY_UNCONFIRMED: &str = "未能确认原图标层恢复";
+pub(crate) const SHELF_WAKE: u32 = WM_APP + 0x5a6;
 
 fn diagnostic_code(message: &str) -> &str {
     if message.starts_with(ReflowError::CAPACITY_MESSAGE) {
@@ -90,6 +92,7 @@ enum Mode {
     Idle,
     Drag,
     Menu,
+    Shelf,
     Settings,
     Open,
     File,
@@ -121,6 +124,7 @@ impl Controls {
 struct Press {
     right: bool,
     click: Option<Click>,
+    panel: Option<crate::shelf::PanelId>,
 }
 
 enum Click {
@@ -152,6 +156,7 @@ pub struct State {
     last_scan: Instant,
     checkboxes: bool,
     settings_open: bool,
+    shelf: Option<AppResult<containers::Session>>,
     pub single_click: bool,
     focused: bool,
     press: Option<Press>,
@@ -267,6 +272,7 @@ impl State {
             layout,
             checkboxes,
             settings_open: false,
+            shelf: None,
             single_click: !restricted && shell::single_click(),
             focused: false,
             press: None,
@@ -386,6 +392,8 @@ pub struct Surface {
     closed: Cell<bool>,
     clipboard_dirty: Cell<bool>,
     wheel: Cell<i32>,
+    shelf_frame: Cell<Option<Instant>>,
+    shelf_pulse: containers::Pulse,
     preferences: RefCell<Option<Preferences>>,
     fatal: RefCell<Option<String>>,
     observed: Cell<Instant>,
@@ -416,6 +424,8 @@ impl Surface {
             let buf = &canvas.dib;
             (*layered, canvas.bounds, buf.dc, buf.w, buf.h, sample)
         };
+        // OLE feedback can invalidate the HWND directly, bypassing redraw().
+        self.schedule_shelf();
         unsafe {
             if layer && target.is_none() {
                 let dest = crate::live::layer_destination(
@@ -457,6 +467,7 @@ impl Surface {
     }
 
     fn redraw(&self) {
+        self.schedule_shelf();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -722,6 +733,7 @@ impl Surface {
         let held = {
             let mut state = self.state.borrow_mut();
             state.desktop.cancel();
+            state.desktop.sync_board();
             state.press.take().is_some()
         };
         if held {
@@ -740,6 +752,7 @@ impl Surface {
         }
         self.fatal.replace(Some(reason));
         self.closed.set(true);
+        self.stop_shelf();
         self.state.borrow_mut().suspended = true;
         self.access.close();
         self.invalidate_operation();
@@ -808,6 +821,7 @@ impl Surface {
             // Only the post-submit, strictly covered frame can resume input.
             if guard.exit_requested()? {
                 self.closed.set(true);
+                self.stop_shelf();
                 self.state.borrow_mut().suspended = true;
                 self.invalidate_operation();
                 unsafe { PostQuitMessage(0) };
@@ -817,6 +831,7 @@ impl Surface {
                 trial.observe(self.hwnd)?;
             } else if submitted && !self.closed.get() {
                 self.state.borrow_mut().suspended = false;
+                self.schedule_shelf();
                 self.sync_access();
             }
         }
@@ -829,6 +844,7 @@ impl Surface {
     // confirm the binding again before clearing suspended.
     pub(crate) fn submit_display(&self, layout: Layout) -> AppResult<()> {
         self.state.borrow_mut().suspended = true;
+        self.stop_shelf();
         self.invalidate_operation();
         let prior = self.mode.replace(Mode::Display);
         let result = (|| {
@@ -841,6 +857,7 @@ impl Surface {
     }
 
     fn revoke(&self) {
+        self.stop_shelf();
         self.state.borrow_mut().suspended = true;
         self.closed.set(true);
         self.access.close();
@@ -862,6 +879,16 @@ impl Surface {
             && let Some(result) = self.trial_filter(msg, w, l)?
         {
             return Ok(Some(result));
+        }
+        if matches!(
+            msg,
+            WM_KEYFIRST..=WM_KEYLAST
+                | WM_MOUSEFIRST..=WM_MOUSELAST
+                | WM_MOUSELEAVE
+                | WM_CONTEXTMENU
+                | crate::accessibility::ACTION
+        ) {
+            self.account_shelf_wait();
         }
         if msg == WM_GETOBJECT
             && let Some(result) = self.access.object(self, w, l)
@@ -885,6 +912,7 @@ impl Surface {
                 }
                 WM_CLOSE | WM_DESTROY => {
                     self.closed.set(true);
+                    self.stop_shelf();
                     self.state.borrow_mut().suspended = true;
                     self.access.close();
                     self.invalidate_operation();
@@ -907,6 +935,7 @@ impl Surface {
                     if w.0 == 0 {
                         self.invalidate_operation();
                     }
+                    self.schedule_shelf();
                     return Ok(None);
                 }
                 WM_ERASEBKGND => return Ok(Some(LRESULT(1))),
@@ -928,11 +957,20 @@ impl Surface {
                     // Do not inspect ownership or borrow the model in that stack.
                     self.clipboard_dirty.set(true);
                 }
+                SHELF_WAKE if w.0 == containers::FRAME_TIMER => {
+                    if self.shelf_pulse.take() {
+                        self.advance_shelf();
+                    }
+                }
+                WM_TIMER if w.0 == containers::FRAME_TIMER => self.advance_shelf(),
                 WM_TIMER if w.0 == 1 => {
                     if self.mode.get() == Mode::Display {
                         return Ok(Some(LRESULT(0)));
                     }
                     self.observe()?;
+                    if self.shelf_pulse.missed() {
+                        self.schedule_shelf();
+                    }
                     if self.mode.get() == Mode::Idle && !self.closed.get() {
                         self.finish_external_drop();
                         self.save_layout()?;
@@ -1007,13 +1045,22 @@ impl Surface {
         unsafe {
             // A monitor can disappear while the preview keeps the
             // same client rectangle. Never reuse its menu session.
-            if self.mode.get() == Mode::Menu && matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+            if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED)
+                && (matches!(self.mode.get(), Mode::Menu | Mode::Settings | Mode::Shelf)
+                    || self
+                        .state
+                        .borrow()
+                        .press
+                        .as_ref()
+                        .is_some_and(|p| p.panel.is_some()))
+            {
                 self.invalidate_operation();
             }
             let layer = self.state.borrow().layered;
             if msg == WM_SETTINGCHANGE && !crate::check::isolated() {
                 let single_click = shell::single_click();
                 self.state.borrow_mut().single_click = single_click;
+                self.update_shelf_motion();
             }
             if msg == WM_DPICHANGED && !layer && l.0 != 0 {
                 let r = *(l.0 as *const RECT);
@@ -1240,6 +1287,24 @@ impl Window {
                     permit.place(&mut state)?;
                 }
                 let settings = state.start_settings(layer && !restricted)?;
+                if controls == Controls::Interactive && layer && !restricted && state.files.live() {
+                    state.start_shelf();
+                    if let Some(shelf) = &state.shelf {
+                        use std::io::Write;
+                        let event = if shelf.is_ok() { "ready" } else { "unavailable" };
+                        let frames = state.desktop.board.frames();
+                        let docks = frames
+                            .iter()
+                            .filter(|f| f.style.layout == crate::shelf::Layout::Dock)
+                            .count();
+                        let boxes = frames.len() - docks;
+                        let collapsed = frames.iter().filter(|f| f.collapsed).count();
+                        let _ = writeln!(
+                            std::io::stdout(),
+                            r#"{{"desktop":"shelf","event":"{event}","boxes":{boxes},"docks":{docks},"collapsed":{collapsed}}}"#
+                        );
+                    }
+                }
                 let mode = settings.current().mode;
                 let state = Rc::new(RefCell::new(state));
                 let source = state.borrow().source.clone();
@@ -1274,6 +1339,8 @@ impl Window {
                     clipboard_dirty: Cell::new(false),
                     preferences: RefCell::new(preferences),
                     wheel: Cell::new(0),
+                    shelf_frame: Cell::new(None),
+                    shelf_pulse: containers::Pulse::new(hwnd),
                     fatal: RefCell::new(None),
                     observed: Cell::new(Instant::now()),
                     last_error: RefCell::new(None),

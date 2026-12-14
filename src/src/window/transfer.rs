@@ -15,6 +15,7 @@ fn deletion(permanent: bool) -> Command {
 }
 
 pub(super) enum DropResult {
+    ShelfError(String),
     Erase(AppResult<Outcome>),
     Create(AppResult<Outcome>, Vec<Point>),
 }
@@ -136,12 +137,29 @@ impl Host for RefCell<State> {
             return Hit::Reject;
         };
         let point = s.point(client);
-        // Never accept an external file in the disposable preview: a native
-        // move there could otherwise consume an unrelated user's original.
-        let hit = s.desktop.hit(point);
         if !s.desktop.in_work_area(point) || (internal && !s.desktop.dragging()) {
             return Hit::Reject;
         }
+        let board = &s.desktop.board;
+        if board.enabled() && s.desktop.view().visible {
+            // The entire panel is a logical target, including occupied slots.
+            // Never fall through to a folder, the bin or the desktop root.
+            if internal && s.desktop.shelf_drag(point) {
+                if s.desktop.selection().any(|id| s.placeholder(id)) {
+                    return Hit::Reject;
+                }
+                return Hit::Shelf {
+                    revision: board.revision(),
+                    target: board.drop_target(point),
+                };
+            }
+            if board.hit(point).is_some() {
+                return Hit::Reject;
+            }
+        }
+        // Never accept an external file in the disposable preview: a native
+        // move there could otherwise consume an unrelated user's original.
+        let hit = s.desktop.hit(point);
         if !internal && !s.source.layer {
             let target = hit.map_or(&s.source.dir, |id| &s.items[id].source);
             if !crate::check::isolated()
@@ -189,13 +207,27 @@ impl Host for RefCell<State> {
         }
     }
 
-    fn commit(&self, client: Point) -> bool {
-        if self.hit(client, true) != Hit::Layout || !self.can_arrange() || !self.can_commit() {
+    fn commit(&self, client: Point, expected: &Hit, names: &[OsString]) -> bool {
+        // Source validation can pump. Re-hit the pinned destination and
+        // compare the actual drag selection after the last such call.
+        if !self.can_commit() || &self.hit(client, true) != expected {
             return false;
         }
         let mut s = self.borrow_mut();
+        if s.drop_result.is_some() || !s.desktop.selection().map(|i| &s.items[i].source).eq(names) {
+            return false;
+        }
         let point = s.point(client);
-        s.layout_up(point);
+        match expected {
+            Hit::Shelf { .. } => {
+                if let Err(error) = s.commit_shelf_drop(point) {
+                    s.drop_result = Some(DropResult::ShelfError(error));
+                    return false;
+                }
+            }
+            Hit::Layout if !s.desktop.view().auto => s.layout_up(point),
+            _ => return false,
+        }
         true
     }
 
@@ -295,7 +327,8 @@ impl Host for RefCell<State> {
     fn drag_image(&self) -> Option<(Image, Point)> {
         let mut s = self.try_borrow_mut().ok()?;
         let (id, origin) = s.desktop.drag_origin()?;
-        let icon = s.desktop.icon_frame(id).icon;
+        // Dock magnification may already be receding after feedback(None).
+        let icon = s.desktop.drag_icon()?;
         let grip = Point {
             x: origin.x - icon.left,
             y: origin.y - icon.top,
@@ -484,6 +517,7 @@ impl Surface {
         };
         match result {
             None => Ok(()),
+            Some(DropResult::ShelfError(error)) => Err(error),
             Some(DropResult::Erase(done)) => self.finish_file(done, true),
             Some(DropResult::Create(done, points)) => {
                 let targets = if done.as_ref().is_ok_and(|out| out.completed > 0) {
@@ -601,7 +635,7 @@ impl Surface {
 
     // A synthetic missing sample has no IDataObject. It can only participate
     // in layout, never act as an implicit fallback for a rejected file drop.
-    fn placeholder_drag(&self, right: bool, client: Point, released: bool) {
+    fn placeholder_drag(&self, right: bool, client: Point, released: bool, names: &[OsString]) {
         let mut at = POINT {
             x: client.x,
             y: client.y,
@@ -627,7 +661,7 @@ impl Surface {
                 && (!right || ole::confirm_layout(self.hwnd, at))
                 && unsafe { WindowFromPoint(at) } == self.hwnd
             {
-                self.state.commit(client);
+                self.state.commit(client, &Hit::Layout, names);
             }
             self.state.borrow_mut().desktop.cancel();
             Ok(())
@@ -658,7 +692,7 @@ impl Surface {
             if s.desktop.selection().any(|id| s.placeholder(id)) {
                 let right = press.right;
                 drop(s);
-                self.placeholder_drag(right, client, release.is_some());
+                self.placeholder_drag(right, client, release.is_some(), &names);
                 return true;
             }
             let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;

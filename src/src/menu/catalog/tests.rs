@@ -4,6 +4,7 @@ mod background;
 mod collected;
 mod grouped;
 mod integrity;
+mod shelf;
 mod shellcheck;
 use crate::{operations::Operations, settings::Session};
 use std::cell::Cell;
@@ -155,7 +156,7 @@ fn custom_icon_is_a_single_selection_management_command_in_every_style() -> AppR
                     assert_eq!(list.resolve(&native, child.command.unwrap())?, expected);
                 }
                 drop(list);
-                let group = manager::Group::attach(&native, &req, Some(&policy.view), false)?;
+                let group = manager::Group::attach(&native, &req, Some(&policy), false)?;
                 let id = unsafe { GetMenuItemID(group.menu, 0) };
                 if available {
                     assert_eq!(native.selected(id, None, Some(group))?, Some(expected));
@@ -276,7 +277,7 @@ fn root_and_child_visibility_match_across_styles_and_native() -> AppResult<()> {
         }
         req.mode = Mode::Native;
         let controls = files::Session::attach(&shell, &policy, false)?;
-        let group = manager::Group::attach(&shell, &req, Some(&policy.view), false)?;
+        let group = manager::Group::attach(&shell, &req, Some(&policy), false)?;
         let mut filter = Filter::new(&req, &shell, group.menu, &controls, &policy);
         filter.init(shell.popup.0)?;
         let native = entries(&shell)?;
@@ -286,7 +287,7 @@ fn root_and_child_visibility_match_across_styles_and_native() -> AppResult<()> {
         assert_eq!(unsafe { GetMenuItemCount(Some(native[0].child)) }, 1);
         assert!(!filter.allowed(2) && !filter.allowed(3));
         let (complete, _) = menu()?;
-        let _ = manager::Group::attach(&complete, &req, Some(&policy.view), true)?;
+        let _ = manager::Group::attach(&complete, &req, Some(&policy), true)?;
         assert!(entries(&complete)?.iter().any(|entry| entry.id == 2));
         assert_eq!(counts.calls.get(), 0);
         Ok(())

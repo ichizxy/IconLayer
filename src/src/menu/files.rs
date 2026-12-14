@@ -52,6 +52,7 @@ pub(super) fn label(cmd: Command) -> &'static str {
 
 pub(super) struct Policy {
     pub view: Arrangement,
+    pub live: bool,
     pub choices: Vec<(Command, bool)>,
     file_history: Option<(Command, String)>,
     strict: bool,
@@ -80,6 +81,7 @@ impl Policy {
             choices,
             view,
             file_history: None,
+            live: ops.live(),
             strict: !req.layer,
             blank,
         };

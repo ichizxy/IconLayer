@@ -18,6 +18,7 @@ mod reference;
 mod render;
 mod screens;
 mod settings;
+mod shelf;
 mod shell;
 mod snapshot;
 mod text;

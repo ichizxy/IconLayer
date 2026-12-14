@@ -26,6 +26,12 @@ use windows::Win32::{Foundation::HWND, System::Ole::*, UI::WindowsAndMessaging::
 pub enum Hit {
     Reject,
     Layout,
+    // None releases collected items back to the desktop. Pin the exact
+    // insertion gap: a different tab or slot at release is a different hit.
+    Shelf {
+        revision: u64,
+        target: Option<crate::model::board::Insertion>,
+    },
     Shell(OsString),
     // The desktop root has no icon to re-hit. Never resolve it from a path alone.
     Root(crate::snapshot::Bound),
@@ -41,7 +47,7 @@ pub trait Host {
     }
     fn hit(&self, client: Point, internal: bool) -> Hit;
     fn feedback(&self, client: Option<Point>, internal: bool);
-    fn commit(&self, client: Point) -> bool;
+    fn commit(&self, client: Point, expected: &Hit, names: &[OsString]) -> bool;
     fn can_arrange(&self) -> bool {
         true
     }

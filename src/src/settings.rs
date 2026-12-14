@@ -1,5 +1,6 @@
 //! Preferences belong to one surface. Only a daily desktop can open user storage.
 mod catalog;
+pub(crate) mod containers;
 mod organization;
 mod store;
 mod ui;

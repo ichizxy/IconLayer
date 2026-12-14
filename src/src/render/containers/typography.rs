@@ -1,0 +1,168 @@
+use super::*;
+use std::collections::hash_map::Entry;
+use windows::Win32::Graphics::Gdi::{
+    ANTIALIASED_QUALITY, CreateFontIndirectW, DEFAULT_CHARSET, LOGFONTW,
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct Type {
+    pub px: i32,
+    pub ink: Option<u32>,
+    pub strong: bool,
+    pub left: bool,
+    pub alpha: u32,
+}
+
+impl Type {
+    pub fn new(px: i32, ink: Option<u32>) -> Self {
+        Self {
+            px,
+            ink,
+            strong: false,
+            left: false,
+            alpha: 255,
+        }
+    }
+}
+
+#[derive(Hash, Eq, PartialEq)]
+struct Key {
+    name: String,
+    px: i32,
+    ink: Option<u32>,
+    strong: bool,
+    limit: i32,
+}
+
+impl Key {
+    fn scale(&self) -> i32 {
+        // GDI may still return monochrome CJK runs at small sizes. Resolve
+        // these once at twice the requested em. The desktop outline, on
+        // the other hand, must remain exactly one physical pixel wide.
+        if self.ink.is_some() && self.px <= 32 {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+fn resolve(image: Image) -> Image {
+    use surface::mix;
+    let (w, h) = (image.w / 2, image.h / 2);
+    let mut data = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * image.w + x) * 2) as usize;
+            let pair = |i: usize| mix(image.data[i], image.data[i + 1], 128);
+            data.push(mix(pair(i), pair(i + image.w as usize), 128));
+        }
+    }
+    Image { w, h, data }
+}
+
+#[derive(Default)]
+pub(super) struct Cache {
+    family: Option<String>,
+    fonts: HashMap<(i32, bool), text::Font>,
+    widths: HashMap<(String, i32, bool), i32>,
+    glyphs: HashMap<Key, Image>,
+    bytes: usize,
+}
+
+impl Cache {
+    pub fn select(&mut self, font: &text::LabelFont) {
+        if self.family != font.family {
+            *self = Self {
+                family: font.family.clone(),
+                ..Self::default()
+            };
+        }
+    }
+
+    fn font(&mut self, px: i32, strong: bool) -> AppResult<&text::Font> {
+        Ok(match self.fonts.entry((px, strong)) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let mut lf = LOGFONTW {
+                    lfHeight: -px,
+                    lfWeight: if strong { 600 } else { 400 },
+                    lfCharSet: DEFAULT_CHARSET,
+                    lfQuality: ANTIALIASED_QUALITY,
+                    ..Default::default()
+                };
+                let face = self.family.as_deref().unwrap_or("Microsoft YaHei UI");
+                for (slot, ch) in lf.lfFaceName.iter_mut().take(31).zip(face.encode_utf16()) {
+                    *slot = ch;
+                }
+                let font = unsafe { CreateFontIndirectW(&lf) };
+                if font.is_invalid() {
+                    return Err("无法创建收纳盒字体".into());
+                }
+                e.insert(text::Font(font))
+            }
+        })
+    }
+
+    fn raster(&mut self, key: Key) -> AppResult<&Image> {
+        let scale = key.scale();
+        let font = self.font(key.px * scale, key.strong)?;
+        let (line, size) = text::caption(font, &key.name, key.limit)?;
+        let image = text::raster_width(font, size.cy, &[line], false, key.ink, size.cx + 4)?;
+        let image = if scale == 2 { resolve(image) } else { image };
+        let bytes = image.data.len() * 4;
+        if self.glyphs.len() >= 4096 || self.bytes + bytes > 12 << 20 {
+            self.glyphs.clear();
+            self.bytes = 0;
+        }
+        self.bytes += bytes;
+        Ok(self.glyphs.entry(key).or_insert(image))
+    }
+
+    pub fn draw(&mut self, out: &mut Paint<'_>, r: Rect, name: &str, ty: Type) -> AppResult<()> {
+        let Some(clip) = intersection(out.clip, r) else {
+            return Ok(());
+        };
+        if w(r) < 6 || h(r) < 5 || name.is_empty() {
+            return Ok(());
+        }
+        // The full run is independent of motion and available width. Only
+        // clipped names need an additional (cluster-aware) fitted version.
+        let mut key = Key {
+            name: name.to_owned(),
+            px: ty.px.max(1),
+            ink: ty.ink,
+            strong: ty.strong,
+            limit: 2048,
+        };
+        let scale = key.scale();
+        key.limit *= scale;
+        let measure = (key.name.clone(), key.px * scale, key.strong);
+        let full = if let Some(&width) = self.widths.get(&measure) {
+            width
+        } else {
+            let font = self.font(key.px * scale, key.strong)?;
+            let (_, size) = text::caption(font, name, key.limit)?;
+            if self.widths.len() >= 4096 {
+                self.widths.clear();
+            }
+            self.widths.insert(measure, size.cx);
+            size.cx
+        };
+        if full > (w(r) - 4) * scale {
+            key.limit = ((w(r) - 4) / 4 * 4).max(1) * scale;
+        }
+        let mask = if let Some(img) = self.glyphs.get(&key) {
+            img
+        } else {
+            self.raster(key)?
+        };
+        let x = r.left + if ty.left { 0 } else { (w(r) - mask.w) / 2 };
+        let y = r.top + (h(r) - mask.h) / 2 + i32::from(scale == 1);
+        let old = out.clip;
+        out.clip = clip;
+        out.image(mask, x, y, mask.w, mask.h, ty.alpha);
+        out.clip = old;
+        Ok(())
+    }
+}

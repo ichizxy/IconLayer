@@ -232,6 +232,19 @@ fn pump(p: &Probe, deadline: Instant, mut permit: impl FnMut(&MSG) -> bool) -> A
     Ok(())
 }
 
+/// Observe both real wake paths without synthesizing a tick or forcing a paint.
+#[cfg(test)]
+pub(super) fn pump_timer(p: &Probe, deadline: Instant) -> AppResult<Option<(usize, u32, Instant)>> {
+    let mut timer = None;
+    pump(p, deadline, |m| {
+        if m.hwnd == p.window.hwnd && matches!(m.message, WM_TIMER | crate::window::SHELF_WAKE) {
+            timer = Some((m.wParam.0, m.message, Instant::now()));
+        }
+        false
+    })?;
+    Ok(timer)
+}
+
 pub(super) fn wait(
     p: &Probe,
     seconds: u64,

@@ -491,6 +491,7 @@ impl Desktop {
         self.cancel();
         self.pack(order);
         self.remember_visible();
+        self.sync_board();
         Ok(())
     }
 
@@ -512,12 +513,65 @@ impl Desktop {
         }
     }
 
+    /// The native gap filler does not know about panels. Only the freshly
+    /// verified addition may move; collected icons keep their reserved cells.
+    pub(super) fn avoid_panels_for_new_item(&mut self, id: usize) {
+        if self.board.owner(id).is_some() || self.board.hit(self.center(self.cells[id])).is_none() {
+            return;
+        }
+        let occupied: Vec<_> = self
+            .cells
+            .iter()
+            .map(|&c| self.grids[c.screen].footprint(c))
+            .collect();
+        let mut partial = None;
+        let free = slots(&self.grids).find(|&cell| {
+            let grid = &self.grids[cell.screen];
+            let icon = grid.icon(cell);
+            if self.board.hit(icon.middle()).is_some() {
+                return false;
+            }
+            let area = grid.footprint(cell);
+            if occupied.iter().any(|r| r.overlaps(area)) {
+                return false;
+            }
+            // Prefer a clear name and image, but keep a clickable image as
+            // a fallback on a very crowded desktop.
+            partial.get_or_insert(cell);
+            let label = self.geometry_in(id, cell, grid.screen.work, false).label;
+            self.board
+                .frames()
+                .iter()
+                .all(|p| !p.bounds.overlaps(icon) && !p.bounds.overlaps(label))
+        });
+        if let Some(cell) = free.or(partial) {
+            self.cells[id] = cell;
+            self.compact_titles.take();
+            if self.auto_packs() {
+                self.created_spills.insert(id);
+            } else {
+                // Establish just this new item's in-session home. Explorer's
+                // imported homes and the user's grid/auto flags stay intact.
+                self.homes[id] = Some(Home::new(&self.grids[cell.screen].screen, cell));
+            }
+        }
+    }
+
     pub fn select_created(&mut self, id: usize) -> Result<(), String> {
-        if id >= self.cells.len() || !self.view.visible {
-            return Err("missing created item".into());
+        if !self.view.visible
+            || id >= self.cells.len()
+            || self.board.owner(id).is_some() && !self.can_target(id)
+        {
+            return Err("已创建；当前视图尚未显示新项目，请刷新".into());
         }
         self.cancel();
-        self.select(id, Mods::default());
+        self.selected.clear();
+        self.focus = None;
+        self.anchor = None;
+        self.avoid_panels_for_new_item(id);
+        if self.can_target(id) {
+            self.select(id, Mods::default());
+        }
         Ok(())
     }
 
@@ -532,6 +586,7 @@ impl Desktop {
         if next.native.is_none() {
             next.homes.fill(None);
         }
+        let retry_spills = !self.created_spills.is_empty() && next.auto_packs();
         for (id, old) in previous.iter().copied().enumerate() {
             let Some(old) = old else { continue };
             if old >= self.cells.len() || !seen.insert(old) {
@@ -545,6 +600,9 @@ impl Desktop {
             }
             if self.anchor == Some(old) {
                 next.anchor = Some(id);
+            }
+            if retry_spills && self.created_spills.contains(&old) {
+                next.created_spills.insert(id);
             }
             next.homes[id] = self.homes[old].clone();
             if let Some(key) = self.items.get(old).and_then(|item| item.key.as_ref())
@@ -593,6 +651,10 @@ impl Desktop {
         }
         next.focus = next.focus.or_else(|| next.selected.first().copied());
         next.anchor = next.anchor.or(next.focus);
+        if !next.board.enabled() {
+            next.board = std::mem::take(&mut self.board);
+        }
+        next.rebind_board();
         *self = next;
         Ok(())
     }
@@ -666,6 +728,7 @@ impl Desktop {
             grid.titles.clone_from(&text.titles);
         }
         self.compact_titles.take();
+        self.display_names.take();
         self.painted_caption = None;
         self.pinned_title = None;
         Ok(())
@@ -754,6 +817,8 @@ impl Desktop {
             if next.native.is_none() {
                 next.project(None);
             }
+            next.board = std::mem::take(&mut self.board);
+            next.rebind_board();
             *self = next;
             return Ok(());
         }
@@ -888,11 +953,14 @@ impl Desktop {
         self.update_order();
     }
 
-    pub(super) fn update_order(&mut self) {
+    fn auto_packs(&self) -> bool {
         // Explorer's auto flag does not tell us its sort column. Until an
         // explicit in-session sort, its existing holes and order are authoritative.
-        if self.view.auto && (self.native.is_none() || self.view.sort.is_some()) && self.can_pack()
-        {
+        self.view.auto && (self.native.is_none() || self.view.sort.is_some()) && self.can_pack()
+    }
+
+    pub(super) fn update_order(&mut self) {
+        if self.auto_packs() {
             self.pack(&self.sorted());
         } else if self.view.sort.is_some() {
             // A one-off sort must not silently become auto-arrange on
@@ -946,7 +1014,9 @@ impl Desktop {
             for (id, &cell) in self.cells.iter().enumerate() {
                 let work = self.grids[cell.screen].screen.work;
                 let geometry = self.geometry_in(id, cell, work, false);
-                reserve(&mut images, geometry.icon);
+                if self.board.owner(id).is_none() {
+                    reserve(&mut images, geometry.icon);
+                }
                 entries.push(CompactTitle {
                     geometry,
                     shared: false,
@@ -955,7 +1025,7 @@ impl Desktop {
             let mut order: Vec<_> = entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.geometry.visible > 0)
+                .filter(|(id, e)| e.geometry.visible > 0 && self.board.owner(*id).is_none())
                 .map(|(id, e)| {
                     let other = e
                         .geometry
@@ -985,7 +1055,11 @@ impl Desktop {
     }
 
     pub(super) fn share_title(&self, a: usize, b: usize) -> bool {
-        if self.hide_labels || self.native.is_none() {
+        if self.hide_labels
+            || self.native.is_none()
+            || self.board.owner(a).is_some()
+            || self.board.owner(b).is_some()
+        {
             return false;
         }
         let slots = self.compact_titles();
@@ -1021,7 +1095,8 @@ impl Desktop {
             let active = self
                 .hot
                 .or(self.focus)
-                .or_else(|| self.selected.first().copied());
+                .or_else(|| self.selected.first().copied())
+                .filter(|&i| self.board.owner(i).is_none());
             if active != Some(id)
                 && (slots[id].shared
                     || active.is_some_and(|a| {
@@ -1301,7 +1376,7 @@ impl Desktop {
         self.drop_groups(&mut cells, id, origin, p);
         // A finer-pitch monitor must not move independently while the
         // grabbed icon still snaps to its original cell.
-        if cells[id] == old {
+        if cells[id] == old && self.held_slots().is_none() {
             return self.cells.clone();
         }
         if self.native.is_some() {

@@ -231,30 +231,7 @@ impl IRawElementProviderFragmentRoot_Impl for List_Impl {
         if !tree.bounds.contains(point) {
             return Err(S_FALSE.into());
         }
-        // Use the exact extra strip rather than expanding the item's
-        // bounding box across the clickable centres of the whole row.
-        if let Some((index, rect)) = tree.view.caption
-            && rect.contains(point)
-            && let Some(i) = tree.view.icons.iter().position(|item| item.index == index)
-        {
-            return fragment(&self.shared, tree.order[i]);
-        }
-        // Reading order is independent of paint order. A single selection
-        // may still be compact during a marquee or Ctrl+arrow navigation.
-        let hit = tree
-            .view
-            .icons
-            .iter()
-            .zip(&tree.order)
-            .filter_map(|(icon, &id)| {
-                let rank = icon
-                    .layer
-                    .rank(icon.index, icon.rect, icon.native_image, point)?;
-                Some((rank, id))
-            })
-            .max()
-            .map_or(ROOT, |(_, id)| id);
-        fragment(&self.shared, hit)
+        fragment(&self.shared, tree.at(point))
     }
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
         let tree = self.shared.tree(ROOT)?;

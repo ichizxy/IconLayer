@@ -188,7 +188,7 @@ fn legacy_background_binding_cannot_be_reassigned_or_bypass_policy() -> AppResul
         for complete in [false, true] {
             let (shell, verbs) = background(&req, &policy)?;
             let controls = files::Session::attach(&shell, &policy, true)?;
-            let group = manager::Group::attach(&shell, &req, Some(&policy.view), complete)?;
+            let group = manager::Group::attach(&shell, &req, Some(&policy), complete)?;
             let selected = || shell.selected(FIRST, Some(&controls), Some(group));
             assert!(matches!(
                 selected()?,
@@ -424,7 +424,7 @@ fn layout_and_file_history_have_distinct_owners_and_keep_visibility_keys() -> Ap
                 for complete in [false, true] {
                     let (shell, verbs) = background(&req, &policy)?;
                     let controls = files::Session::attach(&shell, &policy, true)?;
-                    let group = manager::Group::attach(&shell, &req, Some(&policy.view), complete)?;
+                    let group = manager::Group::attach(&shell, &req, Some(&policy), complete)?;
                     let root = shell.popup.0;
                     let mut filter = Filter::new(&req, &shell, group.menu, &controls, &policy);
                     if !complete {

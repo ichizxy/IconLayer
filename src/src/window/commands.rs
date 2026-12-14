@@ -16,10 +16,24 @@ pub(super) struct PendingRename {
 
 impl Surface {
     pub(super) fn execute(&self, action: Action, root: &Bound, revision: u64) -> AppResult<()> {
+        self.execute_request(action, root, revision, None)
+    }
+
+    pub(super) fn execute_request(
+        &self,
+        action: Action,
+        root: &Bound,
+        revision: u64,
+        request: Option<(containers::Context, &[Bound], POINT)>,
+    ) -> AppResult<()> {
         if crate::check::isolated() {
             crate::menu::probe::integration::commit(action, self.state.borrow().items.len());
         }
         match action {
+            Action::Shelf(command) => {
+                let (ctx, items, at) = request.ok_or("收纳请求已过期")?;
+                self.shelf_action(command, ctx, items, at)
+            }
             Action::File(cmd) => {
                 let items = if matches!(
                     cmd,
@@ -65,11 +79,10 @@ impl Surface {
                         })
                         .ok_or("已创建；当前视图尚未显示新项目，请刷新")?;
                     s.desktop.select_created(id)?;
-                    s.desktop
-                        .frames()
-                        .into_iter()
-                        .find(|f| f.id == id)
-                        .ok_or("项目不可见")?
+                    // The owned EDIT popup remains usable above a panel even
+                    // when no exposed cell is free. Only the validated new
+                    // object gets this anchor; hidden files stay unselected.
+                    s.desktop.icon_frame(id)
                 };
                 self.redraw();
                 self.rename_item(&created, &frame, revision)

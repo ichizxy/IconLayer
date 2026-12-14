@@ -152,6 +152,31 @@ impl Desktop {
     }
 
     fn shadows(&self, id: usize, origin: Point, p: Point) -> Vec<Shadow> {
+        // A mixed selection has neither a common grid nor a common DPI.
+        // Keep every physical offset from the press until the actual drop.
+        if let Some(slots) = self.held_slots() {
+            return std::iter::once(id)
+                .chain(self.selected.iter().copied().filter(|&i| i != id))
+                .map(|id| {
+                    let cell = self.cells[id];
+                    let slot = slots.get(&id);
+                    let start = slot.map_or_else(|| self.center(cell), |s| s.icon.middle());
+                    let center = Point {
+                        x: start.x.saturating_add(p.x.saturating_sub(origin.x)),
+                        y: start.y.saturating_add(p.y.saturating_sub(origin.y)),
+                    };
+                    let screen = self.nearest_grid(center).unwrap_or(cell.screen);
+                    let size = self.grids[cell.screen].m.icon;
+                    Shadow {
+                        id,
+                        screen,
+                        center,
+                        size: slot.map_or(size, |s| s.icon.right - s.icon.left),
+                        image_size: slot.map_or(size, |s| s.image_size),
+                    }
+                })
+                .collect();
+        }
         let group = self.projected_group(id, origin, p);
         let mut shadows = Vec::with_capacity(self.selected.len());
         // Keep each original shape together at the outside of the desktop.
@@ -230,6 +255,22 @@ impl Desktop {
         let start = frames.len();
         let area = self.drag_area();
         for s in self.shadows(id, origin, p) {
+            if let Some(slot) = self.held_slots().and_then(|slots| slots.get(&s.id)) {
+                let mut frame = self.slot_frame(slot);
+                for r in [&mut frame.icon, &mut frame.label, &mut frame.bounds] {
+                    let dx = p.x.saturating_sub(origin.x);
+                    let dy = p.y.saturating_sub(origin.y);
+                    r.left = r.left.saturating_add(dx);
+                    r.right = r.right.saturating_add(dx);
+                    r.top = r.top.saturating_add(dy);
+                    r.bottom = r.bottom.saturating_add(dy);
+                }
+                frame.ghost = true;
+                frame.hot = false;
+                frame.focused = false;
+                frames.push(frame);
+                continue;
+            }
             let g = &self.grids[s.screen];
             let image = Point {
                 x: s.center.x - g.m.icon / 2,
@@ -270,6 +311,28 @@ impl Desktop {
     }
 
     pub(super) fn drop_groups(&self, cells: &mut [Cell], id: usize, origin: Point, p: Point) {
+        if self.held_slots().is_some() {
+            // The old desktop cells may even be on a disconnected monitor.
+            // Snap projected centers, prioritising the grabbed item when a
+            // tightly packed Dock would put two icons in the same grid slot.
+            let mut taken = BTreeSet::new();
+            for s in self.shadows(id, origin, p) {
+                let target = &self.grids[s.screen];
+                if target.cols == 0 || target.rows == 0 {
+                    continue;
+                }
+                if !self.view.grid {
+                    cells[s.id] = target.free(s.screen, s.center);
+                } else if let Some(c) = slots(&self.grids)
+                    .filter(|c| c.screen == s.screen && !taken.contains(c))
+                    .min_by_key(|&c| distance(self.center(c), s.center))
+                {
+                    cells[s.id] = c;
+                    taken.insert(c);
+                }
+            }
+            return;
+        }
         if let Some((screen, desired)) = self.projected_group(id, origin, p) {
             let members =
                 std::iter::once(id).chain(self.selected.iter().copied().filter(|&i| i != id));
@@ -313,9 +376,10 @@ impl Desktop {
             return;
         }
         self.cancel();
-        self.select_item(first);
+        self.select(first, Mods::default());
         self.selected.extend(created.iter().map(|&(id, _)| id));
         if self.view.auto {
+            self.sync_board();
             return;
         }
         // A rescan only provisionally places the new rows. Unreserve the
@@ -353,9 +417,11 @@ impl Desktop {
         // An imported free layout can be denser than its grid. If exact
         // placements exhausted all slots, keep the original valid batch.
         let Some(cells) = cells.into_iter().collect::<Option<Vec<_>>>() else {
+            self.sync_board();
             return;
         };
         self.commit_drag(cells);
+        self.sync_board();
         // The single undoable operation is the file creation, not an
         // artificial layout move of its freshly inserted rows.
         self.clear_history();

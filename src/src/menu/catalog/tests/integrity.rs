@@ -43,7 +43,7 @@ fn revisiting_filtered_siblings_and_rebuilding_with_reused_ids() -> AppResult<()
         }
         session.commit(prefs)?;
         let controls = files::Session::attach(&shell, &policy, false)?;
-        let group = manager::Group::attach(&shell, &req, Some(&policy.view), false)?;
+        let group = manager::Group::attach(&shell, &req, Some(&policy), false)?;
         let mut filter = Filter::new(&req, &shell, group.menu, &controls, &policy);
         let provider = Provider::new(&shell.context);
         let ids = || -> AppResult<_> { layout::ids(child) };
@@ -123,7 +123,7 @@ fn reattached_popup_is_owned_by_its_live_parent() -> AppResult<()> {
             .insert((scope, top[1].as_ref().unwrap().key.clone()));
         session.commit(prefs)?;
         let controls = files::Session::attach(&shell, &policy, false)?;
-        let group = manager::Group::attach(&shell, &req, Some(&policy.view), false)?;
+        let group = manager::Group::attach(&shell, &req, Some(&policy), false)?;
         let mut filter = Filter::new(&req, &shell, group.menu, &controls, &policy);
         session.in_menu(|| -> AppResult<()> {
             filter.init(root)?;

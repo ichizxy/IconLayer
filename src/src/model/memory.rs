@@ -251,7 +251,7 @@ impl Desktop {
         self.revision
     }
     pub fn focus(&self) -> Option<usize> {
-        self.focus.filter(|_| self.view.visible)
+        self.focus.filter(|&id| self.can_target(id))
     }
     pub fn clear_history(&mut self) {
         self.history = History::default();
@@ -304,6 +304,7 @@ impl Desktop {
         }
         self.anchor = self.focus;
         self.project(None);
+        self.sync_board();
         Ok(())
     }
 
@@ -537,6 +538,7 @@ impl Desktop {
                     self.reproject();
                 }
                 self.revision = self.revision.wrapping_add(1);
+                self.sync_board();
                 return Ok(true);
             }
             Reset => {
@@ -574,6 +576,7 @@ impl Desktop {
                 self.reproject();
             }
         }
+        self.sync_board();
         Ok(self.changed(prior))
     }
 }

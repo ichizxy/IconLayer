@@ -1,6 +1,7 @@
 //! Classic Shell menus. Extensions own their text, drawing and verbs.
 //! The surface owns the top-level menu, layout actions and mode selector.
 mod catalog;
+pub(crate) mod containers;
 pub mod create;
 mod files;
 mod layout;
@@ -9,7 +10,7 @@ mod mirror;
 mod mode;
 pub(crate) use catalog::{default_entries, history_keys};
 pub mod probe;
-pub use catalog::Action;
+pub use catalog::{Action, ShelfAction};
 use catalog::{Catalog, Choice};
 pub(crate) use layout::Arrangement;
 pub use mode::{Mode, Source, choose_mode, parse};
@@ -121,7 +122,11 @@ pub fn forward(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         .with_borrow(Clone::clone)
         .filter(|r| r.owner == owner)?;
     let ours = |h: usize| {
-        h == active.group.selector.0 as usize
+        active
+            .group
+            .shelf
+            .is_some_and(|(menu, _)| menu.0 as usize == h)
+            || h == active.group.selector.0 as usize
             || h == active.group.menu.0 as usize
             || active
                 .layout
@@ -325,7 +330,7 @@ impl Native {
             self.popup.0,
             unsafe { GetMenuItemCount(Some(self.popup.0)) } - 1,
         );
-        let group = manager::Group::attach(self, req, policy.map(|p| &p.view), complete)?;
+        let group = manager::Group::attach(self, req, policy, complete)?;
         let selector = group.selector;
         let filter =
             controls
@@ -804,6 +809,13 @@ impl Request<'_> {
                 drop(projection);
                 drop(shell);
                 validate()?;
+                if let Action::Shelf(command) = action
+                    && !manager::shelf_items(self, operations.live())
+                        .iter()
+                        .any(|row| row.action == command)
+                {
+                    return Err("收纳命令已不可用".into());
+                }
                 report.count = 1;
                 use crate::operations::Command::*;
                 let action = match action {

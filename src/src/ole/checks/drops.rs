@@ -9,6 +9,8 @@ use crate::{
 use std::ffi::OsStr;
 use windows::Win32::System::{DataExchange::RegisterClipboardFormatW, Memory::*};
 
+mod shelf;
+
 thread_local! {
     static BIN: RefCell<Option<Bound>> = const {RefCell::new(None)};
 }
@@ -572,7 +574,7 @@ impl Host for Bin {
         Hit::Shell(self.bucket.source.clone())
     }
     fn feedback(&self, _: Option<Point>, _: bool) {}
-    fn commit(&self, _: Point) -> bool {
+    fn commit(&self, _: Point, _: &Hit, _: &[OsString]) -> bool {
         unreachable!()
     }
     fn can_recycle(&self, external: Option<&[Bound]>, permanent: bool) -> bool {

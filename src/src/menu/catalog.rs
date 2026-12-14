@@ -17,7 +17,16 @@ pub(super) use visibility::scope;
 pub(crate) use visibility::{default_entries, history_keys};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShelfAction {
+    CreateBox,
+    CreateDock,
+    Collect,
+    Manage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    Shelf(ShelfAction),
     CustomizeIcon,
     Settings,
     Refresh,
@@ -49,6 +58,12 @@ impl Choice {
             Self::System => "system",
             Self::Switch(mode) => mode.name(),
             Self::Application(action) => match action {
+                Action::Shelf(command) => match command {
+                    ShelfAction::CreateBox => "shelf-create-box",
+                    ShelfAction::CreateDock => "shelf-create-dock",
+                    ShelfAction::Collect => "shelf-collect",
+                    ShelfAction::Manage => "shelf-manage",
+                },
                 Action::Settings => "settings",
                 Action::CustomizeIcon => "customize-icon",
                 Action::Refresh => "refresh",

@@ -37,6 +37,17 @@ enum Blank {
     Link,
 }
 
+// Namespace icons only advertise LINK. For a *local* layout move this
+// is an OLE handshake, never a request to create a shortcut.
+fn layout_effect(files: bool, allowed: DROPEFFECT) -> DROPEFFECT {
+    allowed
+        & if files {
+            DROPEFFECT_MOVE
+        } else {
+            DROPEFFECT_LINK
+        }
+}
+
 impl Blank {
     fn intent(keys: MODIFIERKEYS_FLAGS) -> Self {
         if keys.0 & MK_ALT != 0 || keys.contains(MK_CONTROL | MK_SHIFT) {
@@ -50,15 +61,7 @@ impl Blank {
 
     fn effect(self, host: &dyn Host, files: bool, allowed: DROPEFFECT) -> DROPEFFECT {
         match self {
-            Self::Arrange if host.can_arrange() => {
-                // A virtual icon can move in the view, never on disk.
-                allowed
-                    & if files {
-                        DROPEFFECT_MOVE
-                    } else {
-                        DROPEFFECT_LINK
-                    }
-            }
+            Self::Arrange if host.can_arrange() => layout_effect(files, allowed),
             Self::Copy if files && host.can_create() => allowed & DROPEFFECT_COPY,
             Self::Link if files && host.can_create() => allowed & DROPEFFECT_LINK,
             _ => DROPEFFECT_NONE,
@@ -188,7 +191,13 @@ impl Incoming {
         }
         self.keys = event.keys;
         if allowed != DROPEFFECT_NONE && state.valid(epoch) {
-            if self.hit == Hit::Layout && self.internal {
+            if self.internal && matches!(self.hit, Hit::Shelf { .. }) {
+                // A shelf has no directory. Neither modifiers nor automatic
+                // desktop arrangement can turn this into a file operation.
+                if let Some(sources) = &self.sources {
+                    self.effect = layout_effect(sources.allowed() == EFFECTS, allowed);
+                }
+            } else if self.hit == Hit::Layout && self.internal {
                 let files = self
                     .sources
                     .as_ref()
@@ -232,10 +241,11 @@ impl Incoming {
             return;
         }
         let accepted = self.effect != DROPEFFECT_NONE;
-        let layout = accepted && self.hit == Hit::Layout && host.can_arrange();
+        let shelf = matches!(self.hit, Hit::Shelf { .. });
+        let layout = accepted && (shelf || self.hit == Hit::Layout && host.can_arrange());
         state
             .layout
-            .set(layout && self.blank == Some(Blank::Arrange));
+            .set(layout && (shelf || self.blank == Some(Blank::Arrange)));
         host.feedback(pos.filter(|_| accepted), self.internal);
         if self.sources.is_some() && state.valid(epoch) {
             self.preview.update(
@@ -270,6 +280,12 @@ impl Incoming {
         }
         let files = sources.allowed() == EFFECTS;
         let mut choice = self.blank;
+        if self.right
+            && matches!(self.hit, Hit::Shelf { .. })
+            && !confirm_layout(state.hwnd, screen(event.pt))
+        {
+            return None;
+        }
         if self.right && choice.is_some() {
             let options = [Blank::Arrange, Blank::Copy, Blank::Link]
                 .into_iter()
@@ -316,14 +332,19 @@ impl Incoming {
         {
             return None;
         }
-        let effect = if self.internal && self.hit == Hit::Layout {
+        let effect = if self.internal && matches!(self.hit, Hit::Shelf { .. }) {
+            if !state.can_commit(epoch) || !host.commit(pos, &self.hit, &sources.names()) {
+                return None;
+            }
+            self.effect
+        } else if self.internal && self.hit == Hit::Layout {
             let choice = choice?;
             let effect = choice.effect(host.as_ref(), files, allowed);
             if effect == DROPEFFECT_NONE || !state.can_commit(epoch) {
                 return None;
             }
             let done = match choice {
-                Blank::Arrange => host.commit(pos),
+                Blank::Arrange => host.commit(pos, &self.hit, &sources.names()),
                 Blank::Copy | Blank::Link => {
                     host.create(&sources.names(), pos, choice == Blank::Link, &|| {
                         state.valid(epoch)
