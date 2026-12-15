@@ -2,12 +2,12 @@
 
 **试用第五套设计「液态」**：在项目根目录用 Windows PowerShell 5.1 / PowerShell 7 运行 `.\src\tools\Preview-Motion.ps1`，按 **5**。样本预览不读取壁纸。只有主动选择壁纸试镜才会请求播放器画面。两个入口都不接管桌面，也不保存设置。
 
-| 从当前源码运行 | 已有 icon-layer.exe 时单独传入 | 双击已有版本 |
+| 从当前源码运行 | 已有 icon-layer.exe 或 IconLayer.exe 时单独传入 | 旧版附带启动脚本时 |
 | --- | --- | --- |
-| `.\src\tools\Preview-Motion.ps1` | `--preview-motion` | [样本预览](../../target/FrostLive/Preview.cmd) |
-| `.\src\tools\Preview-Motion.ps1 -Wallpaper` | `--preview-wallpaper` | [壁纸试镜](../../target/FrostLive/Wallpaper.cmd) |
+| `.\src\tools\Preview-Motion.ps1` | `--preview-motion` | `Preview.cmd` |
+| `.\src\tools\Preview-Motion.ps1 -Wallpaper` | `--preview-wallpaper` | `Wallpaper.cmd` |
 
-两个 `.cmd` 只启动同目录的 `icon-layer.exe`，不随源码更新，旧版可能没有液态。
+发行版 `IconLayer.exe` 无参运行会接管真实桌面，预览时务必传入表中参数。两个 `.cmd` 只启动同目录的 `icon-layer.exe`，不随源码更新，旧版可能没有液态。
 
 ## 样本预览
 
@@ -48,7 +48,7 @@ $board = .\src\tools\Export-Motion.ps1 -Design Liquid
 Invoke-Item "$board\index.html"
 ```
 
-单轨 `-Design` 可选 `Island`（默认）、`Deck`、`Index`、`Frost`、`Liquid`。播放器暂停后用 ← / → 单步。帧号从 0 起，在液态快速样式的地址末尾加 `#frame=183&design=liquid` 可直达回拖起点；单轨可省略 `&design=liquid`。
+单轨 `-Design` 默认 `Island`。按 Tab 补全，或运行 `.\src\tools\Get-MotionDesign.ps1` 查看参数名（`variant`）、书签 ID 和显示名。播放器暂停后用 ← / → 单步。帧号从 0 起，在液态快速样式的地址末尾加 `#frame=183&design=liquid` 可直达回拖起点；单轨可省略 `&design=liquid`。
 
 | 轨道 | 默认 120 Hz、144 DPI 下看哪里 | 每套设计的输出 |
 | --- | --- | --- |
@@ -83,7 +83,7 @@ $probe.metrics | Format-Table
 
 第一次在独立的非输入桌面上用样本驱动真实分层窗口和消息队列；第二次用同一份数据重算预算。计时截止到 `UpdateLayeredWindow` 成功返回，不含 DWM 合成和显示器呈现。**提交频率不是显示 FPS，超预算也不能证明丢帧。**
 
-- 与导出共用五个设计名，默认 `Island`。默认 release，`-Dev` 用开发构建。比较版本时先对齐 `session` 里的设计、构建、显示器、画布大小和目标 DPI。
+- 与导出共用 `-Design` 选项，默认 `Island`。默认 release，`-Dev` 用开发构建。比较版本时先对齐 `session` 里的设计、构建、显示器、画布大小和目标 DPI。
 - `-Layout Adaptive`（默认）用 34 个样本，需一个至少 864 × 480 DIP 的工作区。`-Layout Reference` 用 91 个样本并跨屏拖动，要求原双屏布局：总计 5120 × 1440，两屏均为 144 DPI，工作区左沿分别为 0、2560。
 - `-BudgetHz` 默认 144，可选 24–480。它只改比较阈值（120 Hz 约 8.33 ms），不改刷新率或定时器。原始 CSV 的 `_us` 是微秒；摘要的 p50 / p95 是毫秒，按最近秩取值，`over_budget` 是超过阈值的样本数。
 - 先看 `timer.draw+ulw` 的 p95，再分看 `timer.draw` 和 `timer.ulw`，按 `scene_draw_ulw` 定位场景。`drag.post_to_ulw` 从拖动消息投递起算，包含排队时间。
@@ -106,7 +106,7 @@ $probe.metrics | Format-Table
 ## 测量霜璃窗口的连续折返
 
 ```powershell
-cargo test --manifest-path src/Cargo.toml --target-dir target --release --offline --locked -j2 measure_frost_motion -- --ignored --nocapture --test-threads=1
+cargo test --manifest-path src/Cargo.toml --target-dir target --release --offline --locked -j2 -p icon-layer measure_frost_motion -- --ignored --nocapture --test-threads=1
 ```
 
 在刷新率最高的可用工作区，用非输入桌面的样本窗口分别切光、切换全局分段、拖动透明度轨。每组 12 次直接输入，最多 11 次折返。只有换向时弹簧仍在运动，且前后两段都采到沿目标方向的位移，才计入 `reversals`。系统动画不可用、高对比度或无法确认显示模式时会报错，不改系统设置。
@@ -115,39 +115,40 @@ cargo test --manifest-path src/Cargo.toml --target-dir target --release --offlin
 
 ## 扩展设计：以液态为例
 
-1. 在 [ui-core](../src/ui_core/lib.rs) 的 `Design`、`ALL` 和 `registration` 注册变体、稳定 ID、显示名和布局族，如 `Liquid`、`liquid`、「液态」、`Family::Island`。持久化用 `id()` / `from_id()`，不用显示名或序号。保留首装 `INITIAL` 和三轨 `LEGACY` 的语义。
+1. 在 [designs.tsv](../src/ui_core/designs.tsv) 末尾追加一行（UTF-8，制表符分隔）：变体名、稳定 ID、显示名、布局族、壁纸模糊能力、是否参与旧版三轨。新设计最后一列填 `false`。例如液态是 `Liquid / liquid / 液态 / Island / false / false`。[构建脚本](../src/ui_core/build.rs) 生成 `Design`、`ALL`、`LEGACY` 和注册信息。持久化用 `id()` / `from_id()`，不用显示名或序号；保留[首装和旧偏好默认值](../src/ui_core/lib.rs)。
 2. 对照[液态](../src/ui_core/themes/liquid.rs)和[霜璃](../src/ui_core/themes/frost.rs)的 `colors`（明暗色）、`material`（角色材质）、`glass`（光学参数）与 `tune`（盒体动效）。液态还定义控件弹簧 `spring`。共用入口：
    - [Design::colors](../src/ui_core/colors.rs) 选择配色，`Design::resolve` 按 `Role` 和 `Interaction` 返回颜色、圆角和材质。
    - [Material::glass](../src/ui_core/themes.rs) 将 `Polished` 映射到液态、`Frosted` 映射到霜璃。着色权重不替代用户透明度。
    - [Control::spring 与 Design::panel_motion](../src/ui_core/motion.rs) 分别提供控件弹簧和盒体动效参数。
-3. [Design::initial_panel_colors()](../src/ui_core/lib.rs) 只在[首次生成](../src/window/containers/placement.rs)、[新建](../src/window/containers/actions.rs)或[恢复默认样式](../src/settings/containers/values.rs)时提供底色和强调色。之后颜色归收纳盒或 Dock 所有。切换设计时不要按色值推断默认色，手动选用旧版蓝色也要保留。
-4. 在 `capabilities()` 中声明支持的效果。共用布局或玻璃材质不会获得壁纸采样权限。液态的 `wallpaper_blur` 为 `false`；只有霜璃支持，仍需正式宿主检查授权和运行条件。
-5. [预览输入](../src/motion_preview/input.rs)调用 [rail::shortcut](../src/motion_preview/rail.rs)，按 `Design::ALL` 顺序自动映射主键盘和小键盘数字（最多 9 套）。把新主题追加到末尾，核对既有按键不变。同步更新[脚本帮助](Preview-Motion.ps1)、[导出](Export-Motion.ps1)与[测量](Measure-Motion.ps1)的 `-Design` 选项、测量日志的设计名和[离线播放器](motion-viewer.html)的名称与书签解析。先跑下方定向测试，再用同参数单轨对比。
+3. [Design::initial_panel_colors()](../src/ui_core/lib.rs) 只在[首次生成或新建](../src/desktop_core/shelf/placement.rs)、[恢复默认样式](../src/desktop_core/shelf/edit.rs)时提供底色和强调色。两条路径共用 `Style::reset`，重置按钮由[收纳表单](../src/desktop_core/shelf/form.rs)派发。之后颜色归收纳盒或 Dock 所有。切换设计时不要按色值推断默认色，手动选用旧版蓝色也要保留。
+4. 共用布局或玻璃材质不会获得壁纸采样权限。液态的 `wallpaper_blur` 为 `false`；只有霜璃支持，仍需正式宿主检查授权和运行条件。
+5. [预览输入](../src/motion_preview/input.rs)调用 [rail::shortcut](../src/motion_preview/rail.rs)，按 `Design::ALL` 顺序自动映射主键盘和小键盘数字（最多 9 套）。核对既有按键，更新[预览帮助](Preview-Motion.ps1)和[兼容性断言](../src/settings/tests.rs)。[导出](Export-Motion.ps1)与[测量](Measure-Motion.ps1)通过 [Get-MotionDesign.ps1](Get-MotionDesign.ps1) 读取同一份 TSV；导出时把轨道 ID 和显示名写入[离线播放器](motion-viewer.html)，回放时无需源码或联网。先跑下方定向测试，再用同参数单轨对比。
 
 | 要改什么 | 入口与约束 |
 | --- | --- |
 | 设置与滑轨 | 两种设置窗的[窗顶拖动](../src/settings/frame/drag.rs)按当前屏幕指针定位，松手取抬起点，Esc 撤回移动。关闭按钮、系统菜单和键盘移动保留原生行为。[Controls](../src/settings/motion.rs) 先处理 `message`，切设计用 `set_design`，系统设置变化时调用 `preferences`。[宿主](../src/settings/theme/controls/value.rs)保留命中、焦点和键盘，把原生滑块几何传给 [Slider / Painter](../src/ui_core/slider.rs)，拖尾不改变实际抓点。 |
 | 弹性和调度 | [Spring](../src/ui_core/spring.rs) 的 `response_ms` 是无阻尼周期，不是结束时刻。`retarget` 先按旧目标推进到输入时刻，再保留速度换向。每窗共用一个按需唤醒的 [FrameClock](../src/animation/clock.rs)，同帧取同一 `Instant`。`tick` 返回 false 时仍画最后一帧，之后不再申请唤醒；停用后也让 `take` 排空过期消息。 |
 | 快速样式 | 数值先写入[草稿](../src/settings/containers/palette.rs)，动画只追随它。[Frame::layout](../src/settings/containers/palette/frame.rs) 用同一 `QUICK` 节点展开和收起，[输入](../src/settings/containers/palette/input.rs)与[绘制](../src/settings/containers/palette/paint.rs)共用[当帧投影](../src/ui_core/scene.rs)。改变[输入序列](../src/settings/containers/palette/tests.rs)时同步 [Write-Viewer](Export-Motion.ps1) 的帧号。 |
-| 收纳盒和 Dock | [Board](../src/model/board/motion.rs) 从当前几何重定向，按折叠、预览和换页分别推进。[液态拖拽](../src/model/board/liquid.rs) 把黏连与实际抓点分开，[玻璃边缘](../src/render/containers/surface/optics.rs) 只折射程序自有的不透明背景，不抓取其他窗口。调输入序列看[离线时间轴](../src/check/visual/motion/scene.rs)。 |
+| 收纳盒和 Dock | [Board](../src/desktop_core/model/board/motion.rs) 从当前几何重定向，按折叠、预览和换页分别推进。[液态拖拽](../src/desktop_core/model/board/liquid.rs) 把黏连与实际抓点分开，[玻璃边缘](../src/ui_core/material/cpu/optics.rs) 只折射程序自有的不透明背景，不抓取其他窗口。调输入序列看[离线时间轴](../src/check/visual/motion/scene.rs)。 |
 
 Windows 的「动画效果」开关由 `SPI_GETCLIENTAREAANIMATION` 读取；关闭动画或启用高对比度时，预览和设置控件直接到位。收纳盒「动效」时长设为 0 也会停用该盒的快速样式过渡。无悬停时直接展开、点标签。
 
-针对性检查（项目根目录，覆盖内核、弹簧反向与采样、预览交互、快速样式几何及五套设计的编辑流程）：
+在项目根目录核对清单顺序，先测动效涉及的两个库，再运行 Windows 宿主的定向测试。改动跨库边界时，按[设计指南的验证入口](../../设计指南.md#验证入口)检查五个库及完整工作区。
 
 ```powershell
-cargo test --manifest-path src/Cargo.toml --target-dir target --offline --locked -p ui-core
-cargo test --manifest-path src/Cargo.toml --target-dir target --offline --locked animation::tests::
-cargo test --manifest-path src/Cargo.toml --target-dir target --offline --locked motion_preview::tests:: -- --test-threads=1
-cargo test --manifest-path src/Cargo.toml --target-dir target --offline --locked settings::containers::palette::tests::scene:: -- --test-threads=1
-cargo test --manifest-path src/Cargo.toml --target-dir target --offline --locked settings::containers::palette::tests::design_sessions -- --exact --test-threads=1
+.\src\tools\Get-MotionDesign.ps1
+cargo test --manifest-path src/Cargo.toml --target-dir target --offline --locked -p desktop-core -p ui-core
+cargo test --manifest-path src/Cargo.toml --target-dir target --offline --locked -p icon-layer animation::tests::
+cargo test --manifest-path src/Cargo.toml --target-dir target --offline --locked -p icon-layer motion_preview::tests:: -- --test-threads=1
+cargo test --manifest-path src/Cargo.toml --target-dir target --offline --locked -p icon-layer settings::containers::palette::tests::scene:: -- --test-threads=1
+cargo test --manifest-path src/Cargo.toml --target-dir target --offline --locked -p icon-layer settings::containers::palette::tests::design_sessions -- --exact --test-threads=1
 ```
 
 ## 为什么保留 Win32
 
 五套设计共用业务命令和同一份草稿。浮岛借鉴 [Live Activities](https://developer.apple.com/design/human-interface-guidelines/live-activities) 的紧凑与展开状态；调音台借鉴 [OP-1](https://teenage.engineering/guides/op-1/original/layout) 和 [iced_audio](https://github.com/iced-rs/iced_audio)，让刻度、推子和数字共用一个值；索引参考 [WinUI Gallery](https://github.com/microsoft/WinUI-Gallery) 的导航布局。
 
-[ui-core 的唯一依赖](../src/ui_core/Cargo.toml)是 [springs 0.1.2](https://docs.rs/springs/0.1.2/springs/)（[MIT 声明](../THIRD-PARTY-NOTICES.md)）。它按实际经过时间推进弹簧，直接嵌入已有 Rust 消息循环。离线播放器独立于程序，应用不加载 WebView。其余方案只作对照：
+[ui-core 的两个直接依赖](../src/ui_core/Cargo.toml)分工明确：[springs 0.1.2](https://docs.rs/springs/0.1.2/springs/)（[MIT 声明](../THIRD-PARTY-NOTICES.md)）按实际经过时间推进弹簧，直接嵌入已有 Rust 消息循环；`unicode-segmentation` 让[标签布局](../src/ui_core/text.rs)按字素簇断行和截断。离线播放器独立于程序，应用不加载 WebView。其余方案只作对照：
 
 | 参考 | 取舍 |
 | --- | --- |
