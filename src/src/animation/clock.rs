@@ -8,6 +8,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+pub(crate) use ui_core::Cadence;
 use windows::{
     Win32::{
         Foundation::{HANDLE, HWND, LPARAM, RECT, WPARAM},
@@ -19,38 +20,6 @@ use windows::{
     },
     core::{BOOL, Owned},
 };
-
-#[derive(Clone, Copy)]
-pub(crate) struct Cadence {
-    pub(crate) period: Duration,
-    pub(crate) due: Instant,
-    pub(crate) recheck: Instant,
-}
-
-impl Cadence {
-    // Keep small dispatch/paint delays out of the next deadline. After a
-    // stall, start a fresh interval rather than firing catch-up samples.
-    // The animation still receives real elapsed time, never this period.
-    pub(crate) fn next(last: Option<Self>, now: Instant, hz: impl FnOnce() -> u32) -> Self {
-        let (period, recheck) = match last {
-            Some(c) if now < c.recheck => (c.period, c.recheck),
-            // Child windows can miss WM_DISPLAYCHANGE. Probe on motion
-            // start and during long gestures, never on an idle timer.
-            _ => (
-                Duration::from_secs_f64(1. / f64::from(hz())),
-                now + Duration::from_secs(1),
-            ),
-        };
-        let anchor = last
-            .filter(|c| c.period == period && now <= c.due + period / 2)
-            .map_or(now, |c| c.due);
-        Self {
-            period,
-            due: anchor + period,
-            recheck,
-        }
-    }
-}
 
 // animation_hz follows the fastest *overlapping* display, not necessarily
 // the one holding the center of the window. Cache rectangles only on drag.

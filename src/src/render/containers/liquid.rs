@@ -27,7 +27,7 @@ fn join(a: f32, b: f32, smooth: f32) -> f32 {
 
 pub(super) fn neck(out: &mut Paint<'_>, c: Contact, ghost: Option<Rect>) {
     let bounds = ghost.map_or(area(c), |g| super::super::enclosing(area(c), g));
-    let Some(clip) = intersection(out.clip, bounds) else {
+    let Some(clip) = intersection(out.clip(), bounds) else {
         return;
     };
     let scale = c.dpi as f32 / 96.;
@@ -98,7 +98,7 @@ pub(super) fn transfer(
     f: &PanelFrame,
     t: Transfer,
 ) -> AppResult<()> {
-    if intersection(t.bounds, out.clip).is_none() {
+    if intersection(t.bounds, out.clip()).is_none() {
         return Ok(());
     }
     let alpha = u32::from(t.alpha);

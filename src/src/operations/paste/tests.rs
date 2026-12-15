@@ -28,8 +28,8 @@ fn fixture() -> AppResult<(Operations, PathBuf, Bound)> {
 fn refuse(_: &File) -> AppResult<()> {
     panic!("unexpected retirement")
 }
-fn test_policy(choose: &dyn Fn(Question) -> AppResult<Choice>) -> Policy<'_> {
-    Policy {
+fn test_policy(choose: &dyn Fn(Question) -> AppResult<Choice>) -> TransferHost<'_> {
+    TransferHost {
         volume: &transfer::volume,
         review: choose,
         retire: refuse,
@@ -51,7 +51,7 @@ fn spare_names_never_displace_an_original_in_either_order() -> AppResult<()> {
             if reverse {
                 sources.reverse();
             }
-            let offer = clipboard::Offer::private(&sources, false)?;
+            let offer = ops.private_offer(&sources, false)?;
             let spare = target.join("A (3).txt");
             let out = ops.run_paste(
                 &offer,
@@ -100,7 +100,7 @@ fn batch_duplicates_and_same_folder_copies_respect_original_names() -> AppResult
         put(&root.join("target/B.txt"), b"local")?,
         put(&root.join("B - 副本.txt"), b"original")?,
     ];
-    let plans = plan(
+    let (_, plans) = plan(
         &items,
         false,
         &dir,
@@ -117,8 +117,44 @@ fn batch_duplicates_and_same_folder_copies_respect_original_names() -> AppResult
     ];
     for (i, name) in names.iter().enumerate() {
         assert_eq!(plans[i].target, root.join("target").join(name));
-        assert_eq!(plans[i].conflict, i == 1);
+        assert_eq!(plans[i].action.name == Name::Conflict, i == 1);
     }
+    Ok(())
+}
+
+#[test]
+fn generated_names_keep_native_stems_and_whole_folder_and_shortcut_names() -> AppResult<()> {
+    let (_, _, dir) = fixture()?;
+    let target = Path::new(&dir.source);
+    let archive = put(&target.join("📂.tar.gz"), b"archive")?;
+    let hidden = put(&target.join(".gitignore"), b"hidden")?;
+    let dotted = folder(&target.join("a.b"))?;
+    put(&target.join("📂.tar.gz - 快捷方式.lnk"), b"occupied")?;
+    let items = [archive, hidden, dotted];
+    let names = |link| -> AppResult<Vec<PathBuf>> {
+        let (_, plans) = plan(
+            &items,
+            false,
+            &dir,
+            link,
+            &test_policy(&|_| unreachable!()),
+            &Progress::new(None, &|| Ok(())),
+        )?;
+        Ok(plans.into_iter().map(|plan| plan.target).collect())
+    };
+    assert_eq!(
+        names(false)?,
+        ["📂.tar - 副本.gz", ".gitignore - 副本", "a.b - 副本"].map(|leaf| target.join(leaf))
+    );
+    assert_eq!(
+        names(true)?,
+        [
+            "📂.tar.gz - 快捷方式 (2).lnk",
+            ".gitignore - 快捷方式.lnk",
+            "a.b - 快捷方式.lnk"
+        ]
+        .map(|leaf| target.join(leaf))
+    );
     Ok(())
 }
 
@@ -222,8 +258,7 @@ fn conflict_and_partial_retry() -> AppResult<()> {
     let b = put(&root.join("B.txt"), b"b")?;
     let old = put(&root.join("target/A.txt"), b"old")?;
     let items = [a.clone(), b.clone()];
-    let first = clipboard::Offer::private(&items, true)?;
-    ops.clip.remember(true, first.clone());
+    let first = ops.private_offer(&items, true)?;
     let out = ops.run_paste(
         &first,
         &dir,
@@ -243,6 +278,7 @@ fn conflict_and_partial_retry() -> AppResult<()> {
         message.contains("已跳过重名项") && message.contains("A.txt") && message.contains("B.txt")
     );
     assert!(old.valid() && a.valid() && !b.valid() && !first.current());
+    clipboard::assert_move_receipt(&first, false)?;
     assert_eq!(ops.cut_items(), std::slice::from_ref(&a));
     let b2 = put(&root.join("B.txt"), b"never move")?;
     let retry = ops.offer()?;
@@ -255,6 +291,7 @@ fn conflict_and_partial_retry() -> AppResult<()> {
     )?;
     assert_eq!((out.completed, out.renamed), (1, 1));
     assert!(old.valid() && b2.valid() && !a.valid() && !retry.current() && ops.offer().is_err());
+    clipboard::assert_move_receipt(&retry, false)?;
     assert!(same(&a, &Bound::capture(&root.join("target/A (2).txt"))?));
     assert!(same(&b, &Bound::capture(&root.join("target/B.txt"))?));
     let report = ops.paste_report.take().unwrap();
@@ -270,8 +307,7 @@ fn cancelled_conflict_and_late_collision() -> AppResult<()> {
     let b = put(&root.join("B.txt"), b"b")?;
     let old = put(&root.join("target/A.txt"), b"old")?;
     let group = [b.clone(), a.clone()];
-    let cut = clipboard::Offer::private(&group, true)?;
-    ops.clip.remember(true, cut.clone());
+    let cut = ops.private_offer(&group, true)?;
     let out = ops.run_paste(
         &cut,
         &dir,
@@ -303,6 +339,92 @@ fn cancelled_conflict_and_late_collision() -> AppResult<()> {
 }
 
 #[test]
+fn review_after_skipping_a_move_lists_only_the_remaining_copy() -> AppResult<()> {
+    let _sta = crate::shell::Apartment::enter()?;
+    let (ops, root, dir) = fixture()?;
+    let source = put(&root.join("collision.txt"), b"new")?;
+    let existing = put(&root.join("target/collision.txt"), b"old")?;
+    let tree = folder(&root.join("retained-folder"))?;
+    let offer = ops.private_offer(&[source.clone(), tree.clone()], true)?;
+    let questions = Cell::new(0);
+    let out = ops.run_paste(
+        &offer,
+        &dir,
+        false,
+        &|| Ok(()),
+        TransferHost {
+            volume: &|src| Ok(u64::from(src == &dir)),
+            review: &|q| {
+                questions.set(questions.get() + 1);
+                match questions.get() {
+                    1 => {
+                        assert!(q.skip && q.text.contains("collision (2).txt"));
+                        Ok(Choice::Skip)
+                    }
+                    2 => {
+                        assert!(!q.skip && q.accept == Some("仅复制"));
+                        assert!(
+                            q.text.contains("retained-folder") && !q.text.contains("collision.txt")
+                        );
+                        Ok(Choice::Cancel)
+                    }
+                    _ => panic!("unexpected prompt"),
+                }
+            },
+            retire: refuse,
+        },
+    )?;
+    assert_eq!(questions.get(), 2);
+    assert_eq!(out, Outcome::cancelled(2));
+    assert!(offer.current() && existing.valid() && source.valid() && tree.valid());
+    assert_eq!(ops.cut_items(), offer.items);
+    assert!(vacant(&root.join("target/retained-folder")));
+    Ok(())
+}
+
+#[test]
+fn a_failed_effect_read_cannot_rebind_a_replaced_hdrop_path() -> AppResult<()> {
+    use windows::Win32::{
+        System::Ole::DROPEFFECT_NONE,
+        UI::Shell::{CFSTR_PREFERREDDROPEFFECT, SHCreateDataObject},
+    };
+    let _sta = crate::shell::Apartment::enter()?;
+    let (ops, root, _) = fixture()?;
+    let path = root.join("path.txt");
+    let original = put(&path, b"A")?;
+    let data = unsafe { SHCreateDataObject(None, None, None) }.map_err(crate::shell::error)?;
+    crate::ole::set_paths(
+        &data,
+        std::slice::from_ref(&original.source),
+        HWND::default(),
+    )?;
+    let read = || Ok(data.clone());
+    let unknown = || clipboard::signal(&data, CFSTR_PREFERREDDROPEFFECT, DROPEFFECT_NONE.0);
+    let restore = || clipboard::signal(&data, CFSTR_PREFERREDDROPEFFECT, DROPEFFECT_MOVE.0);
+    unknown()?;
+    assert_eq!(
+        ops.read_external(|| 21, read).err().as_deref(),
+        Some("无法确认剪贴板传输意图")
+    );
+    fs::rename(&path, root.join("original.txt")).map_err(io)?;
+    let replacement = put(&path, b"B")?;
+    restore()?;
+    if let Ok(retry) = ops.read_external(|| 21, read) {
+        panic!(
+            "same sequence accepted a stale path; rebound to B: {}",
+            same(&retry.items[0], &replacement)
+        );
+    }
+    assert!(replacement.valid() && !original.valid());
+    unknown()?;
+    assert!(ops.read_external(|| 22, read).is_err());
+    restore()?;
+    let fresh = ops.read_external(|| 22, || panic!("already captured B"))?;
+    assert!(fresh.cut() == Some(true) && same(&fresh.items[0], &replacement));
+    Ok(())
+}
+
+#[test]
 fn external_review_is_complete_and_bound() -> AppResult<()> {
     let _sta = crate::shell::Apartment::enter()?;
     let (ops, root, dir) = fixture()?;
@@ -314,8 +436,9 @@ fn external_review_is_complete_and_bound() -> AppResult<()> {
             )
         })
         .collect::<AppResult<Vec<_>>>()?;
-    let external = |clock: fn() -> u32| {
-        let data = clipboard::Offer::private(&[], true)?.data;
+    let external = |clock: fn() -> u32, items: &[Bound]| {
+        let data = unsafe { windows::Win32::UI::Shell::SHCreateDataObject(None, None, None) }
+            .map_err(crate::shell::error)?;
         let names = items
             .iter()
             .map(|src| src.source.clone())
@@ -328,7 +451,7 @@ fn external_review_is_complete_and_bound() -> AppResult<()> {
         )?;
         ops.read_external(clock, || Ok(data))
     };
-    let offer = external(|| 11)?;
+    let offer = external(|| 11, &items)?;
     let cancelled = ops.run_paste(
         &offer,
         &dir,
@@ -358,7 +481,11 @@ fn external_review_is_complete_and_bound() -> AppResult<()> {
     )?;
     assert_eq!(result, Outcome::done(16));
     assert!(reconfirmed.get());
-    assert!(ops.clip.external(11).is_err());
+    clipboard::assert_move_receipt(&retry, true)?;
+    assert!(
+        ops.read_external(|| 11, || panic!("consumed sequence"))
+            .is_err()
+    );
     for src in &items {
         assert!(!src.valid());
         assert!(same(
@@ -371,9 +498,7 @@ fn external_review_is_complete_and_bound() -> AppResult<()> {
         ));
     }
     let old = put(&root.join("new.txt"), b"old")?;
-    let mut lease = clipboard::Offer::private(std::slice::from_ref(&old), true)?;
-    lease.sequence = Some(0);
-    ops.clip.remember(false, lease.clone());
+    let lease = external(|| 12, std::slice::from_ref(&old))?;
     let swapped = ops.run_paste(
         &lease,
         &dir,
@@ -386,7 +511,11 @@ fn external_review_is_complete_and_bound() -> AppResult<()> {
         }),
     );
     assert!(
-        swapped.is_err() && ops.clip.external(0).is_err() && !root.join("target/new.txt").exists()
+        swapped.is_err()
+            && ops
+                .read_external(|| 12, || panic!("revoked sequence"))
+                .is_err()
+            && !root.join("target/new.txt").exists()
     );
     Ok(())
 }
@@ -438,16 +567,54 @@ fn cancelled_plan_can_paste_elsewhere_without_reselecting() -> AppResult<()> {
 }
 
 #[test]
+fn confirmation_cannot_revive_a_cut_over_a_reentrant_owner() -> AppResult<()> {
+    let _sta = crate::shell::Apartment::enter()?;
+    let (ops, root, dir) = fixture()?;
+    let source = Bound::directory(&root)?;
+    let a = put(&root.join("A.txt"), b"cut")?;
+    let b = put(&root.join("B.txt"), b"new cut")?;
+    let old = put(&root.join("target/A.txt"), b"occupied")?;
+    for accept in [false, true] {
+        ops.execute(
+            Command::Cut,
+            std::slice::from_ref(&a),
+            &source,
+            None,
+            &|| Ok(()),
+        )?;
+        let offer = ops.offer()?;
+        assert_eq!(crate::ole::clipboard_files(&offer.data)?.len(), 1);
+        let out = ops.run_paste(
+            &offer,
+            &dir,
+            false,
+            &|| Ok(()),
+            test_policy(&|q| {
+                assert!(q.skip);
+                ops.private_offer(std::slice::from_ref(&b), true)?;
+                Ok(if accept {
+                    Choice::Accept
+                } else {
+                    Choice::Cancel
+                })
+            }),
+        )?;
+        assert!(out.cancelled && !out.changed() && !offer.current());
+        assert!(old.valid() && a.valid() && b.valid() && vacant(&root.join("target/A (2).txt")));
+        assert!(crate::ole::clipboard_files(&offer.data).is_err());
+        clipboard::assert_move_receipt(&offer, false)?;
+        assert_eq!(ops.cut_items(), std::slice::from_ref(&b));
+    }
+    Ok(())
+}
+
+#[test]
 fn cancellation_never_revives_replacement_revocation_or_explicit_escape() -> AppResult<()> {
     let _sta = crate::shell::Apartment::enter()?;
     let (ops, root, dir) = fixture()?;
     let a = put(&root.join("A.txt"), b"a")?;
     let old = put(&root.join("target/A.txt"), b"old")?;
-    let fresh = || -> AppResult<_> {
-        let offer = clipboard::Offer::private(std::slice::from_ref(&a), true)?;
-        ops.clip.remember(true, offer.clone());
-        Ok(offer)
-    };
+    let fresh = || ops.private_offer(std::slice::from_ref(&a), true);
     let cut = fresh()?;
     let cross = folder(&root.join("cross"))?;
     let decline = ops.paste_with_volume(&cross, false, &|| Ok(()), &|src| {
@@ -501,14 +668,13 @@ fn copy_receipt_and_cross_volume_retirement_gate() -> AppResult<()> {
     let (ops, root, dir) = fixture()?;
     let a = put(&root.join("A.bin"), &vec![17; 2 * 1024 * 1024 + 7])?;
     let b = put(&root.join("empty"), &[])?;
-    let cut = clipboard::Offer::private(std::slice::from_ref(&a), true)?;
-    ops.clip.remember(true, cut.clone());
+    let cut = ops.private_offer(std::slice::from_ref(&a), true)?;
     let result = ops.run_paste(
         &cut,
         &dir,
         false,
         &|| Ok(()),
-        Policy {
+        TransferHost {
             volume: &|src| Ok(u64::from(src == &dir)),
             review: &|q| {
                 assert!(q.text.contains("跨卷") && q.accept == Some("确认移动"));
@@ -529,8 +695,7 @@ fn copy_receipt_and_cross_volume_retirement_gate() -> AppResult<()> {
         fs::read(root.join("target/A.bin")).map_err(io)?,
         fs::read(&a.source).map_err(io)?
     );
-    let copy = clipboard::Offer::private(std::slice::from_ref(&b), false)?;
-    ops.clip.remember(true, copy.clone());
+    let copy = ops.private_offer(std::slice::from_ref(&b), false)?;
     let result = ops.execute(Command::Paste, &[], &dir, None, &|| Ok(()))?;
     assert_eq!(
         result,
@@ -559,14 +724,13 @@ fn uncertain_cut_excludes_current_but_keeps_unexecuted_suffix() -> AppResult<()>
     let (ops, root, dir) = fixture()?;
     let a = put(&root.join("A.txt"), b"same bytes")?;
     let b = put(&root.join("B.txt"), b"later")?;
-    let offer = clipboard::Offer::private(&[a.clone(), b.clone()], true)?;
-    ops.clip.remember(true, offer.clone());
+    let offer = ops.private_offer(&[a.clone(), b.clone()], true)?;
     let result = ops.run_paste(
         &offer,
         &dir,
         false,
         &|| Ok(()),
-        Policy {
+        TransferHost {
             volume: &|src| Ok(u64::from(src == &a)),
             review: &|_| Ok(Choice::Accept),
             // A false positive without the postcondition must not count.
@@ -742,15 +906,24 @@ fn native_review() -> AppResult<()> {
             assert_eq!(result?, want);
             assert_eq!(SEEN.take(), Some(text));
         }
-        let group = (0..16)
-            .map(|i| put(&root.join(format!("外来文件 & {i}.txt")), b"review"))
+        // Each path alone contributes its share, even on a short checkout or PID.
+        const ITEM_COUNT: usize = 16;
+        const LONG_TEXT_LIMIT: usize = 1200;
+        let min_path_units = LONG_TEXT_LIMIT / ITEM_COUNT + 1;
+        let group = (0..ITEM_COUNT)
+            .map(|i| {
+                let path = |pad: &str| root.join(format!("外来文件 & {pad}{i}.txt"));
+                let units = path("").to_string_lossy().encode_utf16().count();
+                let padding = "长".repeat(min_path_units.saturating_sub(units));
+                put(&path(&padding), b"review")
+            })
             .collect::<AppResult<Vec<_>>>()?;
         let text = group
             .iter()
             .map(|item| item.source.to_str().unwrap())
             .collect::<Vec<_>>()
             .join("\r\n");
-        assert!(text.encode_utf16().count() > 1200);
+        assert!(text.encode_utf16().count() > LONG_TEXT_LIMIT);
         assert!(!ops.confirm_recycle_drop(&group));
         for (button, accepted) in [(IDCANCEL, false), (IDYES, true)] {
             PICTURE.set(Some(root.join("recycle-review.png")));
@@ -758,7 +931,7 @@ fn native_review() -> AppResult<()> {
             let timer = unsafe { SetTimer(None, 0, 120, Some(drive)) };
             assert_ne!(timer, 0);
             let decision = ops.review_recycle_drop(&group, |q| {
-                assert_eq!(q.title, "将这 16 项移到回收站？");
+                assert_eq!(q.title, format!("将这 {ITEM_COUNT} 项移到回收站？"));
                 assert_eq!(q.accept, Some("移到回收站"));
                 assert!(!q.skip);
                 dialog::show(HWND::default(), q)
@@ -779,13 +952,23 @@ fn native_review() -> AppResult<()> {
 
 #[test]
 fn cross_volume_private_retention() -> AppResult<()> {
-    let _sta = crate::shell::Apartment::enter()?;
-    let (ops, root, dir) = fixture()?;
+    crate::check::menus::process::private_test(|| {
+        crate::fixture::project_target()?;
+        let root = crate::fixture::fresh_dir("operations")?;
+        let bin = Bound::directory(&root)?;
+        let _guard = bin.lock_directory()?;
+        let ops = Operations::new(HWND::default(), false)?;
+        crate::check::operations::history_fixture(&ops, &bin)?;
+        cross_volume_retention(&ops, &root)
+    })
+}
+
+fn cross_volume_retention(ops: &Operations, root: &Path) -> AppResult<()> {
+    let dir = folder(&root.join("target"))?;
     let original = put(&root.join("original.bin"), b"checked contents")?;
     let tree = folder(&root.join("folder"))?;
     let child = put(&root.join("folder/item"), b"do not retire")?;
-    let offer = clipboard::Offer::private(&[original.clone(), tree.clone()], true)?;
-    ops.clip.remember(true, offer.clone());
+    let offer = ops.private_offer(&[original.clone(), tree.clone()], true)?;
     // A simulated second volume; archive the verified handle instead of
     // deleting anything. No recursive source removal, even in a fixture.
     thread_local! { static KEEP: RefCell<Option<PathBuf>> = const {RefCell::new(None)}; }
@@ -796,7 +979,7 @@ fn cross_volume_private_retention() -> AppResult<()> {
         &dir,
         false,
         &|| Ok(()),
-        Policy {
+        TransferHost {
             volume: &|src| Ok(u64::from(src == &dir)),
             review: &|q| {
                 assert!(q.text.contains("仅复制，保留原件") && q.text.contains("original.bin"));
@@ -827,6 +1010,9 @@ fn cross_volume_private_retention() -> AppResult<()> {
         fs::read(root.join("target/folder/item")).map_err(io)?,
         b"do not retire"
     );
+    // Even with a recycle provider the moved file has no safe inverse.
+    // The retained folder is nonempty, so it contributes none either.
+    assert_eq!(ops.history_kind(Command::Undo), None);
     assert!(ops.offer().is_err());
     Ok(())
 }
@@ -837,8 +1023,7 @@ fn revoked_after_first_commit() -> AppResult<()> {
     let (ops, root, dir) = fixture()?;
     let a = put(&root.join("A.txt"), b"new")?;
     let b = put(&root.join("B.txt"), b"b")?;
-    let offer = clipboard::Offer::private(&[a.clone(), b.clone()], true)?;
-    ops.clip.remember(true, offer.clone());
+    let offer = ops.private_offer(&[a.clone(), b.clone()], true)?;
     let outcome = ops.run_paste(
         &offer,
         &dir,

@@ -2,6 +2,7 @@
 //! surface, with real BUTTONs and a TRACKBAR for focus, keys and accessibility.
 //! No second edit session: all changes go straight into Dialog's draft.
 use super::*;
+use crate::shelf::edit::RECIPES;
 use crate::{
     animation::{Spring, motion_enabled},
     pixels::Dib,
@@ -16,87 +17,14 @@ use frame::Frame;
 #[cfg(test)]
 mod tests;
 
+const ALPHA_MIN: i32 = NumberField::Transparency.limits().0;
+const ALPHA_MAX: i32 = NumberField::Transparency.limits().1;
+const ALPHA_SPAN: i32 = ALPHA_MAX - ALPHA_MIN;
+
 const TRIGGER: i32 = 601;
 const RAIL: i32 = 602;
 const SWATCH: i32 = 603;
 const LAST: i32 = SWATCH + RECIPES.len() as i32 - 1;
-
-struct Recipe {
-    name: &'static str,
-    material: Material,
-    dark: bool,
-    tint: u32,
-    accent: u32,
-    transparency: i32,
-    radius: i32,
-    border: i32,
-}
-
-const RECIPES: [Recipe; 4] = [
-    Recipe {
-        name: "冰川",
-        material: Material::Glass,
-        dark: false,
-        tint: 0xe9f2ff,
-        accent: 0x326be8,
-        transparency: 16,
-        radius: 20,
-        border: 1,
-    },
-    Recipe {
-        name: "松青",
-        material: Material::Mist,
-        dark: false,
-        tint: 0xcceee3,
-        accent: 0x087d6c,
-        transparency: 10,
-        radius: 26,
-        border: 1,
-    },
-    Recipe {
-        name: "墨夜",
-        material: Material::Glass,
-        dark: true,
-        tint: 0x1d2332,
-        accent: 0xab9aff,
-        transparency: 22,
-        radius: 16,
-        border: 1,
-    },
-    Recipe {
-        name: "素纸",
-        material: Material::Solid,
-        dark: false,
-        tint: 0xfff4df,
-        accent: 0xad5720,
-        transparency: 0,
-        radius: 6,
-        border: 0,
-    },
-];
-
-impl Recipe {
-    fn apply(&self, style: Style) -> Style {
-        Style {
-            material: self.material,
-            dark: self.dark,
-            tint: self.tint,
-            accent: self.accent,
-            transparency: self.transparency,
-            radius: self.radius,
-            border: self.border,
-            ..style
-        }
-    }
-
-    // A transparency adjustment keeps the chosen recipe selected.
-    fn selected(&self, s: Style) -> bool {
-        Style {
-            transparency: s.transparency,
-            ..self.apply(s)
-        } == s
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Motion {
@@ -162,7 +90,8 @@ impl Rail {
     }
 
     fn pos(self, x: i32) -> i32 {
-        ((x - self.area.left - self.start()) * 100 + self.span() / 2) / self.span()
+        ALPHA_MIN
+            + ((x - self.area.left - self.start()) * ALPHA_SPAN + self.span() / 2) / self.span()
     }
 }
 
@@ -278,7 +207,7 @@ struct Geometry {
     button: RECT,
     reach: i32,
     body: RECT,
-    swatches: [RECT; 4],
+    swatches: [RECT; RECIPES.len()],
     rail: Option<RECT>,
 }
 
@@ -328,7 +257,7 @@ impl Geometry {
             button.bottom + px(3),
         );
         let w = body.right - body.left;
-        let edge = |i| body.left + px(4) + (w - px(8)) * i / 4;
+        let edge = |i| body.left + px(4) + (w - px(8)) * i / RECIPES.len() as i32;
         let swatches = std::array::from_fn(|i| {
             let n = i as i32;
             rect(edge(n), body.top + px(5), edge(n + 1), body.top + px(65))
@@ -407,9 +336,16 @@ impl Dialog {
         self.current().panel(self.panel).unwrap().style
     }
 
+    // Appearance shares its full-size slider with the palette. Other pages
+    // use the auxiliary track only while the palette is raised.
+    fn visible_alpha_track(&self) -> Option<Widget> {
+        self.widget(ALPHA_TRACK)
+            .filter(|c| c.visible(self.page.get()))
+    }
+
     fn geometry(&self) -> Geometry {
         let s = self.look.borrow().scale;
-        let anchor = self.widget(QUICK).unwrap().area;
+        let anchor = native(self.widget(QUICK).unwrap().area);
         let gap = anchor.left - self.widget(RESET).unwrap().area.right - s.px(6);
         Geometry::new(
             s,
@@ -417,7 +353,7 @@ impl Dialog {
             gap.clamp(0, s.px(84)),
             self.palette.lifted(),
             self.palette.wide(),
-            self.page.get() != PAGE + 1,
+            self.visible_alpha_track().is_none(),
         )
     }
 
@@ -727,23 +663,19 @@ impl Dialog {
         if !self.issues.borrow().is_empty() {
             return Ok(());
         }
-        let n = n.clamp(0, 100);
+        let n = n.clamp(ALPHA_MIN, ALPHA_MAX);
         if n == self.palette_style().transparency {
             return Ok(());
         }
         // The Appearance page owns the regular EDIT and TRACKBAR. Mirror
         // these changes through its existing input and validation handler.
-        if self.page.get() == PAGE + 1 {
+        if self.visible_alpha_track().is_some() {
             return write(self.child(ALPHA), &n.to_string());
         }
         if !self.palette.open() {
             return Ok(());
         }
-        Rc::make_mut(&mut self.draft.borrow_mut())
-            .panel_mut(self.panel)
-            .ok_or("找不到收纳盒")?
-            .style
-            .transparency = n;
+        NumberField::Transparency.set(Rc::make_mut(&mut self.draft.borrow_mut()), self.panel, n)?;
         self.changed();
         send(self.quick(RAIL), TBM_SETPOS, 1, n as isize);
         self.animate(|m, t, on| m.value.retarget(n as f64, t, on))

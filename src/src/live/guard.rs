@@ -431,6 +431,65 @@ pub fn watch(args: &[OsString]) -> AppResult<()> {
     }
 }
 
+/// A second launch of this exact executable opens its existing editor. Do
+/// this before enumerating desktop items or opening any per-user stores.
+pub fn activate_existing() -> AppResult<bool> {
+    if cfg!(test) || crate::check::isolated() || std::env::var_os("ICON_LAYER_TEST_ROOT").is_some()
+    {
+        return Err("隔离环境不能接管真实桌面。".into());
+    }
+    activate_in(Scope::Desktop)
+}
+
+pub(super) fn activate_in(scope: Scope) -> AppResult<bool> {
+    let host = Host::find(scope)?;
+    let owner = marker(host.native, scope);
+    if Kernel::idle(scope) {
+        // If both processes died, retire only a matching orphan. Never use
+        // request_restore here: a concurrent launch must not be stopped.
+        if owner != 0 {
+            restore_orphan(scope)?;
+        }
+        if !visible(host.native) {
+            return Err(
+                "请先在系统桌面右键菜单的「查看」中勾选「显示桌面图标」，再启动 IconLayer。".into(),
+            );
+        }
+        return Ok(false);
+    }
+    let signals = Signals::open(scope)
+        .map_err(|_| "其他版本正在管理桌面。请先在托盘选择「退出并恢复桌面」，再启动此版本。")?;
+    const BUSY: &str = "桌面正在切换，请稍后再试。";
+    let binding = Binding {
+        host,
+        layer: find_child(host.view, scope.layer()).ok_or(BUSY)?,
+        owner,
+    };
+    if !signals.ready()
+        || !signals.settled.set()
+        || !binding.armed()
+        || !binding.intact()
+        || !visible(binding.layer)
+        || visible(host.native)
+    {
+        return Err(BUSY.into());
+    }
+    let _owner = Kernel::sibling(owner)?;
+    unsafe {
+        if scope == Scope::Desktop {
+            let _ = AllowSetForegroundWindow(owner);
+        }
+        PostMessageW(
+            Some(binding.layer),
+            trial::tray::OPEN_SETTINGS,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .map_err(error)?;
+    }
+    Ok(true)
+}
+
 pub(super) fn request_restore(scope: Scope) -> AppResult<()> {
     if let Ok(signals) = Signals::open(scope) {
         signals.requested.signal()?;
@@ -445,6 +504,10 @@ pub(super) fn request_restore(scope: Scope) -> AppResult<()> {
         }
         return Err("已请求恢复，尚未确认原图标层可见".into());
     }
+    restore_orphan(scope)
+}
+
+fn restore_orphan(scope: Scope) -> AppResult<()> {
     // Both processes may have gone away. Acquire the same lock before acting
     // on a stale, specifically tagged list; an unmarked hidden list stays hidden.
     let _exclusive = Signals::create(scope)?;

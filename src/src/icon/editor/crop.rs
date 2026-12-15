@@ -1,58 +1,11 @@
-//! Keep the selection in source pixels, not screen coordinates. One integer
-//! square drives both views, the drag origin and the final high-quality crop.
+//! Translate native input and own the stage's focus and capture. The crop
+//! itself (including the drag anchor) lives in ui-core.
 use super::*;
+use ui_core::{Point, crop::Direction};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Crop {
-    pub left: i32,
-    pub top: i32,
-    pub side: i32,
-}
-
-impl Crop {
-    pub fn centered(src: &Image) -> Self {
-        let side = src.w.min(src.h);
-        Self {
-            left: (src.w - side) / 2,
-            top: (src.h - side) / 2,
-            side,
-        }
-    }
-
-    pub fn shifted(self, src: &Image, dx: i32, dy: i32) -> Self {
-        Self {
-            left: (self.left + dx).clamp(0, src.w - self.side),
-            top: (self.top + dy).clamp(0, src.h - self.side),
-            ..self
-        }
-    }
-
-    pub fn zoomed(self, src: &Image, side: i32) -> Self {
-        let side = side.clamp(1, src.w.min(src.h));
-        let inset = self.side / 2 - side / 2;
-        Self { side, ..self }.shifted(src, inset, inset)
-    }
-
-    // A linear slider over a 16k photo would put all high zoom levels on
-    // the last pixel. Distribute the stops logarithmically instead.
-    pub fn slider(self, src: &Image) -> i32 {
-        let full = src.w.min(src.h) as f64;
-        if full == 1.0 {
-            return 0;
-        }
-        (1000.0 * (full / self.side as f64).log(full)).round() as i32
-    }
-
-    pub fn at_slider(self, src: &Image, tick: i32) -> Self {
-        let full = src.w.min(src.h) as f64;
-        self.zoomed(src, full.powf(1.0 - tick as f64 / 1000.0).round() as i32)
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Drag {
-    origin: POINT,
-    crop: Crop,
+fn local(l: LPARAM) -> Point {
+    let POINT { x, y } = point(l);
+    Point { x, y }
 }
 
 impl Dialog<'_> {
@@ -68,17 +21,8 @@ impl Dialog<'_> {
     }
 
     pub fn drag_to(&self, l: LPARAM) {
-        if let Some(Drag { origin, crop }) = self.drag.get() {
-            let p = point(l);
-            let frame = self.layout.get().frame();
-            let delta = |d| {
-                (d as f64 * crop.side as f64 / (frame.right - frame.left) as f64).round() as i32
-            };
-            let next = crop.shifted(
-                &self.image.borrow(),
-                delta(origin.x - p.x),
-                delta(origin.y - p.y),
-            );
+        if let Some(drag) = self.drag.get() {
+            let next = drag.to(local(l));
             // Panning never alters the native zoom thumb.
             if next != self.crop.get() {
                 self.reflect(next);
@@ -92,22 +36,19 @@ impl Dialog<'_> {
         }
         self.end_drag();
         self.status(Status::Idle);
-        let crop = self.crop.get();
-        // Always advance by at least one source pixel, even for small ICOs.
-        let scaled = (crop.side as f64 * 2f64.powf(-steps as f64 / 6.0)).round() as i32;
-        let side = if steps > 0 {
-            scaled.min(crop.side - 1)
-        } else {
-            scaled.max(crop.side + 1)
-        };
-        let next = crop.zoomed(&self.image.borrow(), side);
-        self.update(next);
+        self.update(self.crop.get().zoom(steps));
     }
 
     pub fn wheel(&self, w: WPARAM) {
         let delta = self.wheel.get() + (w.0 >> 16) as i16 as i32;
-        self.wheel.set(delta % 120);
-        self.zoom(delta / 120);
+        self.wheel.set(delta % WHEEL_DELTA as i32);
+        self.zoom(delta / WHEEL_DELTA as i32);
+    }
+
+    fn nudge(&self, direction: Direction) {
+        self.status(Status::Idle);
+        let coarse = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        self.update(self.crop.get().nudge(direction, coarse));
     }
 
     fn key(&self, key: VIRTUAL_KEY) -> bool {
@@ -116,21 +57,10 @@ impl Dialog<'_> {
             VK_HOME => self.reset(),
             VK_ADD | VK_OEM_PLUS => self.zoom(1),
             VK_SUBTRACT | VK_OEM_MINUS => self.zoom(-1),
-            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
-                self.status(Status::Idle);
-                let step = if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 {
-                    10
-                } else {
-                    1
-                };
-                let dx = i32::from(key == VK_LEFT) - i32::from(key == VK_RIGHT);
-                let dy = i32::from(key == VK_UP) - i32::from(key == VK_DOWN);
-                let next = self
-                    .crop
-                    .get()
-                    .shifted(&self.image.borrow(), dx * step, dy * step);
-                self.update(next);
-            }
+            VK_LEFT => self.nudge(Direction::Left),
+            VK_RIGHT => self.nudge(Direction::Right),
+            VK_UP => self.nudge(Direction::Up),
+            VK_DOWN => self.nudge(Direction::Down),
             _ => return false,
         }
         true
@@ -155,10 +85,8 @@ pub(super) unsafe extern "system" fn stage_proc(
                     d.status(Status::Idle);
                     let _ = SetFocus(Some(hwnd));
                     SetCapture(hwnd);
-                    d.drag.set(Some(Drag {
-                        origin: point(l),
-                        crop: d.crop.get(),
-                    }));
+                    d.drag
+                        .set(Some(d.crop.get().drag(local(l), d.layout.get().frame())));
                     d.contact(true);
                     return LRESULT(0);
                 }

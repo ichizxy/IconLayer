@@ -1,0 +1,209 @@
+//! Ordered, logical containers. No operation here moves a file or alters Explorer.
+//! Edit a clone for previews/undo, then publish it only after a successful save.
+//! Rebuild Bindings on membership changes and refresh on a new Shell listing.
+use crate::{AppResult, model::ObjectKey};
+use std::collections::BTreeSet;
+
+mod binding;
+pub mod codec;
+mod commands;
+pub mod edit;
+pub mod form;
+mod journal;
+pub mod placement;
+pub use journal::{Command, History, Journal};
+#[cfg(test)]
+mod tests;
+pub use binding::{Bindings, Checkpoint};
+
+const MAX_PANELS: usize = 128;
+const MAX_TABS: usize = 1024;
+/// Character limit after trimming. Native edit buffers count UTF-16 units instead.
+pub const MAX_TAB_NAME_CHARS: usize = 64;
+
+pub type PanelId = u64;
+pub type TabId = u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Grid,
+    List,
+    Dock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Free,
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Edge {
+    pub fn vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Material {
+    Glass,
+    Mist,
+    Solid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Header {
+    Classic,
+    Pill,
+    Minimal,
+    None,
+}
+
+/// All sizes are DIPs. RGB colors use 0xRRGGBB, independent of transparency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Style {
+    pub layout: Layout,
+    pub edge: Edge,
+    pub material: Material,
+    pub header: Header,
+    pub dark: bool,
+    pub tint: u32,
+    pub accent: u32,
+    /// 0 is opaque, 100 hides all chrome (not icons or text).
+    pub transparency: i32,
+    pub header_height: i32,
+    pub icon_size: i32,
+    pub labels: bool,
+    pub font_size: i32,
+    pub gap: i32,
+    pub radius: i32,
+    pub border: i32,
+    /// Additional hover scale in percent.
+    pub zoom: i32,
+    /// Zero disables animation.
+    pub duration_ms: i32,
+    pub auto_collapse: bool,
+    pub delay_ms: i32,
+}
+
+impl Style {
+    pub fn new(layout: Layout) -> Self {
+        let dock = layout == Layout::Dock;
+        Self {
+            layout,
+            edge: if dock { Edge::Bottom } else { Edge::Free },
+            material: Material::Glass,
+            header: if dock { Header::None } else { Header::Pill },
+            dark: false,
+            tint: 0xe9f2ff,
+            accent: 0x326be8,
+            transparency: if dock { 22 } else { 16 },
+            header_height: 36,
+            icon_size: if dock { 48 } else { 40 },
+            labels: !dock,
+            font_size: 12,
+            gap: 10,
+            radius: if dock { 28 } else { 20 },
+            border: 1,
+            zoom: if dock { 28 } else { 8 },
+            duration_ms: 200,
+            auto_collapse: false,
+            delay_ms: 650,
+        }
+    }
+
+    fn valid(self) -> bool {
+        use edit::NumberField::*;
+        edit::ColorField::valid(self.tint)
+            && edit::ColorField::valid(self.accent)
+            && Transparency.accepts(self.transparency)
+            && HeaderHeight.accepts(self.header_height)
+            && IconSize.accepts(self.icon_size)
+            && FontSize.accepts(self.font_size)
+            && Gap.accepts(self.gap)
+            && Radius.accepts(self.radius)
+            && Border.accepts(self.border)
+            && Zoom.accepts(self.zoom)
+            && DurationMs.accepts(self.duration_ms)
+            && DelayMs.accepts(self.delay_ms)
+    }
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self::new(Layout::Grid)
+    }
+}
+
+/// Relative to the preferred monitor's work area, in 96-DPI units. A fallback
+/// projection (e.g. unplugging that monitor) must not overwrite this position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub screen: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Placement {
+    fn valid(&self) -> bool {
+        use edit::NumberField::*;
+        !self.screen.is_empty()
+            && self.screen.len() <= 4096
+            && !self.screen.contains('\0')
+            && X.accepts(self.x)
+            && Y.accepts(self.y)
+            && Width.accepts(self.width)
+            && Height.accepts(self.height)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tab {
+    pub id: TabId,
+    pub name: String,
+    members: Vec<ObjectKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Panel {
+    pub id: PanelId,
+    pub tabs: Vec<Tab>,
+    pub active: TabId,
+    pub placement: Placement,
+    pub style: Style,
+    pub locked: bool,
+    pub collapsed: bool,
+    // Grid and list share one box; Dock remembers a separate presentation.
+    alternate: Option<(Placement, Style)>,
+}
+
+impl Panel {
+    pub fn active_tab(&self) -> &Tab {
+        self.tabs
+            .iter()
+            .find(|t| t.id == self.active)
+            .expect("validated active tab")
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Workspace {
+    /// Paint in this order; the last panel is on top.
+    pub panels: Vec<Panel>,
+    last_id: u64,
+    peers: BTreeSet<ObjectKey>,
+}
+
+impl Workspace {
+    pub fn panel(&self, id: PanelId) -> Option<&Panel> {
+        self.panels.iter().find(|p| p.id == id)
+    }
+
+    pub fn panel_mut(&mut self, id: PanelId) -> Option<&mut Panel> {
+        self.panels.iter_mut().find(|p| p.id == id)
+    }
+}

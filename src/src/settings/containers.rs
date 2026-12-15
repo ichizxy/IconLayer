@@ -4,7 +4,11 @@
 use crate::{
     AppResult,
     settings::{Design, frame, theme},
-    shelf::{Edge, Header, Layout, Material, Panel, PanelId, Style, Workspace},
+    shelf::{
+        Layout, Material, PanelId, Style, Workspace,
+        edit::NumberField,
+        form::{Field, Form, Kind, Metrics, Widget, adjacent_page, ids::*},
+    },
     shell::error,
     text::Font,
 };
@@ -28,9 +32,11 @@ mod paint;
 mod palette;
 #[cfg(test)]
 mod tests;
-mod values;
-use form::*;
+#[cfg(test)]
+use crate::shelf::Edge;
+use form::{Position, native};
 use paint::Look;
+use theme::rect;
 
 // TBM_GETPOS is WM_USER in commctrl.h and omitted by windows-rs.
 const GET_POS: u32 = WM_USER;
@@ -38,6 +44,19 @@ const GET_POS: u32 = WM_USER;
 fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(LPARAM(l))).0 }
 }
+
+fn page_step(field: NumberField) -> i32 {
+    let (lo, hi) = field.limits();
+    ((hi - lo) / 10).max(1)
+}
+
+fn configure_track(hwnd: HWND, field: NumberField) {
+    let (lo, hi) = field.limits();
+    send(hwnd, TBM_SETRANGEMIN, 0, lo as _);
+    send(hwnd, TBM_SETRANGEMAX, 0, hi as _);
+    send(hwnd, TBM_SETPAGESIZE, 0, page_step(field) as _);
+}
+
 fn invalidate(hwnd: HWND) {
     if !hwnd.is_invalid() {
         unsafe {
@@ -209,7 +228,7 @@ impl Dialog {
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*d as *const Self) as isize);
         }
-        for widget in &d.look.borrow().widgets {
+        for widget in d.look.borrow().form.widgets() {
             d.add(*widget)?;
         }
         d.arrange(pos.scale.dpi)?;
@@ -234,12 +253,7 @@ impl Dialog {
     }
 
     fn widget(&self, id: i32) -> Option<Widget> {
-        self.look
-            .borrow()
-            .widgets
-            .iter()
-            .find(|c| c.id == id)
-            .copied()
+        self.look.borrow().form.widget(id)
     }
 
     fn current(&self) -> Rc<Workspace> {
@@ -247,19 +261,19 @@ impl Dialog {
     }
 
     fn add(&self, c: Widget) -> AppResult<()> {
-        if c.id == QUICK {
+        if c.kind == Kind::Quick {
             return self.install_palette(c.label);
         }
         let stop = WS_GROUP | WS_TABSTOP;
         let id = c.id;
         let (class, style) = match c.kind {
-            Kind::Text => (WC_STATIC, WINDOW_STYLE(SS_CENTERIMAGE.0)),
-            Kind::Track(..) => (
+            Kind::Text { .. } => (WC_STATIC, WINDOW_STYLE(SS_CENTERIMAGE.0)),
+            Kind::Track { .. } => (
                 TRACKBAR_CLASSW,
                 stop | WINDOW_STYLE(TBS_NOTICKS | TBS_FIXEDLENGTH),
             ),
-            Kind::Edit | Kind::Number(..) => {
-                let align = if id == NAME { 0 } else { ES_CENTER };
+            Kind::Edit(field) => {
+                let align = if field == Field::Name { 0 } else { ES_CENTER };
                 (
                     WC_EDIT,
                     stop | WINDOW_STYLE((ES_AUTOHSCROLL | align) as u32),
@@ -269,8 +283,8 @@ impl Dialog {
                 WC_COMBOBOX,
                 stop | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
             ),
-            Kind::Tab | Kind::Radio => {
-                let group = if matches!(id, PAGE | MODE | EDGE | THEME | MATERIAL | HEADER) {
+            Kind::Tab | Kind::Radio { .. } => {
+                let group = if c.kind.group().is_some_and(|ids| *ids.start() == id) {
                     stop
                 } else {
                     WINDOW_STYLE(0)
@@ -280,14 +294,14 @@ impl Dialog {
                     group | WINDOW_STYLE((BS_AUTORADIOBUTTON | BS_PUSHLIKE) as u32),
                 )
             }
-            Kind::Switch => (
+            Kind::Switch(_) => (
                 WC_BUTTON,
                 stop | WINDOW_STYLE((BS_AUTOCHECKBOX | BS_PUSHLIKE) as _),
             ),
-            _ if id == SAVE => (WC_BUTTON, stop | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32)),
+            Kind::Save => (WC_BUTTON, stop | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32)),
             _ => (WC_BUTTON, stop),
         };
-        let title = if matches!(c.kind, Kind::Edit | Kind::Number(..) | Kind::Screen) {
+        let title = if matches!(c.kind, Kind::Edit(_) | Kind::Screen) {
             ""
         } else {
             c.label
@@ -310,14 +324,15 @@ impl Dialog {
         }
         .map_err(error)?;
         match c.kind {
-            Kind::Edit | Kind::Number(..) => {
-                send(h, EM_SETLIMITTEXT, if id == NAME { 256 } else { 24 }, 0);
+            Kind::Edit(field) => {
+                send(
+                    h,
+                    EM_SETLIMITTEXT,
+                    if field == Field::Name { 256 } else { 24 },
+                    0,
+                );
             }
-            Kind::Track(lo, hi) => {
-                send(h, TBM_SETRANGEMIN, 0, lo as _);
-                send(h, TBM_SETRANGEMAX, 0, hi as _);
-                send(h, TBM_SETPAGESIZE, 0, ((hi - lo) / 10).max(1) as _);
-            }
+            Kind::Track { field, .. } => configure_track(h, field),
             Kind::Screen => {
                 theme::style_combo(h);
                 for (_, label) in &self.screens {
@@ -359,7 +374,13 @@ impl Dialog {
         let mut client = RECT::default();
         unsafe { GetClientRect(self.hwnd, &mut client) }.map_err(error)?;
         let current = self.look.borrow().scale;
-        let next = Metrics::fit(current.design, dpi, client.right, client.bottom);
+        let next = Metrics::fit(
+            current.design,
+            dpi,
+            client.right,
+            client.bottom,
+            frame::HEADER,
+        );
         self.motion.set_design(next.design);
         let _previous = if current != next {
             Some(self.look.replace(Look::new(next)?))
@@ -367,8 +388,8 @@ impl Dialog {
             None
         };
         let look = self.look.borrow();
-        for c in &look.widgets {
-            if c.id == QUICK {
+        for c in look.form.widgets() {
+            if c.kind == Kind::Quick {
                 self.collapse_palette()?;
                 continue;
             }
@@ -379,7 +400,7 @@ impl Dialog {
             if c.kind == Kind::Screen {
                 height = look.scale.px(240);
             }
-            if matches!(c.kind, Kind::Track(..)) {
+            if matches!(c.kind, Kind::Track { .. }) {
                 send(h, TBM_SETTHUMBLENGTH, look.scale.px(20) as _, 0);
             }
             unsafe {
@@ -429,27 +450,20 @@ impl Dialog {
         };
         let page = self.page.get();
         let look = self.look.borrow();
-        for &c in &look.widgets {
+        for &c in look.form.widgets() {
             if !c.visible(page) {
                 continue;
             }
-            if c.kind == Kind::Switch {
+            if matches!(c.kind, Kind::Switch(_)) {
                 self.motion.toggle(c.id, c.checked(page, p), true);
-            } else if matches!(c.kind, Kind::Tab | Kind::Radio) && c.checked(page, p) {
-                let ids = match c.id {
-                    PAGE..=LAST_PAGE => PAGE..=LAST_PAGE,
-                    MODE..=LAST_MODE => MODE..=LAST_MODE,
-                    EDGE..=LAST_EDGE => EDGE..=LAST_EDGE,
-                    THEME..=DARK => THEME..=DARK,
-                    MATERIAL..=LAST_MATERIAL => MATERIAL..=LAST_MATERIAL,
-                    HEADER..=LAST_HEADER => HEADER..=LAST_HEADER,
-                    _ => continue,
-                };
+            } else if let Some(ids) = c.kind.group()
+                && c.checked(page, p)
+            {
                 let enabled = unsafe { IsWindowEnabled(self.child(c.id)) }.as_bool();
                 if c.kind == Kind::Tab && look.scale.side() {
-                    self.motion.select_side(ids, c.area, enabled);
+                    self.motion.select_side(ids, native(c.area), enabled);
                 } else {
-                    self.motion.select(ids, c.area, enabled);
+                    self.motion.select(ids, native(c.area), enabled);
                 }
             }
         }
@@ -470,7 +484,7 @@ impl Dialog {
         let look = self.look.borrow();
         unsafe {
             let focus = GetFocus();
-            for c in look.widgets.iter().filter(|c| c.page == old) {
+            for c in look.form.widgets().iter().filter(|c| c.page == old) {
                 let h = self.child(c.id);
                 if h == focus {
                     let _ = SetFocus(Some(self.child(page)));
@@ -481,7 +495,7 @@ impl Dialog {
             // SetParent puts controls at the front. Restore form order between
             // the page tabs and footer for Tab, radio groups and accessibility.
             let mut after = self.child(LAST_PAGE);
-            for c in look.widgets.iter().filter(|c| c.page == page) {
+            for c in look.form.widgets().iter().filter(|c| c.page == page) {
                 let h = self.child(c.id);
                 SetParent(h, Some(self.hwnd)).map_err(error)?;
                 SetWindowPos(
@@ -529,21 +543,22 @@ impl Dialog {
         for &c in self
             .look
             .borrow()
-            .widgets
+            .form
+            .widgets()
             .iter()
             .filter(|c| c.visible(page))
         {
             let h = self.child(c.id);
-            let visible = !matches!(c.id, RESET | QUICK) || valid;
+            let visible = !matches!(c.kind, Kind::Reset | Kind::Quick) || valid;
             if visible {
-                let enabled = c.enabled(p, screen_count) && (c.id != SAVE || valid);
+                let enabled = c.enabled(p, screen_count) && (c.kind != Kind::Save || valid);
                 unsafe {
                     // Draw a muted label rather than the native embossed
                     // disabled text, which is unreadable on graphite.
-                    let _ = EnableWindow(h, enabled || c.kind == Kind::Text);
+                    let _ = EnableWindow(h, enabled || matches!(c.kind, Kind::Text { .. }));
                 }
                 match c.kind {
-                    Kind::Tab | Kind::Switch | Kind::Radio => {
+                    Kind::Tab | Kind::Switch(_) | Kind::Radio { .. } => {
                         send(h, BM_SETCHECK, usize::from(c.checked(page, p)), 0);
                     }
                     Kind::Screen => {
@@ -557,10 +572,10 @@ impl Dialog {
                         });
                         send(h, CB_SETCURSEL, index, 0);
                     }
-                    Kind::Track(..) => {
-                        send(h, TBM_SETPOS, 1, c.number(p) as _);
+                    Kind::Track { field, .. } => {
+                        send(h, TBM_SETPOS, 1, field.get(p) as _);
                     }
-                    Kind::Edit | Kind::Number(..) if valid => {
+                    Kind::Edit(_) if valid => {
                         let text = c.text(p);
                         if read(h) != text {
                             write(h, &text)?;
@@ -606,21 +621,21 @@ impl Dialog {
                 self.issues.borrow_mut().remove(&c.id);
                 let ws = self.current();
                 let p = ws.panel(self.panel).ok_or("找不到收纳盒")?;
-                if c.id == DURATION {
+                if c.kind == Kind::Edit(Field::Number(NumberField::DurationMs)) {
                     self.duration(p.style.duration_ms);
                 }
-                if matches!(c.kind, Kind::Number(..)) && !matches!(c.id, WIDTH..=Y) {
-                    if c.id == ALPHA && self.palette.lifted() {
+                if let Some((track, field)) = c.track() {
+                    if field == NumberField::Transparency && self.palette.lifted() {
                         invalidate(self.child(QUICK));
                     }
-                    let h = self.child(c.id + TRACK);
-                    let v = c.number(p);
+                    let h = self.child(track);
+                    let v = field.get(p);
                     if send(h, GET_POS, 0, 0) != v as isize {
                         send(h, TBM_SETPOS, 1, v as _);
                     }
-                } else if matches!(c.id, TINT | ACCENT) {
-                    for i in 1..=6 {
-                        invalidate(self.child(c.id + i));
+                } else if let Some(ids) = c.swatches() {
+                    for id in ids {
+                        invalidate(self.child(id));
                     }
                 }
                 self.changed();
@@ -653,33 +668,33 @@ impl Dialog {
         let Some(c) = self.widget(id).filter(|c| c.visible(self.page.get())) else {
             return Ok(());
         };
-        if id != SAVE && !unsafe { IsWindowEnabled(self.child(id)) }.as_bool() {
+        if c.kind != Kind::Save && !unsafe { IsWindowEnabled(self.child(id)) }.as_bool() {
             return Ok(());
         }
         match (c.kind, code) {
-            (Kind::Edit | Kind::Number(..), EN_CHANGE) => return self.input(c),
-            (Kind::Edit | Kind::Number(..), EN_KILLFOCUS | EN_SETFOCUS) => {
+            (Kind::Edit(_), EN_CHANGE) => return self.input(c),
+            (Kind::Edit(_), EN_KILLFOCUS | EN_SETFOCUS) => {
                 invalidate(self.hwnd);
                 return Ok(());
             }
             (Kind::Screen, CBN_SELENDOK) => {}
             (Kind::Screen, CBN_SELCHANGE)
                 if send(self.child(SCREEN), CB_GETDROPPEDSTATE, 0, 0) == 0 => {}
-            (Kind::Edit | Kind::Number(..) | Kind::Screen | Kind::Text | Kind::Track(..), _) => {
+            (Kind::Edit(_) | Kind::Screen | Kind::Text { .. } | Kind::Track { .. }, _) => {
                 return Ok(());
             }
             (_, BN_CLICKED) => {}
             _ => return Ok(()),
         }
-        if id == CANCEL {
+        if c.kind == Kind::Cancel {
             self.finish(false);
             return Ok(());
         }
-        if id == QUICK {
+        if c.kind == Kind::Quick {
             return self.toggle_palette();
         }
-        if let Kind::Color(target, color) = c.kind {
-            return write(self.child(target), &format!("#{color:06X}"));
+        if let Kind::Color { color, edit, .. } = c.kind {
+            return write(self.child(edit), &format!("#{color:06X}"));
         }
         let issue = self.issues.borrow().keys().next().copied();
         if let Some(bad) = issue {
@@ -691,7 +706,7 @@ impl Dialog {
             send(h, EM_SETSEL, 0, -1);
             return Ok(());
         }
-        if id == SAVE {
+        if c.kind == Kind::Save {
             self.finish(true);
             return Ok(());
         }
@@ -754,17 +769,14 @@ impl Dialog {
             VK_RETURN
                 if matches!(
                     kind,
-                    Some(Kind::Edit | Kind::Number(..) | Kind::Screen | Kind::Track(..))
+                    Some(Kind::Edit(_) | Kind::Screen | Kind::Track { .. })
                 ) =>
             {
                 self.command(SAVE, BN_CLICKED)?
             }
             VK_TAB if ctrl => {
                 let reverse = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                let page = PAGE
-                    + (self.page.get() - PAGE + if reverse { -1 } else { 1 })
-                        .rem_euclid(PAGES.len() as i32);
-                self.focus_page(page)?;
+                self.focus_page(adjacent_page(self.page.get(), reverse))?;
             }
             VK_UP | VK_DOWN | VK_HOME | VK_END
                 if kind == Some(Kind::Tab) && self.look.borrow().scale.side() =>
@@ -772,24 +784,21 @@ impl Dialog {
                 self.focus_page(match key {
                     VK_HOME => PAGE,
                     VK_END => LAST_PAGE,
-                    VK_UP if id == PAGE => LAST_PAGE,
-                    VK_UP => id - 1,
-                    VK_DOWN if id == LAST_PAGE => PAGE,
-                    _ => id + 1,
+                    _ => adjacent_page(id, key == VK_UP),
                 })?;
             }
-            VK_A if ctrl && matches!(kind, Some(Kind::Edit | Kind::Number(..))) => {
+            VK_A if ctrl && matches!(kind, Some(Kind::Edit(_))) => {
                 send(msg.hwnd, EM_SETSEL, 0, -1);
             }
-            VK_UP | VK_DOWN if let Some(Kind::Number(lo, hi)) = kind => {
+            VK_UP | VK_DOWN if let Some(Kind::Edit(Field::Number(field))) = kind => {
+                let (lo, hi) = field.limits();
                 if let Ok(v) = read(msg.hwnd).trim().parse::<i32>() {
                     let next = v
                         .saturating_add(if key == VK_UP { 1 } else { -1 })
                         .clamp(lo, hi);
                     write(msg.hwnd, &next.to_string())?;
                     if let Some(c) = self.widget(id) {
-                        let r = self.look.borrow().field(c);
-                        self.motion.step(id, r, v, next);
+                        self.motion.step(id, native(c.focus), v, next);
                     }
                     send(msg.hwnd, EM_SETSEL, 0, -1);
                 }
@@ -906,7 +915,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     d.look.borrow_mut().contrast = contrast;
                     invalidate(d.child(frame::CLOSE));
                     invalidate(hwnd);
-                    for c in &d.look.borrow().widgets {
+                    for c in d.look.borrow().form.widgets() {
                         invalidate(d.child(c.id));
                     }
                 }
@@ -932,13 +941,13 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 WM_HSCROLL if l.0 != 0 && !d.syncing.get() => {
                     let h = HWND(l.0 as _);
                     let id = GetDlgCtrlID(h);
-                    if matches!(d.widget(id).map(|c| c.kind), Some(Kind::Track(..))) {
+                    if let Some(Kind::Track { edit, .. }) = d.widget(id).map(|c| c.kind) {
                         if w.0 & 0xffff == TB_ENDTRACK as usize {
                             // Capture is released after the notification on
                             // some versions of comctl32. Sample it on paint.
                             invalidate(h);
                         }
-                        let edit = d.child(id - TRACK);
+                        let edit = d.child(edit);
                         let n = send(h, GET_POS, 0, 0).to_string();
                         if read(edit) != n
                             && let Err(e) = write(edit, &n)

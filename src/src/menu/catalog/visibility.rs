@@ -1,8 +1,9 @@
-//! Keys are for presentation preferences, never for resolving a command.
-//! Neither file names nor changing shell command IDs are written to storage.
+//! Adapt one live menu to presentation preferences. Slot data never enters storage.
 use super::*;
-use crate::settings::{self, MenuEntry, MenuOrigin, MenuScope};
-use std::collections::HashMap;
+use crate::settings::{self, MenuEntry, MenuScope};
+use desktop_settings::catalog::identity::{self, Kind};
+pub(super) use identity::{Path, file_verb, standard};
+pub(crate) use identity::{default_entries, history_keys};
 
 pub(in crate::menu) fn scope(items: &[Bound]) -> MenuScope {
     match items {
@@ -15,198 +16,63 @@ pub(in crate::menu) fn scope(items: &[Bound]) -> MenuScope {
     }
 }
 
-fn title(label: &str) -> String {
-    let label = label.split('\t').next().unwrap_or_default().trim();
-    let mut name = label;
-    if let Some((before, key)) = label.rsplit_once("(&")
-        && key
-            .strip_suffix(')')
-            .is_some_and(|s| s.chars().count() == 1)
-    {
-        name = before.trim_end();
+impl identity::Subject for Bound {
+    fn file_name(&self) -> Option<&str> {
+        self.version?;
+        std::path::Path::new(&self.source).file_name()?.to_str()
     }
-    let mut out = String::new();
-    let mut chars = name.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '&' {
-            if !ch.is_control() {
-                out.push(ch);
-            }
-        } else if chars.next_if_eq(&'&').is_some() {
-            out.push('&');
-        }
-    }
-    out
 }
 
-// A fixed, version-independent FNV-1a identifier. The path is an opaque
-// parent key, and duplicate ordinals are local to identical siblings only.
-fn key(parent: &str, semantic: &str, occurrence: usize) -> String {
-    let source = format!("{parent}\0{semantic}\0{occurrence}");
-    let id = source.bytes().fold(0xcbf29ce484222325u64, |n, b| {
-        (n ^ u64::from(b)).wrapping_mul(0x100000001b3)
-    });
-    format!("k{id:016x}")
-}
+impl identity::Item for Entry {
+    type Slot = (u32, usize, HMENU);
 
-#[derive(Default, Clone)]
-pub(super) struct Path {
-    pub key: String,
-    pub trail: Vec<String>,
-    pub keys: Vec<String>,
-    fixed: bool,
-    legacy: Option<String>,
-    subject: Option<String>,
-}
-
-impl Path {
-    pub fn root(items: &[Bound]) -> Self {
-        let subject = match items {
-            [item] if item.version.is_some() => std::path::Path::new(&item.source)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned),
-            _ => None,
-        };
-        Self {
-            subject,
-            ..Self::default()
-        }
-    }
-
-    // Archive handlers often interpolate the selected name into a caption
-    // instead of providing a verb. Keep action/format and not that name in
-    // the catalog, so a preference follows the next selection as well.
-    fn label(&self, caption: &str) -> String {
-        let mut text = title(caption);
-        if let Some(name) = self.subject.as_deref() {
-            for quote in ['"', '“'] {
-                let prefix = format!("{quote}{name}");
-                if text.contains(&prefix) {
-                    text = text.replace(&prefix, &format!("{quote}*"));
-                } else if let Some((stem, _)) = name.rsplit_once('.')
-                    && !stem.is_empty()
-                {
-                    text = text.replace(&format!("{quote}{stem}."), &format!("{quote}*."));
-                }
-            }
-        }
-        text
-    }
-
-    pub fn child(&self, entry: &MenuEntry) -> Self {
-        let mut trail = entry.trail.clone();
-        trail.push(entry.label.clone());
-        let mut keys = self.keys.clone();
-        keys.push(entry.key.clone());
-        Self {
-            key: entry.key.clone(),
-            trail,
-            keys,
-            fixed: !matches!(entry.origin, MenuOrigin::Branch(_)),
-            legacy: match &entry.origin {
-                MenuOrigin::Branch(old) => old.clone(),
-                _ => None,
+    fn row(&self) -> identity::Row<'_> {
+        identity::Row {
+            caption: &self.name,
+            verb: self.raw.as_deref(),
+            kind: if self.separator {
+                Kind::Separator
+            } else if self.child.is_invalid() {
+                Kind::Leaf
+            } else {
+                Kind::Group
             },
-            subject: self.subject.clone(),
+            ansi: self.ansi,
+            special: self.special,
+            empty_bin: self.id == EMPTY_BIN || self.verb == Some("empty"),
         }
     }
 
-    pub fn root_path(&self) -> Self {
-        Self {
-            subject: self.subject.clone(),
-            ..Self::default()
-        }
+    fn slot(&self) -> Self::Slot {
+        (self.id, self.data, self.child)
     }
-}
 
-pub(super) fn standard(scope: MenuScope, verb: &str, label: &str) -> MenuEntry {
-    MenuEntry {
-        scope,
-        key: key("", verb, 0),
-        label: title(label),
-        trail: vec![],
-        origin: MenuOrigin::Fixed,
+    fn matches_slot(&self, saved: &Self::Slot) -> bool {
+        self.slot() == *saved
     }
-}
 
-// These are preference namespaces, not Shell verbs. A NUL separator keeps
-// even an identically named extension out of the management namespace.
-pub(super) fn file_verb(verb: &str) -> &str {
-    match verb {
-        "undo" => "file\0undo",
-        "redo" => "file\0redo",
-        _ => verb,
+    fn prohibited(&self) -> bool {
+        files::prohibited(self.raw.as_deref(), true)
     }
-}
 
-fn layout_verb(verb: &str) -> String {
-    format!("layout\0{verb}")
-}
-
-pub(crate) fn history_keys() -> [(String, String, String); 2] {
-    ["undo", "redo"].map(|v| {
-        (
-            key("", v, 0),
-            key("", file_verb(v), 0),
-            key("", &layout_verb(v), 0),
-        )
-    })
+    fn reserved(&self) -> bool {
+        self.raw.as_deref().is_some_and(|v| {
+            files::command(v).is_some() || matches!(v, "open" | "groupby" | "view" | "arrange")
+        })
+    }
 }
 
 pub(in crate::menu) fn observe_layout(verb: &str, label: &str) -> bool {
-    let mut entry = standard(MenuScope::Desktop, &layout_verb(verb), label);
-    entry.trail.push("桌面管理".into());
-    entry.origin = MenuOrigin::Management;
+    let entry = identity::layout_entry(verb, label);
     settings::observe_menu(std::slice::from_ref(&entry));
     !hidden(&entry)
-}
-
-pub(crate) fn default_entries() -> Vec<MenuEntry> {
-    use MenuScope::*;
-    let mut list = vec![];
-    for scope in MenuScope::ALL {
-        let mut add = |verb, label| list.push(standard(scope, verb, label));
-        if scope != Desktop {
-            add("open", "打开");
-        }
-        if scope == File {
-            add("openas", "打开方式");
-        }
-        if scope == RecycleBin {
-            add("empty", "清空回收站");
-        }
-        if matches!(scope, File | Folder | Multiple) {
-            add("cut", "剪切");
-            add("copy", "复制");
-            add("delete", "删除");
-        }
-        if matches!(scope, Folder | File) {
-            add("rename", "重命名");
-        }
-        if matches!(scope, Desktop | Folder) {
-            add("paste", "粘贴");
-            add("pastelink", "粘贴快捷方式");
-        }
-        if scope != Desktop {
-            add("properties", "属性");
-        }
-    }
-    list
 }
 
 pub(super) fn identify(scope: MenuScope, path: &Path, rows: &[Entry]) -> Vec<Option<MenuEntry>> {
     describe(scope, path, rows, None)
 }
 
-// A native popup may be revisited after filtering. Only that path can
-// supply the original ordinals of an unchanged set of surviving siblings.
-struct Survivor {
-    slot: (u32, usize, HMENU),
-    ordinal: usize,
-}
-#[derive(Default)]
-pub(super) struct Survivors(HashMap<String, Vec<Survivor>>);
+pub(super) type Survivors = identity::Survivors<<Entry as identity::Item>::Slot>;
 
 pub(super) fn describe(
     scope: MenuScope,
@@ -214,147 +80,7 @@ pub(super) fn describe(
     rows: &[Entry],
     previous: Option<&mut Survivors>,
 ) -> Vec<Option<MenuEntry>> {
-    let mut siblings = HashMap::<String, Vec<(usize, String)>>::new();
-    // A blank, disabled or owner-drawn alias still makes a verb ambiguous.
-    let mut verbs = HashMap::new();
-    let mut captions = HashMap::new();
-    let legacy_parent = if path.keys.is_empty() {
-        Some("")
-    } else {
-        path.legacy.as_deref()
-    };
-    let has_ansi = rows.iter().any(|item| item.ansi);
-    let mut entries = vec![None; rows.len()];
-    for (i, item) in rows.iter().enumerate() {
-        if item.separator {
-            continue;
-        }
-        if let Some(verb) = item.raw.as_deref() {
-            *verbs.entry(verb).or_insert(0) += 1;
-        }
-        let label = path.label(&item.name);
-        if label.is_empty() {
-            continue;
-        }
-        if has_ansi {
-            *captions.entry(label.to_lowercase()).or_insert(0) += 1;
-        }
-        let semantic = if item.id == EMPTY_BIN || item.verb == Some("empty") {
-            "empty".to_string()
-        } else if let Some(verb) = &item.raw {
-            verb.clone()
-        } else {
-            let kind = if item.child.is_invalid() {
-                "leaf"
-            } else {
-                "group"
-            };
-            format!("{kind}:{}", label.to_lowercase())
-        };
-        siblings.entry(semantic).or_default().push((i, label));
-    }
-    let slot = |i: usize| (rows[i].id, rows[i].data, rows[i].child);
-    let mut next = Survivors::default();
-    for (semantic, positions) in siblings {
-        let prior = previous
-            .as_ref()
-            .and_then(|p| p.0.get(&semantic))
-            .filter(|old| {
-                old.iter()
-                    .map(|row| row.slot)
-                    .eq(positions.iter().map(|(i, _)| slot(*i)))
-            });
-        let track = previous.is_some() && (positions.len() > 1 || prior.is_some());
-        let unique = positions.len() == 1 && prior.is_none() && !path.fixed;
-        let mut retained = Vec::new();
-        for (index, (i, mut label)) in positions.into_iter().enumerate() {
-            let n = prior.map_or(index, |old| old[index].ordinal);
-            if n != 0 {
-                label.push_str(&format!(" ({})", n + 1));
-            }
-            let item = &rows[i];
-            let reliable = unique
-                && !item.special
-                && n == 0
-                && item.raw.as_deref().is_none_or(|v| verbs[v] == 1);
-            let current = key(&path.key, &semantic, n);
-            // Before GCS_VERBA support these preferences used the caption
-            // fallback. Translate only a one-to-one match, including its
-            // old parent path. Never use the old key as a command binding.
-            let legacy = legacy_parent.filter(|_| reliable).and_then(|parent| {
-                if item.ansi {
-                    let caption = label.to_lowercase();
-                    if captions.get(&caption) != Some(&1)
-                        || files::prohibited(item.raw.as_deref(), true)
-                    {
-                        return None;
-                    }
-                    let kind = if item.child.is_invalid() {
-                        "leaf"
-                    } else {
-                        "group"
-                    };
-                    Some(key(parent, &format!("{kind}:{caption}"), 0))
-                } else if parent != path.key {
-                    Some(key(parent, &semantic, 0))
-                } else if !item.child.is_invalid() {
-                    Some(current.clone())
-                } else {
-                    None
-                }
-            });
-            if let Some(old) = &legacy
-                && *old != current
-            {
-                settings::migrate_key(scope, old, &current);
-            }
-            let origin = if !reliable {
-                MenuOrigin::Fixed
-            } else if !item.child.is_invalid() {
-                MenuOrigin::Branch(legacy)
-            } else if !path.keys.is_empty()
-                && item.raw.as_deref().is_some_and(|v| {
-                    // A label or a provider's numeric token is never enough.
-                    v.bytes().any(|b| b.is_ascii_alphabetic())
-                        && v.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"._-{}".contains(&b))
-                        && !v.starts_with("0x")
-                        && !files::prohibited(Some(v), true)
-                        && files::command(v).is_none()
-                        && !matches!(v, "open" | "groupby" | "view" | "arrange")
-                })
-            {
-                MenuOrigin::Leaf(path.keys.clone())
-            } else {
-                MenuOrigin::Fixed
-            };
-            let entry = MenuEntry {
-                scope,
-                key: current,
-                label,
-                trail: path.trail.clone(),
-                origin,
-            };
-            if track && !hidden(&entry) {
-                retained.push(Survivor {
-                    slot: slot(i),
-                    ordinal: n,
-                });
-            }
-            entries[i] = Some(entry);
-        }
-        // Keep only groups in which removal actually left an ordinal gap.
-        if retained
-            .last()
-            .is_some_and(|row| row.ordinal >= retained.len())
-        {
-            next.0.insert(semantic, retained);
-        }
-    }
-    if let Some(previous) = previous {
-        *previous = next;
-    }
-    entries
+    identity::describe(scope, path, rows, previous, settings::migrate_key, hidden)
 }
 
 pub(super) fn observe(entries: &[Option<MenuEntry>]) {
@@ -369,13 +95,34 @@ pub(super) fn hidden(entry: &MenuEntry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::MenuOrigin;
+
+    #[test]
+    fn managed_empty_bin_and_shell_verb_share_the_original_preference() {
+        let rows = [
+            Entry {
+                id: EMPTY_BIN,
+                ..Default::default()
+            },
+            Entry {
+                verb: Some("empty"),
+                raw: Some("empty".into()),
+                ..Default::default()
+            },
+        ];
+        for mut row in rows {
+            row.name = "清空".into();
+            let entries = identify(MenuScope::RecycleBin, &Path::default(), &[row]);
+            assert_eq!(entries[0].as_ref().unwrap().key, "kd1c2958bc06be56c");
+        }
+    }
 
     #[test]
     fn only_unique_canonical_children_can_be_collected() {
-        let path = Path {
-            keys: vec![String::from("parent")],
-            ..Default::default()
-        };
+        let path = Path::default().child(&MenuEntry {
+            origin: MenuOrigin::Branch(None),
+            ..standard(MenuScope::File, "parent", "工具")
+        });
         let origin = |raw: &str| {
             let mut entries = identify(
                 MenuScope::File,
@@ -395,6 +142,11 @@ mod tests {
             "显示名称",
             "execute me",
             "open",
+            "view",
+            "groupby",
+            "arrange",
+            "copyaspath",
+            "deletepermanently",
             "rename",
             "copy",
             "paste",
@@ -409,13 +161,17 @@ mod tests {
         }
         assert_eq!(origin("vendor.unpack"), MenuOrigin::Leaf(path.keys));
     }
+
     #[test]
     fn interpolated_archive_labels_do_not_key_on_the_current_file() {
+        struct File<'a>(&'a str);
+        impl identity::Subject for File<'_> {
+            fn file_name(&self) -> Option<&str> {
+                Some(self.0)
+            }
+        }
         let caption = |subject: &str, label: &str| {
-            let path = Path {
-                subject: Some(subject.into()),
-                ..Default::default()
-            };
+            let path = Path::root(&[File(subject)]);
             let mut ids = identify(
                 MenuScope::File,
                 &path,
@@ -432,6 +188,7 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(b.key, c.key);
         assert_eq!(a.label, "添加到 \"*.7z\"");
+        assert_eq!(a.key, "k17e97131c4f401fc");
     }
 
     #[test]
@@ -451,11 +208,14 @@ mod tests {
         let a = first[0].as_ref().unwrap();
         let b = first[1].as_ref().unwrap();
         assert_eq!(a.label, "A & B");
+        assert_eq!(a.key, "k190b7e9a928eda72");
+        assert_eq!(b.key, "k190b7f9a928edc25");
         assert_ne!(a.key, b.key);
         let second = identify(file, &root, &[entry(1, "&A && B")]);
         assert_eq!(second[0].as_ref(), Some(a));
         let nested = identify(file, &root.child(a), &[entry(1, "&A && B")]);
         assert_ne!(nested[0].as_ref().unwrap().key, a.key);
+        assert_eq!(nested[0].as_ref().unwrap().key, "k3f504ef4cc07297f");
         assert_eq!(nested[0].as_ref().unwrap().trail, ["A & B"]);
         for item in default_entries() {
             assert_eq!(item.key.len(), 17);

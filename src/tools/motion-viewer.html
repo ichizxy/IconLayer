@@ -202,11 +202,7 @@ option { background: var(--track) }
 </style>
 <header>
     <h1></h1>
-    <div id="designs" class="segments" role="group" aria-label="设计" style="--step:0" hidden>
-        <button aria-label="浮岛" aria-keyshortcuts="1"><kbd aria-hidden="true">1</kbd>浮岛</button>
-        <button aria-label="调音台" aria-keyshortcuts="2"><kbd aria-hidden="true">2</kbd>调音台</button>
-        <button aria-label="索引" aria-keyshortcuts="3"><kbd aria-hidden="true">3</kbd>索引</button>
-    </div>
+    <div id="designs" class="segments" role="group" aria-label="设计" style="--step:0" hidden></div>
     <span id="sample"></span>
 </header>
 <main><div id="picture"></div><span id="fault" role="alert"></span></main>
@@ -261,12 +257,12 @@ option { background: var(--track) }
 </footer>
 <script>
 "use strict";
-const { hz, dpi, palette, count, scenes, tracks } = /*MOTION_DATA*/;
+const { hz, dpi, palette, count, scenes, tracks, knownIds } = /*MOTION_DATA*/;
 const $ = selector => document.querySelector(selector);
 const last = count - 1;
 const seek = $("#seek"), scene = $("#scene"), play = $("#play");
 const compare = tracks.length > 1;
-const designs = document.querySelectorAll("#designs button");
+const designs = $("#designs");
 const labels = {
     ready: "起始", page: "切页", fold: "折叠", open: "展开", dock: "Dock 悬停",
     peek: "折叠悬停", retract: "移出收回",
@@ -278,11 +274,21 @@ const digits = i => String(i).padStart(palette ? 3 : 4, "0");
 const filename = (track, i) => (compare ? track.id + "/" : "") +
     (palette ? "palette-" : "frame-") + digits(i) + ".png";
 const x = i => i * 1000 / last;
-const names = { island: "浮岛", deck: "调音台", index: "索引", frost: "霜璃", liquid: "液态" };
-const title = (compare ? "" : names[tracks[0].id] + " · ") + (palette ? "快速样式" : "收纳盒与 Dock");
+const title = (compare ? "" : tracks[0].label + " · ") + (palette ? "快速样式" : "收纳盒与 Dock");
 document.title = $("h1").textContent = title;
 if (compare) {
-    $("#designs").hidden = false;
+    tracks.forEach(({ label }, i) => {
+        const button = document.createElement("button");
+        const key = document.createElement("kbd");
+        key.textContent = String(i + 1);
+        key.setAttribute("aria-hidden", "true");
+        button.setAttribute("aria-keyshortcuts", key.textContent);
+        button.setAttribute("aria-label", label);
+        button.append(key, label);
+        button.onclick = () => switchTrack(i);
+        designs.append(button);
+    });
+    designs.hidden = false;
     $("header").classList.add("comparison");
 }
 $("#sample").textContent = `离线 ${hz} Hz · ${dpi} DPI · ${count} 帧`;
@@ -320,8 +326,7 @@ function load(track, i) {
     const path = filename(track, i);
     if (!cache.has(path)) {
         const img = new Image();
-        const name = compare ? designs[tracks.indexOf(track)].getAttribute("aria-label") : "";
-        img.alt = `${title} ${name} #${digits(i)}`;
+        img.alt = `${title}${compare ? " " + track.label : ""} #${digits(i)}`;
         img.src = path;
         cache.set(path, { track, i, img, ready: img.decode().then(() => img, () => null) });
     }
@@ -404,8 +409,8 @@ function go(i) {
 }
 function select(track) {
     selected = track;
-    $("#designs").style.setProperty("--step", tracks.indexOf(track));
-    designs.forEach((button, i) => button.setAttribute("aria-pressed", tracks[i] === track));
+    designs.style.setProperty("--step", tracks.indexOf(track));
+    designs.querySelectorAll("button").forEach((button, i) => button.setAttribute("aria-pressed", tracks[i] === track));
 }
 function switchTrack(index) {
     if (selected === tracks[index]) return;
@@ -431,11 +436,12 @@ function toggle() {
     animation = requestAnimationFrame(tick);
 }
 function fromHash() {
-    const match = /^#frame=(\d+)(?:&design=(island|deck|index|frost|liquid))?$/.exec(location.hash);
-    select(tracks.find(track => track.id === match?.[2]) || tracks[0]);
-    go(match ? Number(match[1]) : 0);
+    const match = /^#frame=(\d+)(?:&design=([a-z][a-z0-9_]*))?$/.exec(location.hash);
+    // Bookmarks from other exports keep their frame on the first available track.
+    const id = match?.[2];
+    select(tracks.find(t => t.id === id) || tracks[0]);
+    go(match && (!id || knownIds.includes(id)) ? Number(match[1]) : 0);
 }
-if (compare) designs.forEach((button, i) => button.onclick = () => switchTrack(i));
 seek.oninput = () => go(seek.valueAsNumber);
 seek.onpointerdown = scene.onpointerdown = () => { if (playing) pause(); };
 scene.onchange = () => go(Number(scene.value));
@@ -451,7 +457,7 @@ speeds.forEach((button, index) => button.onclick = () => {
 });
 document.addEventListener("keydown", event => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
-    if (compare && /^[123]$/.test(event.key)) {
+    if (compare && /^[1-9]$/.test(event.key) && Number(event.key) <= tracks.length) {
         switchTrack(Number(event.key) - 1);
         event.preventDefault();
         return;

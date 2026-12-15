@@ -10,7 +10,7 @@ use ui_core::Family;
 
 #[derive(Default)]
 struct Sample {
-    raster: Option<(Dib, Crop, bool)>,
+    raster: Option<(Dib, Square, bool)>,
     xs: Vec<(usize, usize, u32)>,
 }
 
@@ -57,14 +57,15 @@ fn mix(a: u32, b: u32, t: u32) -> u32 {
 
 fn sample(
     src: &Image,
-    crop: Crop,
+    crop: Square,
     dst: &mut Dib,
-    frame: RECT,
+    frame: Square,
     tile: i32,
     mask: bool,
     xs: &mut Vec<(usize, usize, u32)>,
 ) {
-    let side = (frame.right - frame.left) as i64;
+    let side = i64::from(frame.side);
+    let frame = frame.bounds();
     // Map pixel centers. Interpolate premultiplied channels so transparent
     // edges never pick up an opaque black fringe.
     let axis = |offset: i32, start: i32, limit: i32| {
@@ -130,7 +131,7 @@ impl Sample {
         let layout = d.layout.get();
         let r = layout.at(if stage { STAGE } else { PREVIEW });
         let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let crop = d.crop.get();
+        let crop = d.crop.get().square();
         let mask = stage && d.cropping();
         if !self
             .raster
@@ -154,9 +155,7 @@ impl Sample {
                     Family::Index => 0x536e70,
                 };
                 dib.pixels().fill(ground);
-                let side = layout.px(56).min(w.min(h) * 3 / 4);
-                let (x, y) = ((w - side) / 2, (h - side) / 2);
-                (rect(x, y, x + side, y + side), 0)
+                (Square::preview(w, h, layout.px(56)), 0)
             };
             sample(
                 &d.image.borrow(),
@@ -214,7 +213,7 @@ fn guides(c: &mut Canvas, d: &Dialog<'_>, focused: bool) {
     };
     let corner = ((length + 8. * grab - 5. * pulse) * unit).round() as i32;
     let width = ((weight + grab + pulse.abs()) * unit).round().max(2.) as i32;
-    let side = area.right - area.left;
+    let side = area.side;
     let stride = c.image.w as usize;
     let data = c.image.pixels();
     let mut blend = |x: i32, y: i32, color, amount| {
@@ -544,9 +543,7 @@ impl Dialog<'_> {
             let r = layout.at(PERCENT);
             let color = if self.editable() { a.muted } else { a.disabled };
             c.text(r, "缩放", &look.body, color, DT_LEFT);
-            let src = self.image.borrow();
-            let percent =
-                ((src.w.min(src.h) as f64 / self.crop.get().side as f64) * 100.).round() as i32;
+            let percent = self.crop.get().percent();
             c.text(r, &format!("{percent}%"), &look.body, color, DT_RIGHT);
         })?;
         result
@@ -583,13 +580,16 @@ fn preview_does_not_sample_outside_a_one_pixel_crop() -> AppResult<()> {
     let mut dib = Dib::new(16, 16)?;
     sample(
         &src,
-        Crop {
-            left: 1,
-            top: 1,
-            side: 1,
-        },
+        Crop::centered(src.w, src.h)
+            .unwrap()
+            .at_slider(Crop::SLIDER_MAX)
+            .square(),
         &mut dib,
-        rect(0, 0, 16, 16),
+        Square {
+            left: 0,
+            top: 0,
+            side: 16,
+        },
         0,
         false,
         &mut Vec::new(),

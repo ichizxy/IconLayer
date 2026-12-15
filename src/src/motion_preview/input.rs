@@ -311,8 +311,9 @@ impl Preview {
             VK_SPACE | VK_RETURN => {
                 if let Some(r) = frames[current].fold {
                     let at = center(r);
-                    if d.board.down(at) {
-                        d.board.up(at)?;
+                    let now = Instant::now();
+                    if d.board.down_at(at, now) {
+                        d.board.up_at(at, now)?;
                     }
                 } else {
                     drop(stage);
@@ -385,7 +386,7 @@ impl Preview {
                 }
                 let d = &mut self.stage.borrow_mut().desktop;
                 if d.board.capturing() {
-                    d.board.move_to(p);
+                    d.board.move_to_at(p, Instant::now());
                     d.sync_board();
                     overdue = sample_capture
                         && d.board.dragging()
@@ -417,7 +418,7 @@ impl Preview {
                 if let Some(hit) = d.board.hit(p) {
                     self.panel.set(hit.panel);
                 }
-                if !d.board.down(p) {
+                if !d.board.down_at(p, Instant::now()) {
                     d.down(
                         p,
                         Mods {
@@ -432,7 +433,7 @@ impl Preview {
                 let intent = {
                     let d = &mut self.stage.borrow_mut().desktop;
                     let intent = if d.board.capturing() {
-                        d.board.up(p)?
+                        d.board.up_at(p, Instant::now())?
                     } else {
                         d.move_to(p);
                         if d.shelf_drag(p) {

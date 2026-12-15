@@ -25,7 +25,9 @@ param(
     [Parameter(ParameterSetName='Live')]
     [ValidateSet('Adaptive','Reference')] [string] $Layout = 'Adaptive',
     [Parameter(ParameterSetName='Live')]
-    [ValidateSet('Island','Deck','Index','Frost','Liquid')] [string] $Design = 'Island',
+    [ArgumentCompleter({ param($command,$parameter,$word) (& "$PSScriptRoot\Get-MotionDesign.ps1").variant -like "$word*" })]
+    [ValidateScript({ [bool](& "$PSScriptRoot\Get-MotionDesign.ps1" -Design $_) })]
+    [string] $Design = 'Island',
     [Parameter(ParameterSetName='Live')] [switch] $Dev,
     [Parameter(Mandatory,ParameterSetName='Import')] [string] $Csv,
     [ValidateRange(24,480)] [int] $BudgetHz = 144,
@@ -35,6 +37,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $session = $null
 if ($PSCmdlet.ParameterSetName -eq 'Live') {
+    $theme = & "$PSScriptRoot\Get-MotionDesign.ps1" -Design $Design
     $session = [ordered]@{ layout = $Layout; profile = 'release' }
     $profileArgs = @('--release')
     if ($Dev) { $profileArgs = @(); $session.profile = 'dev' }
@@ -44,7 +47,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Live') {
     Push-Location -LiteralPath (Join-Path $PSScriptRoot '..\..')
     try {
         $env:ICON_LAYER_SHELF_FRAMES = if ($Layout -eq 'Adaptive') { 'adaptive' } else { '1' }
-        $env:ICON_LAYER_MOTION_DESIGN = $Design.ToLowerInvariant()
+        $env:ICON_LAYER_MOTION_DESIGN = $theme.id
         $case = 'check::perf::containers::layered_motion'
         $log = & cargo test @profileArgs --manifest-path src/Cargo.toml --target-dir $target --locked --offline -j2 `
             $case -- --exact --nocapture --test-threads=1
@@ -53,7 +56,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Live') {
         $closed = $false
         switch -Regex ($log) {
             'fixture=(target/sync-shelf-frames-\d+-\d+(-\d+)?)$' { $Csv = "$($Matches[1])/frames.csv" }
-            '^design=(Island|Deck|Index|Frost|Liquid)$' { $session.design = $Matches[1] }
+            '^design=(\w+)$' { $session.design = $Matches[1] }
             '^surface=\((\d+), (\d+)\), items=(\d+)$' {
                 $session.surface = "$($Matches[1])x$($Matches[2])"
                 $session.items = [int]$Matches[3]
@@ -74,7 +77,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Live') {
             '"unit":"desktop_closed","test":"check::perf::containers::layered_motion"' { $closed = $true }
         }
         if ($exitCode -or !$closed -or !$Csv -or !$session.surface -or !$session.target_dpi -or
-            !$session.idle_ms -or !$session.blank_moves -or $session.design -ne $Design) {
+            !$session.idle_ms -or !$session.blank_moves -or $session.design -cne $theme.variant) {
             throw ("Incomplete $Layout probe (cargo $exitCode). " + ($log -join [Environment]::NewLine))
         }
         $Csv = (Resolve-Path -LiteralPath $Csv).ProviderPath

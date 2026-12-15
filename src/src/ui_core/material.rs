@@ -2,11 +2,14 @@
 //! an optional, already filtered background. The renderer never captures one.
 use crate::Rect;
 
-#[derive(Clone, Copy, Debug)]
-pub struct Contour {
-    pub bounds: Rect,
-    pub radius: i32,
-}
+mod cpu;
+mod filter;
+mod texture;
+
+pub use crate::Contour;
+pub use cpu::{Background, Cpu, ring, round, tint_row};
+pub use filter::{Fog, dissolve};
+pub use texture::Texture;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Shadow {
@@ -127,6 +130,22 @@ pub struct Draw<'a, B> {
     pub tint: Tint,
     pub edge: Edge,
     pub foreground: Foreground<'a>,
+}
+
+impl<'a, B> Draw<'a, B> {
+    /// Resolve a host source once per visible, filtered face. No lookup or
+    /// allocation is needed for a shadow-only patch or an unfiltered surface.
+    pub fn map_background<T>(self, resolve: impl FnOnce(B) -> T) -> Draw<'a, T> {
+        Draw {
+            area: self.area,
+            contour: self.contour,
+            shadow: self.shadow,
+            background: self.background.map(|(b, weight)| (resolve(b), weight)),
+            tint: self.tint,
+            edge: self.edge,
+            foreground: self.foreground,
+        }
+    }
 }
 
 pub trait Renderer<B> {

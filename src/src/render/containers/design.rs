@@ -125,7 +125,7 @@ pub(super) fn bookmark(out: &mut Paint<'_>, x: i32, y: i32, width: i32, height: 
 }
 
 pub(super) fn radius(f: &PanelFrame) -> i32 {
-    dp(f.dpi, f.surface_style().radius)
+    dp(f.dpi, Palette::surface_style(f).radius)
 }
 
 /// Draw only on the existing cell and its assigned gap. Separators are

@@ -85,9 +85,8 @@ fn non_input(desk: HDESK) -> Test<()> {
     Ok(())
 }
 
-pub(super) fn private(work: impl FnOnce(&str) -> Test<()> + Send) -> Test<()> {
+pub(super) fn private<T: Send>(work: impl FnOnce(&str) -> Test<T> + Send) -> Test<T> {
     unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
         let name = format!("IL-Launch-{:?}", CoCreateGuid()?);
         let rights = DESKTOP_READOBJECTS.0
             | DESKTOP_WRITEOBJECTS.0
@@ -165,10 +164,35 @@ fn log_file(path: &Path) -> Test<OwnedHandle> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Entry {
     Preview,
     Shell,
     Motion,
+}
+
+impl Entry {
+    fn arguments(self, subsystem: Subsystem) -> &'static str {
+        match (self, subsystem) {
+            (Self::Preview, Subsystem::Console) => "",
+            (Self::Preview, Subsystem::Gui) => "--menu-mode native",
+            (Self::Shell, _) => "--preview-shell",
+            (Self::Motion, _) => "--preview-motion",
+        }
+    }
+}
+
+#[test]
+fn only_console_preview_uses_the_default_entry() {
+    assert_eq!(Entry::Preview.arguments(Subsystem::Console), "");
+    assert_eq!(
+        Entry::Preview.arguments(Subsystem::Gui),
+        "--menu-mode native"
+    );
+    for subsystem in [Subsystem::Gui, Subsystem::Console] {
+        assert_eq!(Entry::Shell.arguments(subsystem), "--preview-shell");
+        assert_eq!(Entry::Motion.arguments(subsystem), "--preview-motion");
+    }
 }
 
 pub(super) struct Child {
@@ -193,6 +217,12 @@ impl Child {
         entry: Entry,
         log: &mut File,
     ) -> Test<(Self, HWND)> {
+        writeln!(
+            log,
+            r#"{{"case":"{case}","subsystem":"{:?}","arguments":"{}"}}"#,
+            batch.subsystem,
+            entry.arguments(batch.subsystem)
+        )?;
         let mut child = Self::start(batch, desk, case, entry)?;
         let hwnd = child.preview()?;
         child.identify(hwnd, log)?;
@@ -211,14 +241,17 @@ impl Child {
         let out = log_file(&batch.folder.join(format!("{case}.stdout")))?;
         let err = log_file(&batch.folder.join(format!("{case}.stderr")))?;
         let streams = [HANDLE(out.as_raw_handle()), HANDLE(err.as_raw_handle())];
-        let (flag, class) = match entry {
-            Entry::Preview => ("", "RustIconLayer.Preview"),
-            Entry::Shell => (" --preview-shell", "RustIconLayer.Preview"),
-            Entry::Motion => (" --preview-motion", "RustIconLayer.MotionPreview"),
+        let class = match entry {
+            Entry::Preview | Entry::Shell => "RustIconLayer.Preview",
+            Entry::Motion => "RustIconLayer.MotionPreview",
         };
-        let mut cmd: Vec<_> = format!("\"{}\"{flag}\0", batch.exe.display())
-            .encode_utf16()
-            .collect();
+        let mut cmd = format!("\"{}\"", batch.exe.display());
+        let args = entry.arguments(batch.subsystem);
+        if !args.is_empty() {
+            cmd.push(' ');
+            cmd.push_str(args);
+        }
+        let mut cmd: Vec<_> = cmd.encode_utf16().chain([0]).collect();
         let mut desktop: Vec<_> = desk.encode_utf16().chain([0]).collect();
         let vars = environment(&batch.root);
         unsafe {
@@ -468,6 +501,27 @@ impl Child {
 
     pub fn send(&self, hwnd: HWND, msg: u32, w: usize) -> Test<()> {
         self.verify(hwnd)?;
+        Self::message(hwnd, msg, w).map(|_| ())
+    }
+
+    pub fn checked(&self, hwnd: HWND, label: &str) -> Test<bool> {
+        self.verify(hwnd)?;
+        let button = unsafe {
+            FindWindowExW(
+                Some(hwnd),
+                None,
+                windows::core::w!("Button"),
+                &HSTRING::from(label),
+            )?
+        };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(button, Some(&mut pid)) };
+        require!(pid == self.pid, "foreign motion button");
+        Ok(Self::message(button, BM_GETCHECK, 0)? == 1)
+    }
+
+    fn message(hwnd: HWND, msg: u32, w: usize) -> Test<usize> {
+        let mut result = 0;
         let ok = unsafe {
             SendMessageTimeoutW(
                 hwnd,
@@ -476,11 +530,11 @@ impl Child {
                 LPARAM(0),
                 SMTO_ABORTIFHUNG | SMTO_BLOCK,
                 3000,
-                None,
+                Some(&raw mut result),
             )
         };
         require!(ok.0 != 0, "preview message timed out");
-        Ok(())
+        Ok(result)
     }
 
     pub fn close(mut self, hwnd: HWND, log: &mut File) -> Test<()> {

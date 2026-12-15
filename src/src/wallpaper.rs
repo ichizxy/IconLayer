@@ -9,8 +9,9 @@ use crate::{model::Rect, render::Wallpaper};
 use std::{
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
+use ui_core::delivery::{Backoff, Mailbox, Request};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, RECT, WPARAM},
     UI::{
@@ -20,46 +21,11 @@ use windows::Win32::{
 };
 
 pub(crate) const READY: u32 = WM_APP + 0x5a7;
-const STALLED: Duration = Duration::from_secs(3);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Request {
-    generation: u64,
-    bounds: Rect,
-}
-
-#[derive(Default, PartialEq)]
-enum Delivery {
-    #[default]
-    Idle,
-    Posted,
-    Deferred,
-    Painting,
-}
 
 #[derive(Default)]
 struct Slot {
-    generation: u64,
-    request: Option<Request>,
+    mailbox: Mailbox<Arc<Wallpaper>>,
     worker: Option<thread::Thread>,
-    // Only arm after offering a texture. A healthy paused stream still
-    // checks cancellation, while discovery and backoff have nothing to age.
-    heartbeat: Option<Instant>,
-    // Some(None) explicitly withdraws a previously offered texture.
-    pending: Option<Option<Arc<Wallpaper>>>,
-    delivery: Delivery,
-}
-
-impl Slot {
-    fn retarget(&mut self, bounds: Option<Rect>) {
-        self.generation = self.generation.wrapping_add(1);
-        self.request = bounds.map(|bounds| Request {
-            generation: self.generation,
-            bounds,
-        });
-        self.heartbeat = None;
-        self.pending = None;
-    }
 }
 
 struct Link {
@@ -68,38 +34,19 @@ struct Link {
 }
 
 impl Link {
-    fn notify(&self, s: &mut Slot) {
-        // Loss must interrupt a deferred texture, even if the clock stopped.
-        if s.delivery == Delivery::Deferred && matches!(s.pending, Some(None)) {
-            s.delivery = Delivery::Idle;
-        }
-        if s.delivery == Delivery::Idle
-            && s.pending.is_some()
-            && unsafe { PostMessageW(Some(HWND(self.hwnd as _)), READY, WPARAM(0), LPARAM(0)) }
-                .is_ok()
-        {
-            s.delivery = Delivery::Posted;
-        }
+    fn post(&self) -> bool {
+        unsafe { PostMessageW(Some(HWND(self.hwnd as _)), READY, WPARAM(0), LPARAM(0)) }.is_ok()
     }
 
     fn cancelled(&self, request: Request) -> bool {
         let mut s = self.slot.lock().unwrap();
-        if s.request != Some(request) {
-            return true;
-        }
-        if s.heartbeat.is_some() {
-            s.heartbeat = Some(Instant::now());
-        }
-        false
+        s.mailbox.cancelled(request, Instant::now())
     }
 
     fn publish(&self, request: Request, frame: Option<Arc<Wallpaper>>) {
         let mut s = self.slot.lock().unwrap();
-        if s.request == Some(request) {
-            s.heartbeat = frame.as_ref().map(|_| Instant::now());
-            s.pending = Some(frame);
-            self.notify(&mut s);
-        }
+        s.mailbox
+            .publish(request, frame, Instant::now(), || self.post());
     }
 
     fn run(&self, stream: impl Fn(&Self, Request) -> bool) {
@@ -112,22 +59,21 @@ impl Link {
             .as_bool()
         };
         let mut s = self.slot.lock().unwrap();
-        while let Some(request) = s.request.filter(|_| pmv2) {
-            let mut delay = Duration::from_secs(1);
-            while s.request == Some(request) {
+        while let Some(request) = s.mailbox.request().filter(|_| pmv2) {
+            let mut backoff = Backoff::default();
+            while s.mailbox.request() == Some(request) {
                 drop(s); // never hold the mailbox across discovery, capture or convolution
-                if stream(self, request) {
+                let had_frame = stream(self, request);
+                if had_frame {
                     self.publish(request, None);
-                    delay = Duration::from_secs(1);
                 }
                 if !self.cancelled(request) {
-                    thread::park_timeout(delay);
+                    thread::park_timeout(backoff.delay(had_frame));
                 }
                 s = self.slot.lock().unwrap();
-                delay = (delay * 2).min(Duration::from_secs(30));
             }
         }
-        s.request = None;
+        s.mailbox.sync(None);
         s.worker = None;
     }
 }
@@ -143,7 +89,7 @@ impl Feed {
     }
 
     pub(crate) fn active(&self) -> bool {
-        self.0.slot.lock().unwrap().request.is_some()
+        self.0.slot.lock().unwrap().mailbox.request().is_some()
     }
 
     /// Only pass bounds after checking user consent and the target canvas.
@@ -158,14 +104,8 @@ impl Feed {
         stream: impl Fn(&Link, Request) -> bool + Send + 'static,
     ) -> bool {
         let mut s = self.0.slot.lock().unwrap();
-        if s.request.map(|r| r.bounds) == bounds {
+        if !s.mailbox.sync(bounds) {
             return false;
-        }
-        s.retarget(bounds);
-        // An already posted wake is only a doorbell: it may drain *current*
-        // data, but can never resurrect a retired texture or stack more wakes.
-        if matches!(s.delivery, Delivery::Painting | Delivery::Deferred) {
-            s.delivery = Delivery::Idle;
         }
         if let Some(worker) = &s.worker {
             worker.unpark();
@@ -177,53 +117,27 @@ impl Feed {
                 .ok()
                 .map(|join| join.thread().clone());
             if s.worker.is_none() {
-                s.request = None;
+                s.mailbox.sync(None);
             }
         }
         true
     }
 
-    /// Keep the latest texture in the mailbox until the next motion sample.
-    /// A withdrawal is never deferred and retargeting drops the pending value.
     pub(crate) fn defer(&self) -> bool {
-        let mut s = self.0.slot.lock().unwrap();
-        if s.delivery == Delivery::Posted && matches!(s.pending, Some(Some(_))) {
-            s.delivery = Delivery::Deferred;
-            return true;
-        }
-        false
+        self.0.slot.lock().unwrap().mailbox.defer()
     }
 
     pub(crate) fn resume(&self) -> bool {
-        let mut s = self.0.slot.lock().unwrap();
-        if s.delivery != Delivery::Deferred {
-            return false;
-        }
-        s.delivery = Delivery::Posted;
-        true
+        self.0.slot.lock().unwrap().mailbox.resume()
     }
 
-    /// A nested pump may encounter an already borrowed model. Keep the last
-    /// value in that case; housekeeping retries if no further frames arrive.
     pub(crate) fn take(&self, available: bool) -> Option<Option<Arc<Wallpaper>>> {
-        let mut s = self.0.slot.lock().unwrap();
-        if s.delivery != Delivery::Posted {
-            return None;
-        }
-        if !available || s.pending.is_none() {
-            s.delivery = Delivery::Idle;
-            return None;
-        }
-        s.delivery = Delivery::Painting;
-        s.pending.take()
+        self.0.slot.lock().unwrap().mailbox.take(available)
     }
 
     pub(crate) fn painted(&self) {
         let mut s = self.0.slot.lock().unwrap();
-        if s.delivery == Delivery::Painting {
-            s.delivery = Delivery::Idle;
-            self.0.notify(&mut s);
-        }
+        s.mailbox.painted(|| self.0.post());
     }
 
     pub(crate) fn retry(&self) {
@@ -232,16 +146,7 @@ impl Feed {
 
     fn retry_at(&self, now: Instant) {
         let mut s = self.0.slot.lock().unwrap();
-        if let Some(request) = s.request
-            && s.heartbeat
-                .is_some_and(|last| now.duration_since(last) >= STALLED)
-        {
-            // A synchronous print may never return. Withdraw once, then let
-            // the same worker rediscover the source only if it does return.
-            s.retarget(Some(request.bounds));
-            s.pending = Some(None);
-        }
-        self.0.notify(&mut s);
+        s.mailbox.retry(now, || self.0.post());
     }
 }
 

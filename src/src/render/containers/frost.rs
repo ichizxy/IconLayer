@@ -50,9 +50,13 @@ impl Face {
     /// axes use the same perspective division. Never sample the other face.
     pub(super) fn draw(self, out: &mut Paint<'_>, image: &Image, opacity: u32) {
         let r = self.bounds;
-        let Some(clip) = intersection(out.clip, r) else {
+        let Some(clip) = intersection(out.clip(), r) else {
             return;
         };
+        let texture = image.view();
+        if image.data.is_empty() {
+            return;
+        }
         let size = image.w.max(image.h) as f32;
         let opacity = opacity * self.strength / 255;
         // Shell cutouts have transparent gutters. Roll those behind the
@@ -73,7 +77,7 @@ impl Face {
             if sx < 0. || sx >= image.w as f32 {
                 continue;
             }
-            let (l, right, tx) = surface::taps((sx * 256.) as i32 - 128, image.w);
+            let u = (sx * 256.) as i64 - 128;
             let scale = h(r) as f32 * height / size;
             let top = (h(r) as f32 - image.h as f32 * scale) * 0.5;
             let shade = (self.depth * (65. + away * 112.)) as u32;
@@ -84,12 +88,7 @@ impl Face {
                     continue;
                 }
                 let sy = (v as f32 + 0.5 - top) / scale;
-                let (a, b, ty) = surface::taps((sy * 256.) as i32 - 128, image.h);
-                let row = |i| {
-                    let row = &image.data[i * image.w as usize..];
-                    mix(row[l], row[right], tx)
-                };
-                let pixel = mix(row(a), row(b), ty);
+                let pixel = texture.sample_linear(u, (sy * 256.) as i64 - 128);
                 if pixel != 0 {
                     let lit = mix(pixel, pixel & 0xff000000, shade);
                     out.dot(x, y, fade(lit, (opacity as f32 * edge.min(1.)) as u32));
@@ -102,10 +101,9 @@ impl Face {
 /// A thin translucent face. The lower rim turns away from the key light.
 /// Interpolate each scanline relative to the entire face, not the damage.
 fn face(out: &mut Paint<'_>, r: Rect, radius: i32, c: Palette, opacity: u32, width: i32) {
-    let Some(area) = intersection(out.clip, r).filter(|_| opacity != 0) else {
+    let Some(area) = intersection(out.clip(), r).filter(|_| opacity != 0) else {
         return;
     };
-    let clip = out.clip;
     let (top, base, light, edge) = if c.dark {
         (0xff476875, 0xff183c49, 0xffacdbe2, 0xff001422)
     } else {
@@ -119,11 +117,14 @@ fn face(out: &mut Paint<'_>, r: Rect, radius: i32, c: Palette, opacity: u32, wid
             mix(light, edge, t * t / 256),
             (opacity + opacity / 3).min(255),
         );
-        out.clip.top = y;
-        out.clip.bottom = y + 1;
-        ring(out, r, radius, body, rim, width);
+        if let Some(mut row) = out.clipped(Rect {
+            top: y,
+            bottom: y + 1,
+            ..area
+        }) {
+            ring(&mut row, r, radius, body, rim, width);
+        }
     }
-    out.clip = clip;
 }
 
 pub(super) fn indicator(out: &mut Paint<'_>, f: &PanelFrame, c: Palette, r: Rect, alpha: u32) {
@@ -172,19 +173,6 @@ pub(super) fn lens(out: &mut Paint<'_>, f: &PanelFrame, c: Palette) {
     face(out, r, radius, c, opacity * 4 / 5, line);
 }
 
-// Let the selection breathe below the baseline. It borrows only the
-// assigned gap. Use the same footprint for clipping and the active ring.
-pub(super) fn footprint(panel: &PanelFrame, slot: &Slot) -> Rect {
-    let mut r = slot.bounds;
-    if panel.style.layout == Layout::Dock && !panel.style.labels {
-        return panel.lens_footprint(slot);
-    }
-    if panel.style.layout == Layout::Grid && slot.label.is_some() {
-        r.bottom += dp(panel.dpi, 3).min(dp(panel.dpi, panel.style.gap) / 2);
-    }
-    r
-}
-
 pub(super) fn mark(
     out: &mut Paint<'_>,
     panel: &PanelFrame,
@@ -194,7 +182,7 @@ pub(super) fn mark(
     focus: bool,
     pressed: bool,
 ) {
-    let r = footprint(panel, slot);
+    let r = colors.focus_ring(panel, slot);
     let line = dp(panel.dpi, 1).max(1);
     let radius = if panel.style.layout == Layout::Dock && !panel.style.labels {
         // A pressed or selected cell takes over the same illuminated

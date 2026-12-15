@@ -293,11 +293,7 @@ impl Canvas {
                     data.clear();
                     data.resize(w(inside) as usize * h(inside) as usize, 0);
                     if patch.face.is_some() {
-                        let mut layer = Paint {
-                            data,
-                            clip: inside,
-                            area: bounds,
-                        };
+                        let mut layer = Paint::new(bounds, inside, data);
                         self.containers
                             .foreground(&mut layer, panel, scene, images)?;
                     }
@@ -313,20 +309,12 @@ impl Canvas {
                 panel.foreground.set(retained);
             }
             if let Some(t) = f.paint.transfer.filter(|_| scene.contrast.is_none()) {
-                let mut out = Paint {
-                    data: self.dib.pixels(),
-                    area: self.bounds,
-                    clip,
-                };
+                let mut out = Paint::new(self.bounds, clip, self.dib.pixels());
                 liquid::transfer(&mut out, &mut self.containers.text, f, t)?;
             }
         }
         self.containers.scratch = scratch;
-        let mut out = Paint {
-            data: self.dib.pixels(),
-            area: self.bounds,
-            clip,
-        };
+        let mut out = Paint::new(self.bounds, clip, self.dib.pixels());
         if let Some(hint) = scene.panels.hint {
             chrome::hint(&mut out, &mut self.containers.text, scene, hint)?;
         }
@@ -348,12 +336,12 @@ impl Cache {
         scene: &Scene,
         images: &Images,
     ) -> AppResult<()> {
-        let inside = layer.clip;
         let f = &panel.frame;
         let colors = panel.colors;
         chrome::header(layer, &mut self.text, f, colors)?;
-        if let Some(content) = intersection(f.content, inside) {
-            layer.clip = content;
+        if let Some(mut viewport) = f.viewport().and_then(|r| layer.clipped(r)) {
+            let layer = &mut viewport;
+            let content = layer.clip();
             design::grid(layer, f, colors);
             if colors.glass.is_some() {
                 frost::lens(layer, f, colors);
@@ -371,15 +359,7 @@ impl Cache {
             for (index, (slot, frame)) in slots.zip(&scene.frames[panel.items.clone()]).enumerate()
             {
                 if slot.alpha != 0
-                    && (intersection(
-                        if colors.glass.is_some() {
-                            frost::footprint(f, slot)
-                        } else {
-                            slot.bounds
-                        },
-                        content,
-                    )
-                    .is_some()
+                    && (intersection(colors.focus_ring(f, slot), content).is_some()
                         || intersection(slot.icon, content).is_some()
                         || slot
                             .label
@@ -388,7 +368,6 @@ impl Cache {
                     content_layer.item(layer, &mut self.text, slot, frame, index)?;
                 }
             }
-            layer.clip = inside;
         }
         if let Some(r) = f.scroll {
             design::thumb(layer, f, colors, r);
@@ -422,7 +401,7 @@ impl Content<'_> {
         // In high contrast switch the artwork atomically at the same
         // threshold as hit testing; don't dilute the user's contrast pair.
         let alpha = if colors.high.is_some() {
-            if slot.alpha < 128 {
+            if !slot.interactive() {
                 return Ok(());
             }
             255
@@ -437,7 +416,7 @@ impl Content<'_> {
             frost::mark(out, panel, colors, slot, f.selected, focus, pressed);
         } else if mark {
             let radius = design::radius(panel);
-            let r = slot.bounds;
+            let r = colors.focus_ring(panel, slot);
             let fill = if let Some(c) = scene.contrast {
                 if f.selected { c.highlight } else { c.window }
             } else {
@@ -480,7 +459,7 @@ impl Content<'_> {
         {
             face.draw(out, image, opacity);
         } else {
-            surface::icon(out, image, icon, alpha * opacity / 255);
+            out.smooth_icon(image.view(), icon, alpha * opacity / 255);
         }
         if let Some(r) = label
             && let Some(name) = f.lines.first()

@@ -299,6 +299,9 @@ fn captured_panels_paint_before_hover_can_starve_release_or_cancel() -> AppResul
 
             if !dock {
                 // Drag back with all intermediate moves coalesced into UP.
+                // DOWN advances the previous release before hit testing. Measure
+                // the return distance at rest, not partway through its impulse.
+                window.settled();
                 let dx = window.frame(panel.id).bounds.left - panel.bounds.left;
                 window.mouse(WM_LBUTTONDOWN, at(dx));
                 unsafe { UpdateWindow(hwnd) }.ok().map_err(error)?;

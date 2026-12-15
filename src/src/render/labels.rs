@@ -2,12 +2,7 @@
 //! hit tests or placement. The cached result fades as one image during drag.
 use super::{Image, fade, over};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LabelStyle {
-    Native,
-    Light,
-    Dark,
-}
+pub(crate) use desktop_settings::LabelStyle;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Plate {
@@ -20,24 +15,22 @@ fn px(dpi: u32, dip: i32) -> i32 {
     (dpi as i32 * dip + 48) / 96
 }
 
-impl LabelStyle {
-    pub(super) fn plate(self, dpi: u32, margin: i32) -> Option<Plate> {
-        let (ink, paper) = match self {
-            Self::Native => return None,
-            Self::Light => (0xff142032, fade(0xfff8fbff, 216)),
-            Self::Dark => (0xffffffff, fade(0xff101a28, 194)),
+impl Plate {
+    pub(super) fn for_style(style: LabelStyle, dpi: u32, margin: i32) -> Option<Self> {
+        let (ink, paper) = match style {
+            LabelStyle::Native => return None,
+            LabelStyle::Light => (0xff142032, fade(0xfff8fbff, 216)),
+            LabelStyle::Dark => (0xffffffff, fade(0xff101a28, 194)),
         };
         // Short native titles are measured tightly. Borrow only spare space
         // within the frame, beyond the raster's existing two-pixel inset.
-        Some(Plate {
+        Some(Self {
             ink,
             paper,
             extra: (margin - 2).clamp(0, px(dpi, 5)),
         })
     }
-}
 
-impl Plate {
     pub(super) fn mount(self, mask: Image, dpi: u32, height: i32) -> Image {
         let w = mask.w + self.extra * 2;
         let h = mask.h;

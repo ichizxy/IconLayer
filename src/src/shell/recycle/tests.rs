@@ -19,7 +19,7 @@ fn settle(images: &mut Images, sizes: &[i32]) -> AppResult<()> {
             images.get(0, px);
         }
         let watch = images.bin.as_ref().unwrap();
-        if !watch.pending && !watch.retry && images.pending.is_empty() {
+        if !watch.pending && !watch.retry && images.schedule.pending().is_empty() {
             for &px in sizes {
                 assert_eq!(images.kind(0, px), Some(Kind::Icon));
                 let art = images.peek(0, px);
@@ -111,7 +111,7 @@ fn controlled_bin_art() -> AppResult<()> {
         images.get(0, px);
     }
     assert!(
-        images.pending.is_empty(),
+        images.schedule.pending().is_empty(),
         "art requested before first sample"
     );
     for (step, full) in [false, true, false].into_iter().enumerate() {

@@ -72,16 +72,45 @@ impl State {
 }
 
 impl Surface {
-    pub(super) fn customize_icon(&self, revision: u64) -> AppResult<()> {
+    // OLE sees only State. Mark the actual editor lifetime (not the outer
+    // command) so its guard can be rechecked immediately after the dialog.
+    pub(super) fn with_editor<T>(&self, edit: impl FnOnce() -> AppResult<T>) -> AppResult<T> {
+        struct Editing<'a>(&'a RefCell<State>);
+        impl Drop for Editing<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().settings_open = false;
+            }
+        }
+        self.activity
+            .quiet(Quiet::Editor, || {
+                self.state.borrow_mut().settings_open = true;
+                let _editing = Editing(&self.state);
+                edit()
+            })
+            .ok_or("窗口或屏幕已改变，已取消操作")?
+    }
+
+    pub(super) fn customize_icon(&self, items: &[Bound], revision: u64) -> AppResult<()> {
         use crate::icon::editor;
         self.check_operation(revision)?;
-        let (id, target, title, mut anchor, dpi, full, current, custom, design) = {
+        let [target] = items else {
+            return Err("请只选择一个项目".into());
+        };
+        // The popup owns the target. Current selection can only veto the edit.
+        let check_target = |state: &State, id| -> AppResult<()> {
+            if !state.desktop.selection().eq([id]) || state.bind(id) != *target {
+                return Err("项目已改变，请重新选择".into());
+            }
+            Ok(())
+        };
+        let (id, title, mut anchor, dpi, full, current, custom, design) = {
             let s = self.state.borrow();
-            let mut selection = s.desktop.selection();
-            let id = selection
-                .next()
-                .filter(|_| selection.next().is_none())
-                .ok_or("请只选择一个项目")?;
+            let id = s
+                .items
+                .iter()
+                .position(|i| i.source == target.source)
+                .ok_or("项目已改变，请重新选择")?;
+            check_target(&s, id)?;
             let frame = s.desktop.icon_frame(id);
             let (full, art) = s.images.preview_icon(id)?;
             let title = match full {
@@ -97,7 +126,6 @@ impl Surface {
             let current = art.unwrap_or_else(|| s.images.peek(id, frame.image_size).clone());
             (
                 id,
-                s.bind(id),
                 title,
                 anchor,
                 s.desktop.screen(id).physical_dpi,
@@ -118,54 +146,50 @@ impl Surface {
             .ok()
             .map_err(error)?;
         self.check_operation(revision)?;
-        let previous = self.mode.replace(Mode::Settings);
-        self.state.borrow_mut().settings_open = true;
-        let answer = editor::edit(
-            self.dialog_owner(),
-            anchor,
-            dpi,
-            &title,
-            &current,
-            editor::Options {
-                design,
-                custom,
-                count: cleanup.as_ref().map_or(0, |(plan, _)| plan.count()),
-                prepare: &|change| {
-                    let s = self.state.borrow();
-                    if !s.desktop.selection().eq([id]) || s.bind(id) != target {
-                        return Err("项目已改变，请重新选择".into());
-                    }
-                    s.images.prepare_icon(id, full, change)
+        let answer = self.with_editor(|| {
+            editor::edit(
+                self.dialog_owner(),
+                anchor,
+                dpi,
+                &title,
+                &current,
+                editor::Options {
+                    design,
+                    custom,
+                    count: cleanup.as_ref().map_or(0, |(plan, _)| plan.count()),
+                    prepare: &|change| {
+                        let s = self.state.borrow();
+                        check_target(&s, id)?;
+                        s.images.prepare_icon(id, full, change)
+                    },
                 },
-            },
-            &|| {
-                // settings_open deliberately makes OLE can_commit() false.
-                // The full guard is rechecked after the modal loop unwinds.
-                if self.closed.get() || self.state.borrow().revision != revision {
-                    return Err("窗口或屏幕已改变，已取消操作".into());
-                }
-                Ok(())
-            },
-        )
-        .and_then(|answer| {
-            let Some((pending, clean)) = answer else {
-                return Ok(None);
-            };
-            let verified = if clean {
-                let (plan, source) = cleanup.ok_or("没有可清理的图标")?;
-                let verified = plan.confirm(&source)?;
-                if source.origin_changed(&self.state.borrow().source) {
-                    return Err("桌面已改变，请刷新后重试".into());
-                }
-                Some(verified)
-            } else {
-                None
-            };
-            Ok(Some((pending, verified)))
+                &|| {
+                    // settings_open deliberately makes OLE can_commit() false.
+                    // The full guard is rechecked after the modal loop unwinds.
+                    if self.activity.closed() || self.state.borrow().revision != revision {
+                        return Err("窗口或屏幕已改变，已取消操作".into());
+                    }
+                    Ok(())
+                },
+            )
+            .and_then(|answer| {
+                let Some((pending, clean)) = answer else {
+                    return Ok(None);
+                };
+                let verified = if clean {
+                    let (plan, source) = cleanup.ok_or("没有可清理的图标")?;
+                    let verified = plan.confirm(&source)?;
+                    if source.origin_changed(&self.state.borrow().source) {
+                        return Err("桌面已改变，请刷新后重试".into());
+                    }
+                    Some(verified)
+                } else {
+                    None
+                };
+                Ok(Some((pending, verified)))
+            })
         });
-        self.state.borrow_mut().settings_open = false;
-        self.mode.set(previous);
-        if self.closed.get() {
+        if self.activity.closed() {
             return Ok(());
         }
         let Some((pending, cleanup)) = answer? else {
@@ -178,9 +202,7 @@ impl Surface {
         self.check_operation(revision)?;
         {
             let mut state = self.state.borrow_mut();
-            if !state.desktop.selection().eq([id]) || state.bind(id) != target {
-                return Err("项目已改变，请重新选择".into());
-            }
+            check_target(&state, id)?;
             state.images.apply_icon(id, full, pending, cleanup)?;
         }
         self.redraw();
@@ -188,7 +210,10 @@ impl Surface {
     }
 
     pub(super) fn tray_settings(&self) {
-        if self.mode.get() == Mode::Settings {
+        if self.activity.closed() {
+            return;
+        }
+        if self.activity.running(Mode::Settings) {
             // Re-selecting Settings raises the existing editor. The tray
             // owner remains enabled so that Exit is always available.
             unsafe {
@@ -203,20 +228,15 @@ impl Surface {
         if self.controller.active() || self.state.borrow().press.is_some() {
             return;
         }
-        let revision = self.state.borrow().revision;
-        self.perform(Mode::Settings, || self.show_settings(revision));
+        self.perform_action(crate::command::Action::Settings);
     }
 
     pub(super) fn show_settings(&self, revision: u64) -> AppResult<()> {
         self.check_operation(revision)?;
         let mut current = self.settings.current();
         current.mode = self.menu_mode.get();
-        let previous = self.mode.replace(Mode::Settings);
-        self.state.borrow_mut().settings_open = true;
-        let answer = self.settings.edit(self.dialog_owner(), &current);
-        self.state.borrow_mut().settings_open = false;
-        self.mode.set(previous);
-        if !self.closed.get()
+        let answer = self.with_editor(|| self.settings.edit(self.dialog_owner(), &current));
+        if !self.activity.closed()
             && let Some(next) = answer?
             && next != current
         {

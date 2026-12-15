@@ -2,7 +2,7 @@
 //! The surface owns the top-level menu, layout actions and mode selector.
 mod catalog;
 pub(crate) mod containers;
-pub mod create;
+pub use crate::operations::create;
 mod files;
 mod layout;
 mod manager;
@@ -11,7 +11,7 @@ mod mode;
 pub(crate) mod shortcuts;
 pub(crate) use catalog::{default_entries, history_keys};
 pub mod probe;
-pub use catalog::{Action, ShelfAction};
+pub use crate::command::{Action, ShelfAction};
 use catalog::{Catalog, Choice};
 pub(crate) use layout::Arrangement;
 pub use mode::{Mode, Source, choose_mode, parse};
@@ -19,7 +19,10 @@ pub mod presenter;
 use crate::{
     AppResult,
     model::Mods,
-    shell::{self, error},
+    shell::{
+        self, error,
+        invoke::{Origin, Verb},
+    },
     snapshot::Bound,
 };
 use std::{cell::RefCell, rc::Rc};
@@ -28,7 +31,7 @@ use windows::{
         Foundation::*,
         UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
-    core::{Interface, PCSTR, PCWSTR},
+    core::Interface,
 };
 
 const FIRST: u32 = 1;
@@ -308,6 +311,16 @@ impl Native {
         let id = unsafe { GetMenuDefaultItem(self.popup.0, 0, GET_MENU_DEFAULT_ITEM_FLAGS(0)) };
         self.offset(id) == Ok(offset) && catalog::verb(&self.context, offset) == Some("open")
     }
+    fn property_verb(&self, owner: HWND) -> AppResult<Verb<'_>> {
+        let offset = catalog::property_offset(self)?;
+        catalog::verify(self, offset, "properties")?;
+        Ok(Verb {
+            context: &self.context,
+            owner,
+            offset,
+            origin: Origin::Properties,
+        })
+    }
     fn track(
         &self,
         req: &Request<'_>,
@@ -558,8 +571,8 @@ impl Request<'_> {
         }
         choices.push(Choice::Application(Action::Refresh));
         rows.push(presenter::Row {
-            label: "刷新(&F)\tF5".into(),
-            accelerator: "F5",
+            label: shortcuts::REFRESH.title.into(),
+            accelerator: shortcuts::REFRESH.key,
             enabled: true,
             command: Some(rows.len()),
             ..Default::default()
@@ -618,6 +631,28 @@ impl Request<'_> {
                     .ok_or_else(|| "离线操作失效".into())
             })
             .transpose()
+    }
+
+    fn popup_verb<'a>(&'a self, shell: &'a Native, owner: HWND, offset: u32) -> Verb<'a> {
+        // Opening Shift reveals extended verbs. Only modifiers held at
+        // selection may change what a verb (notably Delete) does.
+        let keys = unsafe {
+            Mods {
+                ctrl: GetKeyState(VK_CONTROL.0 as i32) < 0,
+                shift: GetKeyState(VK_SHIFT.0 as i32) < 0,
+            }
+        };
+        Verb {
+            context: &shell.context,
+            owner,
+            offset,
+            origin: Origin::Popup {
+                at: self.at,
+                keys,
+                dir: self.dir,
+                items: self.items,
+            },
+        }
     }
 
     fn dispatch(
@@ -818,21 +853,10 @@ impl Request<'_> {
                     return Err("收纳命令已不可用".into());
                 }
                 report.count = 1;
-                use crate::operations::Command::*;
-                let action = match action {
-                    Action::File(Recycle) if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => {
-                        Action::File(Permanent)
-                    }
-                    other => other,
-                };
-                let dir = match (action, self.items) {
-                    (Action::File(Paste | PasteLink), [item])
-                        if item.version.is_some_and(|v| v.is_directory()) =>
-                    {
-                        item
-                    }
-                    _ => self.dir,
-                };
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                let (action, dir) = action
+                    .menu_target(self.dir, self.items, shift, crate::command::is_directory)
+                    .ok_or("粘贴位置已改变")?;
                 execute(action, dir)?;
             }
             Choice::EmptyBin => {
@@ -840,23 +864,12 @@ impl Request<'_> {
                 validate()?;
                 // Keep Windows' confirmation and progress UI. Never invoke
                 // the extension's offset, pass modifiers or retry on failure.
-                report.invoke_empty(|| unsafe {
-                    SHEmptyRecycleBinW(Some(dialog_owner), PCWSTR::null(), 0)
-                })?;
+                report.invoke_empty(|| shell::invoke::empty_bin(dialog_owner))?;
             }
             Choice::OpenWith => {
-                let path = windows::core::HSTRING::from(self.items[0].source.as_os_str());
-                let info = OPENASINFO {
-                    pcszFile: PCWSTR(path.as_ptr()),
-                    oaifInFlags: OAIF_EXEC,
-                    ..Default::default()
-                };
-                report.invoke(|| unsafe { SHOpenWithDialog(Some(dialog_owner), &info) })?;
+                report.invoke(|| shell::invoke::open_with(dialog_owner, &self.items[0]))?;
             }
             Choice::Native { offset, .. } => {
-                let owner = self.owner;
-                let at = self.at;
-                let context = &shell.context;
                 let _locks = if crate::check::isolated() {
                     if !shell.default_open(offset) {
                         return Err("拒绝非默认的见证命令".into());
@@ -868,25 +881,7 @@ impl Request<'_> {
                 } else {
                     Vec::new()
                 };
-                let mut mask = SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE;
-                // Menu-opening Shift reveals extended verbs; only the state at command
-                // selection may change what a verb (especially Delete) actually does.
-                if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
-                    mask |= CMIC_MASK_CONTROL_DOWN;
-                }
-                if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 {
-                    mask |= CMIC_MASK_SHIFT_DOWN;
-                }
-                let command = CMINVOKECOMMANDINFOEX {
-                    cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-                    fMask: mask,
-                    hwnd: dialog_owner,
-                    lpVerb: PCSTR(offset as _),
-                    lpVerbW: PCWSTR(offset as _),
-                    nShow: SW_SHOWNORMAL.0,
-                    ptInvoke: at,
-                    ..Default::default()
-                };
+                let command = self.popup_verb(&shell, dialog_owner, offset);
                 validate()?;
                 files::guard(&shell, offset, &policy)?;
                 if let Some((catalog, index)) = &projection
@@ -895,9 +890,9 @@ impl Request<'_> {
                     return Err("系统命令绑定已改变".into());
                 }
                 validate()?;
-                probe::command(owner, mask)?;
+                probe::command(self.owner, command.mask())?;
 
-                report.invoke(|| unsafe { context.InvokeCommand((&raw const command).cast()) })?;
+                report.invoke(|| command.invoke())?;
             }
         }
         Ok(None)
@@ -925,23 +920,13 @@ pub(crate) fn properties(
         mode: Mode::Native,
     };
     let shell = Native::query(&req, shell::context(&names, None, owner)?)?;
-    let offset = catalog::property_offset(&shell)?;
-    let command = CMINVOKECOMMANDINFOEX {
-        cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-        hwnd: owner,
-        fMask: SEE_MASK_UNICODE,
-        lpVerb: PCSTR(offset as _),
-        lpVerbW: PCWSTR(offset as _),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    catalog::verify(&shell, offset, "properties")?;
+    let command = shell.property_verb(owner)?;
     items.iter().try_for_each(Bound::validate)?;
     check()?;
     if crate::check::isolated() {
         return Err("隔离检查不打开属性窗口".into());
     }
-    unsafe { shell.context.InvokeCommand((&raw const command).cast()) }.map_err(error)
+    command.invoke().map_err(error)
 }
 
 #[test]

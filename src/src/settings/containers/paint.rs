@@ -6,7 +6,7 @@ use ui_core::Family;
 
 pub(super) struct Look {
     pub scale: Metrics,
-    pub widgets: Vec<Widget>,
+    pub form: Form,
     pub font: Font,
     heading: Font,
     pub(super) icon: Font,
@@ -18,19 +18,12 @@ pub(super) struct Look {
 }
 
 impl Look {
-    pub fn field(&self, c: Widget) -> RECT {
-        let r = c.area;
-        let pad = self.scale.px(self.scale.field_padding());
-        let side = self.scale.px(8);
-        rect(r.left - side, r.top - pad, r.right + side, r.bottom + pad)
-    }
-
     pub fn new(scale: Metrics) -> AppResult<Self> {
         let face = w!("Microsoft YaHei UI");
         let icons = w!("Segoe MDL2 Assets");
         Ok(Self {
             scale,
-            widgets: scale.widgets(),
+            form: scale.project(),
             font: theme::font(scale.px(14), 400, face)?,
             heading: theme::font(scale.px(15), 600, face)?,
             icon: theme::font(scale.px(16), 400, icons)?,
@@ -58,24 +51,8 @@ impl Look {
             b.fill(rect(0, top, client.right, top + 1), a.line, 0);
         }
         b.fill(rect(x, bottom, client.right, bottom + 1), a.line, 0);
-        if s.channels() {
-            // One separator per logical parameter, not per native child.
-            for c in self.widgets.iter().filter(|c| c.page == page) {
-                let id = match c.kind {
-                    Kind::Text => c.id - LABEL,
-                    Kind::Switch => c.id,
-                    _ => continue,
-                };
-                let r = s.scale(s.channel(id));
-                if r.left > px(6) {
-                    b.fill(rect(r.left, r.top, r.left + 1, r.bottom), a.line, 0);
-                }
-                b.fill(rect(r.left, r.top, r.right, r.top + 1), a.line, 0);
-            }
-        } else {
-            let [(first, _), (second, _)] = s.sections(page);
-            let y = px((first.bottom + second.top) / 2);
-            b.fill(rect(px(first.left), y, px(first.right), y + 1), a.line, 0);
+        for r in self.form.dividers(page) {
+            b.fill(native(r), a.line, 0);
         }
     }
 }
@@ -112,13 +89,13 @@ impl Dialog {
         let c = self.widget(unsafe { GetDlgCtrlID(h) })?;
         if !matches!(
             c.kind,
-            Kind::Edit | Kind::Number(..) | Kind::Text | Kind::Track(..)
+            Kind::Edit(_) | Kind::Text { .. } | Kind::Track { .. }
         ) {
             return None;
         }
         let colors = self.colors();
-        let field = if c.kind == Kind::Text {
-            self.child(c.id - LABEL)
+        let field = if let Kind::Text { target } = c.kind {
+            self.child(target)
         } else {
             h
         };
@@ -146,9 +123,10 @@ impl Dialog {
         let issues = self.issues.borrow();
         let focus = unsafe { GetFocus() };
         let fields = || {
-            look.widgets.iter().filter(|c| {
-                c.visible(self.page.get()) && matches!(c.kind, Kind::Edit | Kind::Number(..))
-            })
+            look.form
+                .widgets()
+                .iter()
+                .filter(|c| c.visible(self.page.get()) && matches!(c.kind, Kind::Edit(_)))
         };
         let field = |b: &mut Canvas, c: Widget, mut area: RECT| {
             let h = self.child(c.id);
@@ -173,7 +151,7 @@ impl Dialog {
         unsafe { GetClipBox(dc, &mut clip) };
         if clip.right > clip.left && clip.bottom > clip.top {
             for &c in fields() {
-                let r = look.field(c);
+                let r = native(c.focus);
                 if clip.left >= r.left
                     && clip.top >= r.top
                     && clip.right <= r.right
@@ -204,28 +182,17 @@ impl Dialog {
                 .panel(self.panel)
                 .is_some_and(|p| p.style.layout == Layout::Dock);
             b.text(
-                s.scale(rect(24, 0, s.w - 52, frame::HEADER)),
+                native(look.form.title),
                 if dock { "Dock" } else { "收纳盒" },
                 &look.title,
                 a.ink,
                 DT_LEFT,
             );
             for &c in fields() {
-                field(&mut b, c, look.field(c));
+                field(&mut b, c, native(c.focus));
             }
             if let Some(error) = issues.values().next() {
-                b.text(
-                    s.scale(rect(
-                        s.margin(),
-                        s.footer(),
-                        s.w - s.margin() - 2 * s.action_width() - 16,
-                        s.h,
-                    )),
-                    error,
-                    &look.font,
-                    a.error,
-                    DT_LEFT,
-                );
+                b.text(native(look.form.error), error, &look.font, a.error, DT_LEFT);
             }
         })
     }
@@ -241,10 +208,7 @@ impl Dialog {
         let Some(c) = self.widget(d.hdr.idFrom as _) else {
             return false;
         };
-        if matches!(
-            c.kind,
-            Kind::Screen | Kind::Text | Kind::Edit | Kind::Number(..)
-        ) {
+        if matches!(c.kind, Kind::Screen | Kind::Text { .. } | Kind::Edit(_)) {
             return false;
         }
         let s = look.scale;
@@ -259,7 +223,7 @@ impl Dialog {
         }
         let x = (r.left + r.right) / 2;
         let y = (r.top + r.bottom) / 2;
-        let chosen = matches!(c.kind, Kind::Tab | Kind::Radio | Kind::Switch)
+        let chosen = matches!(c.kind, Kind::Tab | Kind::Radio { .. } | Kind::Switch(_))
             && send(h, BM_GETCHECK, 0, 0) != 0;
         look.buffer
             .paint(d.hdc, r, |image| {
@@ -268,7 +232,7 @@ impl Dialog {
                     dpi: s.dpi,
                     colors: a,
                 };
-                if a.frosted() && s.side() && (c.kind == Kind::Tab || c.id == RESET) {
+                if a.frosted() && s.side() && matches!(c.kind, Kind::Tab | Kind::Reset) {
                     b.mist(rect(
                         -c.area.left,
                         -c.area.top,
@@ -278,7 +242,7 @@ impl Dialog {
                 } else {
                     b.fill(r, a.paper, 0);
                 }
-                if matches!(c.kind, Kind::Track(..)) {
+                if matches!(c.kind, Kind::Track { .. }) {
                     let state = b.slider(r, d, &self.motion);
                     if state.focused {
                         b.focus(r, false);
@@ -287,15 +251,11 @@ impl Dialog {
                 }
                 let state = self.motion.button(d, chosen);
                 match c.kind {
-                    Kind::Color(target, color) => {
+                    Kind::Color { field, color, .. } => {
                         let ws = self.current();
-                        let selected = ws.panel(self.panel).is_some_and(|p| {
-                            if target == TINT {
-                                p.style.tint == color
-                            } else {
-                                p.style.accent == color
-                            }
-                        });
+                        let selected = ws
+                            .panel(self.panel)
+                            .is_some_and(|p| field.get(p.style) == color);
                         let size =
                             px(15).min(x).min(y) - (state.press * f64::from(px(2))).round() as i32;
                         let (dot, radius) = match a.design.family() {
@@ -311,29 +271,33 @@ impl Dialog {
                     _ => {
                         let (kind, font) = match c.kind {
                             Kind::Tab => {
-                                let glyphs = ["\u{e80a}", "\u{e790}", "\u{e8d2}", "\u{e768}"];
+                                let glyphs: [&str; PAGE_COUNT] =
+                                    ["\u{e80a}", "\u{e790}", "\u{e8d2}", "\u{e768}"];
                                 let glyph = if s.w >= 480 {
                                     glyphs[(c.id - PAGE) as usize]
                                 } else {
                                     ""
                                 };
                                 let kind = if s.side() {
-                                    Button::SideTab(glyph, self.motion.side_indicator(c.id, c.area))
+                                    Button::SideTab(
+                                        glyph,
+                                        self.motion.side_indicator(c.id, native(c.area)),
+                                    )
                                 } else {
-                                    Button::Tab(glyph, self.motion.indicator(c.id, c.area))
+                                    Button::Tab(glyph, self.motion.indicator(c.id, native(c.area)))
                                 };
                                 (kind, &look.heading)
                             }
-                            Kind::Switch => (
+                            Kind::Switch(_) => (
                                 Button::Switch(self.motion.toggle(c.id, chosen, state.enabled)),
                                 &look.font,
                             ),
-                            Kind::Radio => (
-                                Button::Option(self.motion.indicator(c.id, c.area)),
+                            Kind::Radio { .. } => (
+                                Button::Option(self.motion.indicator(c.id, native(c.area))),
                                 &look.font,
                             ),
-                            _ if c.id == SAVE => (Button::Primary, &look.font),
-                            _ if c.id == RESET => (Button::Link, &look.font),
+                            Kind::Save => (Button::Primary, &look.font),
+                            Kind::Reset => (Button::Link, &look.font),
                             _ => (Button::Secondary, &look.font),
                         };
                         b.button(r, state, kind, c.label, font, &look.icon);
@@ -341,7 +305,7 @@ impl Dialog {
                 }
                 if state.focused {
                     let pad = (state.press * f64::from(px(2))).round() as i32;
-                    b.focus(inset(r, pad), c.id == SAVE);
+                    b.focus(inset(r, pad), c.kind == Kind::Save);
                 }
             })
             .is_ok()

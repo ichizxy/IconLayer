@@ -34,7 +34,7 @@ pub(in crate::menu) fn observe(
     let mut menu = Session::open(owner, at, rows, style)?;
     capture(&menu, png)?;
     ensure!(menu.press_key(&|| true, VK_END)? == Continue(()));
-    ensure!(menu.stack[0].panel.selected == Some(rows.len() - 1));
+    ensure!(menu.stack[0].panel.layout.selected == Some(rows.len() - 1));
     ensure!(menu.press_key(&|| true, VK_RIGHT)? == Continue(()) && menu.stack.len() == 2);
     inspect(&menu.stack[0], true)?;
     capture(&menu, &png.with_extension("submenu.png"))?;
@@ -71,9 +71,9 @@ pub(in crate::menu) fn grouped(
             ensure!(menu.press_key(&|| true, VK_DOWN)? == Continue(()));
         }
         let panel = &menu.stack[depth].panel;
-        ensure!(panel.selected == Some(index));
+        ensure!(panel.layout.selected == Some(index));
         capture(&menu, &png.with_extension(format!("{}.png", depth + 1)))?;
-        let r = panel.bounds(index).ok_or("未显示指定菜单项")?;
+        let r = panel.layout.bounds(index).ok_or("未显示指定菜单项")?;
         let point = crate::model::Point {
             x: (r.left + r.right) / 2,
             y: (r.top + r.bottom) / 2,
@@ -156,7 +156,7 @@ pub(in crate::menu) fn keyboard(
     drop(menu);
     let mut menu = open(&rows)?;
     switcher(&mut menu)?;
-    ensure!(menu.stack.len() == 3 && menu.stack[0].panel.selected == Some(group));
+    ensure!(menu.stack.len() == 3 && menu.stack[0].panel.layout.selected == Some(group));
     inspect(&menu.stack[1], true)?;
     inspect(&menu.stack[2], false)?;
     ensure!(menu.stack[2].panel.rows.len() == 3);

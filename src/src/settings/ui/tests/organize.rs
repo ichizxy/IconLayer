@@ -15,6 +15,51 @@ fn private_tree_editor() -> AppResult<()> {
 }
 
 #[test]
+fn private_filtered_move_reveals_the_destination_and_keeps_the_caret() -> AppResult<()> {
+    edit_session(|owner| {
+        let d = dialog(
+            owner,
+            &Preferences::default(),
+            layout::rect(0, 0, 1440, 1000),
+        )?;
+        let tree = child(d.hwnd, TREE);
+        let search = child(d.hwnd, SEARCH);
+        click(child(d.hwnd, GROUP));
+        unsafe { SetWindowTextW(search, w!("复制文件地址")) }.map_err(error)?;
+        assert_eq!(send(tree, TVM_GETCOUNT, 0, 0), 1);
+        select(&d, "copy");
+        choose(&d, MOVE, &[VK_UP]);
+        assert_eq!(unsafe { GetWindowTextLengthW(search) }, 0);
+        assert_eq!(parent(&d, "copy"), handle(&d, "火绒"));
+        assert_eq!(unsafe { GetFocus() }, tree);
+        assert_eq!(
+            send(tree, TVM_GETNEXTITEM, TVGN_CARET as usize, 0),
+            handle(&d, "copy")
+        );
+
+        toggle(&d, "copy");
+        toggle(&d, "火绒");
+        let before = d.draft.borrow().hidden.clone();
+        // A programmatic check cannot overwrite a masked child's preference.
+        let check = TVITEMW {
+            mask: TVIF_STATE,
+            hItem: HTREEITEM(handle(&d, "copy")),
+            stateMask: TVIS_STATEIMAGEMASK,
+            state: TREE_VIEW_ITEM_STATE_FLAGS(2 << 12),
+            ..Default::default()
+        };
+        send(tree, TVM_SETITEMW, 0, (&raw const check) as isize);
+        assert_eq!(d.draft.borrow().hidden, before);
+        assert!(!shown(&d, "copy"));
+        toggle(&d, "火绒");
+        assert!(!shown(&d, "copy") && shown(&d, "scan"));
+        click(child(d.hwnd, CANCEL));
+        assert_eq!(d.run(owner)?, None);
+        Ok(())
+    })
+}
+
+#[test]
 fn private_management_history_is_fixed() -> AppResult<()> {
     use crate::settings::{MenuOrigin, MenuScope::Desktop, Session};
     private_session(|owner| {
@@ -160,13 +205,14 @@ fn dialog(owner: HWND, prefs: &Preferences, work: RECT) -> AppResult<Box<Dialog>
 }
 
 fn handle(d: &Dialog, key: &str) -> isize {
-    let h = d
-        .rows
-        .borrow()
+    let view = d.view.borrow();
+    let i = view
+        .model
+        .rows()
         .iter()
-        .find(|r| r.key == key || r.label == key)
-        .unwrap()
-        .handle;
+        .position(|r| r.key == key || r.label == key)
+        .unwrap();
+    let h = view.handles[i];
     assert_ne!(h, 0);
     h
 }

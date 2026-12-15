@@ -4,6 +4,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use ui_core::Design;
 use windows::{
     Win32::{
         Foundation::{HWND, POINT, RECT},
@@ -151,18 +152,67 @@ fn capture(child: &Child, hwnd: HWND, path: &Path, boxes: &[[i32; 4]]) -> Test<V
     }
 }
 
-pub(super) fn switch_designs(child: &Child, hwnd: HWND, batch: &Path, log: &mut File) -> Test<()> {
-    // Leave the initial Island design, cycle through both alternatives and back.
+fn replay(subsystem: Subsystem) -> Vec<(usize, Design)> {
+    const _: () = assert!(Design::ALL.len() <= 9);
+    // Keep the old comparison order for console builds. Only the GUI
+    // contract requires the current first-launch design and full rail.
+    let (designs, last): (&[Design], _) = match subsystem {
+        Subsystem::Gui => (&Design::ALL, Design::INITIAL),
+        Subsystem::Console => (&Design::LEGACY, Design::LEGACY[0]),
+    };
+    let mut steps: Vec<_> = (1..).zip(designs.iter().copied()).collect();
+    let end = designs.iter().position(|&d| d == last).unwrap();
+    steps.rotate_left(end + 1);
+    steps
+}
+
+#[test]
+fn replay_uses_picker_keys_and_preserves_legacy_order() {
+    let steps = replay(Subsystem::Gui);
+    assert_eq!(steps.last().unwrap().1, Design::INITIAL);
+    assert_eq!(steps.len(), Design::ALL.len());
+    for (i, design) in Design::ALL.into_iter().enumerate() {
+        assert!(steps.contains(&(i + 1, design)));
+    }
+    assert_eq!(
+        replay(Subsystem::Console),
+        [(2, Design::Deck), (3, Design::Index), (1, Design::Island)]
+    );
+}
+
+fn verify_selection(child: &Child, hwnd: HWND, expected: Design) -> Test<()> {
+    for design in Design::ALL {
+        require!(
+            child.checked(hwnd, design.label())? == (design == expected),
+            "unexpected motion radio selection"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn switch_designs(child: &Child, hwnd: HWND, batch: &Batch, log: &mut File) -> Test<()> {
+    if batch.subsystem == Subsystem::Gui {
+        verify_selection(child, hwnd, Design::INITIAL)?;
+        writeln!(
+            log,
+            r#"{{"case":"motion","initial":"{}"}}"#,
+            Design::INITIAL.id()
+        )?;
+    }
     let mut frames = Vec::new();
-    for key in [2, 3, 1] {
+    for (key, design) in replay(batch.subsystem) {
         let code = b'0' as usize + key;
         child.send(hwnd, WM_KEYDOWN, code)?;
         child.send(hwnd, WM_KEYUP, code)?;
+        if batch.subsystem == Subsystem::Gui {
+            verify_selection(child, hwnd, design)?;
+        }
         let picture = format!("motion-{key}.png");
-        let frame = capture(child, hwnd, &batch.join(&picture), &[])?;
+        let frame = capture(child, hwnd, &batch.folder.join(&picture), &[])?;
         writeln!(
             log,
-            r#"{{"case":"motion","key":{key},"client":"{picture}"}}"#
+            r#"{{"case":"motion","key":{key},"design":"{}","client":"{picture}"}}"#,
+            design.id()
         )?;
         require!(!frames.contains(&frame), "motion designs look identical");
         frames.push(frame);

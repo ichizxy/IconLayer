@@ -160,6 +160,45 @@ fn sample_app(item: Item) -> AppResult<Window> {
     Ok(app)
 }
 
+#[test]
+fn silent_scopes_keep_errors_and_return_cancellation_to_the_popup() -> AppResult<()> {
+    use crate::{check, ole::Host as _};
+    check::menus::private(|| {
+        let app = app()?;
+        let pending = || unsafe { GetUpdateRect(app.hwnd, None, false) }.as_bool();
+        unsafe { ValidateRect(Some(app.hwnd), None) }
+            .ok()
+            .map_err(error)?;
+        app.perform(Mode::Rescan, || Err("read".into()));
+        app.activity
+            .quiet(Quiet::Access, || {
+                app.perform_action(crate::command::Action::Refresh);
+            })
+            .unwrap();
+        assert_eq!(app.last_error.borrow().as_deref(), Some("read"));
+        assert!(!pending() && !app.state.borrow().rescan_pending());
+
+        let revision = app.state.borrow().revision;
+        app.perform(Mode::Menu, || {
+            assert!(app.last_error.borrow().is_none());
+            let result = app.with_editor(|| {
+                assert!(!app.state.can_commit());
+                check::send_owned(app.hwnd, WM_CANCELMODE, 0, 0);
+                assert_eq!(app.state.borrow().revision, revision);
+                Err("cancel".into())
+            });
+            assert!(app.activity.running(Mode::Menu));
+            assert!(app.state.can_commit());
+            check::send_owned(app.hwnd, WM_CANCELMODE, 0, 0);
+            assert!(app.check_operation(revision).is_err());
+            result
+        });
+        assert!(app.activity.ready() && app.state.borrow().rescan_pending());
+        assert_eq!(app.last_error.borrow().as_deref(), Some("cancel"));
+        app.check_error()
+    })
+}
+
 /// Query exactly one generated object. The existing menu probe admits
 /// only our own Settings command, never an extension, file verb or open.
 #[test]
@@ -385,7 +424,7 @@ fn tray_and_menu_apply_cancel_persist_and_exit_in_the_private_editor() -> AppRes
             "dialog open timed out: {:?}",
             app.last_error.borrow()
         );
-        assert_eq!(app.mode.get(), Mode::Idle);
+        assert!(app.activity.ready());
         assert_eq!(app.menu_mode.get(), menu::Mode::Custom);
         let stored = Session::fixture(root.clone()).current();
         assert_eq!(stored.mode, menu::Mode::Custom);
@@ -460,7 +499,7 @@ fn tray_and_menu_apply_cancel_persist_and_exit_in_the_private_editor() -> AppRes
         assert_eq!(msg.hwnd, app.hwnd);
         DispatchMessageW(&msg);
         let msg = pump_until(WM_QUIT)?;
-        assert!(app.closed.get());
+        assert!(app.activity.closed());
         assert_eq!(msg.wParam.0, 0);
         app.check_error()?;
         drop(app);
@@ -484,7 +523,7 @@ fn quit_while_editing_unwinds_to_the_recovery_pump() -> AppResult<()> {
         SendMessageW(app.hwnd, tray::OPEN_SETTINGS, None, None);
         KillTimer(Some(owner), 1).map_err(error)?;
         assert_eq!(STEP.get(), 10);
-        assert!(app.closed.get() && !app.state.borrow().settings_open);
+        assert!(app.activity.closed() && !app.state.borrow().settings_open);
         let quit = pump_until(WM_QUIT)?;
         assert_eq!(quit.wParam.0, 0);
         app.check_error()

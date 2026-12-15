@@ -271,17 +271,18 @@ impl Surface {
             return;
         }
         let total = self.wheel.get() + delta;
-        self.wheel.set(total % 120);
-        if total.abs() < 120 {
+        let steps = total / WHEEL_DELTA as i32;
+        self.wheel.set(total % WHEEL_DELTA as i32);
+        if steps == 0 {
             return;
         }
         use IconSize::*;
         let sizes = [Small, Medium, Large];
         let current = self.state.borrow().desktop.view().size;
         let index = sizes.iter().position(|&s| s == current).unwrap() as i32;
-        let size = sizes[(index + total / 120).clamp(0, 2) as usize];
+        let size = sizes[(index + steps).clamp(0, sizes.len() as i32 - 1) as usize];
         if size != current {
-            self.perform(Mode::File, || self.arrange(LayoutAction::Size(size)));
+            self.perform_action(crate::command::Action::Layout(LayoutAction::Size(size)));
         }
     }
 }

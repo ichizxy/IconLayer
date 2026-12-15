@@ -26,17 +26,25 @@ param(
     [Parameter(ParameterSetName='Board')]
     [ValidateSet(96,120,144,168,192)] [int] $Dpi = 144,
     [Parameter(Mandatory,ParameterSetName='Palette')] [switch] $Palette,
-    [ValidateSet('Island','Deck','Index','Frost','Liquid')] [string] $Design = 'Island',
+    [ArgumentCompleter({ param($command,$parameter,$word) (& "$PSScriptRoot\Get-MotionDesign.ps1").variant -like "$word*" })]
+    [ValidateScript({ [bool](& "$PSScriptRoot\Get-MotionDesign.ps1" -Design $_) })]
+    [string] $Design = 'Island',
     [switch] $Compare,
     [switch] $Video
 )
 
 $ErrorActionPreference = 'Stop'
 if ($Compare -and $PSBoundParameters.ContainsKey('Design')) {
-    throw 'Choose one -Design or use -Compare for Island, Deck and Index.'
+    throw 'Choose one -Design or use -Compare for the original three tracks.'
 }
-$designs = @($Design.ToLowerInvariant())
-if ($Compare) { $designs = @('island','deck','index') }
+$registry = @(& "$PSScriptRoot\Get-MotionDesign.ps1")
+$tracks = if ($Compare) {
+    $registry | Where-Object legacy
+} else {
+    $registry | Where-Object variant -eq $Design
+}
+if (!$tracks) { throw 'No matching motion design.' }
+$designs = @($tracks.id)
 
 function Get-TrackPath([string] $Directory, [string] $Design) {
     if ($Compare) { return Join-Path $Directory $Design }
@@ -55,9 +63,10 @@ function Test-Frames([string] $Directory, [int] $Count) {
 }
 
 function Write-Viewer([string] $Directory) {
-    # Keep file:// playback independent of fetch. Only embed typed numbers
-    # and known scene IDs, never paths, log output or arbitrary CSV text.
+    # Keep file:// playback independent of fetch. Only embed registry names,
+    # typed numbers and known scene IDs, never arbitrary paths or CSV text.
     $data = [ordered]@{ hz = $Fps; dpi = $Dpi; palette = [bool]$Palette; tracks = @(); scenes = @() }
+    $data.knownIds = @($registry.id)
     $baseline = $null
     if ($Palette) {
         # Input edges in settings/containers/palette/tests.rs::palette_frames.
@@ -68,9 +77,10 @@ function Write-Viewer([string] $Directory) {
             @(235,'style3'), @(315,'close')
         )
     }
-    foreach ($id in $designs) {
+    foreach ($theme in $tracks) {
+        $id = $theme.id
         $dir = Get-TrackPath $Directory $id
-        $track = [ordered]@{ id = $id }
+        $track = [ordered]@{ id = $id; label = $theme.label }
         $data.tracks += $track
         if ($Palette) { Test-Frames $dir $data.count; continue }
 
@@ -99,6 +109,8 @@ function Write-Viewer([string] $Directory) {
     }
 
     $json = ConvertTo-Json -InputObject $data -Depth 4 -Compress
+    # A display name must never terminate the inline script element.
+    $json = $json.Replace('<', '\u003c')
     $template = [IO.File]::ReadAllText("$PSScriptRoot\motion-viewer.html")
     $bytes = [Text.Encoding]::UTF8.GetBytes($template.Replace('/*MOTION_DATA*/', $json))
     $out = [IO.File]::Open("$Directory\index.html", [IO.FileMode]::CreateNew)
@@ -162,8 +174,8 @@ try {
         if ($exitCode -ne 0 -or !$run -or ($Palette -and !$closed)) {
             throw "Motion export did not complete ($case, cargo $exitCode)."
         }
-        if (!$Palette -and ($reported -join ',') -ne ($designs -join ',')) {
-            throw "Unexpected motion designs: '$($reported -join ',')'; expected '$($designs -join ',')'."
+        if (!$Palette -and ($reported -join ',') -cne ($tracks.variant -join ',')) {
+            throw "Unexpected motion designs: '$($reported -join ',')'; expected '$($tracks.variant -join ',')'."
         }
     }
     Write-Viewer $run

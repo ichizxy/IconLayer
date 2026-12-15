@@ -1,6 +1,10 @@
 //! A directory belongs to one user, surface and compatible schema family.
 //! Never replace the latest valid slot. A staged file is not a commit.
-use super::*;
+use super::{
+    LayoutRecord,
+    codec::{HEADER_LEN, MAX_BYTES},
+    recovery::{self, Journal, SLOT_COUNT},
+};
 use std::{
     fs::{self, File},
     io::Read,
@@ -11,24 +15,18 @@ use std::{
 
 #[path = "store/pending.rs"]
 mod pending;
-const SLOTS: [&str; 2] = ["layout-a.bin", "layout-b.bin"];
+const SLOTS: [&str; SLOT_COUNT] = ["layout-a.bin", "layout-b.bin"];
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod tests;
-const MAGIC: &[u8; 4] = b"ILYT";
-const VERSION: u8 = 2;
-const MAX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ROWS: usize = 100_000;
-const INVALID: &str = "布局记录损坏";
 const IO: &str = "无法读写布局记录";
 type Result<T> = std::result::Result<T, String>;
 
 pub struct LayoutStore {
     dir: PathBuf,
     _lock: File,
-    generation: u64,
-    bytes: [Option<Slot>; 2],
-    current: Option<LayoutRecord>,
+    journal: Journal,
+    bytes: [Option<Slot>; SLOT_COUNT],
 }
 
 fn plain(path: &Path, directory: bool) -> Result<bool> {
@@ -40,7 +38,8 @@ fn plain(path: &Path, directory: bool) -> Result<bool> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
             return Err(IO.into());
         }
     }
@@ -55,7 +54,7 @@ fn plain(path: &Path, directory: bool) -> Result<bool> {
 enum Slot {
     Data(Vec<u8>),
     Oversized {
-        header: [u8; 5],
+        header: [u8; HEADER_LEN],
         length: u64,
         modified: SystemTime,
     },
@@ -70,7 +69,7 @@ fn read_slot(path: &Path) -> Result<Option<Slot>> {
     if metadata.len() > MAX_BYTES as u64 {
         // Read only the format and version. Apply the same future-version
         // guard to large and small slots before quarantining either one.
-        let mut header = [0; 5];
+        let mut header = [0; HEADER_LEN];
         file.read_exact(&mut header).map_err(|_| IO)?;
         return Ok(Some(Slot::Oversized {
             header,
@@ -116,281 +115,63 @@ impl LayoutStore {
             .open(lock)
             .map_err(|_| IO)?;
         lock.try_lock().map_err(|_| "布局记录正在使用")?;
-        let mut store = Self {
-            dir: dir.to_owned(),
-            _lock: lock,
-            generation: 0,
-            bytes: [
-                read_slot(&dir.join(SLOTS[0]))?,
-                read_slot(&dir.join(SLOTS[1]))?,
-            ],
-            current: None,
-        };
-        let mut selected = None;
-        let mut damaged = Vec::new();
-        let mut migrate = false;
-        for (index, bytes) in store.bytes.iter().enumerate() {
-            let Some(slot_data) = bytes else { continue };
-            let header = match slot_data {
-                Slot::Data(bytes) => bytes.as_slice(),
-                Slot::Oversized { header, .. } => header.as_slice(),
-            };
-            if header.starts_with(MAGIC) && header.get(4).is_some_and(|&v| v > VERSION) {
-                return Err("布局来自更新版本，已停止写入".into());
-            }
-            let Slot::Data(bytes) = slot_data else {
-                damaged.push(index);
+        let mut bytes = [
+            read_slot(&dir.join(SLOTS[0]))?,
+            read_slot(&dir.join(SLOTS[1]))?,
+        ];
+        let recovery = recovery::recover(bytes.each_ref().map(|slot| match slot {
+            None => recovery::Slot::Missing,
+            Some(Slot::Data(data)) => recovery::Slot::Data(data),
+            Some(Slot::Oversized { header, .. }) => recovery::Slot::Oversized(header),
+        }))?;
+        for (index, damaged) in recovery.damaged.into_iter().enumerate() {
+            if !damaged {
                 continue;
-            };
-            match decode(bytes) {
-                Ok((generation, record)) if slot(generation) == index => {
-                    if generation > store.generation {
-                        selected = Some(record);
-                        store.generation = generation;
-                        migrate = bytes[4] < VERSION;
-                    }
-                }
-                _ => damaged.push(index),
             }
-        }
-        if !migrate && damaged.is_empty() {
-            store.current = selected.clone();
-        }
-        // Inspect BOTH slots before touching either: a future schema must
-        // not be treated as damage by an older application.
-        for index in damaged {
             let path = dir.join(SLOTS[index]);
             let quarantine = path.with_extension(unique("bad"));
-            if quarantine.try_exists().map_err(|_| IO)? || read_slot(&path)? != store.bytes[index] {
+            if quarantine.try_exists().map_err(|_| IO)? || read_slot(&path)? != bytes[index] {
                 return Err(IO.into());
             }
             fs::rename(path, quarantine).map_err(|_| IO)?;
-            store.bytes[index] = None;
+            bytes[index] = None;
         }
-        Ok((store, selected))
+        let store = Self {
+            dir: dir.to_owned(),
+            _lock: lock,
+            journal: recovery.journal,
+            bytes,
+        };
+        Ok((store, recovery.selected))
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.journal.generation()
     }
 
     pub fn save(&mut self, record: &LayoutRecord) -> Result<()> {
-        if self.current.as_ref() == Some(record) {
+        let Some(write) = self.journal.prepare(record)? else {
             return Ok(());
-        }
-        let generation = self.generation.checked_add(1).ok_or("布局记录已满")?;
-        let bytes = encode(record, generation, VERSION)?;
-        self.publish(&bytes, generation)?;
-        self.bytes[slot(generation)] = Some(Slot::Data(bytes));
-        self.current = Some(record.clone());
-        self.generation = generation;
+        };
+        let index = write.slot();
+        let result = publish(&self.dir, &self.bytes, index, write.bytes());
+        self.bytes[index] = Some(Slot::Data(write.finish(result)?));
         Ok(())
     }
-
-    fn publish(&self, bytes: &[u8], generation: u64) -> Result<()> {
-        let staged = pending::Pending::write(&self.dir.join(unique(".pending")), bytes)?;
-        // A slot edited outside this writer is not ours to replace.
-        for (name, prior) in SLOTS.iter().zip(&self.bytes) {
-            if read_slot(&self.dir.join(name))? != *prior {
-                return Err("布局记录已在外部改变，已停止写入".into());
-            }
-        }
-        let index = slot(generation);
-        staged.publish(&self.dir.join(SLOTS[index]), self.bytes[index].is_some())
-    }
 }
 
-fn slot(generation: u64) -> usize {
-    usize::from(generation.is_multiple_of(2))
-}
-
-// Length-prefixed fields are bounded independently of the enclosing file.
-// v1 held aligned rows and columns at physical DPI; v2 adds free offsets,
-// measured fallback DPI and view options. Both have a CRC over all fields.
-fn field(bytes: &mut Vec<u8>, value: &[u8]) -> Result<()> {
-    let length = u16::try_from(value.len()).map_err(|_| INVALID)?;
-    bytes.extend(length.to_le_bytes());
-    bytes.extend(value);
-    Ok(())
-}
-
-fn encode(record: &LayoutRecord, generation: u64, version: u8) -> Result<Vec<u8>> {
-    if record.rows.len() > MAX_ROWS || generation == 0 {
-        return Err(INVALID.into());
-    }
-    let mut bytes = MAGIC.to_vec();
-    bytes.push(version);
-    bytes.extend(generation.to_le_bytes());
-    if version == 2 {
-        let view = record.view;
-        bytes.push(match view.size {
-            IconSize::Small => 0,
-            IconSize::Medium => 1,
-            IconSize::Large => 2,
-        });
-        bytes.push((view.visible as u8) | ((view.auto as u8) << 1) | ((view.grid as u8) << 2));
-        bytes.push(match view.sort {
-            None => 0,
-            Some(Sort::Name) => 1,
-            Some(Sort::Type) => 2,
-            Some(Sort::Size) => 3,
-            Some(Sort::Modified) => 4,
-        });
-    }
-    let count = record.rows.len() as u32;
-    let focus = record
-        .rows
-        .iter()
-        .position(|(k, _)| Some(k) == record.focus.as_ref())
-        .map_or(count, |i| i as u32);
-    bytes.extend(count.to_le_bytes());
-    bytes.extend(focus.to_le_bytes());
-    let mut keys = BTreeSet::new();
-    for (key, home) in &record.rows {
-        if key.identity.is_empty() || !keys.insert(key) {
-            return Err(INVALID.into());
-        }
-        field(&mut bytes, &key.identity)?;
-        field(&mut bytes, &key.leaf)?;
-        field(&mut bytes, home.screen.as_bytes())?;
-        let r = home.work;
-        for i in [r.left, r.top, r.right, r.bottom, home.col, home.row] {
-            bytes.extend(i.to_le_bytes());
-        }
-        bytes.extend(home.physical.to_le_bytes());
-        if version == 2 {
-            bytes.extend(home.measured.to_le_bytes());
-            bytes.extend(home.dx.to_le_bytes());
-            bytes.extend(home.dy.to_le_bytes());
-        }
-        if bytes.len() > MAX_BYTES - 4 {
-            return Err("布局记录过大".into());
+fn publish(
+    dir: &Path,
+    slots: &[Option<Slot>; SLOT_COUNT],
+    index: usize,
+    bytes: &[u8],
+) -> Result<()> {
+    let staged = pending::Pending::write(&dir.join(unique(".pending")), bytes)?;
+    // A slot edited outside this writer is not ours to replace.
+    for (name, prior) in SLOTS.iter().zip(slots) {
+        if read_slot(&dir.join(name))? != *prior {
+            return Err("布局记录已在外部改变，已停止写入".into());
         }
     }
-    let checksum = crc32fast::hash(&bytes);
-    bytes.extend(checksum.to_le_bytes());
-    Ok(bytes)
-}
-
-struct Reader<'a>(&'a [u8]);
-impl Reader<'_> {
-    fn read<const N: usize>(&mut self) -> Result<[u8; N]> {
-        let (value, tail) = self.0.split_first_chunk::<N>().ok_or(INVALID)?;
-        self.0 = tail;
-        Ok(*value)
-    }
-    fn byte(&mut self) -> Result<u8> {
-        Ok(self.read::<1>()?[0])
-    }
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.read()?))
-    }
-    fn i32(&mut self) -> Result<i32> {
-        Ok(i32::from_le_bytes(self.read()?))
-    }
-    fn field(&mut self) -> Result<Vec<u8>> {
-        let length = u16::from_le_bytes(self.read()?) as usize;
-        let (data, tail) = self.0.split_at_checked(length).ok_or(INVALID)?;
-        self.0 = tail;
-        Ok(data.to_vec())
-    }
-}
-
-fn decode(bytes: &[u8]) -> Result<(u64, LayoutRecord)> {
-    let (payload, crc) = bytes.split_last_chunk::<4>().ok_or(INVALID)?;
-    if crc32fast::hash(payload) != u32::from_le_bytes(*crc) {
-        return Err(INVALID.into());
-    }
-    let mut r = Reader(payload);
-    if r.read::<4>()? != *MAGIC {
-        return Err(INVALID.into());
-    }
-    let version = r.byte()?;
-    let generation = u64::from_le_bytes(r.read()?);
-    if !(1..=VERSION).contains(&version) || generation == 0 {
-        return Err(INVALID.into());
-    }
-    let mut view = View::default();
-    if version == 2 {
-        view.size = match r.byte()? {
-            0 => IconSize::Small,
-            1 => IconSize::Medium,
-            2 => IconSize::Large,
-            _ => return Err(INVALID.into()),
-        };
-        let flags = r.byte()?;
-        view.visible = flags & 1 != 0;
-        view.auto = flags & 2 != 0;
-        view.grid = flags & 4 != 0;
-        view.sort = match r.byte()? {
-            0 => None,
-            1 => Some(Sort::Name),
-            2 => Some(Sort::Type),
-            3 => Some(Sort::Size),
-            4 => Some(Sort::Modified),
-            _ => return Err(INVALID.into()),
-        };
-        if flags > 7 || view.auto && (!view.grid || view.sort.is_none()) {
-            return Err(INVALID.into());
-        }
-    }
-    let count = r.u32()? as usize;
-    let focus = r.u32()? as usize;
-    if count > MAX_ROWS || focus > count {
-        return Err(INVALID.into());
-    }
-    let mut rows = Vec::new();
-    let mut keys = BTreeSet::new();
-    for _ in 0..count {
-        let key = ObjectKey {
-            identity: r.field()?,
-            leaf: r.field()?,
-        };
-        let screen = String::from_utf8(r.field()?).map_err(|_| INVALID)?;
-        let work = Rect {
-            left: r.i32()?,
-            top: r.i32()?,
-            right: r.i32()?,
-            bottom: r.i32()?,
-        };
-        let (col, row, physical) = (r.i32()?, r.i32()?, r.u32()?);
-        let (measured, dx, dy) = if version == 2 {
-            (r.u32()?, r.i32()?, r.i32()?)
-        } else {
-            (physical, 0, 0)
-        };
-        if key.identity.is_empty()
-            || !keys.insert(key.clone())
-            || screen.is_empty()
-            || screen.starts_with("transient:")
-            || !(12..=1920).contains(&physical)
-            || !(12..=1920).contains(&measured)
-            || work.right <= work.left
-            || work.bottom <= work.top
-            || !(0..work.right.saturating_sub(work.left)).contains(&col)
-            || !(0..work.bottom.saturating_sub(work.top)).contains(&row)
-            || dx.unsigned_abs() > 4096
-            || dy.unsigned_abs() > 4096
-        {
-            return Err(INVALID.into());
-        }
-        rows.push((
-            key,
-            Home {
-                screen,
-                work,
-                physical,
-                measured,
-                col,
-                row,
-                dx,
-                dy,
-            },
-        ));
-    }
-    if !r.0.is_empty() {
-        return Err(INVALID.into());
-    }
-    let focus = rows.get(focus).map(|(k, _)| k.clone());
-    Ok((generation, LayoutRecord { view, rows, focus }))
+    staged.publish(&dir.join(SLOTS[index]), slots[index].is_some())
 }

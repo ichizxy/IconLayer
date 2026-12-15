@@ -124,13 +124,9 @@ impl Layout {
         rect(self.px(l), self.px(t), self.px(r), self.px(b))
     }
 
-    // Local to the crop child HWND. Scale first, then make an exact square:
-    // independent rounding of the four sides gives an off-by-one at 150%.
-    pub fn frame(self) -> RECT {
+    // Local to the crop child HWND, after scaling to physical pixels.
+    pub fn frame(self) -> Square {
         let r = self.at(STAGE);
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let side = w.min(h) * 4 / 5;
-        let (x, y) = ((w - side) / 2, (h - side) / 2);
-        rect(x, y, x + side, y + side)
+        Square::stage(r.right - r.left, r.bottom - r.top)
     }
 }

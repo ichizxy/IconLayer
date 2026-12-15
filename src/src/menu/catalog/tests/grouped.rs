@@ -184,7 +184,7 @@ fn fresh(req: &Request<'_>) -> AppResult<Native> {
 #[test]
 #[ignore = "requires Huorong and 7-Zip; non-input desktop, generated folder, no invocation"]
 fn private_organized_extensions() -> AppResult<()> {
-    shellcheck::private(r"tree-popup\menu-groups", |req, out| {
+    shellcheck::private("menu-groups", |req, out| {
         let scope = visibility::scope(req.items);
         let source = fresh(req)?;
         let policy = policy(req)?;

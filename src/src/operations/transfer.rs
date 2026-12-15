@@ -1,13 +1,13 @@
 use super::paste::{Commit, Progress};
 use super::*;
-use crate::shell;
+use crate::{shell, storage::handle};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs::{self, File},
     io::Write,
     os::windows::{
-        ffi::{OsStrExt, OsStringExt},
+        ffi::OsStringExt,
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
@@ -107,27 +107,35 @@ pub(super) fn move_bound(
 }
 
 pub(super) fn rename_locked(file: &File, path: &Path, check: Validate<'_>) -> AppResult<()> {
-    let wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
-    let bytes = wide.len() * 2;
-    let size = size_of::<FILE_RENAME_INFO>() + bytes;
-    let mut data = vec![0usize; size.div_ceil(size_of::<usize>())];
-    unsafe {
-        let info = data.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-        (*info).FileNameLength = bytes as u32;
-        std::ptr::copy_nonoverlapping(
-            wide.as_ptr(),
-            (&raw mut (*info).FileName).cast(),
-            wide.len(),
-        );
-        check()?;
-        SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()),
-            FileRenameInfo,
-            info.cast(),
-            size as u32,
-        )
-        .map_err(shell::error)?;
-    }
+    let rename = handle::Rename::exclusive(path);
+    check()?;
+    rename.apply(file).map_err(shell::error)
+}
+
+#[test]
+fn a_pinned_move_honors_revocation_and_a_last_moment_collision() -> AppResult<()> {
+    let root = crate::fixture::fresh_dir("move-check")?;
+    let source = root.join("source");
+    let path = root.join("目标 📄.txt");
+    fs::write(&source, b"original").unwrap();
+    let src = Bound::capture(&source)?;
+    let dir = Bound::directory(&root)?;
+    let denied = move_bound(&src, &dir, &path, &|| {
+        assert!(File::options().access_mode(DELETE.0).open(&source).is_err());
+        Err("cancelled".into())
+    });
+    assert_eq!(denied.err().as_deref(), Some("cancelled"));
+    assert!(src.valid() && vacant(&path));
+    let collision = move_bound(&src, &dir, &path, &|| {
+        File::create_new(&path)
+            .unwrap()
+            .write_all(b"other")
+            .unwrap();
+        Ok(())
+    });
+    assert!(collision.is_err());
+    assert_eq!(fs::read(source).unwrap(), b"original");
+    assert_eq!(fs::read(path).unwrap(), b"other");
     Ok(())
 }
 

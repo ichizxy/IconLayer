@@ -1,13 +1,13 @@
 use super::*;
-use crate::{fixture, shell};
-use std::{fs, os::windows::io::AsRawHandle, path::PathBuf};
+use crate::{fixture, shell, storage::handle};
+pub(super) use file_policy::erase::batch;
+use std::{fs, path::PathBuf};
 use windows::{
     Win32::{
         Foundation::{
             E_ABORT, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_EXISTS,
-            ERROR_OPERATION_ABORTED, ERROR_SHARING_VIOLATION, HANDLE, S_OK,
+            ERROR_OPERATION_ABORTED, ERROR_SHARING_VIOLATION, S_OK,
         },
-        Storage::FileSystem::*,
         UI::{Shell::*, WindowsAndMessaging::*},
     },
     core::{HRESULT, HSTRING, Interface},
@@ -39,7 +39,7 @@ fn permanent(src: &Bound, check: Validate<'_>) -> AppResult<ResultItem> {
     let file = transfer::pin(src, true)?;
     check()?;
     src.validate()?;
-    // FILE_DISPOSITION_INFO never recursively removes children. Retain the
+    // A disposition never recursively removes children. Retain the
     // validated handle throughout and do not "help" by clearing attributes.
     retire(&file)?;
     drop(file);
@@ -51,16 +51,20 @@ fn permanent(src: &Bound, check: Validate<'_>) -> AppResult<ResultItem> {
 }
 
 pub(super) fn retire(file: &fs::File) -> AppResult<()> {
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-    unsafe {
-        SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()),
-            FileDispositionInfo,
-            (&raw const info).cast(),
-            size_of_val(&info) as u32,
-        )
-        .map_err(shell::error)?;
-    }
+    handle::mark_for_deletion(file).map_err(shell::error)
+}
+
+#[test]
+fn revocation_and_a_nonempty_directory_both_prevent_retirement() -> AppResult<()> {
+    let root = fixture::fresh_dir("retire-check")?;
+    let child = root.join("keep");
+    fs::write(&child, b"keep").unwrap();
+    let file = Bound::capture(&child)?;
+    let denied = permanent(&file, &|| Err("cancelled".into()));
+    assert_eq!(denied.err().as_deref(), Some("cancelled"));
+    assert!(permanent(&Bound::directory(&root)?, &|| Ok(())).is_err());
+    assert!(file.valid());
+    assert_eq!(fs::read(child).unwrap(), b"keep");
     Ok(())
 }
 
@@ -258,42 +262,6 @@ impl Bin {
     }
 }
 
-pub(super) fn batch(
-    items: &[Bound],
-    check: Validate<'_>,
-    mut one: impl FnMut(&Bound, Validate<'_>) -> AppResult<ResultItem>,
-) -> Outcome {
-    let mut out = Outcome::batch(items.len());
-    for src in items {
-        // Latch a denied lease even if a later check would succeed.
-        let revoked = Cell::new(false);
-        let guard = || {
-            let result = check();
-            if result.is_err() {
-                revoked.set(true);
-            }
-            result
-        };
-        match one(src, &guard) {
-            Ok(result) => {
-                out.add(result);
-                if !matches!(result, ResultItem::Complete | ResultItem::Failed) {
-                    break;
-                }
-            }
-            Err(_) if revoked.get() => {
-                out.cancelled = true;
-                break;
-            }
-            Err(_) => {
-                out.add(ResultItem::Failed);
-                break;
-            }
-        }
-    }
-    out
-}
-
 impl Operations {
     pub fn fixture(&self, root: &Bound, confirm: bool) -> AppResult<()> {
         let _running = self.enter()?;
@@ -430,7 +398,7 @@ impl Operations {
             Ok(status)
         });
         if out.changed() {
-            self.remember(history);
+            self.history.remember(history);
         }
         Ok(out)
     }

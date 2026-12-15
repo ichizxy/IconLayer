@@ -2,7 +2,7 @@
 //! to the same physical-pixel work areas.
 use crate::{
     AppResult, Item,
-    model::{Desktop, Rect, ReflowError, Screen},
+    model::{Desktop, Rect, ReflowError},
     text::{self, LabelFont},
 };
 use windows::Win32::{
@@ -17,12 +17,7 @@ use windows::Win32::{
 };
 use windows::core::{BOOL, PCWSTR};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Monitor {
-    pub id: String,
-    pub work: Rect,
-    pub dpi: u32,
-}
+pub use desktop_core::screens::Monitor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
@@ -261,76 +256,11 @@ impl Layout {
         checkboxes: bool,
         desktop: &mut Desktop,
     ) -> Result<(), ReflowError> {
-        // Native images can share a label area or straddle canonical slots.
-        // Only the model knows whether the unpositioned subset fits. Scaling
-        // down to a generic capacity estimate would silently alter their pixels.
-        let title_width = desktop.native_title_width();
-        let native = title_width.is_some();
-        // Keep the natural scale whenever possible. A removed screen can leave
-        // too few cells: shrink in tandem, remeasuring rather than clipping.
-        // Above 360 physical DPI even the tenth-size grid can exceed the
-        // minimum. Always test the real floor, but measure it only once.
-        for percent in (0..=10).rev() {
-            let scale = |m: &Monitor| {
-                if native {
-                    m.dpi
-                } else {
-                    ((m.dpi * percent + 5) / 10).max(36)
-                }
-            };
-            let minimum = native || self.monitors.iter().all(|m| scale(m) == 36);
-            let size = desktop.view().size;
-            if !minimum
-                && self
-                    .monitors
-                    .iter()
-                    .map(|m| size.capacity_ceiling(m.work, scale(m)))
-                    .sum::<usize>()
-                    < items.len()
-            {
-                continue;
-            }
-            let mut screens: Vec<Screen> = Vec::new();
-            let mut titles = std::collections::BTreeMap::new();
-            let mut slot_heights = std::collections::BTreeMap::new();
-            for m in &self.monitors {
-                let dpi = scale(m);
-                let mut screen = if let Some(previous) = screens.iter().find(|s| s.dpi == dpi) {
-                    // Font, line breaks and checkbox metrics are per DPI;
-                    // physical identity and work area belong to each panel.
-                    let mut copy = previous.clone();
-                    copy.id.clone_from(&m.id);
-                    copy.work = m.work;
-                    copy
-                } else {
-                    let font = desktop.label_font();
-                    if !native && *font != LabelFont::default() {
-                        // The generated grid reserves the same compact slot
-                        // as before customization, including at the last row.
-                        let base = text::measure(items, m.id.clone(), m.work, dpi, checkboxes)?;
-                        slot_heights.insert(dpi, base.compact_height());
-                    }
-                    let measured = text::measure_labels(items, dpi, font, title_width)?;
-                    titles.insert(dpi, measured.titles);
-                    Screen {
-                        id: m.id.clone(),
-                        work: m.work,
-                        dpi,
-                        physical_dpi: m.dpi,
-                        checkboxes,
-                        labels: measured.labels,
-                        line_px: measured.line_px,
-                    }
-                };
-                screen.physical_dpi = m.dpi;
-                screens.push(screen);
-            }
-            match desktop.reflow_measured(screens, &titles, &slot_heights) {
-                Ok(()) => return Ok(()),
-                Err(ReflowError::Capacity { .. }) if !minimum => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        unreachable!()
+        desktop.reflow_monitors(
+            &self.monitors,
+            items.len(),
+            checkboxes,
+            |dpi, font, width| text::measure_labels(items, dpi, font, width),
+        )
     }
 }

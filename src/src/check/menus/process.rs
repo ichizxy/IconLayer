@@ -521,14 +521,7 @@ fn run_workers(
 #[cfg(test)]
 pub(crate) fn private_test(test: impl FnOnce() -> AppResult<()>) -> AppResult<()> {
     let thread = std::thread::current();
-    let case = thread
-        .name()
-        .filter(|s| {
-            !s.is_empty()
-                && s.chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
-        })
-        .ok_or("私有测试名称无效")?;
+    let (case, _slot) = super::test_desktop_slot(&thread)?;
     let event_name = |name: &str| HSTRING::from(format!(r"Local\{name}.{case}"));
     if let Some(name) = startup_desktop()? {
         folder(&name)?;

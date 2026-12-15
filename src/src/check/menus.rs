@@ -17,6 +17,31 @@ thread_local! {
     static PRIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// Parallel libtest fixtures can exhaust Windows desktop heap. The launcher
+// holds this process-local slot through worker exit and CloseDesktop.
+#[cfg(test)]
+fn test_desktop_slot(
+    thread: &thread::Thread,
+) -> AppResult<(&str, std::sync::MutexGuard<'static, ()>)> {
+    use std::sync::{Mutex, PoisonError};
+    static SLOT: Mutex<()> = Mutex::new(());
+    // Only libtest's module-qualified cases may wait. Neither the private
+    // STA nor a helper it joins may block on the original launcher.
+    if PRIVATE.get() {
+        return Err("私有桌面测试不能嵌套".into());
+    }
+    let case = thread
+        .name()
+        .filter(|s| {
+            s.contains("::")
+                && s.split("::").all(|part| {
+                    !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+                })
+        })
+        .ok_or("私有测试名称无效")?;
+    Ok((case, SLOT.lock().unwrap_or_else(PoisonError::into_inner)))
+}
+
 /// A real window and input queue, but no competition with the user's apps.
 /// Do not switch the interactive desktop or transfer any COM object across.
 pub fn private(test: impl FnOnce() -> AppResult<()> + Send + 'static) -> AppResult<()> {
@@ -25,6 +50,8 @@ pub fn private(test: impl FnOnce() -> AppResult<()> + Send + 'static) -> AppResu
         Win32::System::{Com::CoCreateGuid, StationsAndDesktops::*},
         core::HSTRING,
     };
+    #[cfg(test)]
+    let (_, _slot) = test_desktop_slot(&thread::current())?;
     let integration = std::env::args_os()
         .nth(1)
         .is_some_and(|s| s == "--check-menu-integration");
@@ -46,6 +73,13 @@ pub fn private(test: impl FnOnce() -> AppResult<()> + Send + 'static) -> AppResu
         let desktop =
             unsafe { CreateDesktopW(&name, None, None, DESKTOP_CONTROL_FLAGS(0), flags, None) }
                 .map_err(error)?;
+        // Return the handle to the launcher even if the test panics. Only
+        // after this STA exits can the launcher close its desktop.
+        #[cfg(test)]
+        let test = move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(test))
+                .unwrap_or_else(|_| Err("检查线程异常退出".into()))
+        };
         let result = unsafe { SetThreadDesktop(desktop) }
             .map_err(error)
             .and_then(|()| private_sta(test, stage));
@@ -358,7 +392,7 @@ pub fn interactions() -> AppResult<()> {
     let root = Bound::directory(&stale)?;
     fs::rename(&stale, f.dir.join("prior-root")).map_err(io)?;
     fs::create_dir(&stale).map_err(io)?;
-    verify!(menu::create::Kind::Folder.create(&root).is_err());
+    verify!(menu::create::in_directory(menu::create::Kind::Folder, &root).is_err());
     verify!(fs::read_dir(stale).map_err(io)?.next().is_none());
     println!("PASS replaced root: no write");
     Ok(())
@@ -408,9 +442,9 @@ pub fn actions() -> AppResult<()> {
             .any(|i| i.source == added)
     );
     println!("PASS refresh: synchronous F5 snapshot visible before notification pump");
-    use menu::create::{Kind, TEXT};
+    use menu::create::{Kind, TEXT_FORMATS};
     let mut kinds = vec![Kind::Folder];
-    kinds.extend(TEXT.into_iter().map(Kind::Text));
+    kinds.extend(TEXT_FORMATS.iter().map(|format| format.kind));
     kinds.extend(menu::create::office().map(|(k, _)| k));
     kinds.push(Kind::Text("txt"));
     for (idx, kind) in kinds.into_iter().enumerate() {
@@ -550,4 +584,45 @@ fn placeholder_alias(evidence: &Path) -> AppResult<()> {
         println!("PASS {label}: one real ID, selected, not a placeholder");
     }
     p.no_error()
+}
+
+#[cfg(test)]
+mod desktop_admission {
+    use super::*;
+
+    #[test]
+    fn nested_sta_and_joined_helper_cannot_wait_on_launcher() -> AppResult<()> {
+        private(|| {
+            verify!(private(|| Ok(())).is_err());
+            verify!(process::private_test(|| Ok(())).is_err());
+            // Bound the regression probe, not normal desktop admission.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let helper = thread::spawn(move || tx.send(private(|| Ok(()))));
+            verify!(matches!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Ok(Err(_))
+            ));
+            helper.join().unwrap().unwrap();
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn child_cannot_reuse_its_completion_event() -> AppResult<()> {
+        process::private_test(|| {
+            verify!(process::private_test(|| Ok(())).is_err());
+            verify!(private(|| Ok(())).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn failures_release_the_desktop_slot() -> AppResult<()> {
+        assert_eq!(private(|| Err("fixture".into())), Err("fixture".into()));
+        assert_eq!(
+            private(|| panic!("fixture")),
+            Err("检查线程异常退出".into())
+        );
+        private(|| Ok(()))
+    }
 }

@@ -254,7 +254,7 @@ fn private_frost_preview() -> AppResult<()> {
             Placement::on(120, layout::rect(0, 0, 1600, 900), None)?,
         )?;
         let l = d.look.borrow().layout;
-        let mark = |id| d.motion.indicator(id, l.scale(l.at(id)));
+        let mark = |id| d.motion.indicator(id, native(l.bounds(id)));
         let pick = |id| click(child(d.hwnd, id));
         d.look.borrow_mut().contrast = false;
         d.motion.test_clock(true, true);

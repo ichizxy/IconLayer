@@ -56,7 +56,7 @@ impl Window {
     // Reflow only the independently verified manifest. No directory
     // discovery, thumbnail requests or clipboard state in this mode.
     pub(crate) fn refresh_pair(&self, pair: &Pair) -> AppResult<()> {
-        if self.controls != Controls::CopyFixture || self.closed.get() {
+        if self.controls != Controls::CopyFixture || self.activity.closed() {
             return Err("投放检查窗口已失效".into());
         }
         pair.verify()?;
@@ -98,17 +98,7 @@ impl Surface {
         let layer = self.trial.as_ref().is_some_and(Permit::layered);
         let consume = Some(LRESULT(0));
         match msg {
-            WM_TIMER if w.0 == 1 => {
-                self.observe()?;
-                // A drag across DPIs can request a new Shell icon size.
-                // Refresh it without running the normal rescan/save timer.
-                if self.controls == Controls::Review
-                    && !self.closed.get()
-                    && self.state.borrow_mut().images.poll()
-                {
-                    self.redraw();
-                }
-            }
+            WM_TIMER if w.0 == heartbeat::TIMER => return Ok(None),
             WM_ENABLE if w.0 == 0 => return Err("试验图层已停用".into()),
             WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SYSCOLORCHANGE => {
                 return Err("试验环境发生变化".into());
@@ -141,7 +131,7 @@ impl Surface {
             WM_GETDLGCODE if layer => return Ok(Some(LRESULT(4))), // DLGC_WANTALLKEYS
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSELEAVE
                 // No focus or capture before the handshake or during rollback.
-                if !self.closed.get()
+                if !self.activity.closed()
                     && (!layer || self.state.borrow().session.is_some())
                     && unsafe { IsWindowVisible(self.hwnd) }.as_bool()
                 => {

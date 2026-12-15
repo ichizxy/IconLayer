@@ -9,15 +9,13 @@ pub enum Source {
     Layer,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Native,
-    Builtin,
-    Custom,
+pub use desktop_settings::Mode;
+
+fn mode_usage() -> String {
+    format!("--menu-mode {}", Mode::ALL.map(Mode::id).join("|"))
 }
 
 pub fn parse(args: &[OsString]) -> AppResult<(Source, Mode)> {
-    const MODE_USAGE: &str = "--menu-mode day|night|native";
     let (mut source, mut mode_key) = (None, None);
     let mut legacy_builtin = false;
     let mut args = args.iter();
@@ -26,32 +24,37 @@ pub fn parse(args: &[OsString]) -> AppResult<(Source, Mode)> {
             Some("--preview-shell") if source.is_none() => source = Some(Source::Shell),
             Some("--takeover") if source.is_none() => source = Some(Source::Layer),
             Some("--menu-mode") if mode_key.is_none() => {
-                mode_key = Some(args.next().and_then(|s| s.to_str()).ok_or(MODE_USAGE)?);
+                mode_key = Some(
+                    args.next()
+                        .and_then(|s| s.to_str())
+                        .ok_or_else(mode_usage)?,
+                );
             }
             Some("--beautifier") if !legacy_builtin => {
                 if args.next().and_then(|s| s.to_str()) != Some("builtin") {
-                    return Err(MODE_USAGE.into());
+                    return Err(mode_usage());
                 }
                 legacy_builtin = true;
             }
             _ => {
-                return Err(
-                    "参数错误或重复。可选 --preview-shell 或 --takeover，以及 --menu-mode day|night|native"
-                        .into(),
-                );
+                return Err(format!(
+                    "参数错误或重复。可选 --preview-shell 或 --takeover，以及 {}",
+                    mode_usage(),
+                ));
             }
         }
     }
     let source = source.unwrap_or(Source::Preview);
     // Only the original "beautified" spelling accepted an explicit builtin selector.
     if legacy_builtin && mode_key != Some("beautified") {
-        return Err(MODE_USAGE.into());
+        return Err(mode_usage());
     }
     let mode = match mode_key {
-        Some("native") => Mode::Native,
-        Some("day" | "beautified" | "builtin") => Mode::Builtin,
-        Some("night" | "custom") => Mode::Custom,
-        Some(_) => return Err(MODE_USAGE.into()),
+        Some("beautified") => Mode::Builtin,
+        Some(key) => Mode::ALL
+            .into_iter()
+            .find(|mode| key == mode.id() || key == mode.name())
+            .ok_or_else(mode_usage)?,
         None if source == Source::Layer => crate::settings::startup_mode(),
         None => Mode::Native,
     };
@@ -59,40 +62,35 @@ pub fn parse(args: &[OsString]) -> AppResult<(Source, Mode)> {
 }
 
 const BASE: u32 = 0x8100;
-pub(super) const MODES: [(Mode, &str); 3] = [
-    (Mode::Builtin, "白天模式(&D)"),
-    (Mode::Custom, "夜晚模式(&K)"),
-    (Mode::Native, "原生模式(&N)"),
-];
-impl Mode {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Mode::Native => "native",
-            Mode::Builtin => "builtin",
-            Mode::Custom => "custom",
-        }
-    }
-    pub(super) fn from_id(id: u32) -> Option<Self> {
-        MODES.get(id.checked_sub(BASE)? as usize).map(|m| m.0)
-    }
+pub(super) fn from_selector_id(id: u32) -> Option<Mode> {
+    Mode::ALL.get(id.checked_sub(BASE)? as usize).copied()
+}
 
-    pub(super) fn list(self) -> AppResult<Popup> {
-        let popup = Popup(unsafe { CreatePopupMenu() }.map_err(error)?);
-        for (i, (mode, label)) in MODES.into_iter().enumerate() {
-            let flags = if mode == self {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            unsafe { AppendMenuW(popup.0, flags, BASE as usize + i, &HSTRING::from(label)) }
-                .map_err(error)?;
-        }
-        Ok(popup)
+pub(super) fn menu_label(mode: Mode) -> String {
+    let key = match mode {
+        Mode::Builtin => 'D',
+        Mode::Custom => 'K',
+        Mode::Native => 'N',
+    };
+    format!("{}(&{key})", mode.label())
+}
+
+fn list(current: Mode) -> AppResult<Popup> {
+    let popup = Popup(unsafe { CreatePopupMenu() }.map_err(error)?);
+    for (i, mode) in Mode::ALL.into_iter().enumerate() {
+        let flags = if mode == current {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let label = HSTRING::from(menu_label(mode));
+        unsafe { AppendMenuW(popup.0, flags, BASE as usize + i, &label) }.map_err(error)?;
     }
+    Ok(popup)
 }
 
 pub fn choose_mode(owner: HWND, current: Mode) -> AppResult<Option<Mode>> {
-    let popup = current.list()?;
+    let popup = list(current)?;
     let mut pt = POINT { x: 12, y: 12 };
     unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(owner, &mut pt) }
         .ok()
@@ -108,11 +106,11 @@ pub fn choose_mode(owner: HWND, current: Mode) -> AppResult<Option<Mode>> {
         )
     }
     .0;
-    Ok(Mode::from_id(id as u32))
+    Ok(from_selector_id(id as u32))
 }
 
 pub(super) fn attach(root: HMENU, mode: Mode, shared_tail: bool) -> AppResult<HMENU> {
-    let list = mode.list()?;
+    let list = list(mode)?;
     unsafe {
         if !shared_tail {
             AppendMenuW(root, MF_SEPARATOR, 0, None).map_err(error)?;
@@ -121,7 +119,7 @@ pub(super) fn attach(root: HMENU, mode: Mode, shared_tail: bool) -> AppResult<HM
             root,
             MF_POPUP,
             list.0.0 as usize,
-            windows::core::w!("菜单样式(&M)\tCtrl+Alt+M"),
+            &HSTRING::from(shortcuts::MODE.title),
         )
         .map_err(error)?;
     }
@@ -211,17 +209,14 @@ fn legacy_builtin_requires_the_exact_original_pair_in_either_order() {
 
 #[test]
 fn selector_ids_match_the_visible_order() {
-    assert_eq!(Mode::from_id(BASE - 1), None);
-    for (index, (mode, label)) in MODES.iter().enumerate() {
-        assert_eq!(Mode::from_id(BASE + index as u32), Some(*mode));
+    assert_eq!(from_selector_id(BASE - 1), None);
+    for (index, mode) in Mode::ALL.iter().enumerate() {
+        assert_eq!(from_selector_id(BASE + index as u32), Some(*mode));
         assert_eq!(
-            *label,
+            menu_label(*mode),
             ["白天模式(&D)", "夜晚模式(&K)", "原生模式(&N)"][index]
         );
     }
-    assert_eq!(Mode::from_id(BASE + 3), None);
-    assert_eq!(
-        MODES.map(|(mode, _)| mode.name()),
-        ["builtin", "custom", "native"]
-    );
+    assert_eq!(from_selector_id(BASE + 3), None);
+    assert_eq!(Mode::ALL.map(Mode::name), ["builtin", "custom", "native"]);
 }

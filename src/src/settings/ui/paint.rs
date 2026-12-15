@@ -6,7 +6,7 @@ use crate::{
     settings::theme::{self, Button, Palette, State, mix, rgb, system},
     text::{Font, LabelFont},
 };
-use layout::rect;
+use desktop_settings::layout::{BODY_DIP, DipRect, rect};
 use ui_core::Family;
 mod chrome;
 
@@ -17,6 +17,7 @@ const INK: u32 = Palette::LIGHT.colors.ink;
 
 pub(super) struct Look {
     pub layout: Layout,
+    pub design: Design,
     pub body: Font,
     buffer: theme::Buffer,
     heading: Font,
@@ -28,7 +29,7 @@ pub(super) struct Look {
     pub contrast: bool,
 }
 
-fn inset(r: RECT, x: i32, y: i32) -> RECT {
+fn inset(r: DipRect, x: i32, y: i32) -> DipRect {
     rect(r.left + x, r.top + y, r.right - x, r.bottom - y)
 }
 
@@ -55,7 +56,7 @@ impl Look {
                     },
                 );
                 FrameRect(dc, &area, brush);
-                area = inset(area, 1, 1);
+                area = theme::inset(area, 1);
                 FrameRect(dc, &area, brush);
             }
             let (back, face) = if self.contrast {
@@ -88,18 +89,17 @@ impl Look {
     }
 
     pub fn palette(&self) -> Palette {
-        Palette::styled(self.layout.design, false, self.contrast)
+        Palette::styled(self.design, false, self.contrast)
     }
 
     fn header(&self) -> Palette {
-        let mut a = self.palette();
-        if self.layout.design.family() == Family::Deck {
-            a = Palette::styled(self.layout.design, true, self.contrast);
+        if self.design.family() == Family::Deck {
+            let mut console = Palette::styled(self.design, true, self.contrast);
+            console.paper = console.soft;
+            console
+        } else {
+            self.palette()
         }
-        if !self.layout.frosted() && self.layout.design.family() != Family::Index {
-            a.paper = a.soft;
-        }
-        a
     }
 
     pub fn set_label_font(&mut self, spec: &LabelFont) -> AppResult<()> {
@@ -107,21 +107,22 @@ impl Look {
         Ok(())
     }
 
-    pub fn new(layout: Layout, spec: &LabelFont) -> AppResult<Self> {
+    pub fn new(layout: Layout, prefs: &Preferences) -> AppResult<Self> {
         let font = |px, weight, face| theme::font(layout.px(px), weight, face);
         let contrast = theme::high_contrast();
         let face = w!("Microsoft YaHei UI");
         let icons = w!("Segoe MDL2 Assets");
         Ok(Self {
             layout,
+            design: prefs.design,
             buffer: theme::Buffer::default(),
-            body: font(14, 400, face)?,
+            body: font(BODY_DIP, 400, face)?,
             heading: font(15, 600, face)?,
             title: font(19, 600, face)?,
             icon: font(16, 400, icons)?,
             sample: font(11, 400, face)?,
             sample_icon: font(11, 400, icons)?,
-            label: Font::for_label(spec, layout.dpi as u32, true)?,
+            label: Font::for_label(&prefs.label_font, layout.dpi as u32, true)?,
             contrast,
         })
     }
@@ -144,8 +145,7 @@ impl Look {
             palette: a,
             body: &self.body,
             icon: &self.sample_icon,
-            backdrop: if id == SCOPE && a.design.family() != Family::Index && !self.layout.sidebar()
-            {
+            backdrop: if id == SCOPE && !self.layout.sidebar() {
                 a.soft
             } else {
                 a.paper
@@ -176,25 +176,25 @@ impl Look {
         let list = layout.list();
         let a = self.palette();
         self.surface(dc, bounds, |c| {
-            c.frame(bounds);
+            c.frame(bounds, dialog.menus.get());
             if !dialog.menus.get() {
                 c.properties();
                 c.label_preview(layout.preview(), &dialog.draft.borrow());
             } else {
                 c.layer.field(
-                    layout.scale(field),
+                    native(layout.scale(field)),
                     true,
                     unsafe { GetFocus() } == child(dialog.hwnd, SEARCH),
                     false,
                 );
                 c.text(
-                    rect(field.left, field.top, field.left + 32, field.bottom),
+                    rect(field.left, field.top, layout.at(SEARCH).left, field.bottom),
                     "\u{e721}",
                     &self.icon,
                     a.ink,
                     DT_CENTER,
                 );
-                if a.design.family() != Family::Index && !layout.sidebar() {
+                if !layout.sidebar() {
                     c.panel(list, a.paper, a.line, c.radius());
                 }
                 c.line(
@@ -232,49 +232,24 @@ impl Look {
         let text = label(id);
         let impulse = (state.rate.abs() / 27.).min(1.);
         let squeeze = (state.press * 2.).round() as i32;
-        let indicator = || dialog.motion.indicator(id, self.layout.scale(base));
+        let indicator = || dialog.motion.indicator(id, native(self.layout.bounds(id)));
         self.surface(draw.hdc, draw.rc, |c| {
-            let design = self.layout.design;
-            let deck = design.family() == Family::Deck;
-            if deck && matches!(id, APPEAR | MENUS | FIRST_DESIGN..=LAST_DESIGN) {
-                c.layer.colors = Palette::styled(design, true, false);
+            let sidebar = self.layout.sidebar();
+            if matches!(id, FIRST_DESIGN..=LAST_DESIGN)
+                || (!sidebar && matches!(id, APPEAR | MENUS))
+            {
+                c.layer.colors = self.header();
             }
             let a = c.layer.colors;
             let base = match id {
-                APPEAR | MENUS if self.layout.sidebar() => a.soft,
-                APPEAR | MENUS | FIRST_DESIGN..=LAST_DESIGN if self.layout.frosted() => a.paper,
-                DAY..=NATIVE | DEFAULT_BG..=GLASS if self.layout.sidebar() => a.paper,
-                APPEAR | MENUS | FIRST_DESIGN..=LAST_DESIGN | DAY..=NATIVE | DEFAULT_BG..=GLASS
-                    if design.family() != Family::Index =>
-                {
-                    a.soft
-                }
+                APPEAR | MENUS if sidebar => a.soft,
+                DAY..=NATIVE | DEFAULT_BG..=GLASS if !sidebar => a.soft,
                 _ => a.paper,
             };
             c.layer.fill(draw.rc, base, 0);
             match id {
                 APPEAR | MENUS => c.nav(draw.rc, state, id, dialog),
                 FIRST_DESIGN..=LAST_DESIGN => c.picker(draw.rc, state, id, dialog),
-                NEW_FOLDER..=MORE if deck => {
-                    c.layer.button(
-                        draw.rc,
-                        state,
-                        Button::Secondary,
-                        text,
-                        &self.body,
-                        &self.icon,
-                    );
-                    if matches!(id, MOVE | MORE) {
-                        let y = state.press.round() as i32;
-                        c.text(
-                            rect(w - 18, y, w - 6, h + y),
-                            "\u{e70d}",
-                            &self.sample_icon,
-                            if enabled { a.accent } else { a.disabled },
-                            DT_CENTER,
-                        );
-                    }
-                }
                 NEW_FOLDER..=MORE => {
                     if state.heat > 0. && enabled {
                         c.fill(
@@ -311,8 +286,8 @@ impl Look {
                         c.text(r, text, &self.body, color, DT_CENTER);
                     }
                 }
-                DAY..=NATIVE if self.layout.frosted() => c.mode(draw.rc, state, id, dialog),
-                DEFAULT_BG..=GLASS if self.layout.frosted() && self.layout.sidebar() => {
+                DAY..=NATIVE => c.mode(draw.rc, state, id, dialog),
+                DEFAULT_BG..=GLASS if sidebar => {
                     c.layer.button(
                         draw.rc,
                         state,
@@ -320,73 +295,6 @@ impl Look {
                         text,
                         &self.body,
                         &self.icon,
-                    );
-                }
-                DAY..=NATIVE => {
-                    let edge = if active {
-                        a.blue
-                    } else if hot {
-                        a.accent
-                    } else {
-                        a.line
-                    };
-                    let radius = self.layout.px(c.radius() + squeeze);
-                    let mut face = theme::inset(draw.rc, self.layout.px(squeeze));
-                    let mut offset = 0;
-                    if deck {
-                        // A latched key sits lower than its neighbors. Changing
-                        // a menu setting moves its entire preview with the cap.
-                        let depth = dialog.motion.toggle(id, active, true).value();
-                        let travel = (state.press * 3.).max(2. * depth).round() as i32;
-                        c.layer.fill(draw.rc, a.muted, radius);
-                        offset = travel - 2;
-                        face = RECT {
-                            top: self.layout.px(travel),
-                            bottom: draw.rc.bottom - self.layout.px(3 - travel),
-                            ..draw.rc
-                        };
-                    }
-                    if active {
-                        c.layer.fill(face, edge, radius);
-                        c.layer.fill(
-                            theme::inset(face, self.layout.px(2)),
-                            a.paper,
-                            radius - self.layout.px(2),
-                        );
-                    } else {
-                        c.layer.panel(face, a.paper, edge, radius);
-                    }
-                    let y = if h >= 58 {
-                        c.preview(
-                            inset(
-                                rect(6, 6 + offset, w - 6, h - 32 + offset),
-                                squeeze,
-                                squeeze,
-                            ),
-                            id,
-                            dialog.draft.borrow().material,
-                        );
-                        h - 16
-                    } else {
-                        h / 2
-                    } + offset;
-                    let x = w / 2 - 31;
-                    let radius = if deck { 2 } else { 8 };
-                    c.panel(
-                        rect(x - 8, y - 8, x + 8, y + 8),
-                        if active { a.blue } else { a.paper },
-                        if active { a.blue } else { a.muted },
-                        radius,
-                    );
-                    if active {
-                        c.fill(rect(x - 3, y - 3, x + 3, y + 3), a.on_blue, radius.min(3));
-                    }
-                    c.text(
-                        rect(x + 14, y - 14, w - 6, y + 14),
-                        text,
-                        &self.body,
-                        a.ink,
-                        DT_LEFT,
                     );
                 }
                 DEFAULT_BG..=GLASS => {
@@ -412,12 +320,12 @@ impl Look {
                             let style = if dark { Style::Custom } else { Style::Builtin };
                             let material = MATERIALS[(id - DEFAULT_BG) as usize].0;
                             c.material(inside, inner, style, material);
-                            style.face(self.layout.design, material).colors.ink
+                            style.face(self.design, material).colors.ink
                         }
                     };
                     let offset = if active { 18 } else { 0 };
                     if active {
-                        let x = (w - text.chars().count() as i32 * 14 - offset) / 2;
+                        let x = (w - text.chars().count() as i32 * BODY_DIP - offset) / 2;
                         c.text(
                             rect(x, 0, x + 16, h),
                             "\u{e73e}",
@@ -444,7 +352,7 @@ impl Look {
             }
             if state.focused {
                 let inverse = id == SAVE
-                    || (!(self.layout.frosted() && self.layout.sidebar())
+                    || (!sidebar
                         && matches!(id, DEFAULT_BG..=GLASS)
                         && dialog.draft.borrow().mode == Mode::Custom);
                 c.layer
@@ -461,44 +369,44 @@ struct Canvas<'a> {
 }
 
 impl Canvas<'_> {
-    fn fill(&mut self, r: RECT, color: u32, radius: i32) {
-        let r = self.look.layout.scale(r);
+    fn fill(&mut self, r: DipRect, color: u32, radius: i32) {
+        let r = native(self.look.layout.scale(r));
         self.layer.fill(r, color, self.look.layout.px(radius));
     }
 
     fn line(&mut self, left: i32, right: i32, y: i32, color: u32) {
-        let mut r = self.look.layout.scale(rect(left, y, right, y + 1));
+        let mut r = native(self.look.layout.scale(rect(left, y, right, y + 1)));
         r.bottom = r.top + 1;
         self.layer.fill(r, color, 0);
     }
 
-    fn panel(&mut self, r: RECT, fill: u32, edge: u32, radius: i32) {
+    fn panel(&mut self, r: DipRect, fill: u32, edge: u32, radius: i32) {
         self.layer.panel(
-            self.look.layout.scale(r),
+            native(self.look.layout.scale(r)),
             fill,
             edge,
             self.look.layout.px(radius),
         );
     }
 
-    fn text(&self, r: RECT, text: &str, font: &Font, color: u32, align: DRAW_TEXT_FORMAT) {
+    fn text(&self, r: DipRect, text: &str, font: &Font, color: u32, align: DRAW_TEXT_FORMAT) {
         self.layer
-            .text(self.look.layout.scale(r), text, font, color, align);
+            .text(native(self.look.layout.scale(r)), text, font, color, align);
     }
 
-    fn material(&mut self, area: RECT, radius: i32, style: Style, material: MenuMaterial) {
+    fn material(&mut self, area: DipRect, radius: i32, style: Style, material: MenuMaterial) {
         if self.texture(area, radius, style, material) {
             return;
         }
-        let face = style.face(self.look.layout.design, material);
+        let face = style.face(self.look.design, material);
         self.fill(area, face.colors.paper, radius);
     }
 
-    fn texture(&self, area: RECT, radius: i32, style: Style, material: MenuMaterial) -> bool {
+    fn texture(&self, area: DipRect, radius: i32, style: Style, material: MenuMaterial) -> bool {
         if material == MenuMaterial::Default {
             return false;
         }
-        let r = self.look.layout.scale(area);
+        let r = native(self.look.layout.scale(area));
         let d = self.look.layout.px(radius * 2);
         let dc = self.layer.image.dc;
         // Each button has its own unclipped DIB. Only clip the menu surface,
@@ -516,7 +424,7 @@ impl Canvas<'_> {
         }
     }
 
-    fn label_preview(&mut self, r: RECT, draft: &Preferences) {
+    fn label_preview(&mut self, r: DipRect, draft: &Preferences) {
         let font = &self.look.label;
         let layout = self.look.layout;
         let dip = |px| (px * 96 + layout.dpi - 1) / layout.dpi;
@@ -525,11 +433,11 @@ impl Canvas<'_> {
         let mut r = r;
         if self.look.contrast {
             self.fill(r, system(COLOR_WINDOW), 5);
-        } else if layout.sidebar() && layout.frosted() {
+        } else if layout.sidebar() {
             let id = DAY
-                + MODES
+                + Mode::ALL
                     .iter()
-                    .position(|(mode, _)| *mode == draft.mode)
+                    .position(|mode| *mode == draft.mode)
                     .unwrap_or_default() as i32;
             self.landscape(r, id);
             let height = ((r.bottom - r.top) / 3).min(62);
@@ -571,7 +479,7 @@ impl Canvas<'_> {
         let face = folder(-4, -1, 4, 3);
         self.fill(face, 0xffb936, 3);
         self.fill(
-            RECT {
+            DipRect {
                 bottom: face.bottom - 2,
                 ..face
             },
@@ -579,7 +487,7 @@ impl Canvas<'_> {
             3,
         );
         self.fill(
-            RECT {
+            DipRect {
                 bottom: face.top + 2,
                 ..face
             },
@@ -619,29 +527,20 @@ impl Canvas<'_> {
         self.text(band, text, font, ink, DT_CENTER);
     }
 
-    fn preview(&mut self, r: RECT, id: i32, material: MenuMaterial) {
-        self.landscape(r, id);
-        self.menu_sample(r, id, material);
-    }
-
-    fn menu_sample(&mut self, r: RECT, id: i32, material: MenuMaterial) {
+    fn menu_sample(&mut self, r: DipRect, id: i32, material: MenuMaterial) {
         let native = id == NATIVE;
         let width = (r.right - r.left - 14).min(96);
         let space = r.bottom - r.top;
         let height = (space - if space >= 40 { 10 } else { 4 }).min(60);
         let y = (r.top + r.bottom) / 2;
-        let x = if self.look.layout.frosted() {
-            (r.left + r.right - width) / 2
-        } else {
-            r.right - width - ((r.right - r.left - width) / 4)
-        };
+        let x = (r.left + r.right - width) / 2;
         let menu = rect(x, y - height / 2, x + width, y + height / 2);
         let style = if id == DAY {
             Style::Builtin
         } else {
             Style::Custom
         };
-        let face = style.face(self.look.layout.design, material);
+        let face = style.face(self.look.design, material);
         let ink = if native {
             self.fill(menu, system(COLOR_MENU), 0);
             system(COLOR_MENUTEXT)
@@ -656,7 +555,10 @@ impl Canvas<'_> {
             if native {
                 self.fill(selected, system(COLOR_HIGHLIGHT), 0);
             } else {
-                face.highlight(&mut self.layer, self.look.layout.scale(selected));
+                face.highlight(
+                    &mut self.layer,
+                    layout::native(self.look.layout.scale(selected)),
+                );
             }
         }
         let normal = rect(x + 3, split, x + width - 3, menu.bottom - 3);
@@ -700,16 +602,14 @@ impl Canvas<'_> {
         );
     }
 
-    fn landscape(&mut self, r: RECT, id: i32) {
-        let r = self.look.layout.scale(r);
-        let radius = self
-            .look
-            .layout
-            .px(if self.look.layout.frosted() { 11 } else { 5 });
+    fn landscape(&mut self, r: DipRect, id: i32) {
+        let r = native(self.look.layout.scale(r));
+        let frost = self.layer.colors.frosted();
+        let radius = self.look.layout.px(if frost { 11 } else { 5 });
         let stride = self.layer.image.w;
         let pixels = self.layer.image.pixels();
         let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let [sky, haze, far, middle, near] = if self.layer.colors.frosted() {
+        let [sky, haze, far, middle, near] = if frost {
             match id {
                 DAY => [0x9fd9dd, 0x135069, 0x568b99, 0x35647e, 0x254c67],
                 NATIVE => [0xa4d9fc, 0x15497b, 0x6289ad, 0x335e89, 0x243f6a],
@@ -724,7 +624,6 @@ impl Canvas<'_> {
         };
         // Each ridge is shared by every scanline. Evaluate the curves once per
         // column, not for every pixel during keyboard and hover repaints.
-        let frost = self.look.layout.frosted();
         let ridges: Vec<_> = (0..w)
             .map(|x| {
                 let u = x as f32 / w as f32;

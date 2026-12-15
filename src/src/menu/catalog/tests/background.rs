@@ -1,5 +1,6 @@
-//! Inert background provider. No clipboard, file operation or command dispatch.
+//! Inert background provider. No clipboard or Shell command dispatch.
 use super::*;
+mod fixed;
 use crate::{
     model::LayoutAction,
     operations::Command::{Redo, Undo},
@@ -122,6 +123,62 @@ fn file_history_names_only_supported_local_actions() -> AppResult<()> {
         assert!(policy.history().is_none());
     }
     Ok(())
+}
+
+#[test]
+fn disabled_slots_keep_the_same_owner_in_projected_and_native_menus() -> AppResult<()> {
+    use crate::operations::Command::{Cut, Paste, PasteLink};
+    crate::check::menus::private(|| {
+        let dir = Bound::item("mock".into(), None);
+        for (cmd, verb) in [
+            (Cut, b"Cut\0".as_slice()),
+            (Paste, b"Paste\0"),
+            (PasteLink, b"PasteLink\0"),
+        ] {
+            let mut req = request(&dir);
+            if cmd != Cut {
+                req.items = &[];
+            }
+            for available in [false, true] {
+                let mut policy = policy(&req)?;
+                policy.choices = vec![(cmd, available)];
+                let verbs = Rc::new(Verbs {
+                    ansi: Cell::new(verb),
+                    wide: Cell::new(None),
+                    calls: Cell::new(0),
+                });
+                let shell = Native::query(&req, Background(verbs.clone()).into())?;
+                unsafe {
+                    let _ = EnableMenuItem(shell.popup.0, FIRST, MF_BYCOMMAND | MF_GRAYED);
+                }
+                assert!(!entries(&shell)?[0].enabled);
+                let enabled = available && cmd != Cut;
+                let choice = Choice::Application(Action::File(cmd));
+                let list = Catalog::new(&req, &shell, &policy)?;
+                let index = list.choices.iter().position(|&c| c == choice).unwrap();
+                assert_eq!(manager::enabled(&list.rows, index), enabled);
+                if enabled {
+                    assert_eq!(list.resolve(&shell, index)?, choice);
+                    verbs.ansi.set(b"Vendor.Other\0");
+                    assert!(list.resolve(&shell, index).is_err());
+                    verbs.ansi.set(verb);
+                }
+                drop(list);
+                let controls = files::Session::attach(&shell, &policy, req.items.is_empty())?;
+                assert_eq!(controls.id(cmd), Some(FIRST));
+                assert_eq!(entries(&shell)?[0].enabled, enabled);
+                assert_eq!(shell.selected(0, Some(&controls), None)?, None);
+                let select = || shell.selected(FIRST, Some(&controls), None);
+                if enabled {
+                    assert_eq!(select()?, Some(choice));
+                    verbs.ansi.set(b"Vendor.Other\0");
+                }
+                assert!(select().is_err());
+                assert_eq!(verbs.calls.get(), 0);
+            }
+        }
+        Ok(())
+    })
 }
 
 #[test]

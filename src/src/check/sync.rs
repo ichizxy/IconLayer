@@ -701,7 +701,7 @@ impl Suite<'_> {
     // Inject only the Known Folder resolver result, never a system setting.
     // Exercise the actual application command against the captured root.
     fn redirect(&mut self) -> AppResult<()> {
-        use crate::menu::create::Kind::Text;
+        use crate::menu::create::{Kind::Text, in_directory};
         let a = self.primary.clone();
         let b = self.p.dir.join("redirected");
         let selected = a.join(SAME);
@@ -717,7 +717,7 @@ impl Suite<'_> {
         let before = listing(&a)?;
         let blocked = || {
             let current = self.p.window.state.borrow().root();
-            let held = Text("txt").create(&old);
+            let held = in_directory(Text("txt"), &old);
             verify!(listing(&a)? == before && held.is_err());
             verify!(old.validate().is_err() && old.lock_directory().is_err());
             verify!(current.validate().is_err() && current.lock_directory().is_err());
@@ -753,11 +753,11 @@ impl Suite<'_> {
                 self.settle(false)?;
                 self.selected(None)?;
                 verify!(self.slot(&self.public.join(SAME))? == shared);
-                verify!(stale.validate().is_err() && Text("txt").create(&old).is_err());
+                verify!(stale.validate().is_err() && in_directory(Text("txt"), &old).is_err());
                 let root = self.p.window.state.borrow().root();
                 verify!(root.source == b.as_os_str());
                 drop(root.lock_directory()?);
-                let made = Text("txt").create(&root)?;
+                let made = in_directory(Text("txt"), &root)?;
                 let expected = b.join("新建文本文档.txt");
                 verify!(
                     made.source == expected.as_os_str()

@@ -1,16 +1,26 @@
 //! Platform-neutral UI primitives. Hosts supply input and frame time;
 //! renderers consume physical geometry without laying out a second scene.
+#![forbid(unsafe_code)]
+
+mod cadence;
 mod colors;
+pub mod crop;
+pub mod damage;
+pub mod delivery;
 mod geometry;
 pub mod material;
 mod motion;
+pub mod popup;
+pub mod raster;
 pub mod scene;
 mod slider;
 mod spring;
+pub mod text;
 mod themes;
 
+pub use cadence::Cadence;
 pub use colors::Colors;
-pub use geometry::{Point, Rect, corner_inset};
+pub use geometry::{Contour, Point, Rect, corner_inset};
 pub use motion::{Control, PanelMotion};
 pub use slider::{Painter, Slider};
 pub use spring::Spring;
@@ -30,59 +40,54 @@ pub struct Capabilities {
     pub wallpaper_blur: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum Design {
+struct Registration {
+    id: &'static str,
+    label: &'static str,
+    family: Family,
+    capabilities: Capabilities,
+}
+
+// Design, ALL, LEGACY and registration() come from designs.tsv in picker order.
+include!(concat!(env!("OUT_DIR"), "/designs.rs"));
+
+#[test]
+fn registry_keeps_previous_preferences_and_comparison_tracks() {
+    assert_eq!(Design::default().id(), "island");
+    assert_eq!(Design::INITIAL.id(), "frost");
+    assert_eq!(Design::LEGACY.map(Design::id), ["island", "deck", "index"]);
+    for design in Design::ALL {
+        assert_eq!(Design::from_id(design.id()), Some(design));
+        assert!(!design.label().is_empty());
+    }
+    assert_eq!(Design::from_id("Island"), None);
+}
+
+impl Default for Design {
     /// Unstyled projections, historical snapshots and v1 preferences.
-    #[default]
-    Island,
-    Deck,
-    Index,
-    Frost,
-    Liquid,
+    fn default() -> Self {
+        Self::Island
+    }
 }
 
 impl Design {
     /// First launch only. An existing record with no design stays Island.
     pub const INITIAL: Self = Self::Frost;
-    pub const LEGACY: [Self; 3] = [Self::Island, Self::Deck, Self::Index];
-    pub const ALL: [Self; 5] = [
-        Self::Island,
-        Self::Deck,
-        Self::Index,
-        Self::Frost,
-        Self::Liquid,
-    ];
-
-    fn registration(self) -> (&'static str, &'static str, Family) {
-        match self {
-            Self::Island => ("island", "浮岛", Family::Island),
-            Self::Deck => ("deck", "调音台", Family::Deck),
-            Self::Index => ("index", "索引", Family::Index),
-            Self::Frost => ("frost", "霜璃", Family::Island),
-            Self::Liquid => ("liquid", "液态", Family::Island),
-        }
-    }
 
     pub fn id(self) -> &'static str {
-        self.registration().0
+        self.registration().id
     }
     pub fn label(self) -> &'static str {
-        self.registration().1
+        self.registration().label
     }
     pub fn family(self) -> Family {
-        self.registration().2
+        self.registration().family
     }
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|d| d.id() == id)
     }
 
     pub fn capabilities(self) -> Capabilities {
-        Capabilities {
-            wallpaper_blur: match self {
-                Self::Island | Self::Deck | Self::Index | Self::Liquid => false,
-                Self::Frost => true,
-            },
-        }
+        self.registration().capabilities
     }
 
     /// Optional (tint, accent) for a new or explicitly reset box or Dock.

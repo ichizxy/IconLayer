@@ -31,7 +31,7 @@ fn selection_and_hidden_suffix_are_derived_from_the_leaf() {
         ),
         ("a.xyz", "别名", false, "a.xyz", "a", ""),
     ] {
-        let name = Name::new(leaf, display, dir);
+        let name = edit_name(leaf, display, dir);
         assert_eq!((name.visible, name.hidden), (shown, hidden));
         assert_eq!(name.selection, selected.encode_utf16().count());
     }
@@ -779,6 +779,37 @@ fn compact_gap_clicks_in_a_private_window() -> AppResult<()> {
 }
 
 #[test]
+fn menu_rename_keeps_the_bound_item_after_selection_changes() -> AppResult<()> {
+    use crate::command::{Action, Request};
+
+    fixture::project_target()?;
+    check::menus::process::private_test(|| {
+        let dir = fixture::fresh_dir("menu-rename")?;
+        let app = preview(&dir, &[("abc.txt", "abc.txt"), ("other.txt", "other.txt")])?;
+        let (root, items, revision) = {
+            let mut state = app.state.borrow_mut();
+            state.desktop.select_item(0);
+            (state.root(), state.targets(), state.revision)
+        };
+        let request = Request::bind(Action::File(Command::Rename), &root, &items, revision);
+        app.state.borrow_mut().desktop.select_item(1);
+        INPUT.set(Some(Input {
+            initial: "abc.txt",
+            selected: 3,
+            typed: "renamed",
+            key: Some(VK_RETURN),
+        }));
+        app.perform(Mode::Menu, || app.dispatch(request, None));
+        app.check_error()?;
+        assert!(INPUT.take().is_none());
+        assert!(!dir.join("abc.txt").exists());
+        assert_eq!(fs::read(dir.join("renamed.txt")).unwrap(), b"abc.txt");
+        assert_eq!(fs::read(dir.join("other.txt")).unwrap(), b"other.txt");
+        Ok(())
+    })
+}
+
+#[test]
 fn label_edit_in_a_private_window() -> AppResult<()> {
     fixture::project_target()?;
     check::menus::process::private_test(|| {
@@ -823,7 +854,16 @@ fn confirm_extension_changes() -> AppResult<()> {
         PROMPT.set(Some(answer));
         check::send_owned(app.hwnd, WM_TIMER, 1, 0);
         app.check_error()?;
-        PROMPT_RESULT.take().ok_or("warning not presented")??;
+        PROMPT_RESULT.take().ok_or_else(|| {
+            format!(
+                "warning not presented: {answer:?}, pending={}, activity={:?}, error={:?}, held={:?}",
+                app.pending_rename.borrow().is_some(),
+                app.activity,
+                app.last_error.borrow(),
+                [VK_RETURN, VK_SPACE, VK_LBUTTON, VK_RBUTTON]
+                    .map(|k| unsafe { GetKeyState(k.0 as i32) } < 0)
+            )
+        })??;
         let accepted = matches!(answer, Answer::Accept);
         assert_eq!(dir.join(new).exists(), accepted);
         assert_eq!(dir.join("abc.txt").exists(), !accepted);

@@ -1,14 +1,8 @@
 //! Keyboard, tool buttons and a drop all edit the same draft, by stable key.
 //! Menu indices have no meaning outside the local TrackPopupMenu call.
 use super::*;
-use tree::{Kind, Row};
+use desktop_settings::tree::{Destination, Kind, Step, Target};
 use windows::core::PWSTR;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Destination {
-    pub parent: Option<usize>,
-    pub before: Option<usize>,
-}
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -20,49 +14,6 @@ enum Action {
     Move(Destination),
     Choose,
     Reset,
-}
-
-pub(super) fn descendant(rows: &[Row], mut child: Option<usize>, ancestor: usize) -> bool {
-    while let Some(i) = child {
-        if i == ancestor {
-            return true;
-        }
-        child = rows[i].parent;
-    }
-    false
-}
-
-pub(super) fn next(rows: &[Row], i: usize) -> Option<usize> {
-    (i + 1..rows.len()).find(|&j| rows[j].parent == rows[i].parent && !rows[j].kind.native())
-}
-
-fn step(rows: &[Row], i: usize, key: VIRTUAL_KEY) -> Option<Action> {
-    let row = &rows[i];
-    if row.kind.native() {
-        return None;
-    }
-    let parent = row.parent;
-    let dest = match key {
-        VK_UP => {
-            let previous = (0..i)
-                .rev()
-                .find(|&j| rows[j].parent == parent && !rows[j].kind.native())?;
-            Destination {
-                parent,
-                before: Some(previous),
-            }
-        }
-        VK_DOWN => Destination {
-            parent,
-            before: next(rows, next(rows, i)?),
-        },
-        VK_LEFT => Destination {
-            parent: rows[parent?].parent,
-            before: next(rows, parent?),
-        },
-        _ => return None,
-    };
-    Some(Action::Move(dest))
 }
 
 struct Popup {
@@ -133,22 +84,12 @@ impl Dialog {
         if handle == 0 {
             return None;
         }
-        self.rows.borrow().iter().position(|r| r.handle == handle)
+        self.view.borrow().handles.iter().position(|&h| h == handle)
     }
 
     pub(super) fn update_actions(&self) {
         let current = self.selected();
-        let movable = {
-            let rows = self.rows.borrow();
-            current.is_some_and(|i| {
-                !rows[i].kind.fixed()
-                    && ((!rows[i].kind.native() && rows[i].parent.is_some())
-                        || rows
-                            .iter()
-                            .enumerate()
-                            .any(|(j, r)| r.kind == Kind::Folder && !descendant(&rows, Some(j), i)))
-            })
-        };
+        let movable = current.is_some_and(|i| self.view.borrow().model.can_choose_destination(i));
         unsafe {
             let _ = EnableWindow(child(self.hwnd, MOVE), movable);
         }
@@ -156,54 +97,34 @@ impl Dialog {
 
     fn destinations(&self, i: usize) -> AppResult<Popup> {
         let mut menu = Popup::new()?;
-        let rows = self.rows.borrow();
-        let destination = |parent| {
-            (rows[i].parent != parent).then_some(Action::Move(Destination {
-                parent,
-                before: None,
-            }))
-        };
-        if rows[i].kind.leaf() {
-            menu.add(
-                "移回原菜单",
-                (rows[i].kind == Kind::Collected).then_some(Action::Move(Destination {
-                    parent: None,
-                    before: None,
-                })),
-            )?;
-        } else {
-            menu.add("菜单顶层", destination(None))?;
-        }
-        for (j, row) in rows.iter().enumerate() {
-            if row.kind != Kind::Folder || descendant(&rows, Some(j), i) {
-                continue;
+        for (target, dest) in self.view.borrow().model.destinations(i) {
+            let action = dest.map(Action::Move);
+            match target {
+                Target::Origin => menu.add("移回原菜单", action)?,
+                Target::Root => menu.add("菜单顶层", action)?,
+                Target::Folder { label, depth } => {
+                    let name = format!("{}{}", "　".repeat(depth), label.replace('&', "&&"));
+                    menu.add(&name, action)?;
+                }
             }
-            let depth = std::iter::successors(row.parent, |&p| rows[p].parent).count();
-            let name = format!("{}{}", "　".repeat(depth), row.label.replace('&', "&&"));
-            menu.add(&name, destination(Some(j)))?;
         }
         Ok(menu)
     }
 
     fn more(&self, i: Option<usize>, context: bool) -> AppResult<Popup> {
         let mut menu = Popup::new()?;
-        let rows = self.rows.borrow();
+        let view = self.view.borrow();
+        let rows = view.model.rows();
         let folder = i.filter(|&i| rows[i].kind == Kind::Folder);
         if let Some(i) = i {
             let row = &rows[i];
-            let hidden = self
-                .draft
-                .borrow()
-                .hidden
-                .contains(&(self.scope(), row.key.clone()));
-            let enabled = !self.masked.borrow().contains(&row.handle);
             menu.add(
-                if hidden {
+                if row.hidden {
                     "显示\tSpace"
                 } else {
                     "隐藏\tSpace"
                 },
-                enabled.then_some(Action::Toggle),
+                (!row.masked).then_some(Action::Toggle),
             )?;
         }
         if context {
@@ -213,12 +134,15 @@ impl Dialog {
         if i.is_some() {
             menu.add("", None)?;
         }
-        for (key, label) in [
-            (VK_UP, "上移\tCtrl+↑"),
-            (VK_DOWN, "下移\tCtrl+↓"),
-            (VK_LEFT, "移出文件夹\tCtrl+←"),
+        for (step, label) in [
+            (Step::Up, "上移\tCtrl+↑"),
+            (Step::Down, "下移\tCtrl+↓"),
+            (Step::Out, "移出文件夹\tCtrl+←"),
         ] {
-            menu.add(label, i.and_then(|i| step(&rows, i, key)))?;
+            menu.add(
+                label,
+                i.and_then(|i| view.model.step(i, step)).map(Action::Move),
+            )?;
         }
         if let Some(i) = folder {
             menu.add("", None)?;
@@ -287,15 +211,20 @@ impl Dialog {
         let current = self.selected();
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let step = |s| {
+            current
+                .and_then(|i| self.view.borrow().model.step(i, s))
+                .map(Action::Move)
+        };
         let action = match key {
             VK_F2 => Some(Action::Rename),
             VK_N if ctrl && shift => Some(Action::New(None)),
             VK_RIGHT if ctrl && unsafe { IsWindowEnabled(child(self.hwnd, MOVE)) }.as_bool() => {
                 Some(Action::Choose)
             }
-            VK_UP | VK_DOWN | VK_LEFT if ctrl => {
-                current.and_then(|i| step(&self.rows.borrow(), i, key))
-            }
+            VK_UP if ctrl => step(Step::Up),
+            VK_DOWN if ctrl => step(Step::Down),
+            VK_LEFT if ctrl => step(Step::Out),
             _ => return false,
         };
         if let Err(e) = self.apply(current, action) {
@@ -310,7 +239,7 @@ impl Dialog {
             return Ok(());
         }
         let scope = self.scope();
-        let key = |i: usize| self.rows.borrow()[i].key.clone();
+        let key = |i: usize| self.view.borrow().model.rows()[i].key.clone();
         let result = match action {
             Action::Choose => return self.toolbar(MOVE),
             Action::Toggle => {
@@ -331,22 +260,7 @@ impl Dialog {
             Action::New(parent) => {
                 let parent = parent.map(key);
                 let roots = self.directory.roots(scope);
-                let name = (1..)
-                    .map(|n| {
-                        if n == 1 {
-                            "新建文件夹".into()
-                        } else {
-                            format!("新建文件夹 ({n})")
-                        }
-                    })
-                    .find(|name| {
-                        !self
-                            .rows
-                            .borrow()
-                            .iter()
-                            .any(|r| r.kind == Kind::Folder && r.label == *name)
-                    })
-                    .unwrap();
+                let name = self.view.borrow().model.new_folder_name("新建文件夹");
                 self.draft
                     .borrow_mut()
                     .create_folder(scope, &roots, parent.as_deref(), &name)
@@ -362,15 +276,13 @@ impl Dialog {
                         .draft
                         .borrow()
                         .tree(scope, &self.directory.roots(scope));
-                    let rows = self.rows.borrow();
-                    Ok(nodes
-                        .into_iter()
-                        .find(|n| {
-                            matches!(n, MenuNode::Folder { .. })
-                                && !rows.iter().any(|r| r.key == n.key())
-                        })
-                        .map(|n| n.key().to_owned())
-                        .unwrap_or_default())
+                    Ok(self
+                        .view
+                        .borrow()
+                        .model
+                        .first_new_folder(&nodes)
+                        .unwrap_or_default()
+                        .to_owned())
                 })
             }
             Action::Rename => {
@@ -382,12 +294,12 @@ impl Dialog {
             Action::Dissolve => {
                 let Some(i) = current else { return Ok(()) };
                 let first = self
-                    .rows
+                    .view
                     .borrow()
-                    .iter()
-                    .find(|r| r.parent == current)
-                    .map(|r| r.key.clone())
-                    .unwrap_or_default();
+                    .model
+                    .first_child(i)
+                    .unwrap_or_default()
+                    .to_owned();
                 self.draft
                     .borrow_mut()
                     .dissolve_folder(scope, &key(i))
@@ -413,45 +325,31 @@ impl Dialog {
     }
 
     pub(super) fn move_row(&self, i: usize, dest: Destination) -> AppResult<()> {
-        let (source, kind, parent, before) = {
-            let rows = self.rows.borrow();
-            if rows[i].kind.fixed()
-                || dest.before == Some(i)
-                || descendant(&rows, dest.parent, i)
-                || (rows[i].parent == dest.parent && dest.before == next(&rows, i))
-            {
-                return Ok(());
-            }
-            let key = |j: usize| rows[j].key.clone();
-            (
-                key(i),
-                rows[i].kind,
-                dest.parent.map(key),
-                dest.before.map(key),
-            )
+        let Some(plan) = self.view.borrow().model.plan_move(i, dest) else {
+            return Ok(());
         };
         let scope = self.scope();
-        let result = if kind.leaf() {
+        let parent = plan.parent.as_deref();
+        let before = plan.before.as_deref();
+        let result = if plan.leaf {
             let entry = self
                 .directory
                 .entries
                 .iter()
-                .find(|e| e.scope == scope && e.key == source)
+                .find(|e| e.scope == scope && e.key == plan.source)
                 .ok_or("子命令已不可用")?;
-            self.draft
-                .borrow_mut()
-                .move_child(entry, parent.as_deref(), before.as_deref())
+            self.draft.borrow_mut().move_child(entry, parent, before)
         } else {
             self.draft.borrow_mut().move_node(
                 scope,
                 &self.directory.roots(scope),
-                &source,
-                parent.as_deref(),
-                before.as_deref(),
+                &plan.source,
+                parent,
+                before,
             )
         };
         match result {
-            Ok(()) => self.rebuild(Some(&source)),
+            Ok(()) => self.rebuild(Some(&plan.source)),
             Err(message) => self.message(message),
         }
     }
@@ -465,11 +363,12 @@ impl Dialog {
 
     fn rename(&self, i: usize) -> AppResult<()> {
         let (h, name) = {
-            let rows = self.rows.borrow();
-            if rows[i].kind != Kind::Folder {
+            let view = self.view.borrow();
+            let row = &view.model.rows()[i];
+            if row.kind != Kind::Folder {
                 return Ok(());
             }
-            (rows[i].handle, rows[i].label.clone())
+            (view.handles[i], row.label.clone())
         };
         let tree = child(self.hwnd, TREE);
         unsafe {
@@ -480,7 +379,12 @@ impl Dialog {
             return self.message("无法编辑文件夹名称".into());
         }
         unsafe { SetWindowTextW(edit, &HSTRING::from(name)) }.map_err(error)?;
-        send(edit, EM_SETLIMITTEXT, 48, 0);
+        send(
+            edit,
+            EM_SETLIMITTEXT,
+            desktop_settings::organization::MAX_FOLDER_NAME_UNITS,
+            0,
+        );
         send(edit, EM_SETSEL, 0, -1);
         Ok(())
     }
@@ -493,16 +397,16 @@ impl Dialog {
             return Ok(());
         };
         let name = unsafe { item.pszText.to_string() }.unwrap_or_default();
-        let key = self.rows.borrow()[i].key.clone();
+        let key = self.view.borrow().model.rows()[i].key.clone();
         let scope = self.scope();
         let result = self.draft.borrow_mut().rename_folder(scope, &key, &name);
         if let Err(message) = result {
             return self.message(message);
         }
         let mut text = {
-            let mut rows = self.rows.borrow_mut();
-            rows[i].label = name.trim().into();
-            rows[i].text()
+            let mut view = self.view.borrow_mut();
+            view.model.renamed(i, &name);
+            tree::row_text(&view.model.rows()[i])
         };
         let update = TVITEMW {
             mask: TVIF_TEXT,

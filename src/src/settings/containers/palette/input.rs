@@ -32,7 +32,7 @@ impl RailDrag {
             self.fine = fine;
         }
         let travel = if fine { span * 5 } else { span };
-        self.initial + ((x - self.from) as f64 * 100. / travel as f64).round() as i32
+        self.initial + ((x - self.from) as f64 * ALPHA_SPAN as f64 / travel as f64).round() as i32
     }
 }
 
@@ -97,22 +97,21 @@ impl Dialog {
             host,
             RAIL,
             TRACKBAR_CLASSW,
-            "透明度 %",
+            self.widget(ALPHA_TRACK).ok_or("缺少透明度滑轨")?.label,
             WS_DISABLED | WS_GROUP | WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS | TBS_FIXEDLENGTH),
         )?;
-        send(h, TBM_SETRANGEMAX, 0, 100);
-        send(h, TBM_SETPAGESIZE, 0, 10);
+        configure_track(h, NumberField::Transparency);
         // On Appearance the palette borrows the full-size trackbar instead
         // of creating another hit area in front of the same setting.
-        let main = self.child(ALPHA + TRACK);
-        if !unsafe { SetWindowSubclass(main, Some(procedure), (ALPHA + TRACK) as _, 0) }.as_bool() {
+        let main = self.child(ALPHA_TRACK);
+        if !unsafe { SetWindowSubclass(main, Some(procedure), ALPHA_TRACK as _, 0) }.as_bool() {
             return Err("无法初始化透明度滑轨".into());
         }
         Ok(())
     }
 
     fn uses_main_rail(&self, h: HWND) -> bool {
-        self.page.get() == PAGE + 1 && h == self.child(ALPHA + TRACK)
+        self.visible_alpha_track().is_some() && h == self.child(ALPHA_TRACK)
     }
 
     pub(super) fn exposed(&self, id: i32) -> bool {
@@ -125,7 +124,7 @@ impl Dialog {
     }
 
     fn focus_tool(&self, id: i32) -> AppResult<bool> {
-        let main = id == RAIL && self.page.get() == PAGE + 1;
+        let main = id == RAIL && self.visible_alpha_track().is_some();
         if !main && !self.exposed(id) {
             // A navigation key from a visible control can finish the reveal;
             // never focus a future HWND or queue an action for a later frame.
@@ -136,7 +135,7 @@ impl Dialog {
             }
         }
         let h = if main {
-            self.child(ALPHA + TRACK)
+            self.child(ALPHA_TRACK)
         } else {
             self.quick(id)
         };
@@ -208,13 +207,15 @@ impl Dialog {
                     ) =>
             {
                 let at = point(l);
-                if !contains(self.geometry().host, at)
-                    && !(self.page.get() == PAGE + 1
-                        && contains(self.widget(ALPHA + TRACK).unwrap().area, at))
-                {
-                    return self.close_palette(false);
-                }
-                return Ok(());
+                let inside = contains(self.geometry().host, at)
+                    || self.visible_alpha_track().is_some_and(|track| {
+                        track.area.contains(ui_core::Point { x: at.x, y: at.y })
+                    });
+                return if inside {
+                    Ok(())
+                } else {
+                    self.close_palette(false)
+                };
             }
             _ => return Ok(()),
         }
@@ -307,10 +308,10 @@ impl Dialog {
             {
                 let n = self.palette_style().transparency;
                 self.set_transparency(match key {
-                    VK_HOME => 0,
-                    VK_END => 100,
-                    VK_PRIOR => n + 10,
-                    VK_NEXT => n - 10,
+                    VK_HOME => ALPHA_MIN,
+                    VK_END => ALPHA_MAX,
+                    VK_PRIOR => n + page_step(NumberField::Transparency),
+                    VK_NEXT => n - page_step(NumberField::Transparency),
                     VK_UP | VK_RIGHT => n + 1,
                     _ => n - 1,
                 })?;
@@ -478,7 +479,7 @@ impl Dialog {
                             initial: if fine || on_thumb {
                                 self.palette_style().transparency
                             } else {
-                                rail.pos(at.x).clamp(0, 100)
+                                rail.pos(at.x).clamp(ALPHA_MIN, ALPHA_MAX)
                             },
                             fine,
                         })
@@ -551,7 +552,7 @@ impl Dialog {
         w: WPARAM,
         l: LPARAM,
     ) -> AppResult<bool> {
-        if id == ALPHA + TRACK {
+        if id == ALPHA_TRACK {
             return self.main_rail(h, msg, w, l);
         }
         // Messages queued before a child was withdrawn must not be
@@ -664,7 +665,7 @@ unsafe extern "system" fn procedure(
         if msg == WM_NCDESTROY {
             let _ = RemoveWindowSubclass(h, Some(procedure), sub);
         } else if let Ok(parent) = GetParent(h)
-            && let Ok(dialog) = if sub == QUICK as usize || sub == (ALPHA + TRACK) as usize {
+            && let Ok(dialog) = if sub == QUICK as usize || sub == ALPHA_TRACK as usize {
                 Ok(parent)
             } else {
                 GetParent(parent)

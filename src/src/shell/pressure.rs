@@ -6,6 +6,7 @@ use crate::{
     model::{Desktop, LayoutAction, Mods, Point, Rect, Screen},
     render::{Background, Canvas, Contrast},
 };
+use std::collections::HashSet;
 
 fn image(color: u32) -> Image {
     Image {
@@ -27,13 +28,10 @@ fn cache(n: usize) -> (Images, Requests, Replies) {
         badges: true,
         sources: vec![Bound::item("fixture".into(), None); n],
         bin: None,
-        pending: HashSet::new(),
+        schedule: Schedule::default(),
         ready: HashMap::new(),
         bytes: 0,
         serial: 0,
-        visible: HashSet::new(),
-        queue_full: false,
-        next_retry: None,
         tx: Some(tx),
         rx,
         generation: Arc::new(AtomicU64::new(0)),
@@ -138,7 +136,7 @@ fn bin_transition() -> AppResult<()> {
     assert!(state(None));
     assert_eq!(pixel(1, 48), 2);
     assert!(!load(1, 48, Some(true), None));
-    assert!(window.state.borrow().images.next_retry.is_none());
+    assert!(window.state.borrow().images.schedule.next_retry().is_none());
     assert_eq!(pixel(1, 48), 2);
     std::fs::write(root.join("added"), b"fixture").map_err(|e| e.to_string())?;
     f5();
@@ -198,7 +196,7 @@ fn refresh_retries_failures_and_preserves_good_pixels_until_the_latest_reply() {
     assert!(images.poll());
     assert_eq!(pixels(&mut images, 0), 1);
     assert_eq!(pixels(&mut images, 1), 3);
-    assert!(images.next_retry.is_none());
+    assert!(images.schedule.next_retry().is_none());
     assert!(requests.try_recv().is_err());
     assert_eq!(images.bytes, 8);
 }
@@ -373,7 +371,7 @@ fn recycle_bin_ignores_superseded_samples_and_late_artwork() {
     let current = request(&mut images, true);
     deliver(initial, true);
     assert!(!images.poll());
-    assert!(images.pending.contains(&key));
+    assert!(images.schedule.pending().contains(&key));
     deliver(current, true);
     assert!(images.poll());
     assert_eq!(images.serial(0, 74), 1);
@@ -418,8 +416,14 @@ fn mixed_dpi_drag_scales_cached_pixels_without_intermediate_requests() -> AppRes
     for x in 479..=576 {
         desktop.move_to(Point { x, y: 200 });
         canvas.draw(&desktop, &mut images, true)?;
-        assert!(images.pending.is_empty());
-        assert!(images.visible.iter().all(|&(_, px)| matches!(px, 48 | 72)));
+        assert!(images.schedule.pending().is_empty());
+        assert!(
+            images
+                .schedule
+                .visible()
+                .iter()
+                .all(|&(_, px)| matches!(px, 48 | 72))
+        );
         let row = &canvas.dib.pixels()[200 * 960..201 * 960];
         assert_eq!(row[x as usize], expected);
         widths.insert(row.iter().filter(|&&pixel| pixel == expected).count());
@@ -440,10 +444,10 @@ fn saturated_queue_recovers_after_replacement_without_using_old_size_or_pixels()
     for id in 0..=MAX_JOBS {
         images.get(id, 72);
     }
-    assert_eq!(images.pending.len(), MAX_JOBS);
+    assert_eq!(images.schedule.pending().len(), MAX_JOBS);
     images.replace(vec![Bound::item("replacement".into(), None)], &[None]);
     images.get(0, 48);
-    assert!(images.queue_full && images.pending.is_empty());
+    assert!(images.schedule.queue_full() && images.schedule.pending().is_empty());
     for (epoch, request) in requests.try_iter() {
         let Request::Image(key, _) = request else {
             panic!()

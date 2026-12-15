@@ -1,9 +1,11 @@
-//! Inert Shell provider. The tests stop at verified menu choices.
+//! Inert Shell provider. UI tests stop at verified choices; only the
+//! adapter test calls this recording stub (never a real provider).
 use super::*;
 mod background;
 mod collected;
 mod grouped;
 mod integrity;
+mod invocation;
 mod shelf;
 mod shellcheck;
 use crate::{operations::Operations, settings::Session};
@@ -16,6 +18,7 @@ struct Counts {
     branch: Cell<u32>,
     closed: Cell<u32>,
     calls: Cell<u32>,
+    last: RefCell<Option<invocation::Call>>,
     changed: Cell<bool>,
 }
 
@@ -26,8 +29,11 @@ impl IContextMenu_Impl for ProviderFixture_Impl {
     fn QueryContextMenu(&self, _: HMENU, _: u32, _: u32, _: u32, _: u32) -> HRESULT {
         E_NOTIMPL
     }
-    fn InvokeCommand(&self, _: *const CMINVOKECOMMANDINFO) -> windows::core::Result<()> {
+    fn InvokeCommand(&self, info: *const CMINVOKECOMMANDINFO) -> windows::core::Result<()> {
         self.1.calls.set(self.1.calls.get() + 1);
+        self.1
+            .last
+            .replace(unsafe { invocation::Call::capture(info) });
         Err(E_NOTIMPL.into())
     }
     fn GetCommandString(
@@ -45,6 +51,7 @@ impl IContextMenu_Impl for ProviderFixture_Impl {
             3 => "empty",
             8 | 9 => "copy",
             10 => "undo",
+            invocation::PROPERTIES => "properties",
             _ => return Err(E_NOTIMPL.into()),
         });
         if kind != GCS_VERBW || word.len() >= max as usize {

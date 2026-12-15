@@ -5,7 +5,7 @@ use crate::{
     model::{MeasuredLabels, NativeTitle, Rect, Screen, metrics},
     pixels::{Dib, Image, fade, over},
 };
-use unicode_segmentation::UnicodeSegmentation;
+use ui_core::text::{fit, middle_fit, wrap, wrap_utf16};
 use windows::Win32::{
     Foundation::{COLORREF, LPARAM, RECT, SIZE},
     Graphics::Gdi::*,
@@ -15,36 +15,7 @@ use windows::Win32::{
     },
 };
 
-pub(crate) const MIN_LABEL_PT: u8 = 6;
-pub(crate) const MAX_LABEL_PT: u8 = 24;
-
-/// Each unset attribute follows the corresponding icon-title default.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct LabelFont {
-    pub family: Option<String>,
-    pub points: Option<u8>,
-}
-
-impl LabelFont {
-    pub(crate) fn validate(&self) -> AppResult<()> {
-        if self.family.as_deref().is_some_and(|name| {
-            name.is_empty()
-                || name.trim() != name
-                || name.starts_with('@')
-                || name.chars().any(char::is_control)
-                || name.encode_utf16().count() >= 32
-        }) {
-            return Err("无效的桌面字体名称".into());
-        }
-        if self
-            .points
-            .is_some_and(|pt| !(MIN_LABEL_PT..=MAX_LABEL_PT).contains(&pt))
-        {
-            return Err(format!("桌面字号应为 {MIN_LABEL_PT}–{MAX_LABEL_PT} 磅"));
-        }
-        Ok(())
-    }
-}
+pub(crate) use desktop_core::text::{LabelFont, MAX_LABEL_PT, MIN_LABEL_PT};
 
 fn face_name(name: &str) -> [u16; 32] {
     let mut face = [0; 32];
@@ -159,29 +130,8 @@ fn size(dc: HDC, s: &str) -> AppResult<SIZE> {
     Ok(size)
 }
 
-fn wrap(dc: HDC, text: &str, width: i32) -> AppResult<Vec<String>> {
-    let mut lines = vec![];
-    let mut line = String::new();
-    for cluster in text.graphemes(true) {
-        let before = line.len();
-        line.push_str(cluster);
-        if before > 0 && size(dc, &line)?.cx > width {
-            line.truncate(before);
-            if cluster == "."
-                && let Some((i, _)) = line.grapheme_indices(true).next_back()
-                && i > 0
-            {
-                let tail = line.split_off(i);
-                lines.push(line);
-                line = tail + cluster;
-                continue;
-            }
-            lines.push(line);
-            line = cluster.to_owned();
-        }
-    }
-    lines.push(line);
-    Ok(lines)
+fn measure_width(dc: HDC) -> impl Fn(&str) -> AppResult<i32> {
+    move |run| Ok(size(dc, run)?.cx)
 }
 
 /// A normal ListView label wraps at words and CJK boundaries. A focused
@@ -223,40 +173,26 @@ fn native_title(
     if full.bottom <= line_px {
         return Ok((vec![name.into()], title));
     }
-    let mut lines = vec![];
-    let mut start = 0;
-    let mut rest = name;
-    while !rest.is_empty() {
-        let mut params = DRAWTEXTPARAMS {
-            cbSize: size_of::<DRAWTEXTPARAMS>() as u32,
-            ..Default::default()
-        };
-        let mut row = area;
-        unsafe {
-            DrawTextExW(
-                dc,
-                &mut text[start..],
-                &mut row,
-                flags | DT_EDITCONTROL,
-                Some(&raw mut params),
-            );
-        }
-        // uiLengthDrawn is in UTF-16 units. Snap back to a grapheme
-        // boundary, always consuming at least one whole cluster.
-        let mut bytes = 0;
-        let mut units = 0;
-        for cluster in rest.graphemes(true) {
-            let next = units + cluster.encode_utf16().count();
-            if bytes != 0 && next > params.uiLengthDrawn as usize {
-                break;
+    let lines = wrap_utf16(
+        |start| {
+            let mut params = DRAWTEXTPARAMS {
+                cbSize: size_of::<DRAWTEXTPARAMS>() as u32,
+                ..Default::default()
+            };
+            let mut row = area;
+            unsafe {
+                DrawTextExW(
+                    dc,
+                    &mut text[start..],
+                    &mut row,
+                    flags | DT_EDITCONTROL,
+                    Some(&raw mut params),
+                );
             }
-            bytes += cluster.len();
-            units = next;
-        }
-        lines.push(rest[..bytes].to_owned());
-        rest = &rest[bytes..];
-        start += units;
-    }
+            params.uiLengthDrawn as usize
+        },
+        name,
+    );
     Ok((lines, title))
 }
 
@@ -281,7 +217,11 @@ pub(crate) fn measure_labels(
             labels.push(lines);
             titles.push(title);
         } else {
-            labels.push(wrap(dib.dc, &item.name, metrics(dpi).text_width)?);
+            labels.push(wrap(
+                measure_width(dib.dc),
+                &item.name,
+                metrics(dpi).text_width,
+            )?);
         }
     }
     Ok(MeasuredLabels {
@@ -310,52 +250,10 @@ pub fn measure(
     })
 }
 
-fn fit(dc: HDC, line: &str, width: i32, clipped: bool) -> AppResult<String> {
-    if !clipped {
-        return Ok(line.into());
-    }
-    let mut fitted = format!("{line}...");
-    for (index, _) in line.grapheme_indices(true).rev() {
-        if size(dc, &fitted)?.cx <= width {
-            break;
-        }
-        fitted.truncate(index);
-        fitted.push_str("...");
-    }
-    Ok(fitted)
-}
-
-/// Keep both ends, including the extension and the often-distinguishing
-/// characters just before it. Never slice a combined glyph to fit the gap.
-fn middle_fit(dc: HDC, name: &str, width: i32) -> AppResult<String> {
-    if size(dc, name)?.cx <= width {
-        return Ok(name.into());
-    }
-    let clusters = name
-        .grapheme_indices(true)
-        .map(|(i, _)| i)
-        .chain([name.len()])
-        .collect::<Vec<_>>();
-    let cut = |n: usize| {
-        let end = clusters[clusters.len() - 1 - n.div_ceil(2)];
-        format!("{}…{}", &name[..clusters[n / 2]], &name[end..])
-    };
-    let (mut low, mut high) = (0, clusters.len() - 1);
-    while high > low + 1 {
-        let mid = (low + high) / 2;
-        if size(dc, &cut(mid))?.cx <= width {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    Ok(cut(low))
-}
-
 pub(crate) fn caption(font: &Font, name: &str, width: i32) -> AppResult<(String, SIZE)> {
     let dib = Dib::new(1, 1)?;
     unsafe { SelectObject(dib.dc, font.0.into()) };
-    let text = middle_fit(dib.dc, name, width)?;
+    let text = middle_fit(measure_width(dib.dc), name, width)?;
     let measured = size(dib.dc, &text)?;
     Ok((text, measured))
 }
@@ -410,7 +308,7 @@ pub(crate) fn raster_title(
         .enumerate()
         .map(|(i, s)| {
             let text = fit(
-                mask.dc,
+                measure_width(mask.dc),
                 s.trim_end_matches(' '),
                 w - 4,
                 clipped && i + 1 == lines.len(),
@@ -489,7 +387,12 @@ pub(crate) fn raster_width(
         SetTextColor(mask.dc, COLORREF(0xffffff));
         SetBkMode(mask.dc, TRANSPARENT);
         for (i, line) in lines.iter().enumerate() {
-            let fitted = fit(mask.dc, line, w - 4, clipped && i + 1 == lines.len())?;
+            let fitted = fit(
+                measure_width(mask.dc),
+                line,
+                w - 4,
+                clipped && i + 1 == lines.len(),
+            )?;
             let x = (w - size(mask.dc, &fitted)?.cx) / 2;
             TextOutW(
                 mask.dc,
@@ -543,6 +446,7 @@ pub(crate) fn raster_width(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_segmentation::UnicodeSegmentation;
 
     fn requested(font: &Font) -> LOGFONTW {
         let mut lf = LOGFONTW::default();
@@ -692,7 +596,7 @@ mod tests {
             if name.is_ascii() && !name.contains(' ') {
                 assert_eq!(n, 1);
             }
-            let shown = fit(dib.dc, &runs[n - 1], title.width, clipped).unwrap();
+            let shown = fit(measure_width(dib.dc), &runs[n - 1], title.width, clipped).unwrap();
             println!(
                 "{name}: {runs:?} compact={n} width={} last={shown:?} clipped={clipped}",
                 title.width
@@ -722,7 +626,7 @@ mod tests {
         unsafe { SelectObject(dib.dc, font.0.into()) };
         let name = "报告e\u{301}👨‍👩‍👧相同前缀不同版本01.txt";
         for width in 105..230 {
-            let text = middle_fit(dib.dc, name, width).unwrap();
+            let text = middle_fit(measure_width(dib.dc), name, width).unwrap();
             assert!(size(dib.dc, &text).unwrap().cx <= width);
             assert!(text.ends_with(".txt"));
             if let Some((start, end)) = text.split_once('…') {
@@ -742,7 +646,7 @@ mod tests {
     #[test]
     fn wrapping_preserves_composed_graphemes() {
         let dc = Dib::new(1, 1).unwrap();
-        let lines = wrap(dc.dc, "a\u{301}👨‍👩‍👧文", 1).unwrap();
+        let lines = wrap(measure_width(dc.dc), "a\u{301}👨‍👩‍👧文", 1).unwrap();
         assert_eq!(lines, ["a\u{301}", "👨‍👩‍👧", "文"]);
     }
 
@@ -756,8 +660,14 @@ mod tests {
         for tail in ["a\u{301}", "👨‍👩‍👧", "中", "W"] {
             let width = size(dib.dc, "文件Ab...").unwrap().cx;
             let input = format!("文件Ab{tail}");
-            assert_eq!(fit(dib.dc, &input, width, true).unwrap(), "文件Ab...");
+            assert_eq!(
+                fit(measure_width(dib.dc), &input, width, true).unwrap(),
+                "文件Ab..."
+            );
         }
-        assert_eq!(fit(dib.dc, "留白…", 110, false).unwrap(), "留白…");
+        assert_eq!(
+            fit(measure_width(dib.dc), "留白…", 110, false).unwrap(),
+            "留白…"
+        );
     }
 }

@@ -16,27 +16,6 @@ pub(super) use visibility::observe_layout;
 pub(super) use visibility::scope;
 pub(crate) use visibility::{default_entries, history_keys};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShelfAction {
-    CreateBox,
-    CreateDock,
-    Collect,
-    Manage,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    Shelf(ShelfAction),
-    CustomizeIcon,
-    Settings,
-    Refresh,
-    ByName,
-    ByType,
-    Layout(crate::model::LayoutAction),
-    New(create::Kind),
-    File(crate::operations::Command),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Choice {
     Native { offset: u32, verb: &'static str },
@@ -57,39 +36,7 @@ impl Choice {
             Self::Compatible => "compatibility",
             Self::System => "system",
             Self::Switch(mode) => mode.name(),
-            Self::Application(action) => match action {
-                Action::Shelf(command) => match command {
-                    ShelfAction::CreateBox => "shelf-create-box",
-                    ShelfAction::CreateDock => "shelf-create-dock",
-                    ShelfAction::Collect => "shelf-collect",
-                    ShelfAction::Manage => "shelf-manage",
-                },
-                Action::Settings => "settings",
-                Action::CustomizeIcon => "customize-icon",
-                Action::Refresh => "refresh",
-                Action::ByName => "name",
-                Action::ByType => "type",
-                Action::Layout(action) => {
-                    use crate::model::{IconSize as I, LayoutAction::*, Sort as S};
-                    match action {
-                        Sort(S::Size) => "size",
-                        Sort(S::Modified) => "modified",
-                        Sort(S::Name) => "name",
-                        Sort(S::Type) => "type",
-                        Size(I::Small) => "small",
-                        Size(I::Medium) => "medium",
-                        Size(I::Large) => "large",
-                        Auto => "auto",
-                        Grid => "grid",
-                        Visible => "visible",
-                        Reset => "reset",
-                        Undo => "undo",
-                        Redo => "redo",
-                    }
-                }
-                Action::New(kind) => kind.name(),
-                Action::File(cmd) => files::tag(cmd),
-            },
+            Self::Application(action) => action.tag(),
         }
     }
 }
@@ -238,18 +185,10 @@ fn glyph(verb: &str) -> &'static str {
 }
 fn shortcut(verb: &str) -> &'static str {
     match verb {
-        "open" => "Enter",
-        "copy" => "Ctrl+C",
-        "cut" => "Ctrl+X",
-        "delete" => "Del",
-        "properties" => "Alt+Enter",
-        "paste" => "Ctrl+V",
-        "rename" => "F2",
-        "pastelink" => "Ctrl+Alt+V",
-        "undo" => "Ctrl+Z",
-        "redo" => "Ctrl+Y",
-        "refresh" => "F5",
-        _ => "",
+        "open" => shortcuts::OPEN,
+        "properties" => shortcuts::PROPERTIES,
+        "refresh" => shortcuts::REFRESH.key,
+        _ => files::command(verb).map_or("", |cmd| shortcuts::file_binding(cmd).key),
     }
 }
 impl Catalog {
@@ -261,9 +200,9 @@ impl Catalog {
             icon: icon.into(),
             enabled: true,
             accelerator: match choice {
-                Choice::Application(Action::Refresh) => "F5",
-                Choice::Application(Action::Layout(_)) => shortcut(choice.tag()),
-                Choice::Application(Action::File(cmd)) => shortcut(files::tag(cmd)),
+                Choice::Application(Action::Refresh | Action::Layout(_) | Action::File(_)) => {
+                    shortcut(choice.tag())
+                }
                 Choice::Native { verb, .. } => shortcut(verb),
                 _ => "",
             },
@@ -277,22 +216,13 @@ impl Catalog {
     }
     fn new_items(&mut self) -> Row {
         let mut items = vec![self.app("文件夹(&F)", "\u{e8b7}", Action::New(create::Kind::Folder))];
-        let texts = create::TEXT
-            .into_iter()
-            .map(|ext| {
-                let label = match ext {
-                    "md" => "Markdown",
-                    "txt" => "TXT",
-                    "csv" => "CSV",
-                    "json" => "JSON",
-                    "yaml" => "YAML",
-                    "xml" => "XML",
-                    _ => "LOG",
-                };
+        let texts = create::TEXT_FORMATS
+            .iter()
+            .map(|format| {
                 self.app(
-                    &format!("&{label}"),
+                    &format!("&{}", format.name),
                     "\u{e8a5}",
-                    Action::New(create::Kind::Text(ext)),
+                    Action::New(format.kind),
                 )
             })
             .collect();
@@ -308,16 +238,16 @@ impl Catalog {
 
     pub(super) fn management(&mut self, current: Mode, mut items: Vec<Row>, system: bool) -> Row {
         separator(&mut items);
-        let modes = mode::MODES
+        let modes = Mode::ALL
             .into_iter()
-            .map(|(mode, label)| {
-                let mut row = self.row(label, "", Choice::Switch(mode));
+            .map(|mode| {
+                let mut row = self.row(&mode::menu_label(mode), "", Choice::Switch(mode));
                 row.checked = mode == current;
                 row
             })
             .collect();
-        let mut selector = group("菜单样式(&M)\tCtrl+Alt+M", "\u{e790}", modes);
-        selector.accelerator = "Ctrl+Alt+M";
+        let mut selector = group(shortcuts::MODE.title, "\u{e790}", modes);
+        selector.accelerator = shortcuts::MODE.key;
         items.push(selector);
         items.push(self.app("设置(&S)", "\u{e713}", Action::Settings));
         if system {

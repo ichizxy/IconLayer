@@ -2,6 +2,7 @@
 //! one immutable selection, not permission to act on later path occupants.
 mod checks;
 mod clipboard;
+pub mod create;
 mod erase;
 mod history;
 mod paste;
@@ -10,119 +11,23 @@ mod transfer;
 
 use crate::{
     AppResult,
-    menu::create,
     snapshot::{self, Bound},
 };
 pub use checks::check;
 pub(crate) use clipboard::{acknowledge_recycle, cut_ids};
+use file_policy::history::{History, Session};
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     path::{Component, Path, Prefix},
-    rc::Rc,
 };
 use windows::Win32::Foundation::HWND;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Command {
-    Copy,
-    Cut,
-    Paste,
-    PasteLink,
-    Recycle,
-    Permanent,
-    Rename,
-    Undo,
-    Redo,
-}
-
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Outcome {
-    pub completed: usize,
-    pub renamed: usize,
-    pub failed: usize,
-    // Failed moves with a verified copy are still disk mutations.
-    pub copied_only: usize,
-    pub uncertain: usize,
-    pub skipped: usize,
-    pub unattempted: usize,
-    // A provider cancelled an attempted item without a side effect.
-    // The batch can also be cancelled before dispatch or after a mutation.
-    pub interrupted: usize,
-    pub cancelled: bool,
-}
-
-// Errors before a commit are retryable by the user. Once a side effect
-// might have happened, never replay it or guess a compensating operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ResultItem {
-    Complete,
-    Renamed,
-    Aborted,
-    Cancelled,
-    Failed,
-    Uncertain,
-    Skipped,
-    Unattempted,
-}
-
-impl Outcome {
-    pub(crate) fn changed(&self) -> bool {
-        self.completed + self.uncertain + self.copied_only > 0
-    }
-
-    pub(crate) fn needs_report(&self) -> bool {
-        self.failed + self.uncertain + self.skipped > 0 || (self.cancelled && self.completed > 0)
-    }
-
-    // Start with an untouched batch. A stopped loop need not reconstruct
-    // the suffix, which is distinct from the subset safe to retry.
-    fn batch(count: usize) -> Self {
-        Self {
-            unattempted: count,
-            ..Self::default()
-        }
-    }
-
-    fn cancelled(count: usize) -> Self {
-        Self {
-            cancelled: true,
-            ..Self::batch(count)
-        }
-    }
-
-    fn done(n: usize) -> Self {
-        Self {
-            completed: n,
-            ..Self::default()
-        }
-    }
-    fn add(&mut self, result: ResultItem) {
-        match result {
-            ResultItem::Unattempted => return,
-            ResultItem::Skipped => self.skipped += 1,
-            ResultItem::Complete => self.completed += 1,
-            ResultItem::Renamed => {
-                self.completed += 1;
-                self.renamed += 1;
-            }
-            ResultItem::Cancelled => {
-                self.cancelled = true;
-                self.interrupted += 1;
-            }
-            ResultItem::Aborted => {
-                // Cancel can arrive after some descendants were created.
-                self.cancelled = true;
-                self.uncertain += 1;
-            }
-            ResultItem::Failed => self.failed += 1,
-            ResultItem::Uncertain => self.uncertain += 1,
-        }
-        self.unattempted -= 1;
-    }
-}
+pub use desktop_core::command::{Command, Outcome};
+use desktop_core::command::{FileOperation, ResultItem};
 
 type Validate<'a> = &'a dyn Fn() -> AppResult<()>;
+type Running<'a> = Session<'a, history::Step>;
 
 fn local_path(path: &Path) -> bool {
     let mut parts = path.components();
@@ -160,19 +65,10 @@ fn unique(items: &[Bound]) -> bool {
 pub struct Operations {
     hwnd: HWND,
     live: bool,
-    busy: Cell<bool>,
     clip: clipboard::Clipboard,
     paste_report: RefCell<Option<paste::Report>>,
-    history: RefCell<Option<Rc<history::Batch>>>,
-    invalidated: Cell<bool>,
+    history: History<history::Step>,
     substitute: RefCell<Option<erase::Substitute>>,
-}
-
-struct Running<'a>(&'a Cell<bool>);
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        self.0.set(false);
-    }
 }
 
 impl Operations {
@@ -183,11 +79,9 @@ impl Operations {
         Ok(Self {
             hwnd,
             live,
-            busy: Cell::new(false),
             clip: Default::default(),
             paste_report: RefCell::new(None),
-            history: RefCell::new(None),
-            invalidated: Cell::new(false),
+            history: History::default(),
             substitute: RefCell::new(None),
         })
     }
@@ -197,38 +91,33 @@ impl Operations {
     }
 
     pub fn available(&self, cmd: Command, items: &[Bound], dir: &Bound) -> bool {
-        let Ok(_guard) = self.enter() else {
+        let Ok(running) = self.enter() else {
             return false;
         };
-        self.can_execute(cmd, items, dir)
+        cmd.operation(items, dir)
+            .is_some_and(|op| self.can_execute(&op, &running))
     }
 
-    fn can_execute(&self, cmd: Command, items: &[Bound], dir: &Bound) -> bool {
-        use Command::*;
-        match cmd {
-            Copy | Cut => unique(items),
-            Rename => items.len() == 1 && unique(items),
-            Paste | PasteLink => {
+    fn can_execute(&self, operation: &FileOperation<'_, Bound>, running: &Running<'_>) -> bool {
+        match operation {
+            FileOperation::Publish { items, .. } => unique(items),
+            FileOperation::Rename(item) => unique(std::slice::from_ref(*item)),
+            FileOperation::Paste { dir, .. } => {
                 dir.version.is_some_and(|v| v.is_directory()) && local(dir) && self.can_paste()
             }
-            Permanent | Recycle => {
+            FileOperation::Erase { items, .. } => {
                 (self.live || self.substitute.borrow().is_some()) && unique(items)
             }
-            Undo | Redo => self.history_for(cmd).is_some(),
+            FileOperation::Replay(cmd) => running.offer(*cmd).is_some(),
         }
     }
 
     fn enter(&self) -> AppResult<Running<'_>> {
-        if self.busy.replace(true) {
-            return Err("操作正在进行中".into());
-        }
-        self.invalidated.set(false);
-        Ok(Running(&self.busy))
+        self.history.enter().ok_or_else(|| "操作正在进行中".into())
     }
 
     pub fn clear_history(&self) {
-        self.invalidated.set(true);
-        self.history.take();
+        self.history.invalidate();
     }
 
     pub fn execute(
@@ -239,26 +128,26 @@ impl Operations {
         rename: Option<&str>,
         check: Validate<'_>,
     ) -> AppResult<Outcome> {
-        use Command::*;
-        let _running = self.enter()?;
+        let running = self.enter()?;
         self.paste_report.take();
-        if !self.can_execute(cmd, items, dir) {
-            return Err("当前选择或位置不可操作".into());
-        }
+        let operation = cmd
+            .operation(items, dir)
+            .filter(|op| self.can_execute(op, &running))
+            .ok_or("当前选择或位置不可操作")?;
         let gate = || self.validate_operation(check);
         gate()?;
-        match cmd {
-            Copy | Cut => self.publish(items, cmd == Cut, &gate),
-            Paste | PasteLink => self.paste(dir, cmd == PasteLink, &gate),
-            Recycle | Permanent => self.erase(items, cmd == Permanent, &gate),
-            Rename => self.rename(&items[0], rename.ok_or("未指定名称")?, &gate),
-            Undo | Redo => self.replay(cmd, &gate),
+        match operation {
+            FileOperation::Publish { items, cut } => self.publish(items, cut, &gate),
+            FileOperation::Paste { dir, link } => self.paste(dir, link, &gate),
+            FileOperation::Erase { items, permanent } => self.erase(items, permanent, &gate),
+            FileOperation::Rename(item) => self.rename(item, rename.ok_or("未指定名称")?, &gate),
+            FileOperation::Replay(cmd) => self.replay(running, cmd, &gate),
         }
     }
 
     fn validate_operation(&self, check: Validate<'_>) -> AppResult<()> {
         check()?;
-        if self.invalidated.get() {
+        if self.history.invalidated() {
             return Err("操作已失效".into());
         }
         Ok(())
@@ -280,7 +169,7 @@ impl Operations {
             return Err("项目已改变".into());
         }
         create::rename(&parent, item, name)?;
-        self.history.take();
+        self.history.forget();
         let next = path.with_file_name(name);
         let Ok(after) = parent.child(&next) else {
             return Ok(Outcome {
@@ -301,7 +190,7 @@ impl Operations {
             parent,
             path,
         ));
-        self.remember(batch);
+        self.history.remember(batch);
         Ok(Outcome::done(1))
     }
 }

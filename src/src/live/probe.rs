@@ -394,6 +394,11 @@ pub fn check_recovery() -> AppResult<()> {
     let native = window(LIST, Some(view.0))?;
     require!(!visible(root.0) && visible(native.0));
     tag(root.0, scope)?;
+    require!(!guard::activate_in(scope)?);
+    {
+        let _other_build = guard::Kernel::event(scope, "interlock", true)?;
+        require!(guard::activate_in(scope).is_err() && visible(native.0));
+    }
     request("already_visible", 0)?;
     let mut safe = true;
     {
@@ -423,6 +428,7 @@ pub fn check_recovery() -> AppResult<()> {
         let session = Session::start(scope, layer.0, reveal)?;
         let foreign = id() ^ 1;
         unsafe { SetPropW(native.0, scope.tag(), Some(HANDLE(foreign as _))) }.map_err(error)?;
+        require!(guard::activate_in(scope).is_err());
         request("foreign_owner_active", 1)?;
         let failed = session.shutdown().is_err();
         let still_hidden = !visible(native.0);
@@ -558,6 +564,7 @@ pub fn check_recovery() -> AppResult<()> {
             let _ = ShowWindow(native.0, SW_HIDE);
         }
         require!(Session::start(scope, layer.0, reveal).is_err());
+        require!(guard::activate_in(scope).is_err());
         request("unmarked_prehidden", 1)?;
         require!(!visible(native.0) && !visible(layer.0) && marker(native.0, scope) == 0);
         unsafe {
@@ -590,6 +597,13 @@ pub fn check_recovery() -> AppResult<()> {
         submit(layer.0)?;
         require!(visible(layer.0) && !visible(native.0) && !visible(root.0));
         require!(Signals::create(scope).is_err());
+        require!(guard::activate_in(scope)?);
+        let mut msg = MSG::default();
+        let open = trial::tray::OPEN_SETTINGS;
+        require!(unsafe { PeekMessageW(&mut msg, Some(layer.0), open, open, PM_REMOVE) }.as_bool());
+        require!(msg.hwnd == layer.0 && msg.message == open);
+        session.check()?;
+        println!(r#"{{"case":"second_launch","settings":true,"same_session":true}}"#);
         let duplicate = window(LAYER, None)?;
         require!(Session::start(scope, duplicate.0, reveal).is_err() && !visible(duplicate.0));
         session.shutdown()?;
@@ -732,18 +746,29 @@ pub fn check_recovery() -> AppResult<()> {
         unsafe {
             let _ = ShowWindow(replacement.0, SW_SHOWNOACTIVATE);
         }
-        Binding {
+        let orphan = Binding {
             host: Host::find(scope)?,
             owner: id(),
             layer: HWND::default(),
-        }
-        .arm()?;
+        };
+        orphan.arm()?;
         unsafe {
             let _ = ShowWindow(replacement.0, SW_HIDE);
         }
         request("tagged_orphan", 0)?;
         require!(visible(replacement.0) && marker(replacement.0, scope) == 0);
         request("repeat_orphan", 0)?;
+        tag(replacement.0, scope)?;
+        orphan.arm()?;
+        unsafe {
+            let _ = ShowWindow(replacement.0, SW_HIDE);
+        }
+        // Explorer normally owns the list on a different thread. Keep the
+        // fixture owner pumping so the asynchronous reveal can be delivered.
+        let restart = thread::spawn(move || guard::activate_in(scope));
+        pump_until(|| restart.is_finished(), "restart after orphan")?;
+        require!(!restart.join().map_err(|_| "重新启动检查失败")?? && orphan.host.confirmed());
+        println!(r#"{{"case":"restart_after_orphan","native":true,"ready":true}}"#);
     }
     println!("PASS recovery: replaced host ignored; stale tagged list restored");
     drop(Signals::create(scope)?);

@@ -41,7 +41,8 @@ fn limits_and_sizing(design: Design) -> AppResult<()> {
             )?;
             let r = pos.window;
             assert!(r.left >= 0 && r.top >= 0 && r.right <= width && r.bottom <= height);
-            let widgets = pos.scale.widgets();
+            let form = pos.scale.project();
+            let widgets = form.widgets();
             for (i, a) in widgets.iter().enumerate() {
                 let r = a.area;
                 assert!(
@@ -64,14 +65,15 @@ fn limits_and_sizing(design: Design) -> AppResult<()> {
                         );
                     }
                 }
-                if let Kind::Number(lo, hi) = a.kind {
+                if let Kind::Edit(Field::Number(field)) = a.kind {
+                    let (lo, hi) = field.limits();
                     for v in [lo, lo + 1, hi - 1, hi] {
                         a.input(&mut w, id, &v.to_string())?;
-                        assert_eq!(a.number(w.panel(id).unwrap()), v);
+                        assert_eq!(field.get(w.panel(id).unwrap()), v);
                     }
                     for v in [lo - 1, hi + 1] {
                         assert!(a.input(&mut w, id, &v.to_string()).is_err());
-                        assert_eq!(a.number(w.panel(id).unwrap()), hi);
+                        assert_eq!(field.get(w.panel(id).unwrap()), hi);
                     }
                 }
             }
@@ -83,7 +85,7 @@ fn limits_and_sizing(design: Design) -> AppResult<()> {
 pub(super) fn capture(d: &Dialog, name: &str) -> AppResult<()> {
     let mut client = RECT::default();
     unsafe { GetClientRect(d.hwnd, &mut client) }.map_err(error)?;
-    for c in &d.look.borrow().widgets {
+    for c in d.look.borrow().form.widgets() {
         if !c.visible(d.page.get()) {
             continue;
         }
@@ -228,7 +230,7 @@ fn private_motion() -> AppResult<()> {
         assert!(impulse > 0.);
         let mut update = RECT::default();
         assert!(unsafe { GetUpdateRect(d.hwnd, Some(&mut update), false) }.as_bool());
-        assert_eq!(update, d.look.borrow().field(d.widget(WIDTH).unwrap()));
+        assert_eq!(update, native(d.widget(WIDTH).unwrap().focus));
         unsafe { UpdateWindow(d.hwnd).ok().map_err(error)? };
         capture(&d, "number-028")?;
         assert!(step(WIDTH, VK_DOWN)?);
@@ -375,7 +377,7 @@ fn scenarios(owner: HWND) -> AppResult<()> {
         assert!(enabled(SAVE));
         assert_eq!(send(d.child(ALPHA + TRACK), GET_POS, 0, 0), 50);
         click(TINT + 3);
-        assert_eq!(panel().style.tint, TINTS[2]);
+        assert_eq!(panel().style.tint, 0xe8f6f2);
         capture(&d, "color-144")?;
         click(THEME + 1);
         write(d.child(ACCENT), "#DC719A")?;
@@ -510,6 +512,43 @@ pub(super) fn isolated(test: fn(HWND) -> AppResult<()>) -> AppResult<()> {
 }
 
 #[test]
+fn unfinished_edits_stay_native_until_corrected() -> AppResult<()> {
+    isolated(|owner| {
+        let (w, id) = fixture()?;
+        let d = open(owner, &w, id, false)?;
+        for (page, field, partial, corrected) in [
+            (PAGE, NAME, " ", "资料"),
+            (PAGE, X, "-", "-237"),
+            (PAGE + 1, ACCENT, "#0Ab", "#0Ab24C"),
+        ] {
+            d.sync_page(page)?;
+            let old = d.current();
+            write(d.child(field), partial)?;
+            assert_eq!(d.current(), old);
+            assert!(!unsafe { IsWindowEnabled(d.child(SAVE)) }.as_bool());
+            d.command(SAVE, BN_CLICKED)?;
+            assert_eq!(d.answer.get(), None);
+            assert_eq!(read(d.child(field)), partial);
+            write(d.child(field), corrected)?;
+            assert_ne!(d.current(), old);
+            assert!(unsafe { IsWindowEnabled(d.child(SAVE)) }.as_bool());
+        }
+        let draft = d.current();
+        let p = draft.panel(id).unwrap();
+        assert_eq!(p.active_tab().name, "资料");
+        assert_eq!(p.placement.x, -237);
+        assert_eq!(p.style.accent, 0x0ab24c);
+        d.command(CANCEL, BN_CLICKED)?;
+        assert!(
+            d.run(owner, &mut |_| Err("取消后不应预览".into()))?
+                .is_none()
+        );
+        assert_eq!((w, id), fixture()?);
+        Ok(())
+    })
+}
+
+#[test]
 fn only_the_active_page_moves_with_the_dialog() -> AppResult<()> {
     isolated(|owner| unsafe {
         let (w, id) = fixture()?;
@@ -531,7 +570,7 @@ fn only_the_active_page_moves_with_the_dialog() -> AppResult<()> {
         for page in (PAGE..=LAST_PAGE).chain([PAGE]) {
             d.focus_page(page)?;
             assert_eq!(GetFocus(), d.child(page));
-            for c in &d.look.borrow().widgets {
+            for c in d.look.borrow().form.widgets() {
                 let h = d.child(c.id);
                 assert!(!h.is_invalid());
                 // Hiding a child is not enough: it must leave the moving tree.
@@ -544,7 +583,11 @@ fn only_the_active_page_moves_with_the_dialog() -> AppResult<()> {
                         y: r.top,
                     };
                     ScreenToClient(d.hwnd, &mut p).ok().map_err(error)?;
-                    assert_eq!((p.x, p.y), (c.area.left, c.area.top), "{c:?}");
+                    assert_eq!(
+                        rect(p.x, p.y, p.x + r.right - r.left, p.y + r.bottom - r.top),
+                        native(c.area),
+                        "{c:?}"
+                    );
                 }
             }
         }

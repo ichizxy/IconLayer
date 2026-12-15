@@ -1,5 +1,12 @@
 //! All window buffers use top-down premultiplied BGRA (0xAARRGGBB).
 use std::{ffi::c_void, fs::File, io::BufWriter, path::Path, ptr};
+use ui_core::raster::ImageRef;
+pub use ui_core::raster::fade;
+#[allow(
+    unused_imports,
+    reason = "launch_preview includes the DIB adapter without the compositor"
+)]
+pub use ui_core::raster::over;
 use windows::Win32::Graphics::Gdi::*;
 
 use crate::AppResult;
@@ -95,6 +102,10 @@ pub struct Image {
 }
 
 impl Image {
+    pub(crate) fn view(&self) -> ImageRef<'_> {
+        ImageRef::new(self.w, self.h, &self.data)
+    }
+
     /// Take ownership of an IShellItemImageFactory bitmap. Never send a GDI
     /// object or a COM interface across the thumbnail thread boundary.
     pub fn from_shell(bitmap: HBITMAP) -> Option<Self> {
@@ -154,18 +165,6 @@ impl Image {
         writer.write_image_data(&bytes).map_err(|e| e.to_string())?;
         writer.finish().map_err(|e| e.to_string())
     }
-}
-
-// Multiply all channels by a / 255, rounding independently.
-pub fn fade(p: u32, a: u32) -> u32 {
-    let scale = |v: u32| {
-        let t = (v & 0xff00ff) * a + 0x800080;
-        ((t + ((t >> 8) & 0xff00ff)) >> 8) & 0xff00ff
-    };
-    scale(p) | (scale(p >> 8) << 8)
-}
-pub fn over(dst: u32, src: u32) -> u32 {
-    src.wrapping_add(fade(dst, 255 - (src >> 24)))
 }
 
 #[cfg(test)]

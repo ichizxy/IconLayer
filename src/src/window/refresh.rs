@@ -1,39 +1,26 @@
 //! Automatic reads own no window or model pointers. A forced read always
 //! wins; only the UI thread can install a completed automatic read.
 use super::*;
+use icon_kernel::refresh::{Action, Hint, Kind, Policy, Readers, Request, Snapshot, Ticket};
 use std::{sync::Arc, thread};
-
-const RETRY: Duration = Duration::from_millis(900);
-// Start-to-start, leaving time for two timer ticks and the thumbnail update
-// within the 3250 ms external-link synchronization budget.
-const SWEEP: Duration = Duration::from_millis(2850);
-// Only one result can be installed. Allow one replacement if a forced
-// refresh has invalidated a worker still inside a Shell or filesystem call.
-const MAX_READERS: usize = 2;
 
 pub(super) struct Read {
     pub source: Source,
     pub rows: Vec<Entry>,
-    pub revision: u64,
-    pub started: Instant,
 }
 
 struct Pending {
     task: thread::JoinHandle<AppResult<(Option<Read>, Duration)>>,
-    revision: u64,
-    generation: u64,
-    started: Instant,
-    scheduled: bool,
-    recent_hint: bool,
+    ticket: Ticket,
 }
 
 impl Pending {
-    fn join(self, timed: bool) -> AppResult<Option<Read>> {
+    fn join(self, timed: bool) -> AppResult<(Ticket, Option<Read>)> {
         let (read, elapsed) = self.task.join().map_err(|_| "目录读取线程异常")??;
         if timed {
-            crate::check::perf::scanned(self.scheduled, elapsed);
+            crate::check::perf::scanned(self.ticket.scheduled, elapsed);
         }
-        Ok(read)
+        Ok((self.ticket, read))
     }
 }
 
@@ -42,50 +29,47 @@ pub(super) struct Refresh {
     baseline: Option<Arc<[Entry]>>,
     pending: Option<Pending>,
     retired: Vec<Pending>,
-    shell_only: bool,
+    policy: Policy,
 }
 
 impl State {
     pub(super) fn schedule(&mut self) {
-        self.refresh.shell_only = false;
-        self.rescan_at
-            .get_or_insert_with(|| Instant::now() + Duration::from_millis(150));
+        self.notify(Hint::Changed);
+    }
+
+    pub(super) fn notify(&mut self, hint: Hint) {
+        self.refresh
+            .policy
+            .schedule(self.refresh_epoch.elapsed(), hint);
     }
 
     pub fn rescan_pending(&self) -> bool {
-        self.rescan_at.is_some() || self.refresh.pending.is_some()
+        self.refresh.policy.queued() || self.refresh.pending.is_some()
     }
 
-    pub(super) fn schedule_shell(&mut self) {
-        if self.rescan_at.is_none() {
-            self.schedule();
-            self.refresh.shell_only = true;
+    fn snapshot(&self, blocked: bool) -> Snapshot {
+        Snapshot {
+            now: self.refresh_epoch.elapsed(),
+            revision: self.revision,
+            generation: self.generation,
+            blocked: blocked || self.press.is_some(),
         }
     }
 
     pub(super) fn rescan_due(&self, healthy: bool) -> bool {
-        if let Some(scan) = &self.refresh.pending {
-            return self.refresh_requested || scan.task.is_finished();
-        }
-        let due = self.rescan_at.is_some_and(|at| Instant::now() >= at)
-            || self.last_scan.elapsed() >= if healthy { SWEEP } else { RETRY };
-        due && (!healthy
-            || self.refresh_requested
-            || self.refresh.retired.len() < MAX_READERS
-            || self.refresh.retired.iter().any(|p| p.task.is_finished()))
+        self.refresh
+            .policy
+            .due(self.snapshot(false), healthy, self.refresh.readers())
     }
 
-    fn scan_started(&mut self) -> bool {
-        self.refresh.shell_only = false;
-        self.rescan_at.take().is_some()
+    pub(super) fn accept_read(&mut self, ticket: Ticket, blocked: bool) -> bool {
+        self.refresh.policy.install(ticket, self.snapshot(blocked))
     }
 
-    fn begin_read(&mut self) -> AppResult<()> {
-        debug_assert!(self.refresh.pending.is_none() && self.refresh.retired.len() < MAX_READERS);
+    fn begin_read(&mut self, ticket: Ticket, recent_hint: bool) -> AppResult<()> {
+        debug_assert!(self.refresh.pending.is_none());
         let mut source = self.source.clone();
-        let revision = self.revision;
         let started = Instant::now();
-        let recent_hint = self.refresh.shell_only && self.last_scan.elapsed() < RETRY;
         let baseline = self
             .refresh
             .baseline
@@ -117,29 +101,29 @@ impl State {
                         .filter_map(|r| r.version.map(|v| (r.item.source.clone(), v)))
                         .collect();
                     let rows = source.reconcile(&previous);
-                    Some(Read {
-                        source,
-                        rows,
-                        started,
-                        revision,
-                    })
+                    Some(Read { source, rows })
                 };
                 Ok((read, started.elapsed()))
             })
             .map_err(|e| e.to_string())?;
-        self.refresh.pending = Some(Pending {
-            task,
-            started,
-            revision,
-            generation: self.generation,
-            scheduled: self.scan_started(),
-            recent_hint,
-        });
+        self.refresh.policy.started();
+        self.refresh.pending = Some(Pending { task, ticket });
         Ok(())
     }
 }
 
 impl Refresh {
+    fn readers(&self) -> Readers {
+        Readers {
+            finished: self.pending.as_ref().map(|p| p.task.is_finished()),
+            retiring: self
+                .retired
+                .iter()
+                .filter(|p| !p.task.is_finished())
+                .count(),
+        }
+    }
+
     pub(super) fn relisted(&mut self) {
         self.baseline = None;
     }
@@ -179,54 +163,51 @@ impl Surface {
     }
 
     pub(super) fn rescan(&self, force: bool) -> AppResult<()> {
-        if force {
-            self.state.borrow_mut().refresh_requested = true;
-        }
-        self.rescan_after(force, None)
+        self.read_catalog(
+            if force {
+                Request::Refresh
+            } else {
+                Request::Poll
+            },
+            None,
+        )
     }
 
     pub(super) fn rescan_after(
         &self,
-        force: bool,
         outcome: Option<&crate::operations::Outcome>,
     ) -> AppResult<()> {
-        if self.closed.get() {
+        self.read_catalog(Request::Check, outcome)
+    }
+
+    fn read_catalog(
+        &self,
+        request: Request,
+        outcome: Option<&crate::operations::Outcome>,
+    ) -> AppResult<()> {
+        if self.activity.closed() {
             return Ok(());
         }
         let mut s = self.state.borrow_mut();
-        if s.press.is_some() || self.controller.active() {
-            s.schedule();
-            return Ok(());
-        }
-        let refresh = std::mem::take(&mut s.refresh_requested);
-        let force = force || refresh;
+        let current = s.snapshot(self.controller.active());
         let healthy = self.healthy(&s.source);
         let timed = s.layered && !s.source.layer;
-        if force {
-            if let Some(old) = s.refresh.pending.take() {
-                s.refresh.retired.push(old);
-            }
-        } else if !s.rescan_due(healthy) {
-            return Ok(());
-        }
-        s.refresh.reap(timed);
-        if !force {
-            if let Some(scan) = s.refresh.pending.take() {
-                // A new notification queues the next batch; it does not
-                // invalidate this one. Otherwise a busy file starves all rows.
-                let stale = s.revision != scan.revision || s.generation != scan.generation;
-                let sweep = (!scan.recent_hint).then_some(scan.started);
-                let read = scan.join(timed)?;
-                if stale || !healthy {
-                    s.schedule();
+        let readers = s.refresh.readers();
+        let ticket = match s.refresh.policy.plan(current, healthy, readers, request) {
+            Action::Wait => return Ok(()),
+            Action::Collect => {
+                s.refresh.reap(timed);
+                let (ticket, read) = s.refresh.pending.take().unwrap().join(timed)?;
+                if !s
+                    .refresh
+                    .policy
+                    .completed(&ticket, current, healthy, read.is_none())
+                {
                     return Ok(());
                 }
                 if let Some(read) = read {
                     drop(s);
-                    return self.install_read(read, false, false, None);
-                }
-                if let Some(started) = sweep {
-                    s.last_scan = started;
+                    return self.install_read(read, ticket, None);
                 }
                 let baseline = s.refresh.baseline.clone().unwrap();
                 drop(s);
@@ -234,33 +215,42 @@ impl Surface {
                 self.state.borrow_mut().images.rescan_bin(false);
                 return Ok(());
             }
-            if healthy {
-                return s.begin_read();
-            }
-        }
-        // F5, settings changes and post-command checks are synchronous.
+            Action::Start(ticket) => ticket,
+        };
+        // A new read supersedes even a completed worker awaiting collection.
         // Never join a running Shell STA from a message callback.
+        if let Some(old) = s.refresh.pending.take() {
+            s.refresh.retired.push(old);
+        }
+        s.refresh.reap(timed);
+        if let Kind::Automatic { recent_hint } = ticket.kind {
+            return s.begin_read(ticket, recent_hint);
+        }
         let mut source = s.source.clone();
-        let revision = s.revision;
-        let scheduled = s.scan_started();
+        s.refresh.policy.started();
         let started = Instant::now();
         drop(s);
         let rows = source.read();
         if timed {
-            crate::check::perf::scanned(scheduled, started.elapsed());
+            crate::check::perf::scanned(ticket.scheduled, started.elapsed());
         }
-        self.install_read(
-            Read {
-                source,
-                rows,
-                revision,
-                started,
-            },
-            force,
-            refresh,
-            outcome,
-        )
+        self.install_read(Read { source, rows }, ticket, outcome)
     }
+}
+
+#[cfg(test)]
+fn queue_due(state: &mut State) {
+    state.schedule();
+    // Advance just the catalog clock past coalescing without stalling the STA.
+    state.refresh_epoch -= Duration::from_secs(1);
+}
+
+#[cfg(test)]
+fn start_worker(app: &Window) -> AppResult<()> {
+    queue_due(&mut app.state.borrow_mut());
+    app.rescan(false)?;
+    assert!(app.state.borrow().refresh.pending.is_some());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -288,7 +278,7 @@ fn notifications_during_every_read_allow_progress_and_queue_the_next_read() -> A
         fs::write(&added, b"new").unwrap();
         for len in 1..=3 {
             let version = snapshot::stamp(busy.as_os_str()).unwrap();
-            app.state.borrow_mut().begin_read()?;
+            start_worker(&app)?;
             wait_until_due(&app);
             // A timer first checks Watch::changed, then consumes the read.
             // Make every completion coincide with a distinct later write.
@@ -299,9 +289,9 @@ fn notifications_during_every_read_allow_progress_and_queue_the_next_read() -> A
             assert!(s.items.iter().any(|item| item.source == added));
             let index = s.items.iter().position(|item| item.source == busy).unwrap();
             assert_eq!(s.stamps[index], Some(version));
-            assert!(s.rescan_at.is_some());
+            assert!(s.refresh.policy.queued());
         }
-        app.state.borrow_mut().begin_read()?;
+        start_worker(&app)?;
         wait_until_due(&app);
         app.rescan(false)?;
         let s = app.state.borrow();
@@ -327,7 +317,7 @@ fn f5_supersedes_a_completed_automatic_read_waiting_for_the_ui() -> AppResult<()
         fs::write(&first, b"first").unwrap();
         let app = Window::isolated_roots(&primary, &public, vec![])?;
         fs::rename(first, &second).unwrap();
-        app.state.borrow_mut().begin_read()?;
+        start_worker(&app)?;
         wait_until_due(&app);
         fs::rename(second, &latest).unwrap();
         app.rescan(true)?;
@@ -339,6 +329,34 @@ fn f5_supersedes_a_completed_automatic_read_waiting_for_the_ui() -> AppResult<()
         assert_eq!(s.items[0].source, latest.as_os_str());
         assert!(s.refresh.pending.is_none());
         assert!(s.refresh.retired.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn worker_errors_surface_only_while_the_read_is_current() -> AppResult<()> {
+    crate::check::menus::process::private_test(|| {
+        let dir = crate::fixture::fresh_dir("sync")?;
+        let primary = dir.join("primary");
+        let public = dir.join("public");
+        std::fs::create_dir(&primary).unwrap();
+        std::fs::create_dir(&public).unwrap();
+        let app = Window::isolated_roots(&primary, &public, vec![])?;
+        let fail_worker = || -> AppResult<()> {
+            start_worker(&app)?;
+            wait_until_due(&app);
+            let scan = app.state.borrow_mut().refresh.pending.take().unwrap();
+            scan.task.join().unwrap()?;
+            let task = thread::spawn(|| Err("worker failed".into()));
+            app.state.borrow_mut().refresh.pending = Some(Pending { task, ..scan });
+            wait_until_due(&app);
+            Ok(())
+        };
+        fail_worker()?;
+        assert_eq!(app.rescan(false).unwrap_err(), "worker failed");
+        fail_worker()?;
+        app.rescan(true)?;
+        assert!(!app.state.borrow().rescan_pending());
         Ok(())
     })
 }
@@ -357,7 +375,7 @@ fn stalled_reads_after_f5_allow_one_replacement_and_are_owned_until_close() -> A
         let app = Window::isolated_roots(&primary, &public, vec![])?;
         let state = app.state.clone();
         let stall = || -> AppResult<_> {
-            state.borrow_mut().begin_read()?;
+            start_worker(&app)?;
             wait_until_due(&app);
             let mut s = state.borrow_mut();
             let scan = s.refresh.pending.take().unwrap();
@@ -377,7 +395,7 @@ fn stalled_reads_after_f5_allow_one_replacement_and_are_owned_until_close() -> A
         app.rescan(true)?;
         assert!(!state.borrow().rescan_pending());
         fs::write(&file, b"after F5").unwrap();
-        state.borrow_mut().rescan_at = Some(Instant::now());
+        queue_due(&mut state.borrow_mut());
         assert!(state.borrow().rescan_due(true));
         app.rescan(false)?;
         wait_until_due(&app);
@@ -388,7 +406,7 @@ fn stalled_reads_after_f5_allow_one_replacement_and_are_owned_until_close() -> A
         let second = stall()?;
         app.rescan(true)?;
         fs::write(&file, b"latest").unwrap();
-        state.borrow_mut().rescan_at = Some(Instant::now());
+        queue_due(&mut state.borrow_mut());
         assert!(!state.borrow().rescan_due(true));
         first.send(()).unwrap();
         wait_until_due(&app);
@@ -396,7 +414,7 @@ fn stalled_reads_after_f5_allow_one_replacement_and_are_owned_until_close() -> A
         wait_until_due(&app);
         app.rescan(false)?;
         assert_eq!(state.borrow().stamps[0], snapshot::stamp(file.as_os_str()));
-        state.borrow_mut().begin_read()?;
+        start_worker(&app)?;
         second.send(()).unwrap();
         drop(app);
         let s = state.borrow();

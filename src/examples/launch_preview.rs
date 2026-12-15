@@ -4,6 +4,8 @@
 //!   target\debug\examples\launch_preview.exe rc-preview --motion
 //! Input for this example: target\rc-preview\release\icon-layer.exe
 //! The only executable input is a frozen build ID, never a path or a command.
+//! GUI builds use explicit preview arguments and the full theme registry.
+//! Console builds retain the no-argument preview and legacy comparison.
 use std::{
     collections::BTreeSet,
     env,
@@ -126,10 +128,46 @@ fn chain(path: &Path) -> Test<Vec<File>> {
     parts.into_iter().rev().map(|p| pin(p, true)).collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Subsystem {
+    Gui,
+    Console,
+}
+
+// Inspect the pinned bytes, not a file name, the runner's Cargo features or
+// the presence of a console helper. Never guess a launch mode on a bad header.
+fn subsystem(image: &[u8]) -> Test<Subsystem> {
+    require!(image.starts_with(b"MZ"), "missing DOS header");
+    let offset = image.get(0x3c..0x40).ok_or("missing PE offset")?;
+    let pe = u32::from_le_bytes(offset.try_into()?) as usize;
+    let header = image.get(pe..).ok_or("invalid PE offset")?;
+    require!(header.starts_with(b"PE\0\0"), "missing PE signature");
+    let size = u16::from_le_bytes(
+        header
+            .get(20..22)
+            .ok_or("missing COFF header")?
+            .try_into()?,
+    );
+    let optional = header
+        .get(24..24 + usize::from(size))
+        .ok_or("invalid optional header")?;
+    // PE32 and PE32+ both store Subsystem at optional header offset 68.
+    require!(
+        matches!(optional, [0x0b, 1 | 2, ..]),
+        "unsupported PE format"
+    );
+    match optional.get(68..70) {
+        Some([2, 0]) => Ok(Subsystem::Gui),
+        Some([3, 0]) => Ok(Subsystem::Console),
+        _ => Err("expected GUI or console subsystem".into()),
+    }
+}
+
 struct Batch {
     folder: PathBuf,
     exe: PathBuf,
     root: PathBuf,
+    subsystem: Subsystem,
     _locks: Vec<File>,
 }
 
@@ -170,6 +208,7 @@ impl Batch {
 
     fn stage(id: &str) -> Test<Self> {
         let (mut locks, bytes) = Self::image(id)?;
+        let subsystem = subsystem(&bytes)?;
         // Use native separators throughout the path passed to CreateProcessW;
         // QueryFullProcessImageNameW returns the native, backslash spelling.
         let mut base = Self::target();
@@ -194,6 +233,7 @@ impl Batch {
             folder,
             exe,
             root,
+            subsystem,
             _locks: locks,
         })
     }
@@ -303,7 +343,7 @@ fn open_preview(
     Ok((child, hwnd, dirs.into_iter().next().unwrap()))
 }
 
-fn sessions(batch: &Batch, desktop: &str, log: &mut File) -> Test<()> {
+fn sessions(batch: &Batch, log: &mut File) -> Test<()> {
     let mut slots = [None, None];
     let mut views = [None, None];
     let mut retained = set(&[".icon-layer-test", "IconLayer"]);
@@ -318,22 +358,27 @@ fn sessions(batch: &Batch, desktop: &str, log: &mut File) -> Test<()> {
                 r#"{{"case":"{case}","expected_items":{expected},"wheel":{},"expected_exit":0}}"#,
                 if reload { 0 } else { mode.delta }
             )?;
-            let (child, hwnd, dir) = open_preview(batch, desktop, &case, mode, shell, log)?;
+            // Reopen only the saved layouts, never the previous session's
+            // desktop, input context or automation objects.
+            let (dir, view) = process::private(|desktop| {
+                let (child, hwnd, dir) = open_preview(batch, desktop, &case, mode, shell, log)?;
+                let result = view::exercise(
+                    &child,
+                    hwnd,
+                    mode,
+                    &batch.folder,
+                    &case,
+                    views[i].as_ref(),
+                    log,
+                );
+                child.close(hwnd, log)?;
+                Ok((dir, result?))
+            })?;
+            views[i] = Some(view);
             if shell {
                 retained.insert(dir.clone());
                 retained.insert(format!(".receipt-{dir}"));
             }
-            let result = view::exercise(
-                &child,
-                hwnd,
-                mode,
-                &batch.folder,
-                &case,
-                views[i].as_ref(),
-                log,
-            );
-            child.close(hwnd, log)?;
-            views[i] = Some(result?);
             let stdout = fs::read_to_string(batch.folder.join(format!("{case}.stdout")))?;
             let expected_stdout = if shell {
                 format!("Shell fixture: target/{dir}")
@@ -359,7 +404,7 @@ fn sessions(batch: &Batch, desktop: &str, log: &mut File) -> Test<()> {
 fn motion_session(batch: &Batch, desktop: &str, log: &mut File) -> Test<()> {
     let (child, hwnd) =
         process::Child::open(batch, desktop, "motion", process::Entry::Motion, log)?;
-    let result = view::switch_designs(&child, hwnd, &batch.folder, log);
+    let result = view::switch_designs(&child, hwnd, batch, log);
     child.close(hwnd, log)?;
     result?;
     require!(
@@ -400,13 +445,12 @@ fn check() -> Test<()> {
         r#"{{"build":"{id}","image":"搬迁 目录/icon-layer.exe","cwd":"测试 根/cwd","scope":"private_non_input","capture":"PrintWindow_client","external_input":false,"os":"{}"}}"#,
         env::consts::OS
     )?;
-    let result = process::private(|desktop| {
-        if motion {
-            motion_session(&batch, desktop, &mut log)
-        } else {
-            sessions(&batch, desktop, &mut log)
-        }
-    });
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
+    let result = if motion {
+        process::private(|desktop| motion_session(&batch, desktop, &mut log))
+    } else {
+        sessions(&batch, &mut log)
+    };
     match &result {
         Ok(()) if motion => writeln!(log, r#"{{"status":"pass","sessions":1}}"#)?,
         Ok(()) => writeln!(log, r#"{{"status":"pass","sessions":4}}"#)?,
@@ -423,6 +467,28 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn only_known_pe_subsystems_can_select_a_preview() {
+    let mut bytes = [0u8; 256];
+    bytes[..2].copy_from_slice(b"MZ");
+    bytes[0x3c] = 128;
+    let pe = &mut bytes[128..];
+    pe[..4].copy_from_slice(b"PE\0\0");
+    pe[20] = 70;
+    pe[24..26].copy_from_slice(&0x20bu16.to_le_bytes());
+    pe[24 + 68] = 2;
+    assert_eq!(subsystem(&bytes).unwrap(), Subsystem::Gui);
+    bytes[128 + 24 + 68] = 3;
+    assert_eq!(subsystem(&bytes).unwrap(), Subsystem::Console);
+    for len in 0..128 + 24 + 70 {
+        assert!(subsystem(&bytes[..len]).is_err());
+    }
+    bytes[128 + 24 + 68] = 1;
+    assert!(subsystem(&bytes).is_err());
+    bytes[0x3c..0x40].fill(255);
+    assert!(subsystem(&bytes).is_err());
 }
 
 #[test]

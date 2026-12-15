@@ -32,7 +32,7 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-pub use guard::{restore, watch};
+pub use guard::{activate_existing, restore, watch};
 pub(crate) use probe::capacity_host;
 pub use probe::{check_recovery, modal_host};
 

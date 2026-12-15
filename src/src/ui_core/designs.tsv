@@ -1,0 +1,6 @@
+variant	id	label	family	wallpaper_blur	legacy
+Island	island	浮岛	Island	false	true
+Deck	deck	调音台	Deck	false	true
+Index	index	索引	Index	false	true
+Frost	frost	霜璃	Island	true	false
+Liquid	liquid	液态	Island	false	false

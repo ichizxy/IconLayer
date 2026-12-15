@@ -1,5 +1,6 @@
 //! Drive the real cache with a controllable image STA and monotonic clock.
 use super::*;
+use std::time::Duration;
 
 fn job(requests: &Requests) -> (u64, Key) {
     let (epoch, Request::Image(key, _)) = requests.try_recv().unwrap() else {
@@ -18,6 +19,113 @@ fn fail(requests: &Requests, replies: &Replies, expected: Key) {
         kind: Kind::Fallback,
     };
     replies.send((epoch, Reply::Image(missing))).unwrap();
+}
+
+#[test]
+fn a_relisted_miss_retries_at_its_original_deadline_on_the_new_row_only() {
+    let (mut images, requests, replies) = cache(1);
+    let now = Instant::now();
+    images.get(0, 48);
+    fail(&requests, &replies, (0, 48));
+    assert!(images.poll_at(now));
+    let old = images.sources[0].clone();
+    images.replace(
+        vec![Bound::item("added".into(), None), old],
+        &[None, Some(0)],
+    );
+    assert_eq!(images.kind(0, 48), None);
+    assert_eq!(images.kind(1, 48), Some(Kind::Fallback));
+    images.schedule.show([(1, 48)]);
+    images.get(1, 48);
+    assert!(!images.poll_at(now + Duration::from_millis(299)));
+    assert!(requests.try_recv().is_err());
+    assert!(!images.poll_at(now + Duration::from_millis(300)));
+    assert_eq!(job(&requests).1, (1, 48));
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+fn failed_refresh_batch_releases_capacity_even_without_a_pixel_change() {
+    let (mut images, requests, replies) = cache(MAX_JOBS + 1);
+    for id in 0..MAX_JOBS {
+        images.get(id, 48);
+        let (epoch, key) = job(&requests);
+        replies.send((epoch, reply(key))).unwrap();
+    }
+    assert!(images.poll());
+    let serial = images.serial;
+    images.refresh(None);
+    for id in 0..=MAX_JOBS {
+        images.get(id, 48);
+    }
+    for id in 0..MAX_JOBS {
+        fail(&requests, &replies, (id, 48));
+    }
+    assert!(requests.try_recv().is_err());
+    assert!(images.poll());
+    assert_eq!(images.serial, serial);
+    assert_eq!(images.bytes, MAX_JOBS * 4);
+    assert_eq!(images.schedule.next_retry(), None);
+    assert!(!images.poll());
+    for id in 0..=MAX_JOBS {
+        images.get(id, 48);
+    }
+    assert_eq!(job(&requests).1, (MAX_JOBS, 48));
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+fn a_failed_refresh_releases_the_last_cache_slot_for_the_next_visible_row() -> AppResult<()> {
+    use desktop_core::image_schedule::MAX_IMAGES;
+
+    let desktop = Desktop::new(vec![Screen {
+        id: "cache".into(),
+        work: Rect {
+            right: 320,
+            bottom: 240,
+            ..Default::default()
+        },
+        physical_dpi: 96,
+        dpi: 96,
+        line_px: 16,
+        labels: vec![vec!["A".into()], vec!["B".into()]],
+        checkboxes: false,
+    }])?;
+    let frames = [desktop.icon_frame(0), desktop.icon_frame(1)];
+    let px = frames[0].image_size;
+    let (mut images, requests, replies) = cache(MAX_IMAGES);
+    // Warm every slot except B. A already has good pixels to retain.
+    for id in (0..MAX_IMAGES).filter(|&id| id != 1) {
+        images.get(id, px);
+        let (epoch, key) = job(&requests);
+        replies.send((epoch, reply(key))).unwrap();
+        if images.schedule.pending().len() == MAX_JOBS {
+            assert!(images.poll());
+        }
+    }
+    images.poll();
+    assert_eq!(images.ready.len(), MAX_IMAGES - 1);
+    let serial = images.serial(0, px);
+    images.refresh(None);
+    images.prepare(&frames);
+    fail(&requests, &replies, (0, px));
+    assert!(requests.try_recv().is_err());
+    assert!(
+        images.poll(),
+        "B needs a refill after A retained its old pixels"
+    );
+    assert_eq!(images.serial(0, px), serial);
+    assert_eq!(images.schedule.next_retry(), None);
+    assert!(!images.poll());
+    images.prepare(&frames);
+    let (epoch, key) = job(&requests);
+    assert_eq!(key, (1, px));
+    replies.send((epoch, reply(key))).unwrap();
+    assert!(images.poll());
+    assert_eq!(images.kind(1, px), Some(Kind::Icon));
+    assert_eq!(images.ready.len(), MAX_IMAGES);
+    assert!(requests.try_recv().is_err());
+    Ok(())
 }
 
 #[test]
@@ -74,7 +182,7 @@ fn hidden_miss_waits_and_permanent_failure_stops_until_refresh() {
     let (mut images, requests, replies) = cache(1);
     let key = (0, 48);
     let now = Instant::now();
-    images.visible.insert(key);
+    images.schedule.show([key]);
     images.get(0, 48);
     fail(&requests, &replies, key);
     images.poll_at(now);
@@ -83,8 +191,8 @@ fn hidden_miss_waits_and_permanent_failure_stops_until_refresh() {
     let later = now + Duration::from_secs(10);
     assert!(!images.poll_at(later));
     assert!(requests.try_recv().is_err());
-    assert!(images.next_retry.is_none());
-    images.visible.insert(key);
+    assert!(images.schedule.next_retry().is_none());
+    images.schedule.show([key]);
     images.get(0, 48);
     assert!(!images.poll_at(later));
     fail(&requests, &replies, key);
@@ -99,7 +207,7 @@ fn hidden_miss_waits_and_permanent_failure_stops_until_refresh() {
         images.get(0, 48);
         assert_eq!(images.serial(0, 48), serial);
         assert!(requests.try_recv().is_err());
-        assert!(images.next_retry.is_none());
+        assert!(images.schedule.next_retry().is_none());
     }
     images.refresh(None);
     images.get(0, 48);
@@ -117,7 +225,7 @@ fn retries_share_the_queue_limit_and_cannot_fill_a_new_file_version() -> AppResu
     std::fs::write(&file, b"first").map_err(|e| e.to_string())?;
     images.sources[0] = Bound::capture(&file)?;
     let key = (0, 48);
-    images.visible.insert(key);
+    images.schedule.show([key]);
     images.get(0, 48);
     fail(&requests, &replies, key);
     let now = Instant::now();
@@ -127,12 +235,12 @@ fn retries_share_the_queue_limit_and_cannot_fill_a_new_file_version() -> AppResu
     }
     let due = now + Duration::from_secs(1);
     assert!(!images.poll_at(due));
-    assert_eq!(images.pending.len(), MAX_JOBS);
-    assert!(!images.pending.contains(&key));
+    assert_eq!(images.schedule.pending().len(), MAX_JOBS);
+    assert!(!images.schedule.pending().contains(&key));
     let (epoch, other) = job(&requests);
     replies.send((epoch, reply(other))).unwrap();
     images.poll_at(due);
-    assert_eq!(images.pending.len(), MAX_JOBS);
+    assert_eq!(images.schedule.pending().len(), MAX_JOBS);
     for id in 2..=MAX_JOBS {
         assert_eq!(job(&requests).1, (id, 48));
     }
@@ -146,7 +254,7 @@ fn retries_share_the_queue_limit_and_cannot_fill_a_new_file_version() -> AppResu
     assert_ne!(old, new);
     replies.send((old, reply(retry))).unwrap();
     assert!(!images.poll_at(due));
-    assert!(images.pending.contains(&fresh));
+    assert!(images.schedule.pending().contains(&fresh));
     assert_eq!(images.bytes, 0);
     replies.send((new, reply(fresh))).unwrap();
     assert!(images.poll_at(due));

@@ -2,9 +2,10 @@
 //! A rename is a second user decision, never an implicit undo of creation.
 use super::*;
 use crate::{
-    menu::Action,
+    command::{Action, FileTarget, Request},
     operations::{Command, Outcome, cut_ids},
 };
+use file_policy::completion::{Completion, Rescan};
 use std::path::Path;
 
 pub(super) struct PendingRename {
@@ -15,44 +16,104 @@ pub(super) struct PendingRename {
 }
 
 impl Surface {
-    pub(super) fn execute(&self, action: Action, root: &Bound, revision: u64) -> AppResult<()> {
-        self.execute_request(action, root, revision, None)
+    /// A click or automation request has already identified one exact item.
+    pub(super) fn perform_item(&self, action: Action, item: Bound) {
+        self.perform(Mode::direct(action), || {
+            let (dir, revision) = {
+                let s = self.state.borrow();
+                (s.root(), s.revision)
+            };
+            self.dispatch(Request::bind(action, &dir, &[item], revision), None)
+        });
     }
 
-    pub(super) fn execute_request(
+    pub(super) fn open_selection(
         &self,
-        action: Action,
-        root: &Bound,
-        revision: u64,
-        request: Option<(containers::Context, &[Bound], POINT)>,
+        names: &[Bound],
+        mut open: impl FnMut(&Bound) -> AppResult<shell::Invocation>,
     ) -> AppResult<()> {
+        names.iter().try_for_each(Bound::validate)?;
+        for name in names {
+            // Dismissing the chooser stops the batch, just like a failed
+            // launch, but leaves the surface ready without an error.
+            if self.activity.closed() || open(name)? == shell::Invocation::Cancelled {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-modal entry points bind the current selection once. A popup
+    /// already has its own snapshot and calls dispatch directly.
+    pub(super) fn perform_action(&self, action: Action) {
+        self.perform(Mode::direct(action), || {
+            let (root, revision) = {
+                let s = self.state.borrow();
+                (s.root(), s.revision)
+            };
+            self.execute(action, &root, revision)
+        });
+    }
+
+    pub(super) fn execute(&self, action: Action, root: &Bound, revision: u64) -> AppResult<()> {
+        let items = if action.uses_selection() {
+            self.state.borrow().targets()
+        } else {
+            Vec::new()
+        };
+        self.dispatch(Request::bind(action, root, &items, revision), None)
+    }
+
+    pub(super) fn dispatch(
+        &self,
+        request: Request<'_>,
+        shelf: Option<(containers::Context, POINT)>,
+    ) -> AppResult<()> {
+        let Request {
+            action,
+            items,
+            dir: root,
+            revision,
+        } = request;
         if crate::check::isolated() {
             crate::menu::probe::integration::commit(action, self.state.borrow().items.len());
         }
         match action {
             Action::Shelf(command) => {
-                let (ctx, items, at) = request.ok_or("收纳请求已过期")?;
+                let (ctx, at) = shelf.ok_or("收纳请求已过期")?;
                 self.shelf_action(command, ctx, items, at)
             }
-            Action::File(cmd) => {
-                let items = if matches!(
-                    cmd,
-                    Command::Paste | Command::PasteLink | Command::Undo | Command::Redo
-                ) {
-                    Vec::new()
-                } else {
-                    self.state.borrow().targets()
-                };
-                self.file_command(cmd, &items, root, revision)
+            Action::File(cmd) => self.file_command(cmd, items, root, revision),
+            Action::Open => self.open_selection(items, |name| {
+                shell::activate(self.dialog_owner(), name, || {
+                    self.check_operation(revision)?;
+                    // Binding the default command can pump WM_ENABLE.
+                    if !unsafe { IsWindowEnabled(self.hwnd) }.as_bool() {
+                        return Err("窗口不可用".into());
+                    }
+                    Ok(())
+                })
+            }),
+            Action::Properties => {
+                self.check_operation(revision)?;
+                menu::properties(self.dialog_owner(), items, root, &|| {
+                    self.check_operation(revision)
+                })
+            }
+            Action::CancelCut => {
+                let result = self.files.cancel_cut();
+                self.refresh_cut();
+                result
             }
             Action::Refresh => self.rescan(true),
             Action::Settings => self.show_settings(revision),
-            Action::CustomizeIcon => self.customize_icon(revision),
+            Action::CustomizeIcon => self.customize_icon(items, revision),
             Action::ByName => self.arrange(LayoutAction::Sort(Sort::Name)),
             Action::ByType => self.arrange(LayoutAction::Sort(Sort::Type)),
             Action::Layout(action) => self.arrange(action),
             Action::New(kind) => {
-                let created = kind.create(root)?;
+                self.check_operation(revision)?;
+                let created = crate::operations::create::in_directory(kind, root)?;
                 self.files.clear_history();
                 {
                     let mut state = self.state.borrow_mut();
@@ -101,7 +162,7 @@ impl Surface {
         }
     }
 
-    pub(super) fn file_command(
+    fn file_command(
         &self,
         cmd: Command,
         items: &[Bound],
@@ -109,19 +170,14 @@ impl Surface {
         revision: u64,
     ) -> AppResult<()> {
         self.check_operation(revision)?;
-        let layout = match cmd {
-            Command::Undo => Some(LayoutAction::Undo),
-            Command::Redo => Some(LayoutAction::Redo),
-            _ => None,
-        };
-        if let Some(action) = layout
-            && self.state.borrow().desktop.can_apply(action)
+        if let Some(action) =
+            cmd.preferred_layout(|action| self.state.borrow().desktop.can_apply(action))
         {
             return self.arrange(action);
         }
         if !self.files.available(cmd, items, dir) {
             self.refresh_cut();
-            if matches!(cmd, Command::Undo | Command::Redo) {
+            if matches!(cmd.target(), FileTarget::History(_)) {
                 return Err(self.files.history_error(cmd).into());
             }
             return Err("当前项目不支持此操作".into());
@@ -238,42 +294,28 @@ impl Surface {
         let result = self
             .files
             .execute(cmd, items, dir, rename, &|| self.check_operation(revision));
-        if matches!(cmd, Command::Paste | Command::PasteLink) {
-            self.finish_paste(result)
-        } else {
-            self.finish_file(result, !matches!(cmd, Command::Copy | Command::Cut))
-        }
-    }
-
-    pub(super) fn finish_paste(&self, result: AppResult<Outcome>) -> AppResult<()> {
-        self.finish_file_with(result, true, true)
+        self.finish_file(Completion::command(cmd), result)
     }
 
     // A disk operation and the following reflow have distinct outcomes. Pass
     // the receipt through before a fatal scan retires the interactive surface.
-    pub(super) fn finish_file(&self, result: AppResult<Outcome>, sync: bool) -> AppResult<()> {
-        self.finish_file_with(result, sync, false)
-    }
-
-    fn finish_file_with(
+    pub(super) fn finish_file(
         &self,
+        completion: Completion,
         result: AppResult<Outcome>,
-        sync: bool,
-        paste: bool,
     ) -> AppResult<()> {
-        if sync && result.as_ref().is_ok_and(Outcome::changed) {
+        let receipt = result.as_ref().ok();
+        let rescan = completion.rescan(receipt);
+        if rescan == Rescan::AfterChange {
             self.state.borrow_mut().desktop.clear_history();
         }
         self.refresh_cut();
-        // Sync actual disk state even after partial or uncertain results.
-        if sync && !self.closed.get() {
-            self.rescan_after(true, result.as_ref().ok())?;
+        if rescan != Rescan::None && !self.activity.closed() {
+            self.rescan_after(receipt)?;
         }
-        let outcome = result?;
-        if paste && !self.closed.get() && self.files.show_paste_report(&outcome)? {
-            return Ok(());
-        }
-        if outcome.needs_report() {
+        if let Some(outcome) = completion.summary(result?, !self.activity.closed(), |out| {
+            self.files.show_paste_report(out)
+        })? {
             return Err(format!("{}。", Self::file_summary(&outcome)));
         }
         Ok(())
@@ -319,4 +361,35 @@ fn partial_file_summary_separates_failures_from_untouched_items() {
         ..Default::default()
     };
     assert!(!cancelled.needs_report());
+}
+
+#[test]
+fn publication_and_external_reports_skip_relist_but_a_local_error_does_not() -> AppResult<()> {
+    crate::check::menus::process::private_test(|| {
+        use std::fs;
+        let dir = crate::fixture::fresh_dir("sync")?;
+        let primary = dir.join("primary");
+        let public = dir.join("public");
+        fs::create_dir(&primary).unwrap();
+        fs::create_dir(&public).unwrap();
+        let app = Window::isolated_roots(&primary, &public, vec![])?;
+        let added = primary.join("new.txt");
+        fs::write(&added, b"new").unwrap();
+        let listed = || app.state.borrow().items.iter().any(|i| i.source == added);
+
+        // Inject only the receipts: no system clipboard or live recycle bin.
+        for cmd in [Command::Copy, Command::Cut] {
+            app.finish_file(Completion::command(cmd), Ok(Outcome::done(1)))?;
+            assert!(!listed());
+        }
+        app.state.borrow_mut().external_result = Some(Ok(Outcome::done(1)));
+        app.finish_external_drop();
+        assert!(app.state.borrow().external_result.is_none());
+        assert!(!listed());
+
+        let lost = app.finish_file(Completion::Local, Err("操作已失效".into()));
+        assert_eq!(lost.unwrap_err(), "操作已失效");
+        assert!(listed());
+        Ok(())
+    })
 }

@@ -6,10 +6,6 @@ use ui_core::{
     scene::{Node, Projection},
 };
 
-pub(super) fn native(r: Rect) -> RECT {
-    rect(r.left, r.top, r.right, r.bottom)
-}
-
 pub(super) fn center(r: RECT) -> (i32, i32) {
     ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
 }

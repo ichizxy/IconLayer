@@ -1,6 +1,7 @@
 //! Shell namespace + UI STA. Resolve icons and previews on a separate STA.
 //! Requests belong to an immutable snapshot and size, not a grid location.
 mod custom;
+pub(crate) mod invoke;
 pub(crate) mod native;
 mod objects;
 mod overlay;
@@ -12,9 +13,12 @@ use crate::{
     pixels::{Dib, Image},
     snapshot::{self, Bound},
 };
+use desktop_core::image_schedule::{
+    IMAGE_BYTES, Invalidation, Key, MAX_JOBS, Placement, Reload, Schedule, placement,
+};
 pub use objects::*;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::OsString,
     sync::{
         Arc,
@@ -22,7 +26,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -89,7 +93,6 @@ pub fn visibility() -> snapshot::Visibility {
     }
 }
 
-type Key = (usize, i32);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     Icon,
@@ -102,21 +105,11 @@ struct Loaded {
     badge: overlay::Patch,
     kind: Kind,
 }
-const MAX_JOBS: usize = 256;
-const MAX_IMAGES: usize = 8192;
-const IMAGE_BYTES: usize = 64 << 20;
 
 struct Cached {
     value: Loaded,
     serial: u64,
     reload: Reload,
-}
-
-#[derive(Clone, Copy)]
-enum Reload {
-    Idle,
-    Now,
-    Retry { at: Instant, step: usize },
 }
 
 enum Request {
@@ -148,13 +141,10 @@ pub struct Images {
     fallback: Image,
     custom: Option<AppResult<Store>>,
     badges: bool,
-    pending: HashSet<Key>,
+    schedule: Schedule,
     ready: HashMap<Key, Cached>,
     bytes: usize,
     serial: u64,
-    visible: HashSet<Key>,
-    queue_full: bool,
-    next_retry: Option<Instant>,
     sources: Vec<Bound>,
     generation: Arc<AtomicU64>,
     thumbnails: Arc<AtomicBool>,
@@ -258,13 +248,10 @@ impl Images {
             tx: None,
             worker: None,
             rx: mpsc::channel().1,
-            pending: HashSet::new(),
+            schedule: Schedule::default(),
             ready: HashMap::new(),
             bytes: 0,
             serial: 0,
-            visible: HashSet::new(),
-            queue_full: false,
-            next_retry: None,
         })
     }
 
@@ -406,23 +393,18 @@ impl Images {
             tx: Some(tx),
             worker: Some(worker),
             rx,
-            pending: HashSet::new(),
+            schedule: Schedule::default(),
             ready: HashMap::new(),
             bytes: 0,
             serial: 0,
-            visible: HashSet::new(),
-            queue_full: false,
-            next_retry: None,
         })
     }
 
     // One STA per surface. Revision checks both before decoding and
     // before installation protect even a reused (row, size) cache key.
-    fn cancel_requests(&mut self) {
+    fn cancel_requests(&mut self, reason: Invalidation) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        self.pending.clear();
-        self.queue_full = false;
-        self.next_retry = None;
+        self.schedule.invalidate(reason);
     }
 
     // A fresh Shell read invalidates jobs, not the pixels currently on screen.
@@ -431,7 +413,7 @@ impl Images {
         if self.tx.is_none() {
             return;
         }
-        self.cancel_requests();
+        self.cancel_requests(Invalidation::Refresh);
         if let Some(enabled) = thumbnails {
             self.thumbnails.store(enabled, Ordering::Release);
         }
@@ -444,11 +426,10 @@ impl Images {
     }
 
     pub fn replace(&mut self, sources: Vec<Bound>, mapping: &[Option<usize>]) {
-        self.cancel_requests();
+        self.cancel_requests(Invalidation::Replace);
         if let Some(bin) = &mut self.bin {
             bin.rebind(&sources);
         }
-        self.visible.clear();
         self.bytes = 0;
         let mut old = std::mem::take(&mut self.ready);
         let mut remap = HashMap::new();
@@ -473,32 +454,14 @@ impl Images {
     }
 
     fn request(&mut self, key: Key) {
-        if let Some(entry) = self.ready.get(&key) {
-            match entry.reload {
-                Reload::Idle => return,
-                Reload::Now => {}
-                Reload::Retry { at, .. } => {
-                    // A previously hidden or remapped row may be visible again.
-                    if self.visible.contains(&key) && !self.pending.contains(&key) {
-                        self.wake_at(at);
-                    }
-                    return;
-                }
-            }
+        let reload = self.ready.get(&key).map(|entry| entry.reload);
+        if self.schedule.request(key, self.ready.len(), reload) {
+            self.enqueue(key);
         }
-        self.enqueue(key);
     }
 
-    // Bound all work ahead of the one STA, including decoded results that
-    // have not been installed yet. A full queue never blocks window input.
+    // Only admitted requests and due retries reach the STA.
     fn enqueue(&mut self, key: Key) {
-        if self.pending.len() >= MAX_JOBS
-            || self.pending.contains(&key)
-            || (self.ready.len() + self.pending.len() >= MAX_IMAGES
-                && !self.ready.contains_key(&key))
-        {
-            return;
-        }
         if let Some(tx) = &self.tx {
             let generation = self.generation.load(Ordering::Relaxed);
             let is_bin = self.bin.as_ref().is_some_and(|bin| bin.row == Some(key.0));
@@ -525,22 +488,17 @@ impl Images {
                 Request::Image(key, target.clone())
             };
             match tx.try_send((generation, request)) {
-                Ok(()) => {
-                    self.pending.insert(key);
-                }
-                // Superseded jobs can still be in the worker's queue even
-                // after pending was cleared by a directory change.
-                Err(TrySendError::Full(_)) => self.queue_full = true,
+                Ok(()) => self.schedule.submitted(key),
+                Err(TrySendError::Full(_)) => self.schedule.blocked(),
                 Err(TrySendError::Disconnected(_)) => {}
             }
         }
     }
 
     pub(crate) fn prepare(&mut self, frames: &[crate::model::Frame]) {
-        self.visible.clear();
-        self.visible
-            .extend(frames.iter().map(|f| (f.id, f.image_size)));
-        if self.ready.len() + self.pending.len() >= MAX_IMAGES {
+        self.schedule
+            .show(frames.iter().map(|f| (f.id, f.image_size)));
+        if self.schedule.at_capacity(self.ready.len()) {
             self.reclaim();
         }
         // Refill even when the dirty rectangle does not intersect these
@@ -552,7 +510,7 @@ impl Images {
 
     fn reclaim(&mut self) {
         self.ready.retain(|key, entry| {
-            if self.visible.contains(key) {
+            if self.schedule.visible().contains(key) {
                 true
             } else {
                 self.bytes -= entry.value.bytes();
@@ -590,10 +548,6 @@ impl Images {
         }
     }
 
-    fn wake_at(&mut self, at: Instant) {
-        self.next_retry = Some(self.next_retry.map_or(at, |next| next.min(at)));
-    }
-
     fn missing(&mut self, key: Key, now: Instant) -> Reload {
         if let Some(bin) = &mut self.bin
             && bin.row == Some(key.0)
@@ -601,47 +555,11 @@ impl Images {
             bin.force = true;
             return Reload::Idle;
         }
-        let step = match self.ready.get(&key) {
-            Some(old) if old.value.image.is_some() => return Reload::Idle,
-            Some(Cached {
-                reload: Reload::Retry { step, .. },
-                ..
-            }) => step + 1,
-            _ => 0,
-        };
-        const DELAYS: [Duration; 2] = [Duration::from_millis(300), Duration::from_secs(2)];
-        let Some(delay) = DELAYS.get(step) else {
+        let old = self.ready.get(&key);
+        if old.is_some_and(|entry| entry.value.image.is_some()) {
             return Reload::Idle;
-        };
-        let at = now + *delay;
-        self.wake_at(at);
-        Reload::Retry { at, step }
-    }
-
-    // The existing image timer can dispatch a retry directly, without a
-    // paint. Deadlines belong to cached versions, not reusable row numbers.
-    fn retry_visible(&mut self, now: Instant) {
-        if self.next_retry.is_none_or(|at| at > now) || self.pending.len() >= MAX_JOBS {
-            return;
         }
-        let mut next = None;
-        let mut due = Vec::new();
-        for (&key, entry) in &self.ready {
-            if let Reload::Retry { at, .. } = entry.reload
-                && self.visible.contains(&key)
-                && !self.pending.contains(&key)
-            {
-                if at <= now && due.len() < MAX_JOBS - self.pending.len() {
-                    due.push(key);
-                } else {
-                    next = Some(next.map_or(at, |t: Instant| t.min(at)));
-                }
-            }
-        }
-        self.next_retry = next;
-        for key in due {
-            self.enqueue(key);
-        }
+        self.schedule.missed(now, old.map(|entry| entry.reload))
     }
 
     pub fn poll(&mut self) -> bool {
@@ -649,8 +567,8 @@ impl Images {
     }
 
     fn poll_at(&mut self, now: Instant) -> bool {
-        let mut changed = std::mem::take(&mut self.queue_full);
-        let saturated = self.pending.len() == MAX_JOBS;
+        let pressure = self.schedule.begin_poll();
+        let mut changed = false;
         while let Ok((epoch, reply)) = self.rx.try_recv() {
             if epoch != self.generation.load(Ordering::Relaxed) {
                 continue;
@@ -659,7 +577,7 @@ impl Images {
                 Reply::Image(entry) => entry,
                 Reply::BinIcon(entry, full) => {
                     if self.bin.as_ref().is_none_or(|bin| bin.occupied != full) {
-                        changed |= self.pending.remove(&entry.key);
+                        changed |= self.schedule.finish(entry.key);
                         continue;
                     }
                     entry
@@ -669,7 +587,7 @@ impl Images {
                     continue;
                 }
             };
-            if !self.pending.remove(&entry.key) {
+            if !self.schedule.finish(entry.key) {
                 continue;
             }
             let mut reload = Reload::Idle;
@@ -680,30 +598,34 @@ impl Images {
                     continue;
                 }
             }
-            let old_bytes = self
-                .ready
-                .get(&entry.key)
-                .map_or(0, |old| old.value.bytes());
-            if self.bytes - old_bytes + entry.bytes() > IMAGE_BYTES {
+            let cost = entry.bytes();
+            let plan = |cache: &Self| {
+                let old = cache.ready.get(&entry.key).map(|old| old.value.bytes());
+                placement(cache.bytes, old, cost)
+            };
+            let mut slot = plan(self);
+            if !matches!(slot, Placement::Install { .. }) {
                 self.reclaim();
+                slot = plan(self);
             }
-            if let Some(old) = self.ready.get_mut(&entry.key) {
-                if self.bytes - old.value.bytes() + entry.bytes() > IMAGE_BYTES {
-                    old.reload = Reload::Idle;
+            match slot {
+                Placement::Keep => {
+                    self.ready.get_mut(&entry.key).unwrap().reload = Reload::Idle;
                     continue;
                 }
-                self.bytes -= old.value.bytes();
+                Placement::Fallback => {
+                    entry.image = None;
+                    entry.badge = Default::default();
+                    entry.kind = Kind::Fallback;
+                }
+                Placement::Install { bytes } => {
+                    self.bytes = bytes;
+                    // Use the current setting, not the one at dispatch.
+                    if !self.badges {
+                        entry.toggle_badge();
+                    }
+                }
             }
-            if self.bytes + entry.bytes() > IMAGE_BYTES {
-                entry.image = None;
-                entry.badge = Default::default();
-                entry.kind = Kind::Fallback;
-            } else if !self.badges {
-                // Apply the current setting, not a stale value captured
-                // when a request was queued on the image STA.
-                entry.toggle_badge();
-            }
-            self.bytes += entry.bytes();
             self.serial += 1;
             self.ready.insert(
                 entry.key,
@@ -716,10 +638,11 @@ impl Images {
             changed = true;
         }
         self.poll_bin();
-        self.retry_visible(now);
-        // A whole refresh batch may fail without changing any pixel. In
-        // that case prepare() still has to submit the next visible batch.
-        changed || (saturated && self.pending.len() < MAX_JOBS)
+        let entries = self.ready.iter().map(|(&key, entry)| (key, entry.reload));
+        for key in self.schedule.retries(now, entries) {
+            self.enqueue(key);
+        }
+        self.schedule.needs_refill(pressure, self.ready.len()) || changed
     }
 
     // Split cancellation from the COM-aware wait. The window must release
@@ -773,13 +696,10 @@ fn a_late_thumbnail_cannot_clear_a_new_request_or_overwrite_new_pixels() {
         badges: true,
         sources: vec![Bound::item("old".into(), None)],
         bin: None,
-        pending: HashSet::new(),
+        schedule: Schedule::default(),
         ready: HashMap::new(),
         bytes: 0,
         serial: 0,
-        visible: HashSet::new(),
-        queue_full: false,
-        next_retry: None,
         tx: Some(tx),
         rx,
         generation: Arc::new(AtomicU64::new(0)),
@@ -794,7 +714,7 @@ fn a_late_thumbnail_cannot_clear_a_new_request_or_overwrite_new_pixels() {
     assert_ne!(old, new);
     send.send((old, Reply::Image(thumbnail(0xFF0000)))).unwrap();
     assert!(!cache.poll());
-    assert!(cache.pending.contains(&(0, 72)));
+    assert!(cache.schedule.pending().contains(&(0, 72)));
     send.send((new, Reply::Image(thumbnail(0xFF)))).unwrap();
     send.send((old, Reply::Image(thumbnail(0xFF0000)))).unwrap();
     assert!(cache.poll());

@@ -1,9 +1,9 @@
-//! Local, synchronous menus. Only stable IDs leave this session; the window
-//! owns the current selection, history and commit/rollback.
+//! Synchronous host menus. Only stable shelf commands leave this session.
 use super::{Mode, manager, presenter};
+pub(crate) use crate::shelf::{Command, History};
 use crate::{
     AppResult,
-    shelf::{Layout, PanelId, TabId, Workspace},
+    shelf::{Layout, PanelId, Workspace},
 };
 use windows::Win32::{
     Foundation::{HWND, POINT},
@@ -19,32 +19,6 @@ pub(crate) enum Scope {
     Manage,
     Collect { allow_release: bool },
     Panel(PanelId),
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct History {
-    pub undo: bool,
-    pub redo: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Command {
-    /// Only Collect supplies items for the new container.
-    Create(Layout),
-    Collect(TabId),
-    Release,
-    Edit(PanelId),
-    NewTab(PanelId),
-    /// Also expand and raise the target, even for its current tab.
-    Activate(TabId),
-    Detach(TabId),
-    RemoveTab(TabId),
-    Convert(PanelId, Layout),
-    Lock(PanelId, bool),
-    Collapse(PanelId, bool),
-    Dissolve(PanelId),
-    Undo,
-    Redo,
 }
 
 pub(crate) fn choose(

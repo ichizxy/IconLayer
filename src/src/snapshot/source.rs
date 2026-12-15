@@ -4,6 +4,7 @@ use super::*;
 use crate::live;
 mod inventory;
 use std::{
+    collections::{HashMap, HashSet},
     os::windows::fs::MetadataExt,
     sync::{Arc, Mutex},
 };

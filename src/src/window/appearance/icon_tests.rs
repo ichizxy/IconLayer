@@ -204,7 +204,7 @@ fn invoke(app: &Window, step: Step) -> AppResult<()> {
     if let Some(err) = app.last_error.take() {
         return Err(err);
     }
-    assert_eq!(app.mode.get(), Mode::Idle);
+    assert!(app.activity.ready());
     assert!(!app.state.borrow().settings_open);
     RESULT.take().ok_or("没有进入图标编辑器")?
 }

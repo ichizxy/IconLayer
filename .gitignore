@@ -1,4 +1,5 @@
 target/
+/dist/
 /参考代码/
 /work/
 .env

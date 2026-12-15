@@ -1,53 +1,20 @@
 //! File verbs are application intents, never raw Shell offsets. Keep the
 //! other native commands, including lazy submenu branches, on their provider.
 use super::*;
+use crate::command::FileTarget;
 use crate::operations::{Command, Operations};
-use Command::*;
+use file_policy::menu::{self as file_menu, Change, Provider as FileVerb};
+pub(super) use file_policy::menu::{command, prohibited};
 use windows::core::HSTRING;
 
 #[cfg(test)]
 mod bin_tests;
 
-pub(super) fn command(verb: &str) -> Option<Command> {
-    Some(match verb {
-        "copy" => Copy,
-        "cut" => Cut,
-        "paste" => Paste,
-        "pastelink" => PasteLink,
-        "delete" => Recycle,
-        "rename" => Rename,
-        "undo" => Undo,
-        "redo" => Redo,
-        _ => return None,
-    })
-}
-
-pub(super) fn tag(cmd: Command) -> &'static str {
-    match cmd {
-        Copy => "copy",
-        Cut => "cut",
-        Paste => "paste",
-        PasteLink => "pastelink",
-        Recycle => "delete",
-        Permanent => "permanent",
-        Rename => "rename",
-        Undo => "undo",
-        Redo => "redo",
-    }
-}
-
-pub(super) fn label(cmd: Command) -> &'static str {
-    match cmd {
-        Copy => "复制(&C)\tCtrl+C",
-        Cut => "剪切(&T)\tCtrl+X",
-        Paste => "粘贴(&P)\tCtrl+V",
-        PasteLink => "粘贴快捷方式(&L)\tCtrl+Alt+V",
-        Rename => "重命名(&A)\tF2",
-        Recycle => "删除(&D)\tDel",
-        Permanent => "永久删除\tShift+Del",
-        Undo => "撤销(&U)\tCtrl+Z",
-        Redo => "重做(&D)\tCtrl+Y",
-    }
+#[test]
+fn provider_verbs_cannot_request_permanent_deletion() {
+    assert_eq!(command("delete"), Some(Command::Recycle));
+    assert_eq!(command("permanent"), None);
+    assert_eq!(command("Shift+Del"), None);
 }
 
 pub(super) struct Policy {
@@ -60,23 +27,13 @@ pub(super) struct Policy {
 }
 impl Policy {
     pub fn new(req: &Request<'_>, ops: &Operations, view: Arrangement) -> Self {
-        let mut choices = Vec::new();
         let blank = req.items.is_empty();
-        if !blank {
-            for cmd in [Cut, Copy, Recycle, Rename] {
-                choices.push((cmd, ops.available(cmd, req.items, req.dir)));
-            }
-        }
-        let folder = match req.items {
-            [] => Some(req.dir),
-            [i] if i.version.is_some_and(|v| v.is_directory()) => Some(i),
-            _ => None,
-        };
-        if let Some(parent) = folder {
-            for cmd in [Paste, PasteLink] {
-                choices.push((cmd, ops.available(cmd, &[], parent)));
-            }
-        }
+        let folder = crate::command::paste_destination(req.dir, req.items);
+        let choices = file_menu::choices(
+            blank,
+            |cmd| ops.available(cmd, req.items, req.dir),
+            |cmd| folder.map(|parent| ops.available(cmd, &[], parent)),
+        );
         let mut policy = Self {
             choices,
             view,
@@ -88,53 +45,44 @@ impl Policy {
         policy.offer_history(|cmd| ops.history_kind(cmd));
         policy
     }
-    // The private file history has one direction. Use a single observation
-    // for availability and caption; layout takes priority per shortcut.
     pub(super) fn offer_history(&mut self, kind: impl Fn(Command) -> Option<Command>) {
-        if !self.blank || self.file_history.is_some() {
+        let available = |action| match action {
+            crate::model::LayoutAction::Undo => self.view.undo,
+            crate::model::LayoutAction::Redo => self.view.redo,
+            _ => false,
+        };
+        let Some((cmd, change)) =
+            file_menu::offer_history(&mut self.choices, self.blank, available, kind)
+        else {
             return;
-        }
-        for (cmd, layout) in [(Undo, self.view.undo), (Redo, self.view.redo)] {
-            if layout {
-                continue;
-            }
-            let noun = match kind(cmd) {
-                Some(Rename) => "重命名",
-                Some(Cut) => "移动",
-                Some(Copy) => "复制",
-                Some(PasteLink) => "粘贴快捷方式",
-                Some(Recycle) => "移入回收站",
-                Some(Paste) => "粘贴",
-                _ => continue,
-            };
-            let title = if cmd == Undo {
-                format!("撤销{noun}(&U)\tCtrl+Z")
-            } else {
-                format!("重做{noun}(&D)\tCtrl+Y")
-            };
-            self.file_history = Some((cmd, title));
-            self.choices.push((cmd, true));
-            break;
-        }
+        };
+        let noun = match change {
+            Change::Rename => "重命名",
+            Change::Move => "移动",
+            Change::Copy => "复制",
+            Change::Shortcut => "粘贴快捷方式",
+            Change::Recycle => "移入回收站",
+            Change::Paste => "粘贴",
+        };
+        let shortcut = shortcuts::file_binding(cmd).key;
+        let title = if cmd == Command::Undo {
+            format!("撤销{noun}(&U)\t{shortcut}")
+        } else {
+            format!("重做{noun}(&D)\t{shortcut}")
+        };
+        self.file_history = Some((cmd, title));
     }
     pub fn title(&self, cmd: Command) -> &str {
         match &self.file_history {
             Some((direction, title)) if *direction == cmd => title,
-            _ => label(cmd),
+            _ => shortcuts::file_binding(cmd).title,
         }
     }
     pub fn history(&self) -> Option<Command> {
-        [Undo, Redo].into_iter().find(|&cmd| self.enabled(cmd))
+        file_menu::history(&self.choices)
     }
     pub fn replacement_enabled(&self, cmd: Command, source_enabled: bool) -> Option<bool> {
-        if matches!(cmd, Undo | Redo) {
-            return None;
-        }
-        let (_, allowed) = self.choices.iter().find(|&&(c, _)| c == cmd)?;
-        Some(*allowed && (source_enabled || matches!(cmd, Paste | PasteLink)))
-    }
-    pub fn enabled(&self, cmd: Command) -> bool {
-        self.choices.contains(&(cmd, true))
+        file_menu::replacement_enabled(&self.choices, cmd, source_enabled)
     }
 }
 
@@ -170,15 +118,6 @@ pub(super) fn verify_empty(
     Ok(())
 }
 
-// A shell history verb targets the global undo stack; it never authorizes
-// the application-owned file history, even if displayed text matches.
-pub(super) fn prohibited(verb: Option<&str>, strict: bool) -> bool {
-    match verb {
-        Some("undo" | "redo" | "empty" | "emptyrecyclebin" | "deletepermanently") => true,
-        Some("copyaspath") => strict,
-        _ => false,
-    }
-}
 fn checked_leaf(menu: HMENU, id: u32) -> AppResult<()> {
     if !layout::root_leaf(menu, id)? {
         return Err("无法确认文件菜单命令".into());
@@ -220,26 +159,26 @@ impl Session {
                 continue;
             };
             let verb = catalog::canonical(&shell.context, offset);
-            let cmd = verb.as_deref().and_then(command);
-            if matches!(cmd, Some(Undo | Redo)) {
-                // Never expose another application's undo text or reuse its
-                // offset. Only our session token can name a file history.
-                result.blocked.push(id);
-                histories.push((pos, id));
-                continue;
-            }
-            let unknown = verb.is_none() && blank;
-            let denied = unknown || prohibited(verb.as_deref(), policy.strict);
-            let enable = if denied {
-                result.blocked.push(id);
-                false
-            } else if let Some(cmd) = cmd {
-                result.redirected.push((id, cmd));
-                policy
-                    .replacement_enabled(cmd, info.fState.0 & (MFS_DISABLED | MFS_GRAYED).0 == 0)
-                    .unwrap_or(false)
-            } else {
-                continue;
+            let route = file_menu::provider(verb.as_deref(), policy.strict, blank);
+            let enable = match route {
+                FileVerb::Native => continue,
+                FileVerb::GlobalHistory => {
+                    // Never reuse the global undo label or its offset.
+                    result.blocked.push(id);
+                    histories.push((pos, id));
+                    continue;
+                }
+                FileVerb::Blocked => {
+                    result.blocked.push(id);
+                    false
+                }
+                FileVerb::Redirect(cmd) => {
+                    result.redirected.push((id, cmd));
+                    let source_enabled = info.fState.0 & (MFS_DISABLED | MFS_GRAYED).0 == 0;
+                    policy
+                        .replacement_enabled(cmd, source_enabled)
+                        .unwrap_or(false)
+                }
             };
             if unsafe { GetMenuItemID(root, pos as i32) } != id {
                 return Err("系统菜单已改变".into());
@@ -250,7 +189,7 @@ impl Session {
             } else {
                 // Clearing the state flag alone leaves USER32's default
                 // command in place. Never leave a prohibited verb there.
-                if denied && info.fState.contains(MFS_DEFAULT) {
+                if route == FileVerb::Blocked && info.fState.contains(MFS_DEFAULT) {
                     unsafe { SetMenuDefaultItem(root, u32::MAX, 0) }.map_err(error)?;
                     info.fState &= !MFS_DEFAULT;
                 }
@@ -284,10 +223,8 @@ impl Session {
                 unsafe { RemoveMenu(root, extra, MF_BYPOSITION) }.map_err(error)?
             }
         }
-        for (index, &(cmd, enabled)) in policy.choices.iter().enumerate() {
-            if result.redirected.iter().any(|&(_, c)| c == cmd) || !enabled {
-                continue;
-            }
+        let provided = |cmd| result.redirected.iter().any(|&(_, c)| c == cmd);
+        for (index, cmd, _) in file_menu::additions(&policy.choices, false, provided) {
             let id = 0x8300 + index as u32;
             let token = Box::new(0u8);
             let title = HSTRING::from(policy.title(cmd));
@@ -299,7 +236,7 @@ impl Session {
                 dwItemData: (&*token as *const u8) as usize,
                 ..Default::default()
             };
-            let at = if matches!(cmd, Undo | Redo) {
+            let at = if matches!(cmd.target(), FileTarget::History(_)) {
                 history_slot.unwrap_or(u32::MAX)
             } else {
                 u32::MAX
@@ -343,7 +280,7 @@ impl Session {
             }
             *cmd
         } else if let Some(&(_, cmd)) = self.redirected.iter().find(|&&(v, _)| v == id) {
-            if catalog::canonical(&shell.context, shell.offset(id)?).as_deref() != Some(tag(cmd)) {
+            if catalog::canonical(&shell.context, shell.offset(id)?).as_deref() != Some(cmd.tag()) {
                 return Err("文件菜单命令已改变".into());
             }
             cmd
@@ -364,8 +301,7 @@ pub(super) fn guard(shell: &Native, offset: u32, policy: &Policy) -> AppResult<(
         .empty
         .as_ref()
         .is_some_and(|bin| bin.source == FIRST + offset)
-        || prohibited(verb.as_deref(), policy.strict)
-        || verb.as_deref().and_then(command).is_some()
+        || file_menu::provider(verb.as_deref(), policy.strict, false) != FileVerb::Native
         || (policy.blank
             && shell.layout.is_none()
             && layout::root_leaf(shell.popup.0, FIRST + offset)?)

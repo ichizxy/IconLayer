@@ -1,6 +1,8 @@
 use super::*;
 use crate::{AppResult, check};
 use std::sync::mpsc::{channel, sync_channel};
+use std::time::Duration;
+use ui_core::delivery::STALLED;
 
 const LIMIT: Duration = Duration::from_secs(3);
 
@@ -80,19 +82,24 @@ fn blocked_stream_cannot_hold_close_or_revive_retired_requests() -> AppResult<()
         assert!(feed.take(true).unwrap().is_none());
         feed.painted();
         // No new frame, but a healthy paused producer keeps checking in.
-        link.slot.lock().unwrap().heartbeat = Some(Instant::now() - STALLED);
+        let publish_at = |t| {
+            let mut s = link.slot.lock().unwrap();
+            s.mailbox
+                .publish(old, Some(frame.clone()), t, || link.post());
+        };
+        publish_at(Instant::now() - STALLED);
+        assert!(pop() && feed.take(true).unwrap().is_some());
+        feed.painted();
         assert!(!link.cancelled(old));
         feed.retry();
         assert!(!pop());
         // A print hangs with a queued frame. The same wake now carries
         // only the withdrawal, never the retired image or a late result.
-        link.publish(old, Some(frame.clone()));
-        let deadline = link.slot.lock().unwrap().heartbeat.unwrap() + STALLED;
+        let now = Instant::now();
+        publish_at(now);
+        let deadline = now + STALLED;
         feed.retry_at(deadline - Duration::from_millis(1));
-        assert_eq!(
-            link.slot.lock().unwrap().request.unwrap().generation,
-            old.generation
-        );
+        assert_eq!(link.slot.lock().unwrap().mailbox.request(), Some(old));
         feed.retry_at(deadline);
         assert!(link.cancelled(old));
         link.publish(old, Some(frame));
@@ -101,7 +108,7 @@ fn blocked_stream_cannot_hold_close_or_revive_retired_requests() -> AppResult<()
         feed.retry_at(deadline + STALLED);
         assert!(!pop());
         assert!(feed.active());
-        let current = link.slot.lock().unwrap().request.unwrap();
+        let current = link.slot.lock().unwrap().mailbox.request().unwrap();
         link.publish(current, Some(next.clone()));
         assert!(pop() && feed.defer());
         for _ in 0..40 {
@@ -113,12 +120,13 @@ fn blocked_stream_cannot_hold_close_or_revive_retired_requests() -> AppResult<()
         release.send(()).unwrap();
         let (new, resumed) = rx.recv_timeout(LIMIT).unwrap();
         assert_eq!(worker, resumed);
-        assert_ne!(old.generation, new.generation);
+        assert_ne!(old, new);
         // Even if the viewport is identical, a late image from before
         // revocation must not be delivered under the new authorization.
         link.publish(current, Some(next));
+        feed.retry();
         assert!(!pop());
-        assert!(feed.0.slot.lock().unwrap().pending.is_none());
+        assert!(feed.take(true).is_none());
         let link = feed.0.clone();
         drop(feed);
         assert!(link.cancelled(new));
@@ -128,7 +136,8 @@ fn blocked_stream_cannot_hold_close_or_revive_retired_requests() -> AppResult<()
             assert!(std::time::Instant::now() < end);
             thread::yield_now();
         }
-        assert!(link.slot.lock().unwrap().pending.is_none());
+        assert!(link.slot.lock().unwrap().mailbox.request().is_none());
+        assert!(!pop());
         unsafe { DestroyWindow(hwnd) }.map_err(crate::shell::error)?;
         Ok(())
     })
@@ -136,7 +145,7 @@ fn blocked_stream_cannot_hold_close_or_revive_retired_requests() -> AppResult<()
 
 impl Feed {
     pub(crate) fn test_painting(&self) -> bool {
-        self.0.slot.lock().unwrap().delivery == Delivery::Painting
+        self.0.slot.lock().unwrap().mailbox.painting()
     }
 }
 

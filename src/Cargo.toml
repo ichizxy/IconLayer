@@ -1,11 +1,27 @@
+[workspace]
+members = ["src/desktop_core", "src/desktop_settings", "src/file_policy", "src/icon_kernel", "src/ui_core"]
+default-members = [".", "src/desktop_core", "src/desktop_settings", "src/file_policy", "src/icon_kernel", "src/ui_core"]
+resolver = "3"
+
 [package]
 name = "icon-layer"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+# Only the packaged GUI binds an empty command line to the real desktop.
+desktop = ["dep:image"]
+
+[build-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["ico"], optional = true }
+
 [dependencies]
 crc32fast = "1"
+desktop-core = { path = "src/desktop_core" }
+desktop-settings = { path = "src/desktop_settings" }
+file-policy = { path = "src/file_policy" }
+icon-kernel = { path = "src/icon_kernel" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "webp", "gif", "ico", "tiff"] }
 png = "0.18"
 ui-core = { path = "src/ui_core" }

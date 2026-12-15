@@ -3,67 +3,55 @@ use crate::{
     operations::{Command, Outcome},
     pixels::Image,
 };
+use file_policy::{
+    completion::{Completion, DropProgress},
+    drag::{Focus, Recipient},
+};
 use ole::{Hit, Host};
-use windows::Win32::System::{Ole::MK_ALT, SystemServices::MODIFIERKEYS_FLAGS};
-
-fn deletion(permanent: bool) -> Command {
-    if permanent {
-        Command::Permanent
-    } else {
-        Command::Recycle
-    }
-}
+use windows::Win32::System::{
+    Ole::MK_ALT,
+    SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS},
+};
 
 pub(super) enum DropResult {
     ShelfError(String),
     Erase(AppResult<Outcome>),
-    Create(AppResult<Outcome>, Vec<Point>),
+    Create(AppResult<Outcome>, Option<Vec<Point>>),
 }
 
-// The release ends the mouse gesture, not the validation lease. DialogBox
-// disables its owner before focusing its child (CANCELMODE, KILLFOCUS
-// with a null recipient); the Shell progress window can do the reverse.
-#[derive(Clone, Copy, Default, PartialEq)]
-pub(super) enum DropFocus {
-    #[default]
-    Inactive,
-    Committing,
-    Disabling,
-    Dialog,
+#[derive(Default)]
+pub(super) struct DropFocus {
+    phase: Focus,
 }
 
 impl DropFocus {
     pub(super) fn regained(&mut self) {
-        if *self == Self::Dialog {
-            *self = Self::Committing;
-        }
+        self.phase.regained();
     }
 
     pub(super) fn own_modal(&mut self, msg: u32, next: HWND, owner: HWND) -> bool {
-        if *self == Self::Inactive {
+        if self.phase == Focus::Inactive {
             return false;
         }
         if msg == WM_CANCELMODE {
-            if *self != Self::Dialog {
-                *self = Self::Disabling;
-            }
-            return true;
+            return self.phase.disabling();
         }
         if msg != WM_KILLFOCUS {
             return false;
         }
-        let owned = if next.is_invalid() {
-            *self == Self::Disabling
+        let recipient = if next.is_invalid() {
+            Recipient::None
         } else {
-            unsafe {
-                let dialog = GetAncestor(next, GA_ROOT);
-                !dialog.is_invalid() && GetWindow(dialog, GW_OWNER).is_ok_and(|hwnd| hwnd == owner)
+            let dialog = unsafe { GetAncestor(next, GA_ROOT) };
+            if !dialog.is_invalid()
+                && unsafe { GetWindow(dialog, GW_OWNER) }.is_ok_and(|hwnd| hwnd == owner)
+            {
+                Recipient::Owned
+            } else {
+                Recipient::Foreign
             }
         };
-        if owned {
-            *self = Self::Dialog;
-        }
-        owned
+        self.phase.lost_to(recipient)
     }
 }
 
@@ -283,15 +271,17 @@ impl Host for RefCell<State> {
             };
             (s.files.clone(), items, s.root())
         };
-        files.available(deletion(permanent), &items, &dir)
+        files.available(Command::delete(permanent), &items, &dir)
     }
 
     fn confirm_recycle(&self, external: &[Bound]) -> bool {
         let files = self.borrow().files.clone();
-        self.borrow_mut().drop_focus = DropFocus::Committing;
+        self.borrow_mut().drop_focus.phase = Focus::Committing;
         let accepted = files.confirm_recycle_drop(external);
-        let phase = std::mem::take(&mut self.borrow_mut().drop_focus);
-        accepted && phase != DropFocus::Disabling
+        self.borrow_mut()
+            .drop_focus
+            .phase
+            .finish_confirmation(accepted)
     }
 
     fn recycle(
@@ -385,7 +375,7 @@ fn controlled_drop(
         if external.is_none() {
             s.desktop.cancel();
         }
-        s.drop_focus = DropFocus::Committing;
+        s.drop_focus.phase = Focus::Committing;
         centers
     };
     let check = || {
@@ -400,10 +390,7 @@ fn controlled_drop(
         if !alive()
             || !host.available()
             || host.borrow().revision != revision
-            || !matches!(
-                host.borrow().drop_focus,
-                DropFocus::Committing | DropFocus::Dialog
-            )
+            || !host.borrow().drop_focus.phase.can_commit()
         {
             return Err("拖放已取消".into());
         }
@@ -412,20 +399,18 @@ fn controlled_drop(
     let result = match action {
         FileDrop::Create { link, .. } => files.drop_copy(&items, &dir, link, &check),
         FileDrop::Erase { permanent, .. } => {
-            let cmd = deletion(permanent);
+            let cmd = Command::delete(permanent);
             if crate::check::isolated() {
                 crate::check::operations::dispatched(cmd)
             }
             files.execute(cmd, &items, &dir, None, &check)
         }
     };
-    let done = result.as_ref().is_ok_and(|out| {
-        out.completed == items.len() && out.failed + out.uncertain == 0 && !out.cancelled
-    });
+    let progress = DropProgress::from_receipt(items.len(), result.as_ref().ok());
     let mut s = host.borrow_mut();
-    s.drop_focus = DropFocus::Inactive;
+    s.drop_focus.phase = Focus::Inactive;
     if external.is_some() {
-        if result.as_ref().is_ok_and(Outcome::changed) {
+        if progress != DropProgress::Unchanged {
             s.desktop.clear_history();
             s.schedule();
         }
@@ -433,11 +418,11 @@ fn controlled_drop(
         s.external_result = Some(result);
     } else {
         s.drop_result = Some(match centers {
-            Some(points) => DropResult::Create(result, points),
+            Some(points) => DropResult::Create(result, progress.has_completed().then_some(points)),
             None => DropResult::Erase(result),
         });
     }
-    done
+    progress == DropProgress::Complete
 }
 
 #[cfg(test)]
@@ -481,7 +466,9 @@ impl Surface {
         if !self.controller.active() {
             let result = self.state.borrow_mut().external_result.take();
             if let Some(result) = result {
-                self.perform(Mode::File, || self.finish_file(result, false));
+                self.perform(Mode::File, || {
+                    self.finish_file(Completion::ExternalReport, result)
+                });
             }
         }
     }
@@ -518,15 +505,16 @@ impl Surface {
         match result {
             None => Ok(()),
             Some(DropResult::ShelfError(error)) => Err(error),
-            Some(DropResult::Erase(done)) => self.finish_file(done, true),
+            Some(DropResult::Erase(done)) => self.finish_file(Completion::Local, done),
             Some(DropResult::Create(done, points)) => {
-                let targets = if done.as_ref().is_ok_and(|out| out.completed > 0) {
-                    self.files.indexed_paste_targets()
-                } else {
-                    Vec::new()
-                };
-                let report = self.finish_paste(done);
-                if !self.closed.get() && !targets.is_empty() {
+                // The paste report consumes these receipts. Keep their
+                // original ordinals until the new listing has been installed.
+                let placement = points.map(|points| (points, self.files.indexed_paste_targets()));
+                let report = self.finish_file(Completion::Paste, done);
+                if !self.activity.closed()
+                    && let Some((points, targets)) = placement
+                    && !targets.is_empty()
+                {
                     let mut s = self.state.borrow_mut();
                     let created = targets
                         .iter()
@@ -555,7 +543,7 @@ impl Surface {
     /// Run only the application-owned right-drag confirmation, without
     /// enumerating third-party commands or invoking any selected command.
     pub(crate) fn check_modal_recovery(&self, at: POINT) -> AppResult<()> {
-        if !crate::check::isolated() || self.mode.get() != Mode::Idle || !self.state.can_commit() {
+        if !crate::check::isolated() || !self.activity.ready() || !self.state.can_commit() {
             return Err("隔离菜单宿主无效".into());
         }
         let mut accepted = None;
@@ -710,12 +698,12 @@ impl Surface {
             // foreign window, with no local DragEnter/DragLeave at all.
             // Only an accepted local layout hover can resume our overlay.
             self.state.feedback(None, true);
-            let result = if self.closed.get() || !self.state.borrow().desktop.dragging() {
+            let result = if self.activity.closed() || !self.state.borrow().desktop.dragging() {
                 Ok(())
             } else if !held.iter().all(Bound::valid) {
                 Err("拖动源已改变，请重新选择".into())
             } else if let Some(flags) = release {
-                let mut keys = MODIFIERKEYS_FLAGS(flags as u32 & 12);
+                let mut keys = MODIFIERKEYS_FLAGS(flags as u32 & (MK_CONTROL.0 | MK_SHIFT.0));
                 if unsafe { GetKeyState(VK_MENU.0 as i32) } < 0 {
                     keys.0 |= MK_ALT;
                 }

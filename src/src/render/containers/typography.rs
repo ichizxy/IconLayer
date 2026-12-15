@@ -121,7 +121,7 @@ impl Cache {
     }
 
     pub fn draw(&mut self, out: &mut Paint<'_>, r: Rect, name: &str, ty: Type) -> AppResult<()> {
-        let Some(clip) = intersection(out.clip, r) else {
+        let Some(mut out) = out.clipped(r) else {
             return Ok(());
         };
         if w(r) < 6 || h(r) < 5 || name.is_empty() {
@@ -160,10 +160,7 @@ impl Cache {
         };
         let x = r.left + (w(r) - mask.w) * ty.center as i32 / 510;
         let y = r.top + (h(r) - mask.h) / 2 + i32::from(scale == 1);
-        let old = out.clip;
-        out.clip = clip;
-        out.image(mask, x, y, mask.w, mask.h, ty.alpha);
-        out.clip = old;
+        out.image(mask.view(), x, y, mask.w, mask.h, ty.alpha);
         Ok(())
     }
 }

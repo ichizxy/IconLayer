@@ -11,7 +11,10 @@ use crate::{
     shell::error,
 };
 use std::cell::{Cell, RefCell};
-use ui_core::Family;
+use ui_core::{
+    Family,
+    crop::{Crop, Drag, Square},
+};
 use windows::{
     Win32::{
         Foundation::*,
@@ -37,7 +40,6 @@ mod sheet;
 #[cfg(test)]
 mod tests;
 
-use crop::{Crop, Drag};
 use layout::Layout;
 use motion::{Motion, Status};
 
@@ -185,9 +187,8 @@ impl<'a> Dialog<'a> {
         options: &Options<'_>,
         check: &'a dyn Fn() -> AppResult<()>,
     ) -> AppResult<Box<Self>> {
-        if current.w.min(current.h) <= 0
-            || current.w.checked_mul(current.h) != Some(current.data.len() as i32)
-        {
+        let crop = Crop::centered(current.w, current.h).ok_or("图标预览不可用")?;
+        if current.w.checked_mul(current.h) != Some(current.data.len() as i32) {
             return Err("图标预览不可用".into());
         }
         let look = paint::Look::new(layout)?;
@@ -250,7 +251,7 @@ impl<'a> Dialog<'a> {
                 sheet: RefCell::default(),
                 sheet_input: sheet::Input::default(),
                 image: RefCell::new(current.clone()),
-                crop: Cell::new(Crop::centered(current)),
+                crop: Cell::new(crop),
                 picked: Cell::default(),
                 restore: Cell::default(),
                 drag: Cell::default(),
@@ -328,8 +329,18 @@ impl<'a> Dialog<'a> {
                 None,
             )
             .map_err(error)?;
-            send(dialog.child(ZOOM), TBM_SETRANGEMAX, 1, 1000);
-            send(dialog.child(ZOOM), TBM_SETPAGESIZE, 0, 30);
+            send(
+                dialog.child(ZOOM),
+                TBM_SETRANGEMAX,
+                1,
+                Crop::SLIDER_MAX as isize,
+            );
+            send(
+                dialog.child(ZOOM),
+                TBM_SETPAGESIZE,
+                0,
+                Crop::SLIDER_PAGE as isize,
+            );
             dialog.show_prompt(None)?;
             if SetTimer(Some(hwnd), 1, 250, None) == 0 {
                 return Err("无法启动图标编辑器".into());
@@ -450,8 +461,7 @@ impl<'a> Dialog<'a> {
     }
 
     fn update(&self, crop: Crop) {
-        let tick = crop.slider(&self.image.borrow());
-        send(self.child(ZOOM), TBM_SETPOS, 1, tick as isize);
+        send(self.child(ZOOM), TBM_SETPOS, 1, crop.slider() as isize);
         self.reflect(crop);
     }
 
@@ -459,10 +469,10 @@ impl<'a> Dialog<'a> {
     // Several ticks share one source pixel at high zoom or for small icons.
     fn reflect(&self, crop: Crop) {
         let prior = self.crop.replace(crop);
-        if prior.side != crop.side {
+        if prior.square().side != crop.square().side {
             self.zoom_feedback();
         }
-        let dirty = crop != Crop::centered(&self.image.borrow());
+        let dirty = crop != crop.reset();
         let editing = self.editable();
         let loading = self.import.borrow().is_some();
         let save = self.restore.get() || editing && (self.picked.get() || dirty);
@@ -478,10 +488,13 @@ impl<'a> Dialog<'a> {
     }
 
     fn reset(&self) {
+        self.reset_to(self.crop.get().reset());
+    }
+
+    fn reset_to(&self, next: Crop) {
         self.status(Status::Idle);
         self.end_drag();
         self.wheel.set(0);
-        let next = Crop::centered(&self.image.borrow());
         self.update(next);
     }
 
@@ -597,7 +610,7 @@ impl<'a> Dialog<'a> {
             RESTORE if self.customized => self.restore_mode(true)?,
             SAVE if self.restore.get() => self.finish(Ok(Some(Change::Restore))),
             SAVE if self.editable() && unsafe { IsWindowEnabled(self.child(SAVE)) }.as_bool() => {
-                let Crop { left, top, side } = self.crop.get();
+                let Square { left, top, side } = self.crop.get().square();
                 let image = codec::crop(&self.image.borrow(), left, top, side, SIDE)?;
                 self.finish(Ok(Some(Change::Replace(image))));
             }
@@ -770,7 +783,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     d.status(Status::Idle);
                     d.end_drag();
                     let tick = send(d.child(ZOOM), TBM_GETPOS, 0, 0) as i32;
-                    let next = d.crop.get().at_slider(&d.image.borrow(), tick);
+                    let next = d.crop.get().at_slider(tick);
                     d.reflect(next);
                     Ok(())
                 }

@@ -8,71 +8,26 @@ mod tests;
 
 use super::*;
 use dialog::{Choice, Question};
+use file_policy::names::{PasteSuffix, paste_suffix};
+use file_policy::paste::{Action, Batch, Blocked, Effect, Mode, Name};
 pub(super) use progress::Progress;
 use std::{fs::File, path::PathBuf};
 
+pub(super) type Commit = file_policy::paste::Commit<Bound, String>;
 type Retire = fn(&File) -> AppResult<()>;
 type Volume<'a> = &'a dyn Fn(&Bound) -> AppResult<u64>;
 
-struct Policy<'a> {
+struct TransferHost<'a> {
     volume: Volume<'a>,
     review: &'a dyn Fn(Question) -> AppResult<Choice>,
     retire: Retire,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Effect {
-    Link,
-    Copy,
-    Move,
-    CrossVolume,
-    CopyInstead,
 }
 
 pub(super) struct Plan {
     pub source: Bound,
     pub parent: Bound,
     pub target: PathBuf,
-    pub effect: Effect,
-    conflict: bool,
-    skip: bool,
-}
-
-// Done/Renamed contain the exact, verified output, not a recapture from
-// the requested name. Only these items are candidates for move history.
-#[derive(Debug)]
-pub(super) enum Commit {
-    Done(Bound),
-    Renamed(Bound),
-    CopiedOnly(Bound, String),
-    Failed(String),
-    Uncertain(String),
-    Skipped,
-    Unattempted(String),
-    Aborted,
-    Cancelled,
-}
-
-impl Commit {
-    pub(super) fn target(&self) -> Option<&Bound> {
-        match self {
-            Self::Done(dst) | Self::Renamed(dst) | Self::CopiedOnly(dst, _) => Some(dst),
-            _ => None,
-        }
-    }
-
-    pub(super) fn status(&self) -> ResultItem {
-        match self {
-            Self::Done(_) => ResultItem::Complete,
-            Self::Renamed(_) => ResultItem::Renamed,
-            Self::CopiedOnly(..) | Self::Failed(_) => ResultItem::Failed,
-            Self::Uncertain(_) => ResultItem::Uncertain,
-            Self::Skipped => ResultItem::Skipped,
-            Self::Unattempted(_) => ResultItem::Unattempted,
-            Self::Aborted => ResultItem::Aborted,
-            Self::Cancelled => ResultItem::Cancelled,
-        }
-    }
+    pub action: Action,
 }
 
 #[derive(Default)]
@@ -90,7 +45,7 @@ impl Report {
         for (plan, result) in &self.items {
             let (state, target) = match result {
                 Commit::Done(dst) | Commit::Renamed(dst) => (
-                    match plan.effect {
+                    match plan.action.effect {
                         Effect::Move | Effect::CrossVolume => "已移动",
                         Effect::CopyInstead => "已复制，保留原件",
                         Effect::Link => "已创建快捷方式",
@@ -105,7 +60,14 @@ impl Report {
                 ),
                 Commit::Failed(reason) => (format!("失败：{reason}"), plan.target.as_path()),
                 Commit::Skipped => ("已跳过重名项".into(), plan.target.as_path()),
-                Commit::Unattempted(reason) => (format!("未尝试：{reason}"), plan.target.as_path()),
+                Commit::Unattempted(reason) => {
+                    let reason = match reason {
+                        Blocked::Cancelled => "操作已取消",
+                        Blocked::Uncertain => "上一项结果未确认",
+                        Blocked::Denied(error) => error,
+                    };
+                    (format!("未尝试：{reason}"), plan.target.as_path())
+                }
                 Commit::Uncertain(reason) => (format!("请核对：{reason}"), plan.target.as_path()),
                 Commit::Aborted => ("已停止，请核对目标".into(), plan.target.as_path()),
                 Commit::Cancelled => ("已取消".into(), plan.target.as_path()),
@@ -123,33 +85,22 @@ impl Report {
 fn spare(
     src: &Bound,
     dir: &Path,
-    link: bool,
-    duplicate: bool,
+    action: Action,
     reserved: &HashSet<String>,
 ) -> AppResult<PathBuf> {
     let from = Path::new(&src.source);
     let name = from.file_name().ok_or("无效的源")?;
-    let extension = !link && !src.version.is_some_and(|v| v.is_directory());
+    let directory = src.version.is_some_and(|v| v.is_directory());
     for n in 1.. {
-        let mut leaf = if extension {
-            from.file_stem().unwrap_or(name)
-        } else {
-            name
-        }
-        .to_owned();
-        if link {
-            leaf.push(" - 快捷方式");
-        } else if duplicate {
-            leaf.push(" - 副本");
-        }
-        if !duplicate && !link {
-            leaf.push(format!(" ({})", n + 1));
-        } else if n > 1 {
-            leaf.push(format!(" ({n})"));
-        }
-        if link {
-            leaf.push(".lnk");
-        } else if extension && let Some(ext) = from.extension() {
+        let (base, suffix, extension) = match paste_suffix(action, directory, n) {
+            PasteSuffix::AfterLeaf(suffix) => (name, suffix, None),
+            PasteSuffix::BeforeExtension(suffix) => {
+                (from.file_stem().unwrap_or(name), suffix, from.extension())
+            }
+        };
+        let mut leaf = base.to_owned();
+        leaf.push(suffix);
+        if let Some(ext) = extension {
             leaf.push(".");
             leaf.push(ext);
         }
@@ -170,12 +121,12 @@ fn plan(
     cut: bool,
     dir: &Bound,
     link: bool,
-    policy: &Policy,
+    host: &TransferHost,
     progress: &Progress,
-) -> AppResult<Vec<Plan>> {
+) -> AppResult<(Mode, Vec<Plan>)> {
     let folder = Path::new(&dir.source);
     Operations::display_path(folder)?;
-    let target_volume = if cut { (policy.volume)(dir)? } else { 0 };
+    let mode = Mode::prepare(cut, link, || (host.volume)(dir))?;
     let mut reserved = HashSet::new();
     let mut plans = Vec::with_capacity(items.len());
     for src in items {
@@ -183,57 +134,48 @@ fn plan(
         Operations::display_path(path)?;
         progress.tick("正在准备粘贴", path, plans.len() as u64, items.len() as u64)?;
         let parent = src.parent_directory()?;
-        let here = same(&parent, dir);
-        if cut && here {
-            return Err(format!("源和目标位置相同：{}", path.display()));
-        }
-        let effect = if link {
-            Effect::Link
-        } else if !cut {
-            Effect::Copy
-        } else if (policy.volume)(src)? == target_volume {
-            Effect::Move
-        } else if files::movable(src) {
-            Effect::CrossVolume
-        } else {
-            Effect::CopyInstead
-        };
+        let mut action = mode
+            .plan(
+                same(&parent, dir),
+                || (host.volume)(src),
+                || files::movable(src),
+            )?
+            .ok_or_else(|| format!("源和目标位置相同：{}", path.display()))?;
         // Original names have priority over every generated alternative.
         // Among equal originals the first source still claims the name.
         let target = folder.join(path.file_name().ok_or("无效的源")?);
-        let conflict = !link
-            && !here
+        if action.name == Name::Original
             && (!vacant(&target)
-                || !reserved.insert(Operations::display_path(&target)?.to_uppercase()));
+                || !reserved.insert(Operations::display_path(&target)?.to_uppercase()))
+        {
+            action.name = Name::Conflict;
+        }
         plans.push(Plan {
             source: src.clone(),
             parent,
             target,
-            effect,
-            conflict,
-            skip: false,
+            action,
         });
     }
     for (index, plan) in plans.iter_mut().enumerate() {
-        let here = same(&plan.parent, dir);
-        if plan.conflict || link || here {
+        if plan.action.name != Name::Original {
             progress.tick(
                 "正在检查重名项",
                 &plan.target,
                 index as u64,
                 items.len() as u64,
             )?;
-            plan.target = spare(&plan.source, folder, link, here, &reserved)?;
+            plan.target = spare(&plan.source, folder, plan.action, &reserved)?;
             reserved.insert(Operations::display_path(&plan.target)?.to_uppercase());
         }
     }
-    Ok(plans)
+    Ok((mode, plans))
 }
 
-fn approve(plans: &mut [Plan], external: bool, policy: &Policy) -> AppResult<bool> {
+fn approve(mode: Mode, plans: &mut [Plan], external: bool, host: &TransferHost) -> AppResult<bool> {
     let conflicts = plans
         .iter()
-        .filter(|p| p.conflict)
+        .filter(|p| p.action.name == Name::Conflict)
         .map(|p| {
             format!(
                 "{}\r\n→ {}",
@@ -249,7 +191,7 @@ fn approve(plans: &mut [Plan], external: bool, policy: &Policy) -> AppResult<boo
             conflicts.len()
         );
         let text = conflicts.join("\r\n\r\n");
-        match (policy.review)(Question {
+        match (host.review)(Question {
             title: &title,
             text: &text,
             accept: Some("保留两者"),
@@ -257,8 +199,8 @@ fn approve(plans: &mut [Plan], external: bool, policy: &Policy) -> AppResult<boo
         })? {
             Choice::Cancel => return Ok(false),
             Choice::Skip => {
-                for p in plans.iter_mut().filter(|p| p.conflict) {
-                    p.skip = true;
+                for p in plans.iter_mut().filter(|p| p.action.name == Name::Conflict) {
+                    p.action.name = Name::Skipped;
                     p.target
                         .set_file_name(Path::new(&p.source.source).file_name().ok_or("无效的源")?);
                 }
@@ -266,29 +208,23 @@ fn approve(plans: &mut [Plan], external: bool, policy: &Policy) -> AppResult<boo
             Choice::Accept => (),
         }
     }
-    let active = plans.iter().filter(|p| !p.skip).collect::<Vec<_>>();
-    let cross = active
-        .iter()
-        .any(|p| matches!(p.effect, Effect::CrossVolume | Effect::CopyInstead));
-    if active.is_empty() || (!external && !cross) {
+    let Some(review) = mode.confirmation(external, plans.iter().map(|p| p.action)) else {
         return Ok(true);
-    }
+    };
     let mut rows = Vec::new();
     if external {
         rows.push(format!(
             "剪切后原项目可能已更换。确认以下路径当前的 {} 项？",
-            active.len()
+            review.count
         ));
     }
-    if cross {
+    if review.cross_volume {
         rows.push("跨卷文件核对副本后移除原件。无法安全移动的项目仅复制。".to_string());
     }
-    let mut copy_only = true;
-    for p in active {
-        let action = if p.effect == Effect::CopyInstead {
+    for p in plans.iter().filter(|p| p.action.name != Name::Skipped) {
+        let action = if p.action.effect == Effect::CopyInstead {
             "仅复制，保留原件"
         } else {
-            copy_only = false;
             "移动"
         };
         rows.push(format!(
@@ -297,12 +233,12 @@ fn approve(plans: &mut [Plan], external: bool, policy: &Policy) -> AppResult<boo
             p.target.display()
         ));
     }
-    let accept = if copy_only {
+    let accept = if review.copy_only {
         "仅复制"
     } else {
         "确认移动"
     };
-    Ok((policy.review)(Question {
+    Ok((host.review)(Question {
         title: "确认粘贴",
         text: &rows.join("\r\n\r\n"),
         accept: Some(accept),
@@ -318,7 +254,7 @@ fn execute(plan: &Plan, dir: &Bound, progress: &Progress, retire: Retire) -> App
     if !vacant(path) {
         return Err("目标已存在".into());
     }
-    if plan.effect == Effect::Link {
+    if plan.action.effect == Effect::Link {
         return transfer::link(src, dir, path, progress);
     }
     let directory = src.version.is_some_and(|v| v.is_directory());
@@ -329,7 +265,7 @@ fn execute(plan: &Plan, dir: &Bound, progress: &Progress, retire: Retire) -> App
             }
         }
     }
-    if plan.effect == Effect::Move {
+    if plan.action.effect == Effect::Move {
         transfer::move_bound(src, dir, path, &|| progress.check())
     } else if directory {
         transfer::copy_folder(src, dir, path, progress, transfer::perform)
@@ -338,7 +274,7 @@ fn execute(plan: &Plan, dir: &Bound, progress: &Progress, retire: Retire) -> App
             src,
             dir,
             path,
-            plan.effect == Effect::CrossVolume,
+            plan.action.effect == Effect::CrossVolume,
             progress,
             retire,
         )
@@ -363,7 +299,7 @@ impl Operations {
             dir,
             link,
             check,
-            Policy {
+            TransferHost {
                 volume,
                 review: &|q| self.review(q),
                 retire: erase::retire,
@@ -394,7 +330,7 @@ impl Operations {
             return false;
         };
         let current = || {
-            !self.invalidated.get()
+            !self.history.invalidated()
                 && unique(items)
                 && items
                     .iter()
@@ -452,7 +388,7 @@ impl Operations {
             dir,
             link,
             &|| self.validate_operation(check),
-            Policy {
+            TransferHost {
                 volume: &transfer::volume,
                 review: &|q| self.review(q),
                 retire: |_| Err("复制不能移除原件".into()),
@@ -504,7 +440,7 @@ impl Operations {
             dir,
             link,
             check,
-            Policy {
+            TransferHost {
                 volume,
                 review: &|q| {
                     Ok(if confirm(q.text) {
@@ -524,16 +460,9 @@ impl Operations {
         dir: &Bound,
         link: bool,
         check: Validate<'_>,
-        policy: Policy,
+        host: TransferHost,
     ) -> AppResult<Outcome> {
-        self.run_transfer(
-            (&offer.items, Some(offer)),
-            dir,
-            link,
-            check,
-            policy,
-            execute,
-        )
+        self.run_transfer((&offer.items, Some(offer)), dir, link, check, host, execute)
     }
 
     fn run_transfer(
@@ -542,15 +471,18 @@ impl Operations {
         dir: &Bound,
         link: bool,
         check: Validate<'_>,
-        policy: Policy,
+        host: TransferHost,
         mut execute: impl FnMut(&Plan, &Bound, &Progress, Retire) -> AppResult<Commit>,
     ) -> AppResult<Outcome> {
         self.paste_report.take();
-        let cut = offer.is_some_and(|o| o.cut && !link);
+        let cut = match offer {
+            Some(o) => o.cut().ok_or(clipboard::UNKNOWN_EFFECT)?,
+            None => false,
+        };
         let current = || offer.is_none_or(|o| self.offer_current(o));
         let revoke = || {
             if let Some(offer) = offer {
-                self.clip.finish(offer, vec![], false);
+                offer.revoke();
             }
         };
         let ready = || {
@@ -562,17 +494,18 @@ impl Operations {
         };
         let progress = Progress::new(self.live.then_some(self.hwnd), &ready);
         progress.check()?;
-        let planning = plan(items, cut, dir, link, &policy, &progress);
+        let planning = plan(items, cut, dir, link, &host, &progress);
         if progress.stopped() {
             revoke();
             return Ok(Outcome::cancelled(items.len()));
         }
-        let mut plans = planning?;
+        let (mode, mut plans) = planning?;
         progress.pause();
         if !approve(
+            mode,
             &mut plans,
-            cut && offer.is_some_and(|o| o.sequence.is_some()),
-            &policy,
+            offer.is_some_and(|o| o.is_external()),
+            &host,
         )? {
             // Cancel dismisses this plan, not the user's Copy/Cut. Keep the
             // original lease (never recapture paths) only if it survived
@@ -586,54 +519,25 @@ impl Operations {
             revoke();
             return Err("确认期间源已变化，请重新选择".into());
         }
-        let mut out = Outcome::batch(items.len());
+        let mut batch = Batch::new(mode, items.len());
         let mut report = Report::default();
         let mut history = history::Batch::default();
-        let mut pending = Vec::new();
-        let mut moved_all = cut;
         for plan in plans {
-            let blocked = if out.cancelled {
-                Some("操作已取消".into())
-            } else if out.uncertain > 0 {
-                Some("上一项结果未确认".into())
-            } else {
-                progress
-                    .tick(
+            let result = batch.step(
+                plan.action,
+                || {
+                    progress.tick(
                         "正在粘贴",
                         &plan.target,
                         report.items.len() as u64,
                         items.len() as u64,
-                    )
-                    .and_then(|_| progress.check())
-                    .err()
-            };
-            let result = if plan.skip {
-                Commit::Skipped
-            } else if let Some(reason) = blocked {
-                Commit::Unattempted(reason)
-            } else {
-                match execute(&plan, dir, &progress, policy.retire) {
-                    Ok(Commit::Done(dst)) if plan.conflict => Commit::Renamed(dst),
-                    Ok(result) => result,
-                    Err(_) if progress.stopped() => Commit::Cancelled,
-                    Err(e) => Commit::Failed(e),
-                }
-            };
-            out.add(result.status());
-            out.copied_only += usize::from(matches!(result, Commit::CopiedOnly(..)));
-            out.cancelled |= progress.stopped();
-            if cut
-                && !out.cancelled
-                && matches!(
-                    result,
-                    Commit::Failed(_) | Commit::Skipped | Commit::Unattempted(_)
-                )
-                && local(&plan.source)
-            {
-                pending.push(plan.source.clone());
-            }
-            moved_all &= matches!(result, Commit::Done(_) | Commit::Renamed(_))
-                && plan.effect != Effect::CopyInstead;
+                    )?;
+                    progress.check()
+                },
+                || execute(&plan, dir, &progress, host.retire),
+                || progress.stopped(),
+                || local(&plan.source).then(|| plan.source.clone()),
+            );
             // Seal the actual output before another item can pump messages.
             if let Some(dst) = result.target() {
                 history.add(self.paste_step(&plan, &result, dst));
@@ -641,20 +545,14 @@ impl Operations {
             report.items.push((plan, result));
         }
         progress.pause();
+        let out = batch.outcome();
         if let Some(offer) = offer {
-            if out.cancelled || !current() {
-                revoke();
-            } else if cut {
-                report.pending = pending.len();
-                self.clip.finish(offer, pending, moved_all);
-            } else if out.uncertain > 0 || !unique(items) {
-                // Copies and links borrow even a partial cut. Keep that
-                // exact offer unless the source or the commit is unsafe.
-                revoke();
-            }
+            report.pending =
+                self.clip
+                    .finish(offer, batch, current, unique, clipboard::acknowledge_move);
         }
         if out.changed() {
-            self.remember(history);
+            self.history.remember(history);
         }
         self.paste_report.replace(Some(report));
         Ok(out)

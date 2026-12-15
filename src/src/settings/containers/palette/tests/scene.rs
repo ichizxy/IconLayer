@@ -115,6 +115,74 @@ fn clipped_pixels_match_interaction() -> AppResult<()> {
 }
 
 #[test]
+fn keyboard_cue_changes_pixels_not_focus_or_hit_target() -> AppResult<()> {
+    isolated(|owner| {
+        let (w, id) = fixture()?;
+        for design in [Design::Deck, Design::Frost] {
+            let d = open_with(owner, &w, id, false, design)?;
+            manual(&d, false);
+            keyboard_cues(&d, false);
+            let scale = d.look.borrow().scale;
+            if scale.side() {
+                key(&d, VK_DOWN)?;
+            } else {
+                // Horizontal groups are navigated by the real dialog manager.
+                let msg = MSG {
+                    hwnd: unsafe { GetFocus() },
+                    message: WM_KEYDOWN,
+                    wParam: WPARAM(VK_RIGHT.0 as _),
+                    ..Default::default()
+                };
+                assert!(unsafe { IsDialogMessageW(d.hwnd, &msg) }.as_bool());
+            }
+            assert_eq!(d.page.get(), APPEARANCE);
+            let tab = d.widget(APPEARANCE).unwrap();
+            let at = tab.area.middle();
+            let target = d.child(tab.id);
+            let mut client = RECT::default();
+            unsafe { GetClientRect(d.hwnd, &mut client) }.map_err(error)?;
+            let sample = |visible| -> AppResult<Vec<u32>> {
+                keyboard_cues(&d, visible);
+                assert_eq!(unsafe { GetFocus() }, target);
+                let point = POINT { x: at.x, y: at.y };
+                assert_eq!(
+                    unsafe { ChildWindowFromPointEx(d.hwnd, point, CWP_SKIPINVISIBLE) },
+                    target
+                );
+                let mut image = Dib::new(client.right, client.bottom)?;
+                send(
+                    d.hwnd,
+                    WM_PRINT,
+                    image.dc.0 as _,
+                    (PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND) as _,
+                );
+                Ok(image.pixels().to_vec())
+            };
+            let pointer = sample(false)?;
+            let keys = sample(true)?;
+            capture(&d, &format!("cue-{}-keyboard", design.id()))?;
+            let mut changed = 0;
+            for (i, (a, b)) in pointer.iter().zip(keys).enumerate() {
+                if *a != b {
+                    let x = i as i32 % client.right;
+                    let y = i as i32 / client.right;
+                    assert!(
+                        tab.focus.contains(ui_core::Point { x, y }),
+                        "outside focus: {x}, {y}"
+                    );
+                    changed += 1;
+                }
+            }
+            assert!(changed > tab.area.right - tab.area.left);
+            assert!(sample(false)? == pointer);
+            capture(&d, &format!("cue-{}-pointer", design.id()))?;
+            assert_eq!(*d.current(), w);
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn island_focus_clears_ring_and_caption() -> AppResult<()> {
     isolated(|owner| {
         let (w, id) = fixture()?;

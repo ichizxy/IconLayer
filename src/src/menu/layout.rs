@@ -17,9 +17,17 @@ pub(super) struct OptionRow {
     pub enabled: bool,
 }
 
-const ROWS: [(u32, &str, L); 11] = [
-    (NAME, "按名称(&N)", L::Sort(Sort::Name)),
-    (KIND, "按类型(&T)", L::Sort(Sort::Type)),
+pub(super) const ARRANGE_TITLE: &str = "显示与排列(&V)";
+const REFRESH: u32 = 0x8200;
+type Spec = (u32, &'static str, L);
+const NAME: Spec = (0x8201, "按名称(&N)", L::Sort(Sort::Name));
+const KIND: Spec = (0x8202, "按类型(&T)", L::Sort(Sort::Type));
+const VISIBLE: Spec = (0x8217, "显示桌面图标(&V)", L::Visible);
+
+// The native submenu starts with these two rows even without a view.
+// configure updates them in place, then appends the remaining options.
+const BASE: [Spec; 2] = [NAME, KIND];
+const EXTENDED: [Spec; 9] = [
     (0x8210, "按大小(&S)", L::Sort(Sort::Size)),
     (0x8211, "按修改日期(&D)", L::Sort(Sort::Modified)),
     (0x8212, "大图标(&L)", L::Size(IconSize::Large)),
@@ -27,8 +35,29 @@ const ROWS: [(u32, &str, L); 11] = [
     (0x8214, "小图标(&I)", L::Size(IconSize::Small)),
     (0x8215, "自动排列图标(&A)", L::Auto),
     (0x8216, "将图标与网格对齐(&G)", L::Grid),
-    (0x8217, "显示桌面图标(&V)", L::Visible),
+    VISIBLE,
     (0x8218, "恢复默认布局(&R)", L::Reset),
+];
+
+fn rows() -> impl Iterator<Item = Spec> {
+    BASE.into_iter().chain(EXTENDED)
+}
+
+const fn binding((id, _, option): Spec) -> (u32, Action) {
+    let action = match option {
+        L::Sort(Sort::Name) => Action::ByName,
+        L::Sort(Sort::Type) => Action::ByType,
+        other => Action::Layout(other),
+    };
+    (id, action)
+}
+
+// The isolated tracker accepts a smaller, independently verified subset.
+const PROBE_ACTIONS: [(u32, Action); 4] = [
+    (REFRESH, Action::Refresh),
+    binding(NAME),
+    binding(KIND),
+    binding(VISIBLE),
 ];
 
 pub(crate) struct Arrangement {
@@ -46,16 +75,11 @@ impl Arrangement {
             visible,
             sort,
         } = desktop.view();
-        let entries = ROWS
-            .into_iter()
-            .map(|(id, title, option)| OptionRow {
+        let entries = rows()
+            .map(|spec @ (id, title, option)| OptionRow {
                 id,
                 title,
-                action: match option {
-                    L::Sort(Sort::Name) => Action::ByName,
-                    L::Sort(Sort::Type) => Action::ByType,
-                    other => Action::Layout(other),
-                },
+                action: binding(spec).1,
                 split: matches!(option, L::Size(IconSize::Large) | L::Auto | L::Reset),
                 checked: match option {
                     L::Sort(by) => sort == Some(by),
@@ -78,24 +102,9 @@ impl Arrangement {
 
 impl OptionRow {
     pub(super) fn enabled_for(&self, layout: &Layout) -> bool {
-        self.enabled
-            && (layout.sort
-                || !matches!(
-                    self.action,
-                    Action::ByName | Action::ByType | Action::Layout(L::Sort(_))
-                ))
+        self.enabled && layout.allows(self.action)
     }
 }
-
-const REFRESH: u32 = 0x8200;
-const NAME: u32 = 0x8201;
-const KIND: u32 = 0x8202;
-const ACTIONS: [(u32, Action); 4] = [
-    (REFRESH, Action::Refresh),
-    (NAME, Action::ByName),
-    (KIND, Action::ByType),
-    (0x8217, Action::Layout(L::Visible)),
-];
 
 pub(super) fn plain_separator(menu: HMENU, index: i32) -> bool {
     if index < 0 {
@@ -278,8 +287,9 @@ impl Groups {
         let mut g = Self::default();
         for &item in &tree.items {
             require(
-                !matches!(item.id, REFRESH | NAME | KIND | 0x8210..=0x8218)
-                    && Mode::from_id(item.id).is_none(),
+                item.id != REFRESH
+                    && !rows().any(|(id, _, _)| id == item.id)
+                    && mode::from_selector_id(item.id).is_none(),
             )?;
             if item.parent != root {
                 continue;
@@ -364,7 +374,7 @@ impl Layout {
         let group = Popup(unsafe { CreatePopupMenu() }.map_err(error)?);
         let enabled = |yes| if yes { MF_ENABLED } else { MF_GRAYED };
         unsafe {
-            for (id, label) in [(NAME, "按名称(&N)"), (KIND, "按类型(&T)")] {
+            for (id, label, _) in BASE {
                 AppendMenuW(
                     popup.0,
                     MF_STRING | enabled(sort),
@@ -377,7 +387,7 @@ impl Layout {
                 group.0,
                 MF_STRING | enabled(refresh),
                 REFRESH as usize,
-                &HSTRING::from("刷新(&F)\tF5"),
+                &HSTRING::from(shortcuts::REFRESH.title),
             )
             .map_err(error)?;
             InsertMenuW(
@@ -385,7 +395,7 @@ impl Layout {
                 0,
                 MF_BYPOSITION | MF_POPUP,
                 popup.0.0 as usize,
-                &HSTRING::from("显示与排列(&V)"),
+                &HSTRING::from(ARRANGE_TITLE),
             )
             .map_err(error)?;
         }
@@ -409,7 +419,7 @@ impl Layout {
         // Background Shell groups were detached in attach(). Only our
         // submenu is extended here. Verified Name/Type IDs stay in place.
         unsafe {
-            require(GetMenuItemCount(Some(self.arrange)) == 2)?;
+            require(GetMenuItemCount(Some(self.arrange)) == BASE.len() as i32)?;
             for row in &view.entries {
                 let flags = if row.enabled_for(self) {
                     MF_ENABLED
@@ -423,7 +433,7 @@ impl Layout {
                 if row.split {
                     AppendMenuW(self.arrange, MF_SEPARATOR, 0, None).map_err(error)?;
                 }
-                if matches!(row.id, NAME | KIND) {
+                if BASE.iter().any(|&(id, _, _)| row.id == id) {
                     ModifyMenuW(
                         self.arrange,
                         row.id,
@@ -447,7 +457,15 @@ impl Layout {
     }
 
     pub fn actions(&self) -> &'static [(u32, Action)] {
-        &ACTIONS
+        &PROBE_ACTIONS
+    }
+
+    fn allows(&self, action: Action) -> bool {
+        self.sort
+            || !matches!(
+                action,
+                Action::ByName | Action::ByType | Action::Layout(L::Sort(_))
+            )
     }
 
     pub fn selected(&self, w: WPARAM, l: LPARAM) {
@@ -463,27 +481,19 @@ impl Layout {
 
     pub fn command(&self, id: u32, management: HMENU) -> AppResult<Option<Choice>> {
         let item = self.current(id)?;
-        if let Some(&(_, action)) = ACTIONS.iter().find(|&&(v, _)| v == id) {
-            require(if id == REFRESH {
-                self.refresh && item.parent == management && item.branch == management
-            } else {
-                (self.sort || id == 0x8217)
-                    && item.parent == self.arrange
-                    && item.branch == management
-                    && item.leaf()
-                    && item.plain
-            })?;
-            return Ok(Some(Choice::Application(action)));
+        if id == REFRESH {
+            require(self.refresh && item.parent == management && item.branch == management)?;
+            return Ok(Some(Choice::Application(Action::Refresh)));
         }
-        if let Some(&(_, _, option)) = ROWS.iter().find(|&&(v, _, _)| v == id) {
+        if let Some(spec) = rows().find(|&(v, _, _)| v == id) {
+            let (_, action) = binding(spec);
             require(
                 item.parent == self.arrange
                     && item.branch == management
                     && item.plain
-                    && item.leaf()
-                    && (self.sort || !matches!(option, L::Sort(_))),
+                    && self.allows(action),
             )?;
-            return Ok(Some(Choice::Application(Action::Layout(option))));
+            return Ok(Some(Choice::Application(action)));
         }
         self.shell(&item)?;
         Ok(None)

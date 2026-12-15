@@ -166,8 +166,7 @@ impl Images {
 
         // Reject every older reply, including an in-flight thumbnail at a
         // different zoom level. Leave unrelated ready images untouched.
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        self.pending.clear();
+        self.cancel_requests(Invalidation::Artwork);
         self.ready.retain(|&(row, _), entry| {
             if !affected.contains(&row) {
                 return true;

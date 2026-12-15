@@ -16,6 +16,34 @@ fn manual(d: &Dialog, enabled: bool) {
     d.palette.now.set(Some(Instant::now()));
 }
 
+// Synthetic messages do not update the system's last-input modality.
+// Set the cue on both private window trees before mounting a parked page
+// or lifting the palette. Never move focus to make a screenshot.
+fn keyboard_cues(d: &Dialog, visible: bool) {
+    let focus = unsafe { GetFocus() };
+    let action = if visible { UIS_CLEAR } else { UIS_SET };
+    for host in [d.hwnd, d.inactive] {
+        send(
+            host,
+            WM_CHANGEUISTATE,
+            (action | (UISF_HIDEFOCUS << 16)) as _,
+            0,
+        );
+    }
+    assert_eq!(unsafe { GetFocus() }, focus);
+    for h in [d.hwnd, d.inactive, focus] {
+        assert_eq!(
+            send(h, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0,
+            visible
+        );
+    }
+}
+
+fn pointer_sequence(d: &Dialog) {
+    manual(d, true);
+    keyboard_cues(d, false);
+}
+
 fn step(d: &Dialog, micros: u64) -> AppResult<()> {
     let t = d.palette.now.get().unwrap() + Duration::from_micros(micros);
     d.palette.now.set(Some(t));
@@ -76,7 +104,7 @@ fn design_session(owner: HWND, design: Design) -> AppResult<()> {
     let name = design.id();
     let d = open_with(owner, &w, id, false, design)?;
     let shot = |suffix: &str| capture(&d, &format!("{name}-{suffix}"));
-    manual(&d, true);
+    pointer_sequence(&d);
     assert_eq!(d.colors().design, design);
     assert_eq!(*d.current(), w);
     let scale = d.look.borrow().scale;
@@ -94,7 +122,7 @@ fn design_session(owner: HWND, design: Design) -> AppResult<()> {
         key(&d, VK_DOWN)?;
         assert_eq!(unsafe { GetFocus() }, d.child(PAGE + 1));
         step(&d, 36_000)?;
-        let mark = d.motion.side_indicator(PAGE, first);
+        let mark = d.motion.side_indicator(PAGE, native(first));
         assert!(mark.velocity > 0. && mark.center > mark.width / 2.);
         shot("indexing")?;
         key(&d, VK_END)?;
@@ -182,7 +210,7 @@ fn design_session(owner: HWND, design: Design) -> AppResult<()> {
     );
     drop(reopened);
     let d = open_with(owner, &w, id, true, design)?;
-    manual(&d, true);
+    pointer_sequence(&d);
     assert!(!d.look.borrow().scale.side());
     assert_eq!(
         d.widget(PAGE).unwrap().area.right,
@@ -266,6 +294,31 @@ fn deck_precision(d: &Dialog) {
         assert_eq!(d.palette_style().transparency, expected);
         assert_eq!(send(rail, GET_POS, 0, 0), expected as isize);
     }
+}
+
+#[test]
+fn parent_click_protects_only_the_visible_main_track() -> AppResult<()> {
+    isolated(|owner| {
+        let (w, id) = fixture()?;
+        let d = open(owner, &w, id, false)?;
+        manual(&d, false);
+        let track = d.widget(ALPHA_TRACK).unwrap();
+        let at = track.area.middle();
+        let down = |x, y| send(d.hwnd, WM_PARENTNOTIFY, WM_LBUTTONDOWN as _, coords(x, y));
+        for page in [PAGE, track.page] {
+            d.focus_page(page)?;
+            click(&d, TRIGGER);
+            let host = d.geometry().host;
+            down(host.left, host.top);
+            assert!(d.palette.open());
+            down(at.x, at.y);
+            assert_eq!(d.palette.open(), page == track.page);
+        }
+        down(track.area.right, at.y);
+        assert!(!d.palette.open());
+        assert_eq!(*d.current(), w);
+        Ok(())
+    })
 }
 
 #[test]
@@ -591,7 +644,7 @@ fn palette_frames() -> AppResult<()> {
         let design = crate::check::motion_design()?;
         let (w, id) = fixture()?;
         let d = open_with(owner, &w, id, false, design)?;
-        manual(&d, true);
+        pointer_sequence(&d);
         let mut drag = None;
         for i in 0..360 {
             match i {

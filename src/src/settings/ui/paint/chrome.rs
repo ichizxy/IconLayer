@@ -11,21 +11,27 @@ impl Canvas<'_> {
             .radius
     }
 
-    pub(super) fn frame(&mut self, bounds: RECT) {
+    pub(super) fn frame(&mut self, bounds: RECT, menus: bool) {
         let l = self.look.layout;
         let a = self.layer.colors;
-        let index = a.design.family() == Family::Index;
-        if l.frosted() && l.sidebar() {
-            self.layer.fill(bounds, a.paper, 0);
-            let rail = l.scale(rect(0, 0, l.rail(), l.h));
+        let header = self.look.header();
+        self.layer
+            .fill(bounds, if l.sidebar() { a.paper } else { a.soft }, 0);
+        self.layer.fill(
+            theme::rect(l.px(l.rail()), 0, bounds.right, l.px(l.tabs())),
+            header.paper,
+            0,
+        );
+        if l.sidebar() {
+            let rail = native(l.scale(rect(0, 0, l.rail(), l.h)));
             self.layer.mist(rail);
             self.layer.fill(
-                rect(rail.right - 1, 0, rail.right, bounds.bottom),
+                theme::rect(rail.right - 1, 0, rail.right, bounds.bottom),
                 a.line,
                 0,
             );
             self.layer.fill(
-                rect(rail.right, 0, rail.right + 1, bounds.bottom),
+                theme::rect(rail.right, 0, rail.right + 1, bounds.bottom),
                 if a.contrast { a.paper } else { 0xffffff },
                 0,
             );
@@ -36,44 +42,17 @@ impl Canvas<'_> {
                 a.ink,
                 DT_LEFT,
             );
-            if !l.inline_heading() {
+            if menus || !l.inline_heading() {
                 self.text(
                     rect(l.left(), 0, l.at(FIRST_DESIGN).left, l.tabs()),
                     "界面主题",
                     &self.look.body,
-                    a.ink,
+                    header.ink,
                     DT_LEFT,
                 );
             }
             self.line(l.left(), l.w - l.margin(), l.footer(), a.line);
             return;
-        }
-        self.layer
-            .fill(bounds, if index { a.paper } else { a.soft }, 0);
-        if l.sidebar() {
-            self.fill(rect(0, 0, l.rail(), l.footer()), a.soft, 0);
-            self.fill(rect(l.rail() - 1, 0, l.rail(), l.footer()), a.line, 0);
-            self.text(
-                rect(14, 0, l.rail(), l.tabs()),
-                "设置",
-                &self.look.title,
-                a.ink,
-                DT_LEFT,
-            );
-        } else if a.design.family() == Family::Deck {
-            let console = Palette::styled(a.design, true, a.contrast);
-            self.layer.fill(
-                RECT {
-                    bottom: l.px(l.tabs()),
-                    ..bounds
-                },
-                console.soft,
-                0,
-            );
-        } else if l.frosted() {
-            self.fill(rect(0, 0, l.w, l.tabs()), a.paper, 0);
-        } else if index {
-            self.line(0, l.w, l.tabs(), a.line);
         }
         self.layer.fill(
             RECT {
@@ -94,7 +73,13 @@ impl Canvas<'_> {
         let left = l.left();
         let title = |r, text| self.text(r, text, &self.look.heading, a.ink, DT_LEFT);
         if l.inline_heading() {
-            title(rect(left, 0, l.at(FIRST_DESIGN).left, l.tabs()), "菜单风格");
+            self.text(
+                rect(left, 0, l.at(FIRST_DESIGN).left, l.tabs()),
+                "菜单风格",
+                &self.look.heading,
+                self.look.header().ink,
+                DT_LEFT,
+            );
         } else if l.heading() >= 20 {
             title(
                 rect(left, l.tabs(), card.right, l.tabs() + l.heading()),
@@ -115,29 +100,23 @@ impl Canvas<'_> {
             a.ink,
             DT_LEFT,
         );
-        if a.design.family() != Family::Index && !l.sidebar() {
+        if !l.sidebar() {
             for r in [card, field] {
                 self.panel(r, a.paper, a.line, self.radius());
             }
         }
         self.text(l.size_title(), "图标大小", &self.look.body, a.ink, DT_LEFT);
-        if l.frosted() {
-            let mode = l.at(DAY);
-            self.text(
-                rect(left, mode.top, mode.left, mode.bottom),
-                "模式",
-                &self.look.body,
-                a.ink,
-                DT_LEFT,
-            );
-        }
-        if l.sidebar() && l.frosted() {
+        let mode = l.at(DAY);
+        self.text(
+            rect(left, mode.top, mode.left, mode.bottom),
+            "模式",
+            &self.look.body,
+            a.ink,
+            DT_LEFT,
+        );
+        if l.sidebar() {
             self.line(left, card.right, field.top, a.line);
-        } else if l.sidebar() {
-            // A property sheet, with the sample pinned outside the edit column.
-            self.line(left, card.right, card.top, a.line);
-            self.line(left, card.right, field.top, a.line);
-        } else if !l.banks() {
+        } else {
             let y = card.top + l.row();
             self.line(left + 14, card.right - 14, y, a.line);
             self.fill(
@@ -150,8 +129,8 @@ impl Canvas<'_> {
 
     pub(super) fn nav(&mut self, r: RECT, state: State, id: i32, dialog: &Dialog) {
         let l = self.look.layout;
-        let area = l.scale(l.at(id));
-        let glyph = if !l.sidebar() && l.w < 436 {
+        let area = native(l.bounds(id));
+        let glyph = if !l.nav_icons() {
             ""
         } else if id == APPEAR {
             "\u{e790}"
@@ -161,27 +140,7 @@ impl Canvas<'_> {
         let kind = if l.sidebar() {
             Button::SideTab(glyph, dialog.motion.side_indicator(id, area))
         } else {
-            let lens = dialog.motion.indicator(id, area);
-            if l.design.family() == Family::Island && !l.frosted() {
-                // The tab lip and the floating lens are projections of one
-                // spring. Do not animate or round the two child clips.
-                let colors = self.layer.colors;
-                self.layer.colors.soft = colors.paper;
-                // Let the moving lower edge carry the accent; a second
-                // outline around the lens would cut through it.
-                self.layer.colors.border = colors.active;
-                self.layer.colors.accent = colors.active;
-                self.layer.button(
-                    r,
-                    state,
-                    Button::Option(lens),
-                    "",
-                    &self.look.body,
-                    &self.look.icon,
-                );
-                self.layer.colors = colors;
-            }
-            Button::Tab(glyph, lens)
+            Button::Tab(glyph, dialog.motion.indicator(id, area))
         };
         self.layer.button(
             r,
@@ -199,7 +158,7 @@ impl Canvas<'_> {
 
     pub(super) fn mode(&mut self, r: RECT, s: State, id: i32, dialog: &Dialog) {
         let l = self.look.layout;
-        let mark = dialog.motion.indicator(id, l.scale(l.at(id)));
+        let mark = dialog.motion.indicator(id, native(l.bounds(id)));
         let a = self.layer.colors;
         let text = if r.right < l.px(94) {
             label(id).trim_end_matches("模式")
@@ -215,7 +174,7 @@ impl Canvas<'_> {
             &self.look.body,
             &self.look.icon,
         );
-        let left = (r.right - l.px(22 + 14 * text.chars().count() as i32)) / 2;
+        let left = (r.right - l.px(22 + BODY_DIP * text.chars().count() as i32)) / 2;
         if id == NATIVE {
             // A four-pane window, including on Windows builds whose
             // Segoe MDL2 font does not ship the Windows glyph.
@@ -225,7 +184,8 @@ impl Canvas<'_> {
                 for dy in [-7_i32, 1] {
                     let x = left + l.px(dx);
                     let y = y + l.px(dy.abs()) * dy.signum();
-                    self.layer.fill(rect(x, y, x + pane, y + pane), ink, 0);
+                    self.layer
+                        .fill(theme::rect(x, y, x + pane, y + pane), ink, 0);
                 }
             }
         } else {
@@ -253,29 +213,25 @@ impl Canvas<'_> {
         );
     }
 
-    // Miniature layout silhouettes distinguish these from the three menu
-    // previews. The native radio retains its full name even on a narrow host.
+    // The native radio retains its full name even when its glyph cannot fit.
     pub(super) fn picker(&mut self, r: RECT, state: State, id: i32, dialog: &Dialog) {
         let l = self.look.layout;
         let a = self.layer.colors;
-        let area = l.scale(l.at(id));
+        let area = native(l.bounds(id));
         let lens = dialog.motion.indicator(id, area);
-        let icons = l.at(FIRST_DESIGN).right - l.at(FIRST_DESIGN).left >= 58;
+        let icon = l.picker_icon(id);
         let text = label(id);
         self.layer.button(
             r,
             state,
             Button::Option(lens),
-            if icons { "" } else { text },
+            if icon.is_some() { "" } else { text },
             &self.look.body,
             &self.look.icon,
         );
-        if !icons {
-            return;
-        }
+        let Some(icon) = icon else { return };
         let ink = if state.checked { a.accent } else { a.ink };
-        let x = ((r.right * 96 / l.dpi) - text.chars().count() as i32 * 14 - 20) / 2;
-        let y = r.bottom * 48 / l.dpi;
+        let (x, y) = (icon.x, icon.y);
         let mut bar = |left, top, right, bottom, radius| {
             self.fill(rect(x + left, y + top, x + right, y + bottom), ink, radius);
         };
@@ -312,7 +268,7 @@ impl Canvas<'_> {
         }
         self.layer.text(
             RECT {
-                left: l.px(x + 20),
+                left: l.px(icon.text_left),
                 ..r
             },
             text,

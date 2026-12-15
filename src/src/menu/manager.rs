@@ -85,13 +85,13 @@ pub(super) fn history(view: Option<&Arrangement>, complete: bool) -> [Option<His
         (
             view.undo,
             0x8503,
-            "撤销布局(&U)\tCtrl+Z",
+            shortcuts::UNDO.layout.title,
             LayoutAction::Undo,
         ),
         (
             view.redo,
             0x8504,
-            "重做布局(&D)\tCtrl+Y",
+            shortcuts::REDO.layout.title,
             LayoutAction::Redo,
         ),
     ]
@@ -183,7 +183,7 @@ impl Group {
     }
 
     pub fn resolve(self, root: HMENU, id: u32) -> AppResult<Option<Choice>> {
-        let (parent, choice) = if let Some(mode) = Mode::from_id(id) {
+        let (parent, choice) = if let Some(mode) = mode::from_selector_id(id) {
             (self.selector, Choice::Switch(mode))
         } else if let Some(row) = self.history.iter().flatten().find(|row| row.id == id) {
             (self.menu, row.choice)

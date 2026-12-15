@@ -2,8 +2,7 @@
 //! Only take capture after TVN_BEGINDRAG; checkbox and disclosure clicks
 //! remain ordinary native clicks.
 use super::*;
-use edit::{Destination, descendant, next};
-use tree::{Kind, Row};
+use desktop_settings::tree::{DropMark, DropSite};
 
 pub(super) const SCROLL: usize = 1;
 
@@ -31,61 +30,6 @@ fn hit(tree: HWND, pt: POINT) -> isize {
     send(tree, TVM_HITTEST, 0, (&raw mut info) as isize)
 }
 
-#[derive(Clone, Copy)]
-struct DropSite {
-    dest: Destination,
-    highlight: isize,
-    line: isize,
-    after: bool,
-}
-
-fn site(rows: &[Row], source: usize, i: usize, y: i32, bounds: RECT) -> Option<DropSite> {
-    let row = &rows[i];
-    if descendant(rows, Some(i), source) {
-        return None;
-    }
-    if rows[source].origin.as_ref() == Some(&row.key) {
-        return Some(DropSite {
-            dest: Destination {
-                parent: None,
-                before: None,
-            },
-            highlight: row.handle,
-            line: 0,
-            after: false,
-        });
-    }
-    if row.kind.native() {
-        return None;
-    }
-    let margin = (bounds.bottom - bounds.top) / 4;
-    if row.kind == Kind::Folder && y >= bounds.top + margin && y < bounds.bottom - margin {
-        return Some(DropSite {
-            dest: Destination {
-                parent: Some(i),
-                before: None,
-            },
-            highlight: row.handle,
-            line: 0,
-            after: false,
-        });
-    }
-    if rows[source].kind.leaf() && row.parent.is_none() {
-        return None;
-    }
-    let after = y >= (bounds.top + bounds.bottom) / 2;
-    let before = if after { next(rows, i) } else { Some(i) };
-    Some(DropSite {
-        dest: Destination {
-            parent: row.parent,
-            before,
-        },
-        highlight: 0,
-        line: row.handle,
-        after,
-    })
-}
-
 impl Dialog {
     pub(super) fn context_menu(&self, l: LPARAM) -> AppResult<()> {
         let tree = child(self.hwnd, TREE);
@@ -93,7 +37,7 @@ impl Dialog {
             let Some(i) = self.selected() else {
                 return Ok(());
             };
-            let Some(r) = item_rect(tree, self.rows.borrow()[i].handle) else {
+            let Some(r) = item_rect(tree, self.view.borrow().handles[i]) else {
                 return Ok(());
             };
             let mut pt = POINT {
@@ -123,7 +67,7 @@ impl Dialog {
         let Some(i) = self.index(handle) else {
             return Ok(());
         };
-        if self.rows.borrow()[i].kind.fixed() {
+        if self.view.borrow().model.rows()[i].kind.fixed() {
             return self.message("此项的位置由原菜单管理".into());
         }
         let tree = child(self.hwnd, TREE);
@@ -188,31 +132,16 @@ impl Dialog {
             return None;
         }
         let handle = hit(tree, pt);
-        let rows = self.rows.borrow();
+        let view = self.view.borrow();
         if handle == 0 {
-            if rows[source].kind.leaf() {
-                return None;
-            }
-            // The empty part of the control is the end of the menu root.
-            let last = rows
-                .iter()
-                .rev()
-                .find(|r| r.parent.is_none() && !r.kind.native() && r.handle != 0)?;
-            if pt.y < item_rect(tree, last.handle)?.bottom {
-                return None;
-            }
-            return Some(DropSite {
-                dest: Destination {
-                    parent: None,
-                    before: None,
-                },
-                highlight: 0,
-                line: last.handle,
-                after: true,
-            });
+            let site = view.model.drop_at_end(source)?;
+            let last = item_rect(tree, view.handles[site.row])?;
+            return (pt.y >= last.bottom).then_some(site);
         }
         let i = self.index(handle)?;
-        site(&rows, source, i, pt.y, item_rect(tree, handle)?)
+        let bounds = item_rect(tree, handle)?;
+        view.model
+            .drop_on(source, i, pt.y, bounds.top..bounds.bottom)
     }
 
     pub(super) fn drag_to(&self, l: LPARAM, release: bool) -> AppResult<()> {
@@ -237,18 +166,18 @@ impl Dialog {
         unsafe {
             SetCursor(LoadCursorW(None, cursor).ok());
         }
-        send(
-            tree,
-            TVM_SETINSERTMARK,
-            site.is_some_and(|s| s.after) as usize,
-            site.map_or(0, |s| s.line),
-        );
-        send(
-            tree,
-            TVM_SELECTITEM,
-            TVGN_DROPHILITE as usize,
-            site.map_or(0, |s| s.highlight),
-        );
+        let (line, after, highlight) = if let Some(site) = site {
+            let h = self.view.borrow().handles[site.row];
+            match site.mark {
+                DropMark::Into => (0, false, h),
+                DropMark::Before => (h, false, 0),
+                DropMark::After => (h, true, 0),
+            }
+        } else {
+            (0, false, 0)
+        };
+        send(tree, TVM_SETINSERTMARK, after as usize, line);
+        send(tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, highlight);
         Ok(())
     }
 }

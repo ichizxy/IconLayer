@@ -95,6 +95,8 @@ impl Surface {
         client: Point,
         right: bool,
     ) {
+        // Validation and cloning the candidate aren't part of the user's pause.
+        let released = Instant::now();
         let ctx = self.shelf_context();
         let mut menu = None;
         self.perform(Mode::Shelf, || {
@@ -106,7 +108,7 @@ impl Surface {
                 if right {
                     return Ok((s.panel_at(point) == Some(id)).then_some(Intent::More(id)));
                 }
-                s.board_action(|board| board.up(point))
+                s.board_action(|board| board.up_at(point, released))
             });
             // Also clears the original capture if saving the candidate failed.
             self.cancel();

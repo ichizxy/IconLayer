@@ -447,16 +447,15 @@ pub fn check() -> AppResult<()> {
             && absent(&b.join("vol-two.txt"))
             && ops.cut_items() == volume_set,
     )?;
-    let mut lease = ops.offer()?;
-    lease.sequence = Some(42);
-    ops.clip.remember(false, lease);
+    let lease = ops.offer()?;
+    ops.read_external(|| 42, || Ok((*lease.data).clone()))?;
     let moved_all = run(Paste, &[], &target)?;
     put(&a.join("vol-one.txt"), b"later object")?;
     test(
         "external-sequence",
         "simulated clipboard sequence cannot rebind after cut",
         moved_all == Outcome::done(2)
-            && ops.clip.external(42).is_err()
+            && ops.clip.external(|| 42).is_some_and(|o| !o.valid(unique))
             && has(&a.join("vol-one.txt"), b"later object")
             && has(&b.join("vol-one.txt"), b"one")
             && has(&b.join("vol-two.txt"), b"two")
@@ -863,7 +862,7 @@ pub fn check() -> AppResult<()> {
             && same(&third, &Bound::capture(&dest)?)
             && has(&changed, b"B")
             && has(&parked, b"A")
-            && ops.clip.external(74).is_err(),
+            && ops.clip.external(|| 74).is_some_and(|o| !o.valid(unique)),
     )
 }
 

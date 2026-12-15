@@ -41,11 +41,14 @@ fn animated_menu_create_and_internal_ole_drop_retain_selection() -> AppResult<()
             (s.root(), s.targets())
         };
         let ctx = app.shelf_context();
-        app.execute_request(
-            menu::Action::Shelf(ShelfAction::CreateBox),
-            &dir,
-            ctx.revision,
-            Some((ctx, &items, at)),
+        app.dispatch(
+            crate::command::Request::bind(
+                menu::Action::Shelf(ShelfAction::CreateBox),
+                &dir,
+                &items,
+                ctx.revision,
+            ),
+            Some((ctx, at)),
         )?;
         settle(&app);
 

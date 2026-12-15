@@ -138,8 +138,8 @@ fn private_designs() -> AppResult<()> {
         let d = show(&s.current())?;
         let h = |id| child(d.hwnd, id);
         let initial = d.look.borrow().layout;
-        let picker = |id| initial.scale(initial.at(id));
-        assert_eq!(initial.design, Design::Frost);
+        let picker = |id| native(initial.bounds(id));
+        assert_eq!(d.look.borrow().design, Design::Frost);
         assert!(checked(d.hwnd, FROST));
         d.motion.test_clock(false, true);
         click(h(ISLAND));
@@ -158,7 +158,7 @@ fn private_designs() -> AppResult<()> {
         click(h(INDEX));
         let l = d.look.borrow().layout;
         assert!(l.sidebar());
-        let tab = |id| d.motion.side_indicator(id, l.scale(l.at(id)));
+        let tab = |id| d.motion.side_indicator(id, native(l.bounds(id)));
         let left = tab(APPEAR);
         click(h(MENUS));
         d.motion.test_elapsed(32);
@@ -251,28 +251,68 @@ fn private_designs() -> AppResult<()> {
 
 #[test]
 fn private_design_layouts() -> AppResult<()> {
+    // Compare the actual visible HWNDs, not just the requested DIP rectangles.
+    // A design-dependent wallpaper switch must not move other controls.
+    fn geometry(d: &Dialog) -> AppResult<Vec<(i32, HWND, RECT)>> {
+        let hwnd = d.hwnd;
+        let layout = d.look.borrow().layout;
+        let mut origin = POINT::default();
+        unsafe { ClientToScreen(hwnd, &mut origin) }
+            .ok()
+            .map_err(error)?;
+        let mut rows = Vec::new();
+        for id in controls().chain([frame::CLOSE]) {
+            let h = child(hwnd, id);
+            if unsafe { IsWindowVisible(h) }.as_bool() {
+                let mut r = RECT::default();
+                unsafe { GetWindowRect(h, &mut r) }.map_err(error)?;
+                // This fixture has rows and no pending notices. Combos centre
+                // their system-sized face within the requested field instead.
+                if !matches!(id, frame::CLOSE | FAMILY | POINTS | SCOPE) {
+                    let target = layout.bounds(id);
+                    assert_eq!(
+                        r,
+                        layout::rect(
+                            target.left + origin.x,
+                            target.top + origin.y,
+                            target.right + origin.x,
+                            target.bottom + origin.y
+                        ),
+                        "control {id} at {} DPI",
+                        layout.dpi
+                    );
+                }
+                if id != WALLPAPER_BLUR {
+                    rows.push((id, h, r));
+                }
+            }
+        }
+        Ok(rows)
+    }
+
     private_session(|owner| {
         for (dpi, w, h) in [
             (96, 380, 312),
             (96, 1280, 960),
             (144, 1920, 1080),
             (120, 666, 750),
+            (96, 532, 410),
             (144, 600, 590),
         ] {
             let p = Placement::on(dpi, layout::rect(0, 0, w, h), None)?;
             let d = open(owner, &Preferences::default(), &fixture(), p)?;
             d.motion.test_clock(false, true);
             let ctrl = |id| child(d.hwnd, id);
-            for (id, name) in [
-                (ISLAND, "island"),
-                (DECK, "deck"),
-                (INDEX, "index"),
-                (FROST, "frost"),
-                (LIQUID, "liquid"),
-            ] {
-                click(ctrl(id));
+            let choose = |design: Design| {
+                let index = Design::ALL.iter().position(|&d| d == design).unwrap();
+                click(ctrl(FIRST_DESIGN + index as i32));
+                assert_eq!(d.look.borrow().design, design);
+            };
+            let appearance = geometry(&d)?;
+            for design in Design::ALL {
+                choose(design);
                 let l = d.look.borrow().layout;
-                assert_eq!(l.design, Design::ALL[(id - FIRST_DESIGN) as usize]);
+                assert_eq!(appearance, geometry(&d)?, "{design:?} appearance, {w}×{h}");
                 if w == 380 {
                     let mut bounds = RECT::default();
                     unsafe { GetWindowRect(d.hwnd, &mut bounds) }.map_err(error)?;
@@ -281,15 +321,30 @@ fn private_design_layouts() -> AppResult<()> {
                     let at = (x as u16 as isize) | ((y as u16 as isize) << 16);
                     assert_eq!(send(d.hwnd, WM_NCHITTEST, 0, at), HTCAPTION as isize);
                 }
-                capture(d.hwnd, &format!("{name}-{w}-{dpi}"))?;
-                click(ctrl(MENUS));
-                let tree = ctrl(TREE);
-                let root = send(tree, TVM_GETNEXTITEM, TVGN_ROOT as _, 0);
-                send(tree, TVM_EXPAND, TVE_EXPAND.0 as _, root);
-                capture(d.hwnd, &format!("{name}-menu-{w}-{dpi}"))?;
-                click(ctrl(APPEAR));
+                capture(d.hwnd, &format!("{}-{w}-{dpi}", design.id()))?;
+            }
+            choose(Design::Frost);
+            click(ctrl(MENUS));
+            let tree = ctrl(TREE);
+            let root = send(tree, TVM_GETNEXTITEM, TVGN_ROOT as _, 0);
+            send(tree, TVM_EXPAND, TVE_EXPAND.0 as _, root);
+            let sub = send(tree, TVM_GETNEXTITEM, TVGN_CHILD as _, root);
+            assert_ne!(sub, 0);
+            let menu = geometry(&d)?;
+            let row_height = send(tree, TVM_GETITEMHEIGHT, 0, 0);
+            for design in Design::ALL {
+                choose(design);
+                assert_eq!(menu, geometry(&d)?, "{design:?} menu, {w}×{h}");
+                assert_eq!(send(tree, TVM_GETITEMHEIGHT, 0, 0), row_height);
+                assert_eq!(
+                    send(tree, TVM_GETNEXTITEM, TVGN_NEXTVISIBLE as _, root),
+                    sub
+                );
+                capture(d.hwnd, &format!("{}-menu-{w}-{dpi}", design.id()))?;
             }
             if w == 380 {
+                click(ctrl(APPEAR));
+                choose(Design::Liquid);
                 d.look.borrow_mut().contrast = true;
                 capture(d.hwnd, "liquid-compact-system")?;
             }
@@ -306,56 +361,62 @@ fn design_alignment() {
         380, 400, 422, 435, 436, 480, 489, 490, 500, 511, 520, 531, 532, 556, 576, 599, 600, 672,
     ] {
         for h in 312..=632 {
-            let base = Layout::fit(96, w, h);
-            for design in Design::ALL {
-                let l = base.styled(design);
-                let r = |id| l.at(id);
-                for id in FIRST_DESIGN..=LAST_DESIGN {
-                    assert_eq!(r(id), base.at(id));
-                    assert!(r(id).right - r(id).left >= label(id).chars().count() as i32 * 14 + 10);
-                    if id > FIRST_DESIGN {
-                        assert_eq!(r(id - 1).right, r(id).left);
-                    }
+            let l = Layout::fit(96, w, h, frame::HEADER);
+            let r = |id| l.at(id);
+            for id in FIRST_DESIGN..=LAST_DESIGN {
+                assert!(r(id).right - r(id).left >= label(id).chars().count() as i32 * 14 + 10);
+                if id > FIRST_DESIGN {
+                    assert_eq!(r(id - 1).right, r(id).left);
                 }
-                assert!(r(MENUS).right + 12 <= r(ISLAND).left);
-                if !l.sidebar() {
-                    for id in [APPEAR, MENUS] {
-                        let glyph = if w >= 436 { 24 } else { 0 };
-                        let text = label(id).chars().count() as i32 * 15;
-                        assert!(r(id).right - r(id).left >= text + glyph + 6);
-                    }
+            }
+            assert!(r(MENUS).right + 12 <= r(ISLAND).left);
+            assert_eq!(l.sidebar(), w >= 532);
+            assert_eq!(r(SCOPE).top, l.search().top);
+            assert_eq!(r(SCOPE).left, l.list().left);
+            assert_eq!(r(RESET).left + 8, l.list().left);
+            assert_eq!(r(CANCEL).right, l.list().right);
+            if !l.sidebar() {
+                for id in [APPEAR, MENUS] {
+                    let glyph = if w >= 436 { 24 } else { 0 };
+                    let text = label(id).chars().count() as i32 * 15;
+                    assert!(r(id).right - r(id).left >= text + glyph + 6);
                 }
-                assert!(r(LAST_DESIGN).right <= w - 52);
-                assert!(r(DAY).top >= frame::HEADER);
-                if l.sidebar() {
-                    assert_eq!(r(APPEAR).bottom, r(MENUS).top);
-                    assert!(r(MENUS).bottom < l.preview().top);
-                    assert!(r(SCOPE).right + 12 <= r(ISLAND).left);
-                    assert!(r(SCOPE).right - r(SCOPE).left >= 112);
-                    assert!(r(SCOPE).left > r(MENUS).right);
-                    assert!(r(DAY).left > r(MENUS).right);
-                } else {
-                    assert_eq!(r(APPEAR).right, r(MENUS).left);
-                }
-                assert!(r(DAY).bottom - r(DAY).top >= 32, "{design:?} {w}×{h}");
-                assert!(r(DAY).bottom < r(DEFAULT_BG).top);
-                assert!(r(GLASS).bottom < l.options().top);
-                assert!(r(POINTS).bottom < r(PLAIN).top);
-                assert!(r(GROUP).right < r(MOVE).left);
-                assert!(r(SHOW_LABELS).right - r(SHOW_LABELS).left >= 144);
-                if design.capabilities().wallpaper_blur {
-                    let blur = r(WALLPAPER_BLUR);
-                    assert_eq!(blur.left + 8, l.left());
-                    assert!(blur.right - blur.left >= 152);
-                    assert!(blur.right + 10 <= r(SAVE).left);
-                    assert_eq!(blur.top, r(SAVE).top);
-                }
-                assert!(l.size_title().right - l.size_title().left >= 56);
-                for id in controls().filter(|&id| id != SCOPE) {
-                    let a = r(id);
-                    assert!(a.left >= 0 && a.top >= 0 && a.bottom <= l.h && a.right <= l.w);
-                    assert!(a.left < a.right && a.top < a.bottom);
-                }
+            }
+            assert!(r(LAST_DESIGN).right <= w - 52);
+            assert!(r(DAY).top >= frame::HEADER);
+            if l.sidebar() {
+                assert_eq!(r(APPEAR).bottom, r(MENUS).top);
+                assert_eq!(r(APPEAR).left, r(MENUS).left);
+                assert_eq!(r(APPEAR).right, r(MENUS).right);
+                assert_eq!(r(DAY).left, r(FAMILY).left);
+                assert_eq!(r(DEFAULT_BG).left, r(FAMILY).left);
+                assert_eq!(r(SYSTEM).left, r(FAMILY).left);
+                assert!(r(BADGES).bottom < r(CHECKS).top);
+                assert!(r(CHECKS).bottom < r(SHOW_LABELS).top);
+                assert!(r(MENUS).bottom < l.preview().top);
+                assert!(r(SCOPE).right + 12 <= r(ISLAND).left);
+                assert!(r(SCOPE).right - r(SCOPE).left >= 112);
+                assert!(r(SCOPE).left > r(MENUS).right);
+                assert!(r(DAY).left > r(MENUS).right);
+            } else {
+                assert_eq!(r(APPEAR).right, r(MENUS).left);
+            }
+            assert!(r(DAY).bottom - r(DAY).top >= 32, "{w}×{h}");
+            assert!(r(DAY).bottom < r(DEFAULT_BG).top);
+            assert!(r(GLASS).bottom < l.options().top);
+            assert!(r(POINTS).bottom < r(PLAIN).top);
+            assert!(r(GROUP).right < r(MOVE).left);
+            assert!(r(SHOW_LABELS).right - r(SHOW_LABELS).left >= 144);
+            let blur = r(WALLPAPER_BLUR);
+            assert_eq!(blur.left + 8, l.left());
+            assert!(blur.right - blur.left >= 152);
+            assert!(blur.right + 10 <= r(SAVE).left);
+            assert_eq!(blur.top, r(SAVE).top);
+            assert!(l.size_title().right - l.size_title().left >= 56);
+            for id in controls().filter(|&id| id != SCOPE) {
+                let a = r(id);
+                assert!(a.left >= 0 && a.top >= 0 && a.bottom <= l.h && a.right <= l.w);
+                assert!(a.left < a.right && a.top < a.bottom);
             }
         }
     }

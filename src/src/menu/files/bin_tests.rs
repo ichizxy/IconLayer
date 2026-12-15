@@ -369,7 +369,7 @@ fn shell_bin_menu() -> AppResult<()> {
 #[ignore = "read-only Shell menus with injected occupancy; no invocation"]
 fn shell_bin_occupancy_matrix() -> AppResult<()> {
     let _sta = shell::Apartment::enter()?;
-    for (mode, _) in mode::MODES {
+    for mode in Mode::ALL {
         for occupied in [Some(true), Some(false), None] {
             real_menu(mode, false, || occupied)?;
         }

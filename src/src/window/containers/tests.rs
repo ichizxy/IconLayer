@@ -176,11 +176,14 @@ fn request_ids_history_and_saved_empty() -> AppResult<()> {
             (s.root(), s.targets())
         };
         let create = |ctx: Context, action, items: &[Bound]| {
-            app.execute_request(
-                menu::Action::Shelf(action),
-                &dir,
-                ctx.revision,
-                Some((ctx, items, at)),
+            app.dispatch(
+                crate::command::Request::bind(
+                    menu::Action::Shelf(action),
+                    &dir,
+                    items,
+                    ctx.revision,
+                ),
+                Some((ctx, at)),
             )
         };
         let ws = || app.state.borrow().desktop.board.workspace().clone();
@@ -555,11 +558,14 @@ fn hidden_creation_and_locate_only_show_on_success() -> AppResult<()> {
         let execute = |action| {
             let ctx = app.shelf_context();
             app.settings.in_menu(|| {
-                app.execute_request(
-                    menu::Action::Shelf(action),
-                    &dir,
-                    ctx.revision,
-                    Some((ctx, &[], at)),
+                app.dispatch(
+                    crate::command::Request::bind(
+                        menu::Action::Shelf(action),
+                        &dir,
+                        &[],
+                        ctx.revision,
+                    ),
+                    Some((ctx, at)),
                 )
             })
         };

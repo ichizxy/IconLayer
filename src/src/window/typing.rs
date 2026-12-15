@@ -1,52 +1,11 @@
 //! Search only committed characters; Windows still owns IME and native EDIT.
 use super::*;
+use crate::model::prefix::Committed;
+pub(super) use crate::model::prefix::Prefix;
 use windows::Win32::UI::{
     Input::Ime::*,
     Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
 };
-
-#[derive(Default)]
-pub(super) struct Prefix {
-    high: Option<u16>,
-    text: String,
-    last: Option<Instant>,
-}
-
-impl Prefix {
-    fn decode(&mut self, unit: u16) -> Option<char> {
-        let high = self.high.take();
-        if (0xd800..=0xdbff).contains(&unit) {
-            self.high = Some(unit);
-            return None;
-        }
-        if (0xdc00..=0xdfff).contains(&unit) {
-            return char::decode_utf16([high?, unit]).next()?.ok();
-        }
-        char::from_u32(unit as u32)
-    }
-
-    fn push(&mut self, c: char, now: Instant, desktop: &mut Desktop) {
-        // Space selects on key-down. A translated shortcut or CR must
-        // never turn into a second action.
-        if c.is_control() || c == ' ' {
-            return;
-        }
-        let incoming = c.to_lowercase().collect::<String>();
-        let fresh = self
-            .last
-            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1));
-        self.last = Some(now);
-        if fresh || self.text == incoming {
-            self.text.clear();
-        }
-        let cycle = self.text.is_empty();
-        self.text.push_str(&incoming);
-        if !desktop.find_prefix(&self.text, cycle) && !cycle {
-            self.text = incoming;
-            desktop.find_prefix(&self.text, true);
-        }
-    }
-}
 
 impl Surface {
     pub(super) fn typed(&self, msg: u32, w: WPARAM) {
@@ -54,16 +13,14 @@ impl Surface {
         if !s.focused || s.press.is_some() || !s.desktop.view().visible {
             return;
         }
-        let mut prefix = self.typing.borrow_mut();
-        let c = if msg == WM_UNICHAR {
-            prefix.high = None;
-            char::from_u32(w.0 as u32)
+        let input = if msg == WM_UNICHAR {
+            Committed::CodePoint(w.0 as u32)
         } else {
-            prefix.decode(w.0 as u16)
+            Committed::Utf16(w.0 as u16)
         };
-        if let Some(c) = c {
-            prefix.push(c, Instant::now(), &mut s.desktop);
-        }
+        self.typing
+            .borrow_mut()
+            .commit(input, Instant::now(), &mut s.desktop);
     }
 
     pub(super) fn place_composition(&self) {
@@ -91,22 +48,6 @@ impl Surface {
             });
         }
     }
-}
-
-#[test]
-fn committed_prefix_resets_after_a_pause_and_ignores_confirmation() {
-    let mut prefix = Prefix::default();
-    let mut desktop = Desktop::default();
-    let now = Instant::now();
-    prefix.push('A', now, &mut desktop);
-    assert_eq!(prefix.text, "a");
-    prefix.push('\r', now + Duration::from_millis(950), &mut desktop);
-    assert_eq!(prefix.last, Some(now));
-    prefix.push('文', now + Duration::from_secs(1), &mut desktop);
-    assert_eq!(prefix.text, "文");
-    assert_eq!(prefix.decode(0xd800), None);
-    assert_eq!(prefix.decode('a' as u16), Some('a'));
-    assert_eq!(prefix.decode(0xdc00), None);
 }
 
 fn with_context(hwnd: HWND, f: impl FnOnce(HIMC)) {
@@ -219,6 +160,47 @@ unsafe extern "system" fn edit_proc(
         (*(context as *const Composition)).notice(msg, w, l);
         DefSubclassProc(hwnd, msg, w, l)
     }
+}
+
+#[test]
+fn committed_messages_respect_focus_and_clear_partial_pairs_on_blur() -> AppResult<()> {
+    use crate::check;
+    check::menus::process::private_test(|| {
+        let dir = crate::fixture::fresh_dir("typing")?;
+        let mut items = Vec::new();
+        for name in ["甲.txt", "🚲车.txt"] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"").map_err(|e| e.to_string())?;
+            items.push(Item {
+                source: file.into(),
+                name: name.into(),
+            });
+        }
+        let app = Window::new(items, false)?;
+        let send = |msg, w| check::send_owned(app.hwnd, msg, w, 1);
+        let focus = || app.state.borrow().desktop.focus();
+        let mut pair = [0; 2];
+        '🚲'.encode_utf16(&mut pair);
+        let [high, low] = pair.map(usize::from);
+        send(WM_SETFOCUS, 0);
+        send(WM_IME_CHAR, '甲' as usize);
+        assert_eq!(focus(), Some(0));
+        send(WM_CHAR, high);
+        send(WM_KILLFOCUS, 0);
+        send(WM_UNICHAR, '🚲' as usize);
+        assert_eq!(focus(), Some(0));
+        send(WM_SETFOCUS, 0);
+        send(WM_CHAR, low);
+        assert_eq!(focus(), Some(0));
+        send(WM_CHAR, high);
+        send(WM_CHAR, low);
+        assert_eq!(focus(), Some(1));
+        send(WM_CHAR, '甲' as usize);
+        assert_eq!(focus(), Some(0));
+        send(WM_UNICHAR, '🚲' as usize);
+        assert_eq!(focus(), Some(1));
+        app.check_error()
+    })
 }
 
 #[test]

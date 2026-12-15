@@ -4,6 +4,7 @@ mod access;
 mod appearance;
 mod commands;
 mod containers;
+mod heartbeat;
 mod native;
 mod preferences;
 use preferences::Preferences;
@@ -23,17 +24,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use crate::model::Key;
 use crate::{
     AppResult, Item,
     live::trial::{Permit, tray},
     menu,
-    model::{Desktop, Key, LayoutAction, LayoutRecord, Mods, Point, ReflowError, Sort},
+    model::{Desktop, LayoutAction, LayoutRecord, Mods, Point, ReflowError, Sort},
     ole,
     render::{Background, Canvas},
     screens::Layout,
     shell::{self, Images, error},
     snapshot::{self, Bound, Entry, Source, Stamp, Watch},
 };
+use desktop_core::refresh::{Hint, Kind, Ticket};
+use icon_kernel::session::{Activity, Finish, Mode, Quiet};
 use windows::{
     Win32::{
         Foundation::*,
@@ -50,6 +55,32 @@ use windows::{
 // Path-bearing Shell details belong in the local dialog, not logs.
 const RECOVERY_UNCONFIRMED: &str = "未能确认原图标层恢复";
 pub(crate) const SHELF_WAKE: u32 = WM_APP + 0x5a6;
+
+// Console callers already receive ordinary errors on stderr. The standalone
+// Windows application has no console; a refusal must not look like a no-op.
+pub(crate) fn report_stop(reason: &str, graphical: bool) {
+    let message = if reason.starts_with(ReflowError::CAPACITY_MESSAGE) {
+        format!("{reason}。请扩大工作区或减少项目后重新启动。")
+    } else if reason.starts_with(RECOVERY_UNCONFIRMED) {
+        format!("{reason}。请先核实系统图标状态。")
+    } else if graphical {
+        reason.to_owned()
+    } else {
+        return;
+    };
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            if graphical {
+                w!("IconLayer")
+            } else {
+                w!("图标层已停止")
+            },
+            MB_ICONWARNING | MB_OK,
+        );
+    }
+}
 
 fn diagnostic_code(message: &str) -> &str {
     if message.starts_with(ReflowError::CAPACITY_MESSAGE) {
@@ -90,19 +121,6 @@ fn shell_error_logs_only_status_codes() {
     );
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Mode {
-    Idle,
-    Drag,
-    Menu,
-    Shelf,
-    Settings,
-    Open,
-    File,
-    Rescan,
-    Display,
-}
-
 // Resolve input authority once; a supervised review has local layout
 // gestures, but only an ordinary interactive window may start Shell drags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,10 +149,7 @@ struct Press {
     unpainted_move: Cell<Option<Instant>>,
 }
 
-enum Click {
-    Open(Bound),
-    Rename(Bound),
-}
+type Click = crate::command::input::pointer::Click<Bound>;
 
 #[derive(Clone, Copy)]
 struct Presentation {
@@ -157,7 +172,7 @@ pub struct State {
     stamps: Vec<Option<Stamp>>,
     parsing: Vec<OsString>,
     generation: u64,
-    last_scan: Instant,
+    refresh_epoch: Instant,
     refresh: refresh::Refresh,
     checkboxes: bool,
     settings_open: bool,
@@ -166,8 +181,6 @@ pub struct State {
     focused: bool,
     press: Option<Press>,
     panel_down: [bool; 2],
-    rescan_at: Option<Instant>,
-    refresh_requested: bool,
     pub session: Option<Weak<crate::live::Session>>,
     inbound_fixture: Option<OsString>,
     files: Rc<crate::operations::Operations>,
@@ -269,7 +282,7 @@ impl State {
             stamps: list.stamps,
             parsing: list.parsing,
             generation: 1,
-            last_scan: Instant::now(),
+            refresh_epoch: Instant::now(),
             refresh: Default::default(),
             hwnd,
             items: list.items,
@@ -284,8 +297,6 @@ impl State {
             focused: false,
             press: None,
             panel_down: [false; 2],
-            rescan_at: None,
-            refresh_requested: false,
             session: None,
             inbound_fixture: None,
             files: Rc::new(crate::operations::Operations::new(
@@ -387,16 +398,14 @@ pub struct Surface {
     pub controller: ole::Controller,
     pub(crate) files: Rc<crate::operations::Operations>,
     watch: RefCell<Option<Watch>>,
-    mode: Cell<Mode>,
-    closed: Cell<bool>,
-    clipboard_dirty: Cell<bool>,
+    activity: Activity,
+    heartbeat_epoch: Instant,
     wheel: Cell<i32>,
     shelf_frame: Cell<Option<Instant>>,
     shelf_pulse: containers::Pulse,
     wallpaper: crate::wallpaper::Feed,
     preferences: RefCell<Option<Preferences>>,
     fatal: RefCell<Option<String>>,
-    observed: Cell<Instant>,
     pub last_error: RefCell<Option<String>>,
 }
 
@@ -505,16 +514,12 @@ impl Surface {
     fn install_read(
         &self,
         read: refresh::Read,
-        force: bool,
-        refresh: bool,
+        ticket: Ticket,
         outcome: Option<&crate::operations::Outcome>,
     ) -> AppResult<()> {
-        let refresh::Read {
-            source,
-            mut rows,
-            revision,
-            started,
-        } = read;
+        let refresh::Read { source, rows } = read;
+        let refresh = ticket.kind == Kind::Refresh;
+        let force = ticket.forced();
         let thumbnails = (refresh && source.layer && !crate::check::isolated())
             .then(|| shell::live_preferences().1);
         // Retire invalid history before merging offline rows, even when
@@ -523,51 +528,16 @@ impl Surface {
         let changed = source.origin_changed(&self.state.borrow().source);
         if changed || !self.check_watch_ready() || force && source.incomplete() {
             let replacement = Watch::new(self.hwnd, &source);
-            if !self.closed.get() {
+            if !self.activity.closed() {
                 drop(self.watch.replace(Some(replacement)));
             }
         }
         let mut s = self.state.borrow_mut();
-        if self.closed.get()
-            || s.revision != revision
-            || s.press.is_some()
-            || self.controller.active()
-        {
-            s.refresh_requested |= refresh;
-            s.schedule();
+        if !s.accept_read(ticket, self.activity.closed() || self.controller.active()) {
             return Ok(());
         }
-        s.last_scan = started;
-        let order: std::collections::HashMap<_, _> = s
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| (&item.source, i))
-            .collect();
-        if source.incomplete() {
-            // A disconnected provider says nothing about deletion. Keep
-            // only its own last trusted rows and block their actions.
-            rows.retain(|r| {
-                !source.disconnected(&r.item.source) || !order.contains_key(&r.item.source)
-            });
-            for (id, item) in s
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, i)| source.disconnected(&i.source))
-            {
-                rows.push(Entry {
-                    item: item.clone(),
-                    version: s.stamps[id],
-                    parsing: s.parsing[id].clone(),
-                });
-            }
-            source.unique(&mut rows);
-        }
-        rows.sort_by_key(|r| order.get(&r.item.source).copied().unwrap_or(usize::MAX));
-        let list = Listing::collect(rows);
-        if !changed && list.items == s.items && list.stamps == s.stamps && list.parsing == s.parsing
-        {
+        let Some((rows, plan)) = source.transition(changed, &s.items, &s.stamps, &s.parsing, rows)
+        else {
             if refresh {
                 s.refresh_visuals(true, thumbnails)?;
             }
@@ -577,30 +547,11 @@ impl Surface {
                 self.redraw();
             }
             return Ok(());
-        }
-        let incomplete = source.incomplete();
-        let mut mapping = snapshot::mapping_with_retained(
-            &s.items,
-            &s.stamps,
-            &list.items,
-            &list.stamps,
-            |path| incomplete && source.disconnected(path),
-        );
-        if changed {
-            for (id, prior) in mapping.iter_mut().enumerate() {
-                let Some(prev) = *prior else { continue };
-                let before = std::path::Path::new(&s.items[prev].source).parent();
-                let after = std::path::Path::new(&list.items[id].source).parent();
-                // Redirection is not a rename, even when two roots
-                // happen to expose a hard link to the same leaf.
-                if before != after {
-                    *prior = None;
-                }
-            }
-        }
+        };
+        let list = Listing::collect(rows);
         let mut next = s
             .desktop
-            .relisted(list.rows(&source, s.samples, false), &mapping)?;
+            .relisted(list.rows(&source, s.samples, false), plan.layout())?;
         if let Err(error) = s.layout.reflow(&list.items, s.checkboxes, &mut next) {
             drop(s);
             // A stale generation must not stay interactive. This one path
@@ -610,7 +561,7 @@ impl Surface {
                 if let Some(outcome) = outcome {
                     reason.push('；');
                     reason.push_str(&Self::file_summary(outcome));
-                } else if self.mode.get() != Mode::Rescan {
+                } else if !self.activity.running(Mode::Rescan) {
                     reason.push_str("，请先核对文件变动");
                 }
                 self.fail(reason.clone());
@@ -618,13 +569,8 @@ impl Surface {
             }
             return Err(error.into());
         }
-        s.desktop.replace(next, &mapping)?;
-        let images = mapping
-            .iter()
-            .enumerate()
-            .map(|(id, old)| old.filter(|&prev| s.parsing[prev] == list.parsing[id]))
-            .collect::<Vec<_>>();
-        s.images.replace(list.bindings(&source), &images);
+        s.desktop.replace(next, plan.layout())?;
+        s.images.replace(list.bindings(&source), plan.images());
         if refresh {
             s.refresh_visuals(false, thumbnails)?;
         }
@@ -637,7 +583,7 @@ impl Surface {
         s.generation = s.generation.wrapping_add(1);
         let generation = s.generation;
         drop(s);
-        self.access.remap(generation, &mapping);
+        self.access.remap(generation, plan.layout());
         self.typing.take();
         self.refresh_cut();
         self.redraw();
@@ -646,24 +592,29 @@ impl Surface {
     }
 
     fn perform(&self, mode: Mode, operation: impl FnOnce() -> AppResult<()>) {
-        if self.mode.get() != Mode::Idle || self.closed.get() {
-            return;
+        let finish = self.activity.perform(
+            mode,
+            || {
+                self.last_error.take();
+                operation()
+            },
+            |message, warn| self.operation_error(mode, message, warn),
+        );
+        if finish == Finish::ScheduleAndRedraw {
+            self.state.borrow_mut().schedule();
         }
-        self.mode.set(mode);
-        self.last_error.take();
-        let result = operation();
-        if let Err(message) = result {
-            if crate::check::isolated() {
-                eprintln!("Shell: isolated operation refused");
-            } else {
-                eprintln!("operation={mode:?} code={}", diagnostic_code(&message));
-            }
+        if finish != Finish::None {
+            self.redraw();
+        }
+    }
+
+    fn operation_error(&self, mode: Mode, message: String, warn: bool) {
+        if crate::check::isolated() {
+            eprintln!("Shell: isolated operation refused");
+        } else {
+            eprintln!("operation={mode:?} code={}", diagnostic_code(&message));
             unsafe {
-                if mode != Mode::Rescan
-                    && !self.closed.get()
-                    && !crate::check::isolated()
-                    && IsWindowVisible(self.hwnd).as_bool()
-                {
+                if warn && IsWindowVisible(self.hwnd).as_bool() {
                     MessageBoxW(
                         Some(self.dialog_owner()),
                         &HSTRING::from(&message),
@@ -672,20 +623,8 @@ impl Surface {
                     );
                 }
             }
-            self.last_error.replace(Some(message));
         }
-        self.mode.set(Mode::Idle);
-        if self.closed.get() {
-            return;
-        }
-        if matches!(mode, Mode::Menu | Mode::Drag | Mode::Open) {
-            self.state.borrow_mut().schedule();
-        }
-        // rescan() invalidates on a committed generation. A periodic scan
-        // that found no changes must not schedule an entire layered frame.
-        if mode != Mode::Rescan {
-            self.redraw();
-        }
+        self.last_error.replace(Some(message));
     }
 
     fn release(&self) {
@@ -718,7 +657,7 @@ impl Surface {
             return;
         }
         self.fatal.replace(Some(reason));
-        self.closed.set(true);
+        self.activity.close();
         self.suspend();
         self.access.close();
         self.invalidate_operation();
@@ -732,7 +671,7 @@ impl Surface {
             s.revision = s.revision.wrapping_add(1);
         }
         self.cancel();
-        if matches!(self.mode.get(), Mode::Menu | Mode::Drag) || tray::tracking(self.hwnd) {
+        if self.activity.tracks_popup() || tray::tracking(self.hwnd) {
             unsafe {
                 let _ = EndMenu();
             }
@@ -742,29 +681,13 @@ impl Surface {
     fn check_operation(&self, revision: u64) -> AppResult<()> {
         use ole::Host;
         if self.trial.is_some()
-            || self.closed.get()
+            || self.activity.closed()
             || self.state.borrow().revision != revision
             || !self.state.can_commit()
         {
             return Err("窗口、图标宿主或屏幕已改变，已取消操作".into());
         }
         Ok(())
-    }
-
-    // Child windows do not always see WM_DISPLAYCHANGE. This timer also runs
-    // in the OLE/menu modal loops, unlike the outer GetMessage.
-    fn observe(&self) -> AppResult<()> {
-        if self.observed.get().elapsed() < Duration::from_millis(250) || self.closed.get() {
-            return Ok(());
-        }
-        self.observed.set(Instant::now());
-        if let Some(trial) = &self.trial {
-            trial.verify()?;
-            if trial.layered() && self.state.borrow().layout != Layout::physical()? {
-                return Err("屏幕变化，已停止试验".into());
-            }
-        }
-        self.observe_session()
     }
 
     fn observe_session(&self) -> AppResult<()> {
@@ -786,7 +709,7 @@ impl Surface {
             }
             // Only the post-submit, strictly covered frame can resume input.
             if guard.exit_requested()? {
-                self.closed.set(true);
+                self.activity.close();
                 self.suspend();
                 self.invalidate_operation();
                 unsafe { PostQuitMessage(0) };
@@ -794,7 +717,7 @@ impl Surface {
             }
             if let Some(trial) = &self.trial {
                 trial.observe(self.hwnd)?;
-            } else if submitted && !self.closed.get() {
+            } else if submitted && !self.activity.closed() {
                 self.state.borrow_mut().suspended = false;
                 self.sync_wallpaper();
                 self.schedule_shelf();
@@ -811,14 +734,15 @@ impl Surface {
     pub(crate) fn submit_display(&self, layout: Layout) -> AppResult<()> {
         self.suspend();
         self.invalidate_operation();
-        let prior = self.mode.replace(Mode::Display);
-        let result = (|| {
-            self.state.borrow_mut().resize(layout)?;
-            self.refresh_cut();
-            self.paint(None)
-        })();
-        self.mode.set(prior);
-        result
+        // Cancellation can synchronously close the window. Only the
+        // original phase knows which menu or drag must be dismissed.
+        self.activity
+            .quiet(Quiet::Display, || {
+                self.state.borrow_mut().resize(layout)?;
+                self.refresh_cut();
+                self.paint(None)
+            })
+            .unwrap_or(Ok(()))
     }
 
     fn suspend(&self) {
@@ -829,7 +753,7 @@ impl Surface {
 
     fn revoke(&self) {
         self.suspend();
-        self.closed.set(true);
+        self.activity.close();
         self.access.close();
         if self.trial.is_none() && self.state.borrow().source.layer {
             let _ = unsafe {
@@ -885,7 +809,7 @@ impl Surface {
                     self.tray_settings();
                 }
                 WM_CLOSE | WM_DESTROY => {
-                    self.closed.set(true);
+                    self.activity.close();
                     self.suspend();
                     self.access.close();
                     self.invalidate_operation();
@@ -903,7 +827,7 @@ impl Surface {
                         let mut s = self.state.borrow_mut();
                         s.was_shown |= w.0 != 0;
                         s.suspended =
-                            self.closed.get() || w.0 == 0 || self.mode.get() == Mode::Display;
+                            self.activity.closed() || w.0 == 0 || self.activity.displaying();
                     }
                     if w.0 == 0 {
                         self.stop_wallpaper();
@@ -930,12 +854,12 @@ impl Surface {
                 WM_PRINTCLIENT => self.paint(Some(HDC(w.0 as _)))?,
                 snapshot::CHANGED => {
                     snapshot::acknowledge(w, l);
-                    self.state.borrow_mut().schedule_shell();
+                    self.state.borrow_mut().notify(Hint::Shell);
                 }
-                WM_CLIPBOARDUPDATE if !self.closed.get() => {
+                WM_CLIPBOARDUPDATE if !self.activity.closed() => {
                     // Clipboard notifications can re-enter a Shell modal loop.
                     // Do not inspect ownership or borrow the model in that stack.
-                    self.clipboard_dirty.set(true);
+                    self.activity.clipboard_changed();
                 }
                 SHELF_WAKE if w.0 == containers::FRAME_TIMER => {
                     if self.shelf_pulse.take() {
@@ -943,48 +867,7 @@ impl Surface {
                     }
                 }
                 WM_TIMER if w.0 == containers::FRAME_TIMER => self.advance_shelf(),
-                WM_TIMER if w.0 == 1 => {
-                    if self.mode.get() == Mode::Display {
-                        return Ok(Some(LRESULT(0)));
-                    }
-                    self.observe()?;
-                    self.wallpaper.retry();
-                    if self.shelf_pulse.missed() {
-                        self.resume_wallpaper();
-                        self.schedule_shelf();
-                    }
-                    if self.mode.get() == Mode::Idle && !self.closed.get() {
-                        self.finish_external_drop();
-                        self.save_layout()?;
-                        self.confirm_pending_rename();
-                    }
-                    if self.mode.get() == Mode::Idle
-                        && self.clipboard_dirty.replace(false)
-                        && !self.closed.get()
-                        && self.state.borrow().source.layer
-                    {
-                        self.mode.set(Mode::File);
-                        self.files.ownership_changed();
-                        self.refresh_cut();
-                        self.mode.set(Mode::Idle);
-                    }
-                    if self.watch.borrow_mut().as_mut().is_some_and(Watch::changed) {
-                        self.state.borrow_mut().schedule();
-                    }
-                    let (images, due) = {
-                        let mut state = self.state.borrow_mut();
-                        (
-                            state.images.poll(),
-                            state.press.is_none() && state.rescan_due(self.healthy(&state.source)),
-                        )
-                    };
-                    if images {
-                        self.redraw();
-                    }
-                    if due && !self.controller.active() {
-                        self.perform(Mode::Rescan, || self.rescan(false));
-                    }
-                }
+                WM_TIMER if w.0 == heartbeat::TIMER => self.heartbeat()?,
                 WM_SYSCOLORCHANGE
                 | WM_SETTINGCHANGE
                 | WM_FONTCHANGE
@@ -996,8 +879,7 @@ impl Surface {
                         // them and apply the new metrics once input is idle.
                         let mut s = self.state.borrow_mut();
                         s.canvas.contrast = contrast;
-                        s.refresh_requested = true;
-                        s.schedule();
+                        s.notify(Hint::Refresh);
                     }
                     self.revoke_wallpaper_if_needed();
                     if matches!(msg, WM_SETTINGCHANGE | tray::SYSTEM_CHANGE) {
@@ -1018,7 +900,7 @@ impl Surface {
             // A monitor can disappear while the preview keeps the
             // same client rectangle. Never reuse its menu session.
             if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED)
-                && (matches!(self.mode.get(), Mode::Menu | Mode::Settings | Mode::Shelf)
+                && (self.activity.cancel_on_screen_change()
                     || self
                         .state
                         .borrow()
@@ -1049,7 +931,7 @@ impl Surface {
             }
             if layer {
                 // UpdateLayeredWindow itself can synchronously send WM_SIZE.
-                if !self.closed.get() && self.mode.get() != Mode::Display {
+                if !self.activity.closed() && !self.activity.displaying() {
                     let mounted = {
                         let s = self.state.borrow();
                         self.trial.is_none() && s.source.layer && s.session.is_some()
@@ -1306,16 +1188,14 @@ impl Window {
                     controller,
                     files,
                     watch: RefCell::new(watch),
-                    mode: Cell::new(Mode::Idle),
-                    closed: Cell::new(false),
-                    clipboard_dirty: Cell::new(false),
+                    activity: Activity::default(),
                     preferences: RefCell::new(preferences),
                     wheel: Cell::new(0),
                     shelf_frame: Cell::new(None),
                     shelf_pulse: containers::Pulse::new(hwnd),
                     wallpaper: crate::wallpaper::Feed::new(hwnd),
                     fatal: RefCell::new(None),
-                    observed: Cell::new(Instant::now()),
+                    heartbeat_epoch: Instant::now(),
                     last_error: RefCell::new(None),
                 })))
             }) {
@@ -1326,7 +1206,7 @@ impl Window {
                 }
             };
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*app.0 as *const Surface) as isize);
-            if SetTimer(Some(hwnd), 1, 60, None) == 0 {
+            if SetTimer(Some(hwnd), heartbeat::TIMER, heartbeat::PERIOD_MS, None) == 0 {
                 return Err("无法启动窗口计时器".into());
             }
             if layer && !restricted {
@@ -1348,31 +1228,11 @@ impl Window {
         source: menu::Source,
         mode: menu::Mode,
     ) -> AppResult<()> {
-        let result = Self::interactive(items, source).and_then(|app| {
+        Self::interactive(items, source).and_then(|app| {
             app.menu_mode.set(mode);
             app.settings.start_view(mode, app.settings.current().size);
             app.run()
-        });
-        // Report once, after any recovery and window teardown. Never imply
-        // that a file action was rolled back or should be repeated.
-        if let Err(reason) = &result {
-            let message = if reason.starts_with(ReflowError::CAPACITY_MESSAGE) {
-                format!("{reason}。请扩大工作区或减少项目后重新启动。")
-            } else if reason.starts_with(RECOVERY_UNCONFIRMED) {
-                format!("{reason}。请先核实系统图标状态。")
-            } else {
-                return result;
-            };
-            unsafe {
-                MessageBoxW(
-                    None,
-                    &HSTRING::from(message),
-                    w!("图标层已停止"),
-                    MB_ICONWARNING | MB_OK,
-                );
-            }
-        }
-        result
+        })
     }
 
     pub fn run(&self) -> AppResult<()> {
@@ -1411,7 +1271,7 @@ impl Window {
             ClientToScreen(parent, &mut origin).ok().map_err(error)?;
             GetWindowRect(self.hwnd, &mut actual).map_err(error)?;
         }
-        if self.closed.get()
+        if self.activity.closed()
             || self.state.borrow().layout != expected
             || (actual.left, actual.top, actual.right, actual.bottom)
                 != (bounds.left, bounds.top, bounds.right, bounds.bottom)
@@ -1479,7 +1339,7 @@ impl Window {
             self.trial_observation("exit");
         }
         if let Some(session) = session {
-            self.closed.set(true);
+            self.activity.close();
             self.stop_wallpaper();
             self.invalidate_operation();
             self.revoke();
@@ -1572,7 +1432,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         if let Some(app) = ptr.as_ref() {
             let result = app.message(msg, w, l);
             if result.is_ok()
-                && !app.closed.get()
+                && !app.activity.closed()
                 && matches!(
                     msg,
                     WM_PAINT

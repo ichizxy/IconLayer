@@ -1,5 +1,16 @@
 use super::*;
-use crate::operations::Command;
+use crate::{
+    command::{
+        Action, Request,
+        input::{
+            Chord, Context, Gate, Route,
+            pointer::{Hit, Pointer, Release, Scope},
+        },
+        key_code,
+    },
+    operations::Command,
+};
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
 
 fn mods() -> Mods {
     unsafe {
@@ -10,37 +21,56 @@ fn mods() -> Mods {
     }
 }
 
-impl Surface {
-    pub(super) fn activate(&self, names: Vec<Bound>) {
-        let revision = self.state.borrow().revision;
-        self.open_selection(names, |name| {
-            shell::activate(self.dialog_owner(), name, || {
-                self.check_operation(revision)?;
-                // Binding the default command can pump WM_ENABLE.
-                if !unsafe { IsWindowEnabled(self.hwnd) }.as_bool() {
-                    return Err("窗口不可用".into());
-                }
-                Ok(())
-            })
-        });
+fn mouse_mods(flags: usize) -> Mods {
+    Mods {
+        ctrl: flags & MK_CONTROL.0 as usize != 0,
+        shift: flags & MK_SHIFT.0 as usize != 0,
+    }
+}
+
+impl Controls {
+    fn pointer_scope(self) -> Scope {
+        match self {
+            Self::Interactive => Scope::Interactive,
+            Self::Review => Scope::LayoutOnly,
+            Self::Samples | Self::CopyFixture => Scope::SelectionOnly,
+        }
+    }
+}
+
+impl State {
+    // Background commands address the layout. Preserve focus, range anchor
+    // and selection for both physical presses and WM_CONTEXTMENU.
+    fn context_down(&mut self, point: Point) -> bool {
+        let background = self.desktop.hit(point).is_none();
+        if !background {
+            self.desktop.right_down(point);
+        }
+        background
     }
 
-    fn open_selection(
-        &self,
-        names: Vec<Bound>,
-        mut open: impl FnMut(&Bound) -> AppResult<shell::Invocation>,
-    ) {
-        self.perform(Mode::Open, || {
-            names.iter().try_for_each(Bound::validate)?;
-            for name in names {
-                // Dismissing the chooser stops the batch, just like a failed
-                // launch, but leaves the surface ready without an error.
-                if self.closed.get() || open(&name)? == shell::Invocation::Cancelled {
-                    break;
-                }
+    fn release_hit(&self, point: Point, hit: Hit) -> bool {
+        match (hit, self.desktop.pressed()) {
+            (Hit::PressedItem, Some(id)) => self.desktop.hit(point) == Some(id),
+            (Hit::PressedLabel, Some(id)) => self.desktop.on_label(id, point),
+            (Hit::Background, None) => {
+                self.desktop.hit(point).is_none() && self.panel_at(point).is_none()
             }
-            Ok(())
-        });
+            _ => false,
+        }
+    }
+}
+
+impl Surface {
+    fn pointer(&self, right: bool, keys: Mods, single_click: bool) -> Pointer {
+        Pointer {
+            scope: self.controls.pointer_scope(),
+            right,
+            keys,
+            alt: self.controls == Controls::Interactive
+                && unsafe { GetKeyState(VK_MENU.0 as i32) } < 0,
+            single_click,
+        }
     }
 
     fn popup(&self, pos: Option<POINT>, keys: Mods, background: bool) {
@@ -92,11 +122,14 @@ impl Surface {
                     arrangement,
                     &|| self.check_operation(revision),
                     |command, dir| {
-                        self.execute_request(command, dir, revision, Some((ctx, &items, at)))
+                        self.dispatch(
+                            Request::bind(command, dir, &items, revision),
+                            Some((ctx, at)),
+                        )
                     },
                 )
             });
-            if self.closed.get() || result.is_err() {
+            if self.activity.closed() || result.is_err() {
                 self.preview_view.close();
             }
             let change = result?;
@@ -130,7 +163,7 @@ impl Surface {
             s.panel_down[right as usize] = !double;
             if unsafe { GetCapture() } == self.hwnd {
                 if !right {
-                    s.desktop.board.down(point);
+                    s.desktop.board.down_at(point, Instant::now());
                     s.desktop.sync_board();
                 }
                 s.press = Some(Press {
@@ -149,10 +182,7 @@ impl Surface {
             self.release();
             return;
         }
-        let keys = Mods {
-            ctrl: flags & 8 != 0,
-            shift: flags & 4 != 0,
-        };
+        let keys = mouse_mods(flags);
         // down() may select a new item, or prepare to collapse a group
         // on release. Neither is the second click on a selected title.
         let prior = {
@@ -160,31 +190,21 @@ impl Surface {
             ids.next().filter(|_| ids.next().is_none())
         };
         if right {
-            // Background commands address the layout, not the selected files.
-            // Keep focus, range anchor and membership until an item is hit.
-            if s.desktop.hit(point).is_some() {
-                s.desktop.right_down(point);
-            }
+            s.context_down(point);
         } else {
             s.desktop.down(point, keys);
         }
-        let plain = self.controls == Controls::Interactive && !right && !keys.ctrl && !keys.shift;
-        let click = s.desktop.pressed().filter(|_| plain).and_then(|id| {
-            if !s.single_click
-                && prior == Some(id)
-                && unsafe { GetKeyState(VK_MENU.0 as i32) } >= 0
-                && s.stamps[id].is_some_and(|v| v.local())
-                && !s.source.disconnected(&s.items[id].source)
-                && s.desktop.on_label(id, point)
-            {
-                // Both a slow second DOWN and the fast DBLCLK go
-                // through the same drag/capture gate on button-up.
-                Some(Click::Rename(s.bind(id)))
-            } else if s.single_click != (msg == WM_LBUTTONDBLCLK) {
-                Some(Click::Open(s.bind(id)))
-            } else {
-                None
-            }
+        let click = s.desktop.pressed().and_then(|id| {
+            self.pointer(right, keys, s.single_click).down(
+                double,
+                prior == Some(id),
+                || {
+                    s.stamps[id].is_some_and(|v| v.local())
+                        && !s.source.disconnected(&s.items[id].source)
+                        && s.desktop.on_label(id, point)
+                },
+                || s.bind(id),
+            )
         });
         s.press = Some(Press {
             right,
@@ -208,230 +228,124 @@ impl Surface {
             // A coalesced move may first cross the threshold on button-up.
             s.desktop.move_to(point);
         }
-        if self.controls == Controls::Interactive && self.start_drag(client, Some(flags)) {
+        if self.controls.pointer_scope() == Scope::Interactive
+            && self.start_drag(client, Some(flags))
+        {
             return Ok(());
         }
         if self.state.borrow().desktop.shelf_drag(point) {
             self.local_shelf_up(point);
             return Ok(());
         }
-        let (popup, click) = {
+        let keys = mouse_mods(flags);
+        let release = {
             let mut s = self.state.borrow_mut();
             let press = s.press.take().unwrap();
-            let clicked = !s.desktop.dragging() && s.desktop.pressed() == s.desktop.hit(point);
             // Releasing capture may unpin a bottom title or dismiss a
-            // caption. Resolve the context target while it is still shown.
-            let popup = (right && clicked && s.panel_at(point).is_none())
-                .then(|| s.desktop.pressed().is_none());
-            let click = press.click.filter(|action| {
-                clicked
-                    && flags & 12 == 0
-                    && match action {
-                        Click::Open(_) => true,
-                        Click::Rename(_) => {
-                            !s.single_click
-                                && unsafe { GetKeyState(VK_MENU.0 as i32) } >= 0
-                                && s.desktop
-                                    .pressed()
-                                    .is_some_and(|id| s.desktop.on_label(id, point))
-                        }
-                    }
-            });
-            if (right && !s.desktop.dragging())
-                || (self.controls == Controls::Samples && s.desktop.dragging())
-            {
-                s.desktop.cancel();
-            } else {
+            // caption. Resolve the target while it is still shown.
+            let release = self.pointer(right, keys, s.single_click).up(
+                press.click,
+                s.desktop.dragging(),
+                |hit| s.release_hit(point, hit),
+            );
+            if release.commits_layout() {
                 s.layout_up(point);
+            } else {
+                s.desktop.cancel();
             }
-            (popup, click)
+            release
         };
         self.release();
-        if let Some(blank) = popup {
-            let mut at = POINT {
-                x: client.x,
-                y: client.y,
-            };
-            unsafe { ClientToScreen(self.hwnd, &mut at) }
-                .ok()
-                .map_err(error)?;
-            self.popup(
-                Some(at),
-                Mods {
-                    ctrl: flags & 8 != 0,
-                    shift: flags & 4 != 0,
-                },
-                blank,
-            );
-        } else if let Some(action) = click {
-            match action {
-                Click::Open(name) => self.activate(vec![name]),
-                Click::Rename(item) => {
-                    let (root, revision) = {
-                        let mut s = self.state.borrow_mut();
-                        // The EDIT needs room for every line, even if the
-                        // compact title was pinned below the last icon.
-                        s.desktop.dismiss_caption();
-                        (s.root(), s.revision)
-                    };
-                    self.perform(Mode::File, || {
-                        self.file_command(Command::Rename, &[item], &root, revision)
-                    });
+        match release {
+            Release::Layout | Release::Cancel => {}
+            Release::Popup { background } => {
+                let mut at = POINT {
+                    x: client.x,
+                    y: client.y,
+                };
+                unsafe { ClientToScreen(self.hwnd, &mut at) }
+                    .ok()
+                    .map_err(error)?;
+                self.popup(Some(at), keys, background);
+            }
+            Release::Run(action, item) => {
+                if action == Action::File(Command::Rename) {
+                    // The EDIT needs room for every line, even if the
+                    // compact title was pinned below the last icon.
+                    self.state.borrow_mut().desktop.dismiss_caption();
                 }
+                self.perform_item(action, item);
             }
         }
         Ok(())
     }
 
-    pub(crate) fn file_key(&self, key: VIRTUAL_KEY, keys: Mods, alt: bool, repeated: bool) -> bool {
-        use Command::*;
-        if self.trial.is_some() {
-            return false;
+    fn key_context(&self, chord: Chord, repeated: bool) -> Context {
+        let trial = self.trial.is_some();
+        Context {
+            trial,
+            repeated,
+            cut_pending: !trial && chord.checks_cut() && !self.state.borrow().canvas.cut.is_empty(),
         }
-        match (key, keys.ctrl, keys.shift, alt) {
-            (VK_ESCAPE, false, false, false) if !self.state.borrow().canvas.cut.is_empty() => {
-                self.perform(Mode::File, || {
-                    let result = self.files.cancel_cut();
-                    self.refresh_cut();
-                    result
-                });
-                return true;
-            }
-            (VK_N, true, true, false) | (VK_RETURN, false, false, true) => {
-                if !repeated {
-                    let (items, dir, revision) = {
-                        let s = self.state.borrow();
-                        (s.targets(), s.root(), s.revision)
-                    };
-                    self.perform(Mode::File, || {
-                        self.check_operation(revision)?;
-                        if key == VK_N {
-                            self.execute(
-                                menu::Action::New(menu::create::Kind::Folder),
-                                &dir,
-                                revision,
-                            )
-                        } else {
-                            menu::properties(self.dialog_owner(), &items, &dir, &|| {
-                                self.check_operation(revision)
-                            })
-                        }
-                    });
-                }
-                return true;
-            }
-            _ => {}
-        }
-        let Some(command) = menu::shortcuts::file(key, keys, alt) else {
-            return false;
-        };
-        if !repeated {
-            let (mut items, dir, revision) = {
-                let s = self.state.borrow();
-                (s.targets(), s.root(), s.revision)
-            };
-            if matches!(command, Paste | PasteLink | Undo | Redo) {
-                items.clear()
-            }
-            self.perform(Mode::File, || {
-                self.file_command(command, &items, &dir, revision)
-            });
-        }
-        true
     }
 
-    fn key(&self, key: VIRTUAL_KEY, repeated: bool) -> bool {
-        let keys = mods();
-        let held = self.state.borrow().press.is_some();
-        if held && key != VK_ESCAPE {
-            return true;
-        }
-        // The first Escape may already have closed a popup. Auto-repeat
-        // must not clear the remaining selection or exit the live layer.
-        if repeated && !held && matches!(key, VK_ESCAPE | VK_F5 | VK_SPACE) {
-            return true;
-        }
-        if !held && self.composition.confirm_or_cancel(self.hwnd, key) {
-            return true;
-        }
-        if !held && self.composition.active() {
+    pub(crate) fn file_key(&self, key: VIRTUAL_KEY, keys: Mods, alt: bool, repeated: bool) -> bool {
+        let chord = Chord::new(key_code(key), keys, alt);
+        let route = chord.file(self.key_context(chord, repeated));
+        self.apply_key(route, keys)
+    }
+
+    fn key(&self, key: VIRTUAL_KEY, repeated: bool, system: bool) -> bool {
+        let code = key_code(key);
+        if system && !code.accepts_system() {
             return false;
         }
-        if matches!(
-            key,
-            VK_HOME
-                | VK_END
-                | VK_LEFT
-                | VK_RIGHT
-                | VK_UP
-                | VK_DOWN
-                | VK_SPACE
-                | VK_ESCAPE
-                | VK_F5
-                | VK_F2
-                | VK_APPS
-                | VK_F10
-                | VK_RETURN
-        ) || keys.ctrl
-        {
-            self.typing.take();
-        }
-        let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
-        if key == VK_TAB && keys.ctrl && !alt && self.cycle_shelf(keys.shift) {
-            return true;
-        }
-        if !held && self.file_key(key, keys, alt, repeated) {
-            return true;
-        }
-        let action = match key {
-            VK_M if keys.ctrl && unsafe { GetKeyState(VK_MENU.0 as i32) } < 0 => {
-                if !repeated {
-                    let revision = self.state.borrow().revision;
-                    self.perform(Mode::Menu, || {
-                        if let Some(mode) = menu::choose_mode(self.hwnd, self.menu_mode.get())? {
-                            self.check_operation(revision)?;
-                            self.set_menu_mode(mode)?;
-                        }
-                        Ok(())
-                    });
-                }
-                return true;
-            }
-            VK_RETURN => {
-                if !repeated {
-                    let names = self.state.borrow().targets();
-                    self.activate(names);
-                }
-                return true;
-            }
-            VK_APPS | VK_F10 if key == VK_APPS || keys.shift => {
-                if !repeated {
-                    self.popup(None, keys, false);
-                }
-                return true;
-            }
-            VK_F5 => {
-                self.perform(Mode::Rescan, || self.rescan(true));
-                return true;
-            }
-            VK_LEFT => Key::Left,
-            VK_RIGHT => Key::Right,
-            VK_UP => Key::Up,
-            VK_DOWN => Key::Down,
-            VK_HOME => Key::Home,
-            VK_END => Key::End,
-            VK_SPACE => Key::Space,
-            VK_A if keys.ctrl => Key::All,
-            VK_ESCAPE if held => {
+        let keys = mods();
+        let held = self.state.borrow().press.is_some();
+        match code.before_ime(held, repeated) {
+            Gate::Consume => return true,
+            Gate::CancelPress => {
+                self.typing.take();
                 self.cancel();
                 return true;
             }
-            // Read-only sessions handle exit in trial_filter. The daily
-            // desktop owns selection here; closing it goes through WM_CLOSE.
-            VK_ESCAPE => Key::Escape,
-            _ => return false,
-        };
-        self.state.borrow_mut().desktop.key(action, keys);
+            Gate::ConsultIme => {
+                if self.composition.confirm_or_cancel(self.hwnd, key) {
+                    return true;
+                }
+                if self.composition.active() {
+                    return false;
+                }
+            }
+        }
+        if code.clears_typing(keys) {
+            self.typing.take();
+        }
+        let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+        let chord = Chord::new(code, keys, alt);
+        let route = chord.desktop(self.key_context(chord, repeated));
+        self.apply_key(route, keys)
+    }
+
+    fn apply_key(&self, route: Route, keys: Mods) -> bool {
+        match route {
+            Route::Pass => return false,
+            Route::Consume => {}
+            Route::CycleShelf { backwards } => return self.cycle_shelf(backwards),
+            Route::Popup => self.popup(None, keys, false),
+            Route::Navigate(key) => self.state.borrow_mut().desktop.key(key, keys),
+            Route::Run(action) => self.perform_action(action),
+            Route::MenuMode => {
+                let revision = self.state.borrow().revision;
+                self.perform(Mode::Menu, || {
+                    if let Some(mode) = menu::choose_mode(self.hwnd, self.menu_mode.get())? {
+                        self.check_operation(revision)?;
+                        self.set_menu_mode(mode)?;
+                    }
+                    Ok(())
+                });
+            }
+        }
         true
     }
 
@@ -492,12 +406,13 @@ impl Surface {
                     s.drop_focus.regained();
                 }
                 WM_KEYDOWN | WM_SYSKEYDOWN
-                    if self.mode.get() == Mode::Drag && VIRTUAL_KEY(w.0 as u16) == VK_ESCAPE =>
+                    if self.activity.running(Mode::Drag)
+                        && key_code(VIRTUAL_KEY(w.0 as u16)).cancels_capture() =>
                 {
                     self.cancel()
                 }
                 WM_KILLFOCUS | WM_CANCELMODE | WM_CAPTURECHANGED => {
-                    if msg == WM_CANCELMODE && self.mode.get() == Mode::Menu {
+                    if msg == WM_CANCELMODE && self.activity.running(Mode::Menu) {
                         self.invalidate_operation();
                     }
                     if msg == WM_KILLFOCUS {
@@ -514,13 +429,12 @@ impl Surface {
                     if self.state.borrow().press.is_some()
                         || !owned
                             && (msg == WM_CANCELMODE
-                                || msg == WM_KILLFOCUS && self.mode.get() == Mode::Drag)
+                                || msg == WM_KILLFOCUS && self.activity.running(Mode::Drag))
                     {
                         self.cancel();
                     }
                 }
-                _ if self.mode.get() != Mode::Idle
-                    || self.closed.get()
+                _ if !self.activity.ready()
                     || self.controller.active()
                     || !self.state.borrow().session_valid() =>
                 {
@@ -529,7 +443,7 @@ impl Surface {
                     // these inputs, not dispatch them to the native desktop.
                     return Ok(control_input.then_some(LRESULT(0)));
                 }
-                WM_MOUSEWHEEL if w.0 & 8 != 0 => self.zoom((w.0 >> 16) as i16 as i32),
+                WM_MOUSEWHEEL if mouse_mods(w.0).ctrl => self.zoom((w.0 >> 16) as i16 as i32),
                 WM_MOUSEWHEEL if self.shelf_wheel(client, (w.0 >> 16) as i16 as i32) => {}
                 WM_SETCURSOR if l.0 as u16 == HTCLIENT as u16 && self.shelf_cursor() => {
                     return Ok(Some(LRESULT(1)));
@@ -552,7 +466,7 @@ impl Surface {
                     }
                     if self.state.borrow().desktop.board.capturing() {
                         let mut s = self.state.borrow_mut();
-                        s.desktop.board.move_to(point);
+                        s.desktop.board.move_to_at(point, Instant::now());
                         s.desktop.sync_board();
                         let overdue = s.desktop.board.dragging()
                             && s.press.as_ref().is_some_and(|press| {
@@ -566,11 +480,11 @@ impl Surface {
                         return Ok(Some(LRESULT(0)));
                     }
                     let redraw = self.state.borrow_mut().desktop.move_to(point);
-                    match self.controls {
-                        Controls::Interactive => {
+                    match self.controls.pointer_scope() {
+                        Scope::Interactive => {
                             self.start_drag(client, None);
                         }
-                        Controls::Samples if self.state.borrow().desktop.dragging() => {
+                        Scope::SelectionOnly if self.state.borrow().desktop.dragging() => {
                             self.cancel()
                         }
                         // The model already owns the in-memory preview.
@@ -607,23 +521,19 @@ impl Surface {
                                 self.panel_menu(id, screen);
                                 return Ok(Some(LRESULT(0)));
                             }
-                            let blank = s.desktop.hit(p).is_none();
-                            if !blank {
-                                s.desktop.right_down(p);
-                            }
+                            let blank = s.context_down(p);
                             s.desktop.cancel();
                             blank
                         };
                         self.popup(Some(screen), mods(), blank);
                     }
                 }
-                WM_SYSKEYDOWN
-                    if !matches!(VIRTUAL_KEY(w.0 as u16), VK_F10 | VK_M | VK_RETURN | VK_V) =>
-                {
-                    return Ok(None);
-                }
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
-                    if !self.key(VIRTUAL_KEY(w.0 as u16), l.0 & (1 << 30) != 0) {
+                    if !self.key(
+                        VIRTUAL_KEY(w.0 as u16),
+                        l.0 & (1 << 30) != 0,
+                        msg == WM_SYSKEYDOWN,
+                    ) {
                         return Ok(None);
                     }
                 }
@@ -644,36 +554,96 @@ impl Surface {
 }
 
 #[test]
+fn background_context_preserves_selection_and_does_not_follow_the_pointer() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let dir = crate::fixture::fresh_dir("input-context")?;
+        let items = ["one", "two"]
+            .into_iter()
+            .map(|name| Item {
+                source: dir.join(name).into(),
+                name: name.into(),
+            })
+            .collect();
+        let app = rename::tests::preview_items(items)?;
+        let (item, blank, focus, anchor) = {
+            let mut s = app.state.borrow_mut();
+            let bounds = s.layout.bounds;
+            let d = &mut s.desktop;
+            d.key(Key::Home, Mods::default());
+            d.key(Key::All, Mods::default());
+            let icon = d.icon_frame(1).icon;
+            let item = Point {
+                x: (icon.left + icon.right) / 2,
+                y: (icon.top + icon.bottom) / 2,
+            };
+            let blank = Point {
+                x: bounds.right - 1,
+                y: bounds.bottom - 1,
+            };
+            assert_eq!(d.hit(item), Some(1));
+            assert_eq!(d.hit(blank), None);
+            (item, blank, d.focus(), d.selection_anchor())
+        };
+        // Resolve while captured, then cancel instead of opening a live menu.
+        app.press(blank, WM_RBUTTONDOWN, 0);
+        {
+            let s = app.state.borrow();
+            assert!(s.release_hit(blank, Hit::Background));
+            assert!(!s.release_hit(item, Hit::Background));
+            assert!(!s.release_hit(item, Hit::PressedItem));
+            assert!(s.desktop.selection().eq([0, 1]));
+            assert_eq!(
+                (s.desktop.focus(), s.desktop.selection_anchor()),
+                (focus, anchor)
+            );
+        }
+        app.cancel();
+        app.press(item, WM_RBUTTONDOWN, 0);
+        {
+            let s = app.state.borrow();
+            assert!(s.release_hit(item, Hit::PressedItem));
+            assert!(!s.release_hit(blank, Hit::Background));
+            assert!(s.desktop.selection().eq([0, 1]));
+        }
+        app.cancel();
+        assert!(unsafe { GetCapture() }.is_invalid());
+        app.check_error()
+    })
+}
+
+#[test]
 fn open_cancel_stops_selection_and_clears_window_error() -> AppResult<()> {
-    crate::check::isolate();
-    let _sta = shell::Apartment::enter()?;
-    // Hidden, stock icons, no Explorer session. The callback never launches.
-    let items = vec![Item {
-        name: "fixture".into(),
-        source: std::env::current_exe().unwrap().into(),
-    }];
-    let source = Source::new(&items, false)?;
-    let app = Window::build(items, source, None, false, false, None, true)?;
-    let target = app.state.borrow().bind(0);
-    for (code, attempts) in [
-        (E_ACCESSDENIED, 1),
-        (ERROR_CANCELLED.to_hresult(), 1),
-        (S_OK, 2),
-    ] {
-        let mut calls = 0;
-        app.open_selection(vec![target.clone(), target.clone()], |_| {
-            assert_eq!(app.mode.get(), Mode::Open);
-            calls += 1;
-            shell::Invocation::from_result(code.ok())
-        });
-        assert_eq!(calls, attempts);
-        assert_eq!(app.mode.get(), Mode::Idle);
-        assert_eq!(
-            *app.last_error.borrow(),
-            (code == E_ACCESSDENIED).then(|| error(code.into()))
-        );
-    }
-    app.check_error()
+    crate::check::menus::private(|| {
+        // Hidden, stock icons, no Explorer session. The callback never launches.
+        let items = vec![Item {
+            name: "fixture".into(),
+            source: std::env::current_exe().unwrap().into(),
+        }];
+        let source = Source::new(&items, false)?;
+        let app = Window::build(items, source, None, false, false, None, true)?;
+        let target = app.state.borrow().bind(0);
+        for (code, attempts) in [
+            (E_ACCESSDENIED, 1),
+            (ERROR_CANCELLED.to_hresult(), 1),
+            (S_OK, 2),
+        ] {
+            let mut calls = 0;
+            app.perform(Mode::Open, || {
+                app.open_selection(&[target.clone(), target.clone()], |_| {
+                    assert!(app.activity.running(Mode::Open));
+                    calls += 1;
+                    shell::Invocation::from_result(code.ok())
+                })
+            });
+            assert_eq!(calls, attempts);
+            assert!(app.activity.ready());
+            assert_eq!(
+                *app.last_error.borrow(),
+                (code == E_ACCESSDENIED).then(|| error(code.into()))
+            );
+        }
+        app.check_error()
+    })
 }
 
 #[test]
@@ -829,7 +799,7 @@ fn review_layout_drag_in_private_window() -> AppResult<()> {
         assert_eq!(ghosts().len(), 2);
         check::send_owned(hwnd, WM_KEYDOWN, VK_ESCAPE.0 as usize, 1);
         send(WM_LBUTTONUP, 0, left);
-        assert!(!app.closed.get() && ghosts().is_empty());
+        assert!(!app.activity.closed() && ghosts().is_empty());
         assert_eq!([icon(0), icon(1)], start);
 
         down(first, false);
@@ -847,7 +817,10 @@ fn review_layout_drag_in_private_window() -> AppResult<()> {
         assert!(app.state.borrow().desktop.selection().next().is_none());
         assert!(!app.controller.active() && app.save_layout()? == 0);
         check::send_owned(hwnd, WM_KEYDOWN, VK_ESCAPE.0 as usize, 1);
-        assert!(app.closed.get(), "read-only review still exits on Escape");
+        assert!(
+            app.activity.closed(),
+            "read-only review still exits on Escape"
+        );
         app.check_error()
     })
 }

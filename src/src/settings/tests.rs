@@ -69,124 +69,6 @@ fn popup_context_is_scoped_to_its_owner_and_latest_query() {
 }
 
 #[test]
-fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppResult<()> {
-    for mode in [menu::Mode::Native, menu::Mode::Builtin, menu::Mode::Custom] {
-        for size in [
-            None,
-            Some(IconSize::Small),
-            Some(IconSize::Medium),
-            Some(IconSize::Large),
-        ] {
-            let prefs = Preferences {
-                mode,
-                material: MenuMaterial::Default,
-                design: Design::default(),
-                wallpaper_blur: size.is_some(),
-                size,
-                label_style: LabelStyle::Native,
-                label_font: LabelFont::default(),
-                show_labels: true,
-                badges: mode != menu::Mode::Builtin,
-                checkboxes: size.is_none(),
-                hidden: MenuScope::ALL.map(|s| (s, KEY.into())).into(),
-                organization: Organization::default(),
-            };
-            for label_style in [LabelStyle::Native, LabelStyle::Light, LabelStyle::Dark] {
-                for material in [
-                    MenuMaterial::Default,
-                    MenuMaterial::Cloud,
-                    MenuMaterial::Acrylic,
-                    MenuMaterial::Glass,
-                ] {
-                    for design in Design::ALL {
-                        let prefs = Preferences {
-                            label_style,
-                            material,
-                            design,
-                            ..prefs.clone()
-                        };
-                        assert_eq!(store::decode(&store::encode(&prefs)?)?, prefs);
-                    }
-                }
-            }
-        }
-    }
-    let mut prefs = Preferences::default();
-    let valid = store::encode(&prefs)?;
-    prefs
-        .hidden
-        .insert((MenuScope::File, r"C:\personal\private.txt".into()));
-    assert!(store::encode(&prefs).is_err());
-    for corrupt in [
-        valid.replace("IconLayer 1", "IconLayer 2"),
-        valid.replace("day", "unknown"),
-        valid.replace("system", "tiny"),
-        valid.replace("true", "yes"),
-        format!("{valid}labels unknown\n"),
-        format!("{valid}labels light\nlabels dark\n"),
-        format!("{valid}material unknown\n"),
-        format!("{valid}material cloud\nmaterial glass\n"),
-        format!("{valid}wallpaper-blur true\n"),
-        format!("{valid}wallpaper-blur\nwallpaper-blur\n"),
-        format!("{valid}labels-hidden\nwallpaper-blur\n"),
-        format!("{valid}labels-hidden\nlabels-hidden\n"),
-        format!("{valid}font @宋体\n"),
-        format!("{valid}font \n"),
-        format!("{valid}font a\tb\n"),
-        format!("{valid}font {}\n", "a".repeat(32)),
-        format!("{valid}font Arial\nfont 宋体\n"),
-        format!("{valid}points 5\n"),
-        format!("{valid}points 25\n"),
-        format!("{valid}points 9.5\n"),
-        format!("{valid}points 10\npoints 11\n"),
-        format!("{valid}hide file private.txt\n"),
-        format!("{valid}hide file {KEY}\nhide file {KEY}\n"),
-    ] {
-        assert!(store::decode(&corrupt).is_err());
-    }
-    Ok(())
-}
-
-#[test]
-fn v1_label_overrides_are_independent_and_preserve_menu_rules() -> AppResult<()> {
-    let v1 = format!(
-        "IconLayer 1\nmode night\nsize large\nbadges false\ncheckboxes true\nlabels dark\nmaterial glass\nhide file {KEY}\nmenu file\n{KEY}\nend\n"
-    );
-    let old = store::decode(&v1)?;
-    assert_eq!(old.design, Design::Island);
-    assert!(!old.wallpaper_blur);
-    assert!(old.show_labels);
-    assert_eq!(old.label_font, LabelFont::default());
-    for show_labels in [true, false] {
-        for family in [None, Some("等线"), Some("Microsoft YaHei UI")] {
-            for points in [None, Some(6), Some(24)] {
-                let mut p = Preferences {
-                    label_font: LabelFont {
-                        family: family.map(str::to_owned),
-                        points,
-                    },
-                    show_labels,
-                    ..old.clone()
-                };
-                assert_eq!(store::decode(&store::encode(&p)?)?, p);
-                p.wallpaper_blur = true;
-                let enabled = store::encode(&p)?;
-                assert!(enabled.contains("\nwallpaper-blur\n"));
-                assert_eq!(store::decode(&enabled)?, p);
-                p.wallpaper_blur = false;
-                p.show_labels = true;
-                p.label_font = LabelFont::default();
-                assert_eq!(store::encode(&p)?, v1);
-            }
-        }
-    }
-    let mut invalid = old;
-    invalid.label_font.family = Some("x\nhide file k0102030405060708".into());
-    assert!(store::encode(&invalid).is_err());
-    Ok(())
-}
-
-#[test]
 fn design_is_scoped_and_unknown_or_duplicate_designs_are_not_replaced() -> AppResult<()> {
     crate::check::isolate();
     let root = crate::fixture::fresh_dir("settings-design")?;
@@ -232,22 +114,6 @@ fn design_is_scoped_and_unknown_or_duplicate_designs_are_not_replaced() -> AppRe
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
     }
-    Ok(())
-}
-
-#[test]
-fn existing_hidden_items_survive_style_changes_and_return_to_native() -> AppResult<()> {
-    let v1 = format!(
-        "IconLayer 1\nmode night\nsize large\nbadges false\ncheckboxes true\nhide file {KEY}\n"
-    );
-    let mut prefs = store::decode(&v1)?;
-    assert_eq!(prefs.label_style, LabelStyle::Native);
-    assert_eq!(prefs.material, MenuMaterial::Default);
-    prefs.label_style = LabelStyle::Dark;
-    let mut reopened = store::decode(&store::encode(&prefs)?)?;
-    assert_eq!(reopened, prefs);
-    reopened.label_style = LabelStyle::Native;
-    assert_eq!(store::encode(&reopened)?, v1);
     Ok(())
 }
 
@@ -322,6 +188,79 @@ fn settings_are_lazy_private_atomic_and_reopened_without_paths() -> AppResult<()
     fs::write(&path, "IconLayer 2\n").unwrap();
     assert!(open().commit(prefs).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), "IconLayer 2\n");
+    Ok(())
+}
+
+#[test]
+fn writer_and_rename_failures_preserve_the_old_session_and_foreign_files() -> AppResult<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    crate::check::isolate();
+    assert!(store::Store::daily().is_err());
+    let root = crate::fixture::fresh_dir("settings-writer")?;
+    let session = Session::fixture(root.clone());
+    let original = Preferences::default();
+    session.commit(original.clone())?;
+    let next = Preferences {
+        badges: !original.badges,
+        ..original.clone()
+    };
+    let dir = root.join("IconLayer");
+    let path = dir.join("settings.txt");
+    let lock = dir.join("settings.lock");
+    let foreign = dir.join("settings-other.tmp");
+    let saved = fs::read(&path).unwrap();
+    fs::write(&foreign, b"another stage").unwrap();
+    fs::write(&lock, b"another writer").unwrap();
+    assert!(session.commit(next.clone()).is_err());
+    assert_eq!(session.current(), original);
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    assert_eq!(fs::read(&lock).unwrap(), b"another writer");
+    fs::remove_file(lock).unwrap();
+
+    // Permit the version check but deny replacement of the old file.
+    let reader = fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(&path)
+        .unwrap();
+    assert!(session.commit(next.clone()).is_err());
+    assert_eq!(session.current(), original);
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    drop(reader);
+    session.commit(next.clone())?;
+    assert_eq!(Session::fixture(root).current(), next);
+    assert_eq!(fs::read(foreign).unwrap(), b"another stage");
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+    Ok(())
+}
+
+#[test]
+fn oversized_or_non_utf8_records_are_never_replaced_by_a_fresh_or_stale_session() -> AppResult<()> {
+    crate::check::isolate();
+    let root = crate::fixture::fresh_dir("settings-damaged")?;
+    let open = || Session::fixture(root.clone());
+    let stale = open();
+    stale.commit(Preferences::default())?;
+    let path = root.join("IconLayer/settings.txt");
+    let changed = Preferences {
+        badges: false,
+        ..stale.current()
+    };
+    for bytes in [
+        b"IconLayer 1\n\xff".to_vec(),
+        vec![b'a'; desktop_settings::codec::LIMIT as usize + 1],
+    ] {
+        fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+        for session in [&stale, &open()] {
+            let before = session.current();
+            assert!(session.commit(changed.clone()).is_err());
+            assert_eq!(session.current(), before);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
     Ok(())
 }
 

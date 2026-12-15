@@ -24,11 +24,10 @@ struct Builder {
 impl Menu {
     pub fn build(workspace: &Workspace, scope: Scope, history: History) -> AppResult<Self> {
         let panels = &workspace.panels;
-        // Mirror shelf::Workspace::allocate, including the first tab of a box.
         let mut builder = Builder {
             commands: Vec::new(),
-            room_for_panel: panels.len() < 128,
-            room_for_tab: panels.iter().map(|p| p.tabs.len()).sum::<usize>() < 1024,
+            room_for_panel: workspace.has_room(1, 0),
+            room_for_tab: workspace.has_room(0, 1),
         };
         let rows = match scope {
             Scope::Panel(id) => builder.panel(workspace.panel(id).ok_or("找不到收纳盒")?, false),

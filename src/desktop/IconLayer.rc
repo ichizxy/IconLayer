@@ -1,0 +1,27 @@
+1 ICON "IconLayer.ico"
+CRATE_NOTICES RCDATA "Crates.txt"
+RUST_NOTICES RCDATA "Rust.html"
+
+1 VERSIONINFO
+FILEVERSION @WORDS@
+PRODUCTVERSION @WORDS@
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "IconLayer"
+            VALUE "FileVersion", "@VERSION@"
+            VALUE "InternalName", "IconLayer"
+            VALUE "OriginalFilename", "IconLayer.exe"
+            VALUE "ProductName", "IconLayer"
+            VALUE "ProductVersion", "@VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

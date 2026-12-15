@@ -1,6 +1,6 @@
 //! A frame is laid out in physical pixels. Keep IDs across frames, not old
 //! positions. The host owns the clock, z-order and choice of input targets.
-use crate::{Point, Rect};
+use crate::{Contour, Point, Rect};
 
 /// Local geometry. Reveal is a content fraction, not a hit-test threshold:
 /// for example a label may need to be legible before its button is enabled.
@@ -62,11 +62,10 @@ impl Projection<'_> {
             reveal,
             ..
         } = self.node;
-        if reveal <= 0. || y < r.top || y >= r.bottom || r.left >= r.right {
+        if reveal <= 0. {
             return None;
         }
-        let radius = radius.clamp(0, (r.right - r.left).min(r.bottom - r.top) / 2);
-        let (mut left, mut right) = r.span(radius, y);
+        let (mut left, mut right) = Contour { bounds: r, radius }.span(y)?;
         if let Some(parent) = self.parent {
             let (a, b) = parent.span(y)?;
             left = left.max(a);

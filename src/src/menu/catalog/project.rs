@@ -2,6 +2,8 @@
 //! and menu bitmaps are borrowed from one query, never cached across clicks.
 use super::*;
 use crate::settings::{self, MenuEntry, MenuOrigin, MenuScope};
+use desktop_settings::organization::MAX_NATIVE_DEPTH;
+use file_policy::menu::{self as file_menu, Provider as FileVerb};
 use std::collections::{HashMap, HashSet};
 use visibility::{Path, hidden, standard};
 
@@ -175,9 +177,9 @@ impl Catalog {
                 options.push(row);
             }
             if !options.is_empty() {
-                manage.push(group("显示与排列(&V)", "\u{e80a}", options));
+                manage.push(group(layout::ARRANGE_TITLE, "\u{e80a}", options));
             }
-            let mut refresh = this.app("刷新(&F)\tF5", "\u{e72c}", Action::Refresh);
+            let mut refresh = this.app(shortcuts::REFRESH.title, "\u{e72c}", Action::Refresh);
             refresh.enabled = layout.refresh;
             manage.push(refresh);
             for item in manager::history(Some(&policy.view), false)
@@ -266,7 +268,7 @@ impl Catalog {
             .chain
             .last()
             .map_or((shell.popup.0, 0), |link| (link.item.child, link.pos));
-        if branch.chain.len() >= 12 || self.projection.opened.contains(&menu) {
+        if branch.chain.len() >= MAX_NATIVE_DEPTH || self.projection.opened.contains(&menu) {
             return Err("子菜单嵌套异常".into());
         }
         branch.verify(shell)?;
@@ -293,14 +295,8 @@ impl Catalog {
         // The first pass registers the entire level, including hidden rows.
         // Global Shell history is never an application history command.
         for (item, description) in items.iter().zip(&mut descriptions) {
-            if matches!(
-                item.verb,
-                Some("undo" | "redo" | "groupby" | "view" | "arrange")
-            ) || item.verb == Some("empty") && shell.empty.is_none()
-                || item
-                    .raw
-                    .as_deref()
-                    .is_some_and(|v| files::prohibited(Some(v), !req.layer))
+            if matches!(item.verb, Some("groupby" | "view" | "arrange"))
+                || files::prohibited(item.raw.as_deref(), !req.layer)
             {
                 *description = None;
             }
@@ -312,14 +308,17 @@ impl Catalog {
                 continue;
             }
             let child = !item.child.is_invalid();
-            let file = item.verb.and_then(files::command);
+            let file = file_menu::provider(
+                item.raw.as_deref(),
+                !req.layer,
+                root && !child && req.items.is_empty(),
+            );
             // A blank, truncated or owner-drawn slot still owns its verb.
             // Never replace it with an unbound, possibly enabled local row.
             // Shell history is independent of the application's own history.
             if root
                 && !child
-                && let Some(cmd) = file
-                && !matches!(item.verb, Some("undo" | "redo"))
+                && let FileVerb::Redirect(cmd) = file
             {
                 if provided.contains(&cmd) {
                     continue;
@@ -352,7 +351,7 @@ impl Catalog {
             let mut proof = false;
             let mut row = if root && shell.empty.as_ref().is_some_and(|bin| bin.matches(item)) {
                 self.row(name, glyph("empty"), Choice::EmptyBin)
-            } else if root && !child && req.items.is_empty() && item.raw.is_none() {
+            } else if file == FileVerb::Blocked {
                 // The native file policy cannot authorize an anonymous
                 // background leaf either. Do not offer a dead-end detour.
                 Row {
@@ -383,7 +382,7 @@ impl Catalog {
             } else if let Some(offset) = item.offset {
                 if duplicate_ids.contains(&offset) {
                     self.row(name, "", Choice::Compatible)
-                } else if let Some(cmd) = file {
+                } else if let FileVerb::Redirect(cmd) = file {
                     if !root || unique(&items, pos).is_none() {
                         continue;
                     }
@@ -440,13 +439,11 @@ impl Catalog {
                 rows.open_with(key, row, &self.choices);
             }
             rows.separator();
-            for &(cmd, enabled) in &policy.choices {
-                let verb = files::tag(cmd);
-                if (!enabled && matches!(scope, MenuScope::Other | MenuScope::RecycleBin))
-                    || provided.contains(&cmd)
-                {
-                    continue;
-                }
+            let show_disabled = !matches!(scope, MenuScope::Other | MenuScope::RecycleBin);
+            for (_, cmd, enabled) in file_menu::additions(&policy.choices, show_disabled, |cmd| {
+                provided.contains(&cmd)
+            }) {
+                let verb = cmd.tag();
                 let Some(key) = observe_standard(scope, verb, policy.title(cmd)) else {
                     continue;
                 };
@@ -489,9 +486,7 @@ impl Catalog {
             if !entry.enabled
                 && matches!(
                     choice,
-                    Choice::Application(Action::File(
-                        crate::operations::Command::Paste | crate::operations::Command::PasteLink
-                    ))
+                    Choice::Application(Action::File(cmd)) if file_menu::overrides_disabled(cmd)
                 )
             {
                 link.verify(shell)?;

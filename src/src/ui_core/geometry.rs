@@ -32,6 +32,15 @@ impl Rect {
         })
     }
 
+    pub fn enclosing(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
     pub fn between(a: Point, b: Point) -> Self {
         Self {
             left: a.x.min(b.x),
@@ -77,5 +86,96 @@ pub fn corner_inset(radius: i32, distance: i32) -> i32 {
     } else {
         let chord = (f64::from(radius).powi(2) - (f64::from(d) - 0.5).powi(2)).sqrt();
         radius - chord.round() as i32
+    }
+}
+
+/// Physical face shared by the compositor, pointer routing and focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Contour {
+    pub bounds: Rect,
+    pub radius: i32,
+}
+
+impl Contour {
+    pub fn span(self, y: i32) -> Option<(i32, i32)> {
+        let r = self.bounds;
+        if r.left >= r.right || !(r.top..r.bottom).contains(&y) {
+            return None;
+        }
+        let radius = self
+            .radius
+            .clamp(0, (r.right - r.left).min(r.bottom - r.top) / 2);
+        let (l, r) = r.span(radius, y);
+        (l < r).then_some((l, r))
+    }
+
+    pub fn contains(self, p: Point) -> bool {
+        self.span(p.y).is_some_and(|(l, r)| (l..r).contains(&p.x))
+    }
+
+    /// Tight envelope of a rectangular child. Rounded spans grow towards
+    /// the centre; a fully contained child needs just its two outer rows.
+    pub fn clip(self, child: Rect) -> Option<Rect> {
+        let r = self.bounds.intersection(child)?;
+        let fits = |y| {
+            self.span(y)
+                .is_some_and(|(l, h)| l <= r.left && h >= r.right)
+        };
+        if fits(r.top) && fits(r.bottom - 1) {
+            return Some(r);
+        }
+        let row = |y| {
+            let (l, h) = self.span(y)?;
+            let (left, right) = (l.max(r.left), h.min(r.right));
+            (left < right).then_some((left, right))
+        };
+        let middle = self.bounds.middle().y.clamp(r.top, r.bottom - 1);
+        let (left, right) = row(middle)?;
+        let top = (r.top..=middle).find(|&y| row(y).is_some())?;
+        let bottom = (middle..r.bottom).rfind(|&y| row(y).is_some())? + 1;
+        Some(Rect {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+}
+
+#[test]
+fn clipped_envelope_matches_pixels_including_tiny_animated_faces() {
+    let bounds = Rect {
+        left: -9,
+        top: -7,
+        right: 4,
+        bottom: 5,
+    };
+    for radius in [0, 2, 6, 64] {
+        let face = Contour { bounds, radius };
+        for x in -12..6 {
+            for y in -10..7 {
+                let child = Rect {
+                    left: x,
+                    top: y,
+                    right: x + 4,
+                    bottom: y + 6,
+                };
+                let mut pixels: Option<Rect> = None;
+                for y in child.top..child.bottom {
+                    for x in child.left..child.right {
+                        if face.contains(Point { x, y }) {
+                            let dot = Rect {
+                                left: x,
+                                top: y,
+                                right: x + 1,
+                                bottom: y + 1,
+                            };
+                            pixels = Some(pixels.map_or(dot, |r| r.enclosing(dot)));
+                        }
+                    }
+                }
+                assert_eq!(face.clip(child), pixels);
+            }
+        }
     }
 }

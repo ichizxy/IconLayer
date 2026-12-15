@@ -2,7 +2,7 @@
 //! No model, role or layout checks are needed by the compositor.
 use super::*;
 use surface::{light, mix};
-use ui_core::material::{Bevel, Blur, Contour, Edge, Shadow, Tint, Wash};
+use ui_core::material::{Bevel, Blur, Edge, Shadow, Tint, Wash};
 
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
@@ -18,19 +18,19 @@ pub(super) struct Palette {
     pub glass: Option<ui_core::Glass>,
 }
 
-impl PanelFrame {
-    pub(super) fn surface_style(&self) -> ui_core::Style {
+impl Palette {
+    pub(super) fn surface_style(f: &PanelFrame) -> ui_core::Style {
         use ui_core::{Interaction, Role};
-        let role = if self.style.layout == Layout::Dock {
+        let role = if f.style.layout == Layout::Dock {
             Role::Dock
         } else {
             Role::Panel
         };
-        self.design.resolve(
+        f.design.resolve(
             role,
             Interaction {
-                dark: self.style.dark,
-                heat: f64::from(self.heat) / 255.,
+                dark: f.style.dark,
+                heat: f64::from(f.heat) / 255.,
                 ..Default::default()
             },
         )
@@ -38,10 +38,26 @@ impl PanelFrame {
 }
 
 impl Palette {
+    /// Paint-only glow may extend into a gap. It never enlarges the file target.
+    pub(super) fn focus_ring(self, panel: &PanelFrame, slot: &Slot) -> Rect {
+        let Some(glass) = self.glass else {
+            return slot.bounds;
+        };
+        if panel.style.layout == Layout::Dock && !panel.style.labels {
+            return panel.lens_footprint(slot);
+        }
+        let mut r = slot.bounds;
+        if panel.style.layout == Layout::Grid && slot.label.is_some() {
+            r.bottom +=
+                dp(panel.dpi, glass.caption_bleed_dip).min(dp(panel.dpi, panel.style.gap) / 2);
+        }
+        r
+    }
+
     /// The theme supplies a base, not a rewrite of stored local overrides.
     pub(super) fn for_panel(f: &PanelFrame, high: Option<Contrast>) -> Self {
         let mut style = f.style;
-        let theme = f.surface_style();
+        let theme = Self::surface_style(f);
         let Some(glass) = theme.material.glass(style.dark) else {
             return Self::new(style, high);
         };
@@ -280,10 +296,7 @@ impl Palette {
             }),
         };
         Surface {
-            contour: Contour {
-                bounds: f.bounds,
-                radius: f.radius,
-            },
+            contour: f.contour(),
             shadow,
             tint,
             blur,

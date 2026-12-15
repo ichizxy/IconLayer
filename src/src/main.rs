@@ -1,3 +1,5 @@
+#![cfg_attr(all(feature = "desktop", not(test)), windows_subsystem = "windows")]
+
 use std::ffi::OsString;
 use windows::{
     Win32::UI::HiDpi::*,
@@ -6,7 +8,9 @@ use windows::{
 
 mod accessibility;
 mod animation;
+mod app_icon;
 mod check;
+mod command;
 mod fixture;
 mod icon;
 mod live;
@@ -23,6 +27,7 @@ mod settings;
 mod shelf;
 mod shell;
 mod snapshot;
+mod storage;
 mod text;
 mod wallpaper;
 mod window;
@@ -38,7 +43,16 @@ pub struct Item {
 }
 
 fn main() -> AppResult<std::process::ExitCode> {
-    match run() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let result = run(&args);
+    // Report after COM, the window and the recovery lease are torn down.
+    // No dialogs in the guard, CLI checks or their child processes.
+    if desktop_entry(&args)
+        && let Err(reason) = &result
+    {
+        window::report_stop(reason, true);
+    }
+    match result {
         Ok(()) => Ok(std::process::ExitCode::SUCCESS),
         Err(reason) if reason == check::input::NEEDS_SCREENS => {
             Ok(std::process::ExitCode::from(check::input::BLOCKED_EXIT))
@@ -50,13 +64,24 @@ fn main() -> AppResult<std::process::ExitCode> {
     }
 }
 
-fn run() -> AppResult<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+fn desktop_entry(args: &[OsString]) -> bool {
+    cfg!(feature = "desktop") && args.is_empty()
+}
+
+fn interactive_mode(args: &[OsString]) -> AppResult<(menu::Source, menu::Mode)> {
+    if desktop_entry(args) {
+        Ok((menu::Source::Layer, settings::startup_mode()))
+    } else {
+        menu::parse(args)
+    }
+}
+
+fn run(args: &[OsString]) -> AppResult<()> {
     use check::entry::Action;
-    let motion = motion_preview::requested(&args)?;
-    let lens = motion_preview::lens::requested(&args)?;
-    let action = check::entry::resolve(&args)?;
-    if fixture::receive(&args)? {
+    let motion = motion_preview::requested(args)?;
+    let lens = motion_preview::lens::requested(args)?;
+    let action = check::entry::resolve(args)?;
+    if fixture::receive(args)? {
         return Ok(());
     }
     if let Some(portable @ Action::Portable) = action {
@@ -70,10 +95,10 @@ fn run() -> AppResult<()> {
     // The integration driver only joins its private desktop thread here.
     // An idle first STA could block COM while that worker unwinds.
     let _com = if action.is_some_and(Action::joins_only)
-        || matches!(args.as_slice(),
+        || matches!(args,
             [arg] if arg == "--restore"
         )
-        || matches!(args.as_slice(),
+        || matches!(args,
             [arg, role, ..] if arg == "--watch" && (role == "guard" || role == "probe-restore")
         ) {
         None
@@ -89,9 +114,9 @@ fn run() -> AppResult<()> {
         Some(command) => command.run(),
         None if motion => motion_preview::run(),
         None if lens => motion_preview::lens::run(),
-        None => dispatch(&args),
+        None => dispatch(args),
     });
-    if let [arg] = args.as_slice()
+    if let [arg] = args
         && let Some(check) = arg.to_str()
         && check.starts_with("--check")
     {
@@ -117,7 +142,11 @@ fn dispatch(args: &[OsString]) -> AppResult<()> {
         [arg, tail @ ..] if arg == "--watch" => live::watch(tail),
         [arg] if arg == "--restore" => live::restore(),
         _ => {
-            let (source, mode) = menu::parse(args)?;
+            let graphical = desktop_entry(args);
+            if graphical && live::activate_existing()? {
+                return Ok(());
+            }
+            let (source, mode) = interactive_mode(args)?;
             let _sample;
             let items = match source {
                 menu::Source::Layer => Vec::new(),
@@ -128,9 +157,42 @@ fn dispatch(args: &[OsString]) -> AppResult<()> {
                     items
                 }
             };
-            window::Window::run_interactive(items, source, mode)
+            let result = window::Window::run_interactive(items, source, mode);
+            if !graphical && let Err(reason) = &result {
+                window::report_stop(reason, false);
+            }
+            result
         }
     }
+}
+
+#[test]
+fn only_an_empty_packaged_launch_takes_over() {
+    check::isolate();
+    let explicit = interactive_mode(&["--takeover".into()]).unwrap();
+    assert_eq!(explicit.0, menu::Source::Layer);
+    let expected = if cfg!(feature = "desktop") {
+        assert!(dispatch(&[]).unwrap_err().contains("隔离环境"));
+        explicit
+    } else {
+        (menu::Source::Preview, menu::Mode::Native)
+    };
+    assert_eq!(interactive_mode(&[]).unwrap(), expected);
+    for arg in [
+        "--watch",
+        "--restore",
+        "--check-portable",
+        "--preview-motion",
+        "file.txt",
+        "",
+    ] {
+        assert!(!desktop_entry(&[arg.into()]));
+    }
+    assert!(interactive_mode(&["file.txt".into()]).is_err());
+    assert_eq!(
+        interactive_mode(&["--menu-mode".into(), "night".into()]).unwrap(),
+        (menu::Source::Preview, menu::Mode::Custom)
+    );
 }
 
 fn compare(full: bool) -> AppResult<()> {

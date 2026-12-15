@@ -58,7 +58,7 @@ pub(super) fn inspect(popup: &Popup, expanded: bool) -> AppResult<IAccessible> {
             let name = reader.get_accName(&child).map_err(error)?.to_string();
             ensure!(!name.is_empty() && name == row.caption().0);
             let state = number(reader.get_accState(&child))?;
-            let selected = p.selected == Some(i);
+            let selected = p.layout.selected == Some(i);
             ensure!((state & STATE_SYSTEM_UNAVAILABLE.0 == 0) == row.enabled());
             ensure!((state & STATE_SYSTEM_CHECKED != 0) == row.checked);
             ensure!((state & STATE_SYSTEM_SELECTED != 0) == selected);
@@ -72,7 +72,7 @@ pub(super) fn inspect(popup: &Popup, expanded: bool) -> AppResult<IAccessible> {
                 };
                 ensure!(state & STATE_SYSTEM_HASPOPUP != 0 && state & bit != 0);
             }
-            if let Some(r) = p.bounds(i) {
+            if let Some(r) = p.layout.bounds(i) {
                 let (mut x, mut y, mut w, mut h) = (0, 0, 0, 0);
                 reader
                     .accLocation(&mut x, &mut y, &mut w, &mut h, &child)
@@ -83,7 +83,7 @@ pub(super) fn inspect(popup: &Popup, expanded: bool) -> AppResult<IAccessible> {
                 ensure!(state & STATE_SYSTEM_OFFSCREEN.0 != 0);
             }
         }
-        if let Some(i) = p.selected
+        if let Some(i) = p.layout.selected
             && !expanded
         {
             ensure!(number(reader.accFocus())? == (i + 1) as u32);
@@ -96,7 +96,7 @@ pub(super) fn capture(menu: &Session, path: &Path) -> AppResult<()> {
     let popup = menu.stack.last().ok_or("菜单尚未显示")?;
     let hwnd = popup.hwnd;
     let panel = &popup.panel;
-    let area = panel.area;
+    let area = panel.layout.area;
     let work = menu.work;
     let mut r = RECT::default();
     let mut alpha = 255u8;
@@ -114,7 +114,7 @@ pub(super) fn capture(menu: &Session, path: &Path) -> AppResult<()> {
                 && r.right <= work.right
                 && r.bottom <= work.bottom
         );
-        ensure!(GetDpiForWindow(hwnd) == panel.scale.dpi);
+        ensure!(GetDpiForWindow(hwnd) == panel.layout.scale.dpi);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         ensure!(ex & WS_EX_NOACTIVATE.0 != 0);
         if let Some(expected) = popup.alpha {
@@ -146,11 +146,11 @@ pub(super) fn capture(menu: &Session, path: &Path) -> AppResult<()> {
     ensure!(path.symlink_metadata().is_err());
     image.save(path)?;
     let name = relative.to_string_lossy().replace('\\', "/");
-    let provider = match panel.scale.style {
+    let provider = match menu.skin.style {
         Style::Builtin => "builtin",
         Style::Custom => "custom",
     };
-    let (left, top, width, height, dpi) = (r.left, r.top, dib.w, dib.h, panel.scale.dpi);
+    let (left, top, width, height, dpi) = (r.left, r.top, dib.w, dib.h, panel.layout.scale.dpi);
     let (depth, rows) = (menu.stack.len(), panel.rows.len());
     println!(
         r#"{{"check":"popup","provider":"{provider}","scope":"owned_hwnd","level":{depth},"rows":{rows},"dpi":{dpi},"xywh":[{left},{top},{width},{height}],"window_alpha":{alpha},"msaa":"pass","capture":"WM_PRINTCLIENT","evidence":"target/{name}","status":"pass"}}"#
@@ -222,8 +222,8 @@ impl Session<'_> {
 
     pub(super) fn pointer(&mut self, level: usize, kind: u32, point: Point) -> AppResult<Flow> {
         let p = &self.stack[level];
-        let x = (point.x - p.panel.area.left) as u16 as u32;
-        let y = (point.y - p.panel.area.top) as u16 as u32;
+        let x = (point.x - p.panel.layout.area.left) as u16 as u32;
+        let y = (point.y - p.panel.layout.area.top) as u16 as u32;
         self.post(
             &|| true,
             p.hwnd,
@@ -297,7 +297,7 @@ pub(super) fn drive(
             for _ in 0..preceding {
                 ensure!(menu.press_key(valid, VK_DOWN)? == Continue(()));
             }
-            ensure!(menu.stack[level].panel.selected == Some(i));
+            ensure!(menu.stack[level].panel.layout.selected == Some(i));
             if level == 0 {
                 capture(&menu, png)?;
             } else {

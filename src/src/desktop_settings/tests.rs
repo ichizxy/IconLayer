@@ -1,0 +1,288 @@
+use super::*;
+
+const KEY: &str = "k0123456789abcdef";
+
+#[test]
+fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppResult<()> {
+    for mode in Mode::ALL {
+        for size in [
+            None,
+            Some(IconSize::Small),
+            Some(IconSize::Medium),
+            Some(IconSize::Large),
+        ] {
+            let prefs = Preferences {
+                mode,
+                material: MenuMaterial::Default,
+                design: Design::default(),
+                wallpaper_blur: size.is_some(),
+                size,
+                label_style: LabelStyle::Native,
+                label_font: LabelFont::default(),
+                show_labels: true,
+                badges: mode != Mode::Builtin,
+                checkboxes: size.is_none(),
+                hidden: MenuScope::ALL.map(|s| (s, KEY.into())).into(),
+                organization: Organization::default(),
+            };
+            for label_style in [LabelStyle::Native, LabelStyle::Light, LabelStyle::Dark] {
+                for material in [
+                    MenuMaterial::Default,
+                    MenuMaterial::Cloud,
+                    MenuMaterial::Acrylic,
+                    MenuMaterial::Glass,
+                ] {
+                    for design in Design::ALL {
+                        let prefs = Preferences {
+                            label_style,
+                            material,
+                            design,
+                            ..prefs.clone()
+                        };
+                        assert_eq!(codec::decode(&codec::encode(&prefs)?)?, prefs);
+                    }
+                }
+            }
+        }
+    }
+    let mut prefs = Preferences::default();
+    let valid = codec::encode(&prefs)?;
+    prefs
+        .hidden
+        .insert((MenuScope::File, r"C:\personal\private.txt".into()));
+    assert!(codec::encode(&prefs).is_err());
+    for corrupt in [
+        valid.replace("IconLayer 1", "IconLayer 2"),
+        valid.replace("day", "unknown"),
+        valid.replace("system", "tiny"),
+        valid.replace("true", "yes"),
+        format!("{valid}labels unknown\n"),
+        format!("{valid}labels light\nlabels dark\n"),
+        format!("{valid}material unknown\n"),
+        format!("{valid}material cloud\nmaterial glass\n"),
+        format!("{valid}wallpaper-blur true\n"),
+        format!("{valid}wallpaper-blur\nwallpaper-blur\n"),
+        format!("{valid}labels-hidden\nwallpaper-blur\n"),
+        format!("{valid}labels-hidden\nlabels-hidden\n"),
+        format!("{valid}font @宋体\n"),
+        format!("{valid}font \n"),
+        format!("{valid}font a\tb\n"),
+        format!("{valid}font {}\n", "a".repeat(32)),
+        format!("{valid}font Arial\nfont 宋体\n"),
+        format!("{valid}points 5\n"),
+        format!("{valid}points 25\n"),
+        format!("{valid}points 9.5\n"),
+        format!("{valid}points 10\npoints 11\n"),
+        format!("{valid}hide file private.txt\n"),
+        format!("{valid}hide file {KEY}\nhide file {KEY}\n"),
+    ] {
+        assert!(codec::decode(&corrupt).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn v1_label_overrides_are_independent_and_preserve_menu_rules() -> AppResult<()> {
+    let v1 = format!(
+        "IconLayer 1\nmode night\nsize large\nbadges false\ncheckboxes true\nlabels dark\nmaterial glass\nhide file {KEY}\nmenu file\n{KEY}\nend\n"
+    );
+    let old = codec::decode(&v1)?;
+    assert_eq!(old.design, Design::Island);
+    assert!(!old.wallpaper_blur);
+    assert!(old.show_labels);
+    assert_eq!(old.label_font, LabelFont::default());
+    for show_labels in [true, false] {
+        for family in [None, Some("等线"), Some("Microsoft YaHei UI")] {
+            for points in [None, Some(6), Some(24)] {
+                let mut p = Preferences {
+                    label_font: LabelFont {
+                        family: family.map(str::to_owned),
+                        points,
+                    },
+                    show_labels,
+                    ..old.clone()
+                };
+                assert_eq!(codec::decode(&codec::encode(&p)?)?, p);
+                p.wallpaper_blur = true;
+                let enabled = codec::encode(&p)?;
+                assert!(enabled.contains("\nwallpaper-blur\n"));
+                assert_eq!(codec::decode(&enabled)?, p);
+                p.wallpaper_blur = false;
+                p.show_labels = true;
+                p.label_font = LabelFont::default();
+                assert_eq!(codec::encode(&p)?, v1);
+            }
+        }
+    }
+    let mut invalid = old;
+    invalid.label_font.family = Some("x\nhide file k0102030405060708".into());
+    assert!(codec::encode(&invalid).is_err());
+    Ok(())
+}
+
+#[test]
+fn existing_hidden_items_survive_style_changes_and_return_to_native() -> AppResult<()> {
+    let v1 = format!(
+        "IconLayer 1\nmode night\nsize large\nbadges false\ncheckboxes true\nhide file {KEY}\n"
+    );
+    let mut prefs = codec::decode(&v1)?;
+    assert_eq!(prefs.label_style, LabelStyle::Native);
+    assert_eq!(prefs.material, MenuMaterial::Default);
+    prefs.label_style = LabelStyle::Dark;
+    let mut reopened = codec::decode(&codec::encode(&prefs)?)?;
+    assert_eq!(reopened, prefs);
+    reopened.label_style = LabelStyle::Native;
+    assert_eq!(codec::encode(&reopened)?, v1);
+    Ok(())
+}
+
+const V1: &str = "IconLayer 1\nmode day\nsize system\nbadges true\ncheckboxes true\n";
+
+#[test]
+fn first_run_bytes_are_distinct_from_v1_and_cli_aliases_are_not_file_ids() -> AppResult<()> {
+    let initial = Preferences::initial(None, true);
+    assert_eq!(
+        codec::encode(&initial)?.as_bytes(),
+        format!("{V1}design frost\n").as_bytes()
+    );
+    let legacy = codec::decode(V1)?;
+    assert_eq!(legacy.design, Design::Island);
+    assert_eq!(codec::encode(&legacy)?.as_bytes(), V1.as_bytes());
+    assert_eq!(codec::decode(&V1.replace('\n', "\r\n"))?, legacy);
+    assert_eq!(codec::decode(V1.trim_end())?, legacy);
+    for alias in ["builtin", "custom", "beautified", "DAY", "day ", " day"] {
+        assert!(codec::decode(&V1.replace("day", alias)).is_err(), "{alias}");
+    }
+    for invalid in [
+        V1.replace("IconLayer 1", "IconLayer 2"),
+        format!("{V1}design future\n"),
+        format!("{V1}design frost\ndesign frost\n"),
+        format!("{V1}labels-hidden\nmaterial cloud\n"),
+        format!("{V1}font 检验\0\n"),
+        format!("{V1}\n"),
+    ] {
+        assert_eq!(codec::decode(&invalid).unwrap_err(), codec::INVALID);
+    }
+    Ok(())
+}
+
+#[test]
+fn inclusive_capacity_counts_utf8_bytes_in_both_directions() -> AppResult<()> {
+    // Fill a valid v1 record exactly. The remaining bytes are a multibyte face
+    // name, so one more ASCII byte still fits the UTF-16 face-name limit.
+    let header = format!("{V1}font \n");
+    let available = codec::LIMIT as usize - header.len();
+    let hide_len = format!("hide file {KEY}\n").len();
+    let name = format!("中{}", "a".repeat(available % hide_len - "中".len()));
+    let mut text = format!("{V1}font {name}\n");
+    for i in 0..available / hide_len {
+        text.push_str(&format!("hide file k{i:016x}\n"));
+    }
+    assert_eq!(text.len(), 256 * 1024);
+    let mut prefs = codec::decode(&text)?;
+    assert_eq!(codec::encode(&prefs)?.as_bytes(), text.as_bytes());
+    let oversized = text.replace(&name, &format!("{name}a"));
+    assert_eq!(oversized.len(), text.len() + 1);
+    assert!(oversized.chars().count() < text.len());
+    assert!(codec::decode(&oversized).is_err());
+    prefs.label_font.family = Some(format!("{name}a"));
+    prefs.label_font.validate()?;
+    assert_eq!(
+        codec::encode(&prefs).unwrap_err(),
+        "设置超过容量上限，未应用更改"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_native_leaf_needs_a_distinct_bounded_route_inside_a_folder() -> AppResult<()> {
+    let record = |depth: usize| {
+        let path = (0..depth)
+            .map(|i| format!("k{i:016x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("{V1}menu file\ng0001 工具\nchild {path} {KEY}\nend\nend\n")
+    };
+    for depth in [1, 11] {
+        let valid = record(depth);
+        assert_eq!(codec::encode(&codec::decode(&valid)?)?, valid);
+    }
+    for invalid in [
+        record(0),
+        record(12),
+        record(2).replace("k0000000000000001", "k0000000000000000"),
+        record(1).replace("k0000000000000000", KEY),
+        format!("{V1}menu file\nchild k0000000000000000 {KEY}\nend\n"),
+    ] {
+        assert!(codec::decode(&invalid).is_err(), "{invalid}");
+    }
+    Ok(())
+}
+
+#[test]
+fn launch_overrides_merge_independently_of_checkbox_defaults_and_unrelated_edits() {
+    let saved = Preferences {
+        size: Some(IconSize::Large),
+        mode: Mode::Native,
+        ..Default::default()
+    };
+    assert!(!Preferences::initial(None, false).checkboxes);
+    assert_eq!(Preferences::initial(Some(&saved), false), saved);
+    let current = Preferences {
+        mode: Mode::Custom,
+        size: None,
+        ..saved.clone()
+    };
+    for mode in [current.mode, Mode::Builtin] {
+        for size in [current.size, Some(IconSize::Small)] {
+            let edited = Preferences {
+                mode,
+                size,
+                badges: false,
+                hidden: [(MenuScope::File, KEY.into())].into(),
+                ..current.clone()
+            };
+            for original in [None, Some(&saved)] {
+                let disk = edited.for_save(&current, original);
+                let baseline = original.cloned().unwrap_or_default();
+                assert_eq!(
+                    disk,
+                    Preferences {
+                        mode: if mode == current.mode {
+                            baseline.mode
+                        } else {
+                            mode
+                        },
+                        size: if size == current.size {
+                            baseline.size
+                        } else {
+                            size
+                        },
+                        ..edited.clone()
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn history_split_keeps_placement_and_never_steals_an_existing_command() -> AppResult<()> {
+    let legacy = "k0000000000000001";
+    let file = "k0000000000000002";
+    let layout = "k0000000000000003";
+    let keys = || [(legacy.into(), file.into(), layout.into())];
+    let body = format!("{V1}hide desktop {legacy}\nmenu desktop\ng0001 历史\n{legacy}\nend\n");
+    for sibling in [String::new(), format!("{file}\n")] {
+        let mut prefs = codec::decode(&format!("{body}{sibling}end\n"))?;
+        prefs.split_history(keys());
+        let placed = if sibling.is_empty() { file } else { legacy };
+        let expected = format!(
+            "{V1}hide desktop {file}\nhide desktop {layout}\nmenu desktop\ng0001 历史\n{placed}\nend\n{sibling}end\n"
+        );
+        assert_eq!(codec::encode(&prefs)?, expected);
+        prefs.split_history(keys());
+        assert_eq!(codec::encode(&prefs)?, expected);
+    }
+    Ok(())
+}

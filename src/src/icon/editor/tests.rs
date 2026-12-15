@@ -1,24 +1,6 @@
 use super::*;
 
 #[test]
-fn crop_covers_corners_without_losing_small_sources() {
-    for (w, h) in [(1, 1), (1, 12), (16, 16), (451, 1267), (16384, 800)] {
-        let src = Image { w, h, data: vec![] };
-        let crop = Crop::centered(&src);
-        assert_eq!(crop.slider(&src), 0);
-        assert_eq!(crop.at_slider(&src, 1000).side, 1);
-        for tick in [0, 1, 125, 750, 999, 1000] {
-            let c = crop.at_slider(&src, tick);
-            assert!((1..=w.min(h)).contains(&c.side));
-            let a = c.shifted(&src, -w, -h);
-            let b = a.shifted(&src, w, h);
-            assert_eq!((a.left, a.top), (0, 0));
-            assert_eq!((b.left + b.side, b.top + b.side), (w, h));
-        }
-    }
-}
-
-#[test]
 fn picker_rejects_nonlocal_and_unsupported_paths_before_opening() {
     for path in [
         r"\\server\photo.png",
@@ -329,7 +311,7 @@ fn private_import_keeps_only_the_last_selection_and_never_saves_while_busy() -> 
         d.command(SELECT)?;
         d.command(SELECT)?; // Cancelling a new picker retains the pending selection.
         await_import(&d)?;
-        assert_eq!(d.crop.get().side, 3072);
+        assert_eq!(d.crop.get().square().side, 3072);
         assert_eq!(d.image.borrow().data.len(), 4096 * 3072);
         choose_fixture(d.hwnd, large)?;
         d.command(SELECT)?;
@@ -340,7 +322,7 @@ fn private_import_keeps_only_the_last_selection_and_never_saves_while_busy() -> 
         choose_fixture(next.hwnd, source)?;
         next.command(SELECT)?;
         await_import(&next)?;
-        assert_eq!(next.crop.get().side, 512);
+        assert_eq!(next.crop.get().square().side, 512);
         Ok(())
     })
 }
@@ -399,7 +381,7 @@ fn session(owner: HWND) -> AppResult<()> {
     assert!(!unsafe { IsWindowVisible(d.child(ALERT)) }.as_bool());
     assert_eq!(d.motion.badge.get().value(), 0.);
     let stage = d.child(STAGE);
-    let start = d.crop.get();
+    let start = d.crop.get().square();
     assert_eq!((start.left, start.top, start.side), (128, 0, 512));
     assert!(unsafe { IsWindowEnabled(stage) }.as_bool());
     unsafe {
@@ -416,19 +398,33 @@ fn session(owner: HWND) -> AppResult<()> {
     let slider = d.child(ZOOM);
     send(slider, TBM_SETPOS, 1, 180);
     send(d.hwnd, WM_HSCROLL, 0, slider.0 as isize);
-    assert!(d.crop.get().side < 200);
+    assert!(d.crop.get().square().side < 200);
+    // A range of native ticks selects one pixel. The release alone can
+    // move the image, and must not snap the thumb to the canonical tick.
+    let tick = (Crop::SLIDER_MAX - 1) as isize;
+    send(slider, TBM_SETPOS, 1, tick);
+    send(d.hwnd, WM_HSCROLL, 0, slider.0 as isize);
+    let pixel = d.crop.get().square();
+    assert_eq!(pixel.side, 1);
+    send(stage, WM_LBUTTONDOWN, 1, 0);
+    send(stage, WM_LBUTTONUP, 0, layout.frame().side as isize);
+    assert_eq!(d.crop.get().square().left, pixel.left - 1);
+    assert_eq!(send(slider, TBM_GETPOS, 0, 0), tick);
+    let half = (WHEEL_DELTA as usize / 2) << 16;
+    send(stage, WM_MOUSEWHEEL, half, 0);
     click(d.child(RESET));
-    assert_eq!(d.crop.get(), start);
-    send(stage, WM_MOUSEWHEEL, 240 << 16, 0);
-    let zoomed = d.crop.get();
-    assert!(zoomed.side < start.side);
+    send(stage, WM_MOUSEWHEEL, half, 0);
+    assert_eq!(d.crop.get().square(), start);
+    send(stage, WM_MOUSEWHEEL, half * 3, 0);
+    let zoomed = d.crop.get().square();
+    assert_eq!(zoomed.side, 406);
     send(stage, WM_KEYDOWN, VK_LEFT.0 as usize, 0);
-    assert_eq!(d.crop.get().left, zoomed.left + 1);
+    assert_eq!(d.crop.get().square().left, zoomed.left + 1);
     send(stage, WM_LBUTTONDOWN, 1, (180 << 16) | 250);
     send(stage, WM_MOUSEMOVE, 1, (220 << 16) | 205);
     assert_eq!(unsafe { GetCapture() }, stage);
-    let moved = d.crop.get();
-    assert!(moved.left > zoomed.left && moved.top < zoomed.top);
+    let moved = d.crop.get().square();
+    assert_eq!((moved.left, moved.top, moved.side), (233, 7, 406));
     advance(&d, 76);
     let grip = d.motion.contact.get().value();
     assert!(grip > 0.7);
@@ -536,6 +532,8 @@ fn session(owner: HWND) -> AppResult<()> {
     let d = open()?;
     send(d.child(STAGE), WM_KEYDOWN, VK_ADD.0 as usize, 0);
     let selected = d.crop.get();
+    send(d.child(STAGE), WM_LBUTTONDOWN, 1, 0);
+    assert_eq!(unsafe { GetCapture() }, d.child(STAGE));
     send(
         d.hwnd,
         WM_DPICHANGED,
@@ -543,6 +541,8 @@ fn session(owner: HWND) -> AppResult<()> {
         (&raw const layout.area) as isize,
     );
     assert_eq!(d.layout.get().dpi, 96);
+    assert!(unsafe { GetCapture() }.is_invalid());
+    send(d.child(STAGE), WM_LBUTTONUP, 0, 100);
     assert_eq!(d.crop.get(), selected);
     unsafe {
         PostMessageW(

@@ -175,7 +175,7 @@ impl Dialog<'_> {
     }
 
     pub(super) fn zoom_feedback(&self) {
-        let tick = self.crop.get().slider(&self.image.borrow());
+        let tick = self.crop.get().slider();
         self.target(&self.motion.zoom, f64::from(tick));
     }
 

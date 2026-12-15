@@ -60,6 +60,7 @@ pub(super) fn glass(tint: u8, dark: bool) -> Glass {
         light: if dark { 0x417481 } else { 0xffffff },
         rim: if dark { 0x071827 } else { 0xafd1df },
         bevel_dip: 4,
+        caption_bleed_dip: 3,
         key: 0xf7fcff,
         shade: if dark { 0x050b1b } else { 0x486c9e },
         diffuse: true,

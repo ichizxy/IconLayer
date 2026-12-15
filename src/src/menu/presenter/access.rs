@@ -43,7 +43,7 @@ impl Tree {
             shortcut: String::new(),
             role: ROLE_SYSTEM_MENUPOPUP,
             state: 0,
-            bounds: Some(panel.area),
+            bounds: Some(panel.layout.area),
         }];
         nodes.extend(panel.rows.iter().map(|row| {
             let (name, key) = row.caption();
@@ -72,10 +72,10 @@ impl Tree {
     }
 
     pub fn update(&mut self, panel: &Panel, expanded: bool) {
-        self.focus = panel.selected.filter(|_| !expanded).map(|id| id + 1);
+        self.focus = panel.layout.selected.filter(|_| !expanded).map(|id| id + 1);
         for (i, row) in panel.rows.iter().enumerate() {
             let node = &mut self.nodes[i + 1];
-            node.bounds = panel.bounds(i);
+            node.bounds = panel.layout.bounds(i);
             node.state = if node.bounds.is_none() {
                 STATE_SYSTEM_OFFSCREEN.0
             } else {
@@ -92,7 +92,7 @@ impl Tree {
             if row.checked {
                 node.state |= STATE_SYSTEM_CHECKED;
             }
-            let selected = panel.selected == Some(i);
+            let selected = panel.layout.selected == Some(i);
             if selected {
                 node.state |= STATE_SYSTEM_SELECTED;
                 if !expanded {

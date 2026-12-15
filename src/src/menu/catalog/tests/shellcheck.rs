@@ -46,7 +46,7 @@ pub(super) fn with_owner(name: &str, test: impl FnOnce(HWND) -> AppResult<()>) -
     let hwnd = unsafe {
         let class = WNDCLASSW {
             hInstance: GetModuleHandleW(None).map_err(error)?.into(),
-            lpszClassName: PCWSTR(class_name.as_ptr()),
+            lpszClassName: windows::core::PCWSTR(class_name.as_ptr()),
             lpfnWndProc: Some(owner),
             ..Default::default()
         };

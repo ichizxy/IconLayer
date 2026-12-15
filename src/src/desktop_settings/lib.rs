@@ -1,0 +1,151 @@
+//! Surface preferences, menu organization and the bounded settings format.
+//! The host supplies menu identities and owns storage and all UI effects.
+#![forbid(unsafe_code)]
+
+pub mod catalog;
+pub mod codec;
+mod grouping;
+pub mod layout;
+mod mode;
+pub mod organization;
+pub mod tree;
+
+pub use icon_kernel::command::IconSize;
+pub use mode::Mode;
+pub use organization::{MenuNode, Organization};
+use std::collections::BTreeSet;
+pub use ui_core::{Design, text::LabelFont};
+
+type AppResult<T> = Result<T, String>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelStyle {
+    Native,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Ord, PartialOrd, Hash)]
+pub enum MenuScope {
+    Desktop,
+    File,
+    Folder,
+    Multiple,
+    RecycleBin,
+    Other,
+}
+
+impl MenuScope {
+    pub const ALL: [Self; 6] = [
+        Self::Desktop,
+        Self::File,
+        Self::Folder,
+        Self::Multiple,
+        Self::RecycleBin,
+        Self::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "桌面空白处",
+            Self::File => "文件",
+            Self::Folder => "文件夹",
+            Self::Multiple => "多选",
+            Self::RecycleBin => "回收站",
+            Self::Other => "其他",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuEntry {
+    pub scope: MenuScope,
+    pub key: String,
+    pub label: String,
+    pub trail: Vec<String>,
+    pub origin: MenuOrigin,
+}
+
+/// Only leaves with a unique canonical verb on an unambiguous path can
+/// leave their native group. The path contains opaque ancestor keys only.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum MenuOrigin {
+    #[default]
+    Fixed,
+    Branch(Option<String>),
+    Leaf(Vec<String>),
+    Management,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MenuMaterial {
+    #[default]
+    Default,
+    Cloud,
+    Acrylic,
+    Glass,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preferences {
+    pub mode: Mode,
+    pub material: MenuMaterial,
+    pub design: Design,
+    pub wallpaper_blur: bool,
+    pub size: Option<IconSize>,
+    pub label_style: LabelStyle,
+    pub label_font: LabelFont,
+    pub show_labels: bool,
+    pub badges: bool,
+    pub checkboxes: bool,
+    pub hidden: BTreeSet<(MenuScope, String)>,
+    pub organization: Organization,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Builtin,
+            material: MenuMaterial::Default,
+            design: Design::INITIAL,
+            wallpaper_blur: false,
+            size: None,
+            label_style: LabelStyle::Native,
+            label_font: LabelFont::default(),
+            show_labels: true,
+            badges: true,
+            checkboxes: true,
+            hidden: BTreeSet::new(),
+            organization: Organization::default(),
+        }
+    }
+}
+
+impl Preferences {
+    /// A missing record inherits the owner's checkbox policy. Never replace an
+    /// explicit stored value with that launch default.
+    pub fn initial(record: Option<&Self>, checkboxes: bool) -> Self {
+        record.cloned().unwrap_or_else(|| Self {
+            checkboxes,
+            ..Self::default()
+        })
+    }
+
+    /// The editor shows the effective mode and icon size. Persist only actual
+    /// edits to these fields, not CLI overrides or temporary capacity fallbacks.
+    pub fn for_save(&self, current: &Self, stored: Option<&Self>) -> Self {
+        let defaults = Self::default();
+        let saved = stored.unwrap_or(&defaults);
+        let mut next = self.clone();
+        if self.mode == current.mode {
+            next.mode = saved.mode;
+        }
+        if self.size == current.size {
+            next.size = saved.size;
+        }
+        next
+    }
+}
+
+#[cfg(test)]
+mod tests;

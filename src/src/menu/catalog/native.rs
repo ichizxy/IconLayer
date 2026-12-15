@@ -2,6 +2,7 @@
 //! their own WM_INITMENUPOPUP. Never walk or initialize unrelated handlers.
 use super::*;
 use crate::settings::MenuScope;
+use desktop_settings::organization::MAX_NATIVE_DEPTH;
 use std::collections::{HashMap, HashSet};
 use visibility::{Path, Survivors};
 
@@ -55,7 +56,7 @@ impl Filter {
                 controls
                     .id(cmd)
                     .filter(|&id| id > LAST)
-                    .map(|id| (id, files::tag(cmd)))
+                    .map(|id| (id, cmd.tag()))
             })
             .collect();
         let root = shell.popup.0;
@@ -88,7 +89,7 @@ impl Filter {
             return Ok(());
         };
         let path = branch.path.clone();
-        if path.trail.len() >= 12 {
+        if path.trail.len() >= MAX_NATIVE_DEPTH {
             return Ok(());
         }
         let mut items = level(menu, &self.context, self.count)?;

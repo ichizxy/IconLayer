@@ -2,7 +2,7 @@
 //! mouse capture. An outside press stays queued for the original recipient.
 use super::{
     Loader, Row, Style, access,
-    layout::{Hit, Panel, Scale, Travel, accelerator, folder_command},
+    layout::{Panel, accelerator, folder_command},
     paint::Skin,
     window::Popup,
 };
@@ -19,6 +19,7 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+use ui_core::popup::{Anchor, Hit, Navigation, Scale, Travel};
 use windows::Win32::{
     Foundation::*,
     UI::{Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
@@ -65,16 +66,19 @@ impl<'a> Session<'a> {
     pub fn open(owner: HWND, at: POINT, rows: &[Row], style: Style) -> AppResult<Self> {
         let layout = Layout::physical()?;
         let monitor = screen(&layout, at)?;
-        let skin = Skin::detect(Scale {
-            dpi: monitor.dpi,
-            style,
-        })?;
+        let skin = Skin::detect(Scale { dpi: monitor.dpi }, style)?;
         Self::create(owner, at, rows, skin, monitor.work)
     }
 
     pub fn create(owner: HWND, at: POINT, rows: &[Row], skin: Skin, work: Rect) -> AppResult<Self> {
         let anchor = Point { x: at.x, y: at.y };
-        let panel = Panel::new(rows, skin.scale, work, anchor, None, skin.width(rows)?)?;
+        let panel = Panel::new(
+            rows,
+            skin.scale,
+            work,
+            Anchor::Root(anchor),
+            skin.width(rows)?,
+        )?;
         let root = Popup::open(owner, &skin, panel, "右键菜单".into())?;
         Ok(Self {
             owner,
@@ -97,16 +101,19 @@ impl<'a> Session<'a> {
     }
 
     fn select(&mut self, level: usize, index: Option<usize>, reveal: bool) -> AppResult<()> {
-        if self.stack.len() == level + 1 && self.stack[level].panel.selected == index && !reveal {
+        if self.stack.len() == level + 1
+            && self.stack[level].panel.layout.selected == index
+            && !reveal
+        {
             return Ok(());
         }
         self.hover = None;
         self.stack.truncate(level + 1);
         let popup = &mut self.stack[level];
         if reveal {
-            popup.panel.select(index);
+            popup.panel.layout.select(index);
         } else {
-            popup.panel.selected = index;
+            popup.panel.layout.selected = index;
         }
         popup.redraw(&self.skin, false)
     }
@@ -119,7 +126,7 @@ impl<'a> Session<'a> {
         valid: &dyn Fn() -> bool,
     ) -> AppResult<Flow> {
         self.hover = None;
-        if self.stack.len() > level + 1 && self.stack[level].panel.selected == Some(i) {
+        if self.stack.len() > level + 1 && self.stack[level].panel.layout.selected == Some(i) {
             return Ok(Continue(()));
         }
         self.stack.truncate(level + 1);
@@ -153,24 +160,14 @@ impl<'a> Session<'a> {
             return Ok(Continue(()));
         }
         let parent = &mut self.stack[level];
-        parent.panel.select(Some(i));
+        parent.panel.layout.select(Some(i));
         let p = &parent.panel;
         let row = &p.rows[i];
-        let anchor = Point {
-            x: p.area.right,
-            y: p.item(i).top,
-        };
+        let anchor = p.layout.child_anchor(i);
         let width = self.skin.width(&rows)?;
-        let mut panel = Panel::new(
-            rows,
-            self.skin.scale,
-            self.work,
-            anchor,
-            Some((p.area, p.leftward)),
-            width,
-        )?;
+        let mut panel = Panel::new(rows, self.skin.scale, self.work, anchor, width)?;
         if keyboard {
-            panel.select(panel.next(None, false));
+            panel.layout.select(panel.navigate(Navigation::Home));
         }
         parent.redraw(&self.skin, true)?;
         let child = Popup::open(self.owner, &self.skin, panel, row.caption().0)?;
@@ -203,13 +200,19 @@ impl<'a> Session<'a> {
         let key = VIRTUAL_KEY(msg.wParam.0 as u16);
         // A held key may navigate, but must never activate a second level
         // that only appeared as a consequence of its first key-down.
+        let navigation = match key {
+            VK_HOME => Some(Navigation::Home),
+            VK_END => Some(Navigation::End),
+            VK_DOWN => Some(Navigation::Down),
+            VK_UP => Some(Navigation::Up),
+            VK_PRIOR => Some(Navigation::PageUp),
+            VK_NEXT => Some(Navigation::PageDown),
+            _ => None,
+        };
         let repeat = msg.lParam.0 & (1 << 30) != 0;
         if repeat
             && !(msg.message == WM_KEYDOWN
-                && matches!(
-                    key,
-                    VK_HOME | VK_END | VK_DOWN | VK_UP | VK_PRIOR | VK_NEXT | VK_LEFT | VK_RIGHT
-                ))
+                && (navigation.is_some() || matches!(key, VK_LEFT | VK_RIGHT)))
         {
             return Ok(Continue(()));
         }
@@ -266,42 +269,20 @@ impl<'a> Session<'a> {
         if ctrl && key != VK_ESCAPE {
             return Ok(Continue(()));
         }
+        if let Some(key) = navigation {
+            self.select(level, panel.navigate(key), true)?;
+            return Ok(Continue(()));
+        }
         match key {
             VK_ESCAPE | VK_LEFT if level > 0 => {
                 self.stack.pop();
                 self.stack[level - 1].redraw(&self.skin, false)?;
             }
             VK_ESCAPE | VK_APPS | VK_F10 => return Ok(Break(None)),
-            VK_HOME | VK_END | VK_DOWN | VK_UP | VK_PRIOR | VK_NEXT => {
-                let mut cursor = if matches!(key, VK_HOME | VK_END) {
-                    None
-                } else {
-                    panel.selected
-                };
-                let reverse = matches!(key, VK_UP | VK_END | VK_PRIOR);
-                let steps = if matches!(key, VK_PRIOR | VK_NEXT) {
-                    let view = panel.viewport();
-                    ((view.bottom - view.top) / panel.scale.row()).max(1)
-                } else {
-                    1
-                };
-                for _ in 0..steps {
-                    let next = panel.next(cursor, reverse);
-                    if steps > 1
-                        && cursor
-                            .zip(next)
-                            .is_some_and(|(a, b)| if reverse { b >= a } else { b <= a })
-                    {
-                        break;
-                    }
-                    cursor = next;
-                }
-                self.select(level, cursor, true)?;
-            }
             VK_RETURN | VK_SPACE | VK_RIGHT => {
-                let row = match (panel.selected, key) {
+                let row = match (panel.layout.selected, key) {
                     (None, VK_RETURN) => {
-                        if let Some(command) = folder_command(&panel.rows, "Enter") {
+                        if let Some(command) = folder_command(&panel.rows, shortcuts::OPEN) {
                             return Ok(Break(Some(command)));
                         }
                         None
@@ -341,7 +322,7 @@ impl<'a> Session<'a> {
             _ => {
                 let i = matches
                     .iter()
-                    .find(|&&id| p.selected.is_none_or(|s| id > s))
+                    .find(|&&id| p.layout.selected.is_none_or(|s| id > s))
                     .unwrap_or(&matches[0]);
                 self.select(level, Some(*i), true)?;
             }
@@ -357,7 +338,7 @@ impl<'a> Session<'a> {
 
     fn move_to(&mut self, level: usize, i: usize) -> AppResult<()> {
         let panel = &self.stack[level].panel;
-        if panel.selected == Some(i) && self.stack.len() > level + 1 {
+        if panel.layout.selected == Some(i) && self.stack.len() > level + 1 {
             self.hover = None;
             return Ok(());
         }
@@ -379,7 +360,7 @@ impl<'a> Session<'a> {
         self.travel = Travel::default();
         self.stack.truncate(level + 1);
         let popup = &mut self.stack[level];
-        popup.panel.scroll(ticks);
+        popup.panel.layout.scroll(ticks);
         popup.redraw(&self.skin, false)
     }
 
@@ -398,7 +379,7 @@ impl<'a> Session<'a> {
                 }
                 Hover::Scroll(level, direction) => {
                     self.scroll(level, direction)?;
-                    if self.stack[level].panel.can_scroll(direction) {
+                    if self.stack[level].panel.layout.can_scroll(direction) {
                         self.defer(task, 85);
                     }
                 }
@@ -416,20 +397,20 @@ impl<'a> Session<'a> {
             let level = self
                 .stack
                 .iter()
-                .rposition(|popup| popup.panel.area.contains(p))
+                .rposition(|popup| popup.panel.layout.area.contains(p))
                 .unwrap_or(self.stack.len() - 1);
             self.wheel -= (msg.wParam.0 >> 16) as i16 as i32;
-            let ticks = self.wheel / 120;
-            self.wheel %= 120;
-            if ticks != 0 && self.stack[level].panel.can_scroll(ticks) {
+            let ticks = self.wheel / WHEEL_DELTA as i32;
+            self.wheel %= WHEEL_DELTA as i32;
+            if ticks != 0 && self.stack[level].panel.layout.can_scroll(ticks) {
                 self.scroll(level, ticks * 3)?;
             }
             return Ok(Continue(()));
         }
         let panel = &self.stack[level].panel;
-        p.x += panel.area.left;
-        p.y += panel.area.top;
-        let hit = panel.hit(p);
+        p.x += panel.layout.area.left;
+        p.y += panel.layout.area.top;
+        let hit = panel.layout.hit(p);
         if msg.message == WM_MOUSEMOVE {
             // The path to a tall child may leave both the parent panel and
             // the owner. Stop its hover timer even across that empty gap.
@@ -448,18 +429,10 @@ impl<'a> Session<'a> {
             }
             match hit {
                 Hit::Item(i) => {
-                    let child =
-                        panel
-                            .selected
-                            .zip(self.stack.get(level + 1))
-                            .map(|(active, popup)| {
-                                (
-                                    active,
-                                    panel.item(active),
-                                    popup.panel.area,
-                                    popup.panel.leftward,
-                                )
-                            });
+                    let child = self
+                        .stack
+                        .get(level + 1)
+                        .and_then(|popup| panel.layout.corridor(&popup.panel.layout));
                     let delay = self.travel.delay(level, i, p, child);
                     if child.is_some() && panel.rows[i].separator() {
                         // Separators are not competing selections.

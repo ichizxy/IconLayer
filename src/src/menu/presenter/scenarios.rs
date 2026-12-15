@@ -3,7 +3,7 @@
 use super::{
     Row, Style,
     input::{Session, screen},
-    layout::{Hit, Panel, Scale},
+    layout::Panel,
     paint::Skin,
     probe::{capture, ensure, inspect},
 };
@@ -18,6 +18,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+use ui_core::popup::{Anchor, Hit, Scale};
 use windows::Win32::{
     Foundation::*,
     System::Threading::*,
@@ -110,22 +111,28 @@ fn corners(owner: HWND, rows: &[Row], dir: &Path, layout: &Layout) -> AppResult<
             let key = |s: &mut Session, k| s.press_key(&|| true, k);
             ensure!(m.work == work && m.skin.scale.dpi == monitor.dpi);
             ensure!(key(&mut m, VK_HOME)? == Continue(()));
-            ensure!(key(&mut m, VK_DOWN)? == Continue(()) && m.stack[0].panel.selected == Some(2));
+            ensure!(
+                key(&mut m, VK_DOWN)? == Continue(())
+                    && m.stack[0].panel.layout.selected == Some(2)
+            );
             let reader = inspect(&m.stack[0], false)?;
-            ensure!(key(&mut m, VK_DOWN)? == Continue(()) && m.stack[0].panel.selected == Some(4));
+            ensure!(
+                key(&mut m, VK_DOWN)? == Continue(())
+                    && m.stack[0].panel.layout.selected == Some(4)
+            );
             for k in [VK_RIGHT, VK_DOWN, VK_RIGHT, VK_END, VK_UP] {
                 ensure!(key(&mut m, k)? == Continue(()));
             }
-            ensure!(m.stack.len() == 3 && m.stack[2].panel.selected == Some(5));
+            ensure!(m.stack.len() == 3 && m.stack[2].panel.layout.selected == Some(5));
             for (level, popup) in m.stack.iter().enumerate() {
-                let r = popup.panel.area;
+                let r = popup.panel.layout.area;
                 ensure!(
                     r.left >= work.left
                         && r.right <= work.right
                         && r.top >= work.top
                         && r.bottom <= work.bottom
                 );
-                ensure!(level == 0 || popup.panel.leftward == flip);
+                ensure!(level == 0 || popup.panel.layout.leftward == flip);
                 inspect(popup, level < 2)?;
             }
             let side = if flip { "right" } else { "left" };
@@ -162,12 +169,12 @@ fn settle(menu: &mut Session, levels: usize) -> AppResult<()> {
 
 fn diagonal(owner: HWND, at: POINT, rows: &[Row], flip: bool, dir: &Path) -> AppResult<()> {
     let mut m = Session::open(owner, at, rows, Style::Custom)?;
-    let start = center(m.stack[0].panel.item(4));
+    let start = center(m.stack[0].panel.layout.item(4));
     ensure!(m.pointer(0, WM_MOUSEMOVE, start)? == Continue(()));
     settle(&mut m, 2)?;
     let child = m.stack[1].hwnd;
-    let area = m.stack[1].panel.area;
-    ensure!(m.stack[1].panel.leftward == flip);
+    let area = m.stack[1].panel.layout.area;
+    ensure!(m.stack[1].panel.layout.leftward == flip);
     let edge = if flip { area.right } else { area.left };
     let length = (edge - start.x).abs();
     let mut crossed = 0;
@@ -176,11 +183,11 @@ fn diagonal(owner: HWND, at: POINT, rows: &[Row], flip: bool, dir: &Path) -> App
             x: start.x + step * (edge - start.x).signum(),
             y: start.y + (step * (area.bottom - 3 - start.y) + length / 2) / length,
         };
-        if flip && point.y >= m.stack[0].panel.item(5).bottom {
+        if flip && point.y >= m.stack[0].panel.layout.item(5).bottom {
             break;
         }
         ensure!(m.pointer(0, WM_MOUSEMOVE, point)? == Continue(()));
-        if m.stack[0].panel.hit(point) == Hit::Item(5) {
+        if m.stack[0].panel.layout.hit(point) == Hit::Item(5) {
             crossed += 1;
             // More than 350 ms in the sibling while still making progress.
             if crossed % 10 == 0 {
@@ -191,23 +198,25 @@ fn diagonal(owner: HWND, at: POINT, rows: &[Row], flip: bool, dir: &Path) -> App
             }
         }
         ensure!(
-            m.stack.len() == 2 && m.stack[1].hwnd == child && m.stack[0].panel.selected == Some(4)
+            m.stack.len() == 2
+                && m.stack[1].hwnd == child
+                && m.stack[0].panel.layout.selected == Some(4)
         );
     }
     ensure!(crossed > 0);
     if flip {
         // Once motion stops the neighboring row must become usable.
         settle(&mut m, 1)?;
-        ensure!(m.stack[0].panel.selected == Some(5));
+        ensure!(m.stack[0].panel.layout.selected == Some(5));
         ensure!(m.press_key(&|| true, VK_ESCAPE)? == Break(None));
         return Ok(());
     }
-    let plain = center(m.stack[1].panel.item(1));
+    let plain = center(m.stack[1].panel.layout.item(1));
     ensure!(m.pointer(1, WM_MOUSEMOVE, plain)? == Continue(()));
     settle(&mut m, 3)?;
-    let markdown = center(m.stack[2].panel.item(1));
+    let markdown = center(m.stack[2].panel.layout.item(1));
     ensure!(m.pointer(2, WM_MOUSEMOVE, markdown)? == Continue(()));
-    ensure!(m.stack[2].panel.selected == Some(1));
+    ensure!(m.stack[2].panel.layout.selected == Some(1));
     capture(&m, &dir.join("hover-third.png"))?;
     ensure!(m.pointer(2, WM_LBUTTONDOWN, markdown)? == Continue(()));
     ensure!(m.pointer(2, WM_LBUTTONUP, markdown)? == Break(Some(11)));
@@ -228,11 +237,11 @@ fn pointer(owner: HWND, at: POINT, rows: &[Row], dir: &Path) -> AppResult<()> {
         dir,
     )?;
     let mut m = Session::open(owner, at, rows, Style::Builtin)?;
-    let disabled = center(m.stack[0].panel.item(1));
+    let disabled = center(m.stack[0].panel.layout.item(1));
     ensure!(m.pointer(0, WM_LBUTTONDOWN, disabled)? == Continue(()));
     ensure!(m.pointer(0, WM_LBUTTONUP, disabled)? == Continue(()));
     ensure!(m.press_key(&|| true, VK_P)? == Continue(()));
-    ensure!(m.stack[0].panel.selected.is_none());
+    ensure!(m.stack[0].panel.layout.selected.is_none());
     for k in [VK_W, VK_T] {
         ensure!(m.press_key(&|| true, k)? == Continue(()));
     }
@@ -288,8 +297,8 @@ fn cascade(owner: HWND, work: Rect, rows: &[Row]) -> AppResult<()> {
                 };
                 let mut m = Session::open(owner, at, &rows, Style::Custom)?;
                 ensure!(m.press_key(&|| true, VK_W)? == Continue(()) && m.stack.len() == 2);
-                let row = m.stack[1].panel.item(active);
-                let separator = m.stack[1].panel.item(if up { 3 } else { 2 });
+                let row = m.stack[1].panel.layout.item(active);
+                let separator = m.stack[1].panel.layout.item(if up { 3 } else { 2 });
                 let offset = if adjust { m.skin.scale.px(5) } else { 2 };
                 let start = Point {
                     x: center(row).x,
@@ -308,8 +317,8 @@ fn cascade(owner: HWND, work: Rect, rows: &[Row]) -> AppResult<()> {
                     ensure!(m.pointer(1, WM_MOUSEMOVE, start)? == Continue(()));
                 }
                 let hwnd = m.stack[2].hwnd;
-                ensure!(m.stack[2].panel.leftward == flip);
-                let target = m.stack[2].panel.item(index);
+                ensure!(m.stack[2].panel.layout.leftward == flip);
+                let target = m.stack[2].panel.layout.item(index);
                 let edge = if flip { target.right - 1 } else { target.left };
                 let dx = (edge - start.x).abs() + if adjust { m.skin.scale.px(39) } else { 0 };
                 let dy = (center(target).y - start.y).abs();
@@ -322,9 +331,9 @@ fn cascade(owner: HWND, work: Rect, rows: &[Row]) -> AppResult<()> {
                         x: start.x + if flip { -shift(dx) } else { shift(dx) },
                         y: start.y + if up { -shift(dy) } else { shift(dy) },
                     };
-                    if m.stack[2].panel.area.contains(p) {
+                    if m.stack[2].panel.layout.area.contains(p) {
                         ensure!(m.pointer(2, WM_MOUSEMOVE, p)? == Continue(()));
-                    } else if m.stack[1].panel.area.contains(p) {
+                    } else if m.stack[1].panel.layout.area.contains(p) {
                         seen[0] |= p.y == separator.top;
                         seen[1] |= p.y == separator.bottom - 1;
                         ensure!(m.pointer(1, WM_MOUSEMOVE, p)? == Continue(()));
@@ -336,11 +345,11 @@ fn cascade(owner: HWND, work: Rect, rows: &[Row]) -> AppResult<()> {
                     ensure!(
                         m.stack.len() == 3
                             && m.stack[2].hwnd == hwnd
-                            && m.stack[1].panel.selected == Some(active)
+                            && m.stack[1].panel.layout.selected == Some(active)
                     );
                     samples += 1;
                 }
-                ensure!(seen == [true, true] && m.stack[2].panel.selected == Some(index));
+                ensure!(seen == [true, true] && m.stack[2].panel.layout.selected == Some(index));
                 let p = center(target);
                 ensure!(m.pointer(2, WM_LBUTTONDOWN, p)? == Continue(()));
                 ensure!(m.pointer(2, WM_LBUTTONUP, p)? == Break(Some(10 + index)));
@@ -394,7 +403,7 @@ fn keyboard(owner: HWND, at: POINT, rows: &[Row]) -> AppResult<()> {
     let mut m = Session::open(owner, at, rows, Style::Custom)?;
     ensure!(m.press_key(&|| true, VK_W)? == Continue(()));
     ensure!(m.press_key(&|| true, VK_T)? == Continue(()));
-    ensure!(m.stack.len() == 3 && m.stack[2].panel.selected == Some(0));
+    ensure!(m.stack.len() == 3 && m.stack[2].panel.layout.selected == Some(0));
     for (msg, key, flags) in [
         (WM_KEYDOWN, VK_T, repeat),
         (WM_CHAR, VK_T, repeat),
@@ -403,14 +412,14 @@ fn keyboard(owner: HWND, at: POINT, rows: &[Row]) -> AppResult<()> {
         (WM_KEYDOWN, VK_ESCAPE, repeat),
     ] {
         ensure!(post(&mut m, msg, key, flags)? == Continue(()));
-        ensure!(m.stack.len() == 3 && m.stack[2].panel.selected == Some(0));
+        ensure!(m.stack.len() == 3 && m.stack[2].panel.layout.selected == Some(0));
     }
     ensure!(post(&mut m, WM_KEYDOWN, VK_DOWN, repeat)? == Continue(()));
-    ensure!(m.stack[2].panel.selected == Some(1));
+    ensure!(m.stack[2].panel.layout.selected == Some(1));
     for key in [VK_ESCAPE, VK_ESCAPE, VK_RETURN] {
         ensure!(m.press_key(&|| true, key)? == Continue(()));
     }
-    ensure!(m.stack.len() == 2 && m.stack[1].panel.selected == Some(0));
+    ensure!(m.stack.len() == 2 && m.stack[1].panel.layout.selected == Some(0));
     ensure!(post(&mut m, WM_KEYDOWN, VK_RETURN, repeat)? == Continue(()));
     ensure!(m.press_key(&|| true, VK_RETURN)? == Break(Some(3)));
     println!(
@@ -422,7 +431,7 @@ fn keyboard(owner: HWND, at: POINT, rows: &[Row]) -> AppResult<()> {
 fn scrolling(owner: HWND, at: POINT, dir: &Path) -> AppResult<()> {
     let rows: Vec<_> = (0..160).map(|i| item(&format!("文本 {i:03}"), i)).collect();
     let mut m = Session::open(owner, at, &rows, Style::Builtin)?;
-    let p = center(m.stack[0].panel.area);
+    let p = center(m.stack[0].panel.layout.area);
     let position = ((p.x as u16 as u32) | ((p.y as u16 as u32) << 16)) as isize;
     let hwnd = m.stack[0].hwnd;
     ensure!(
@@ -434,12 +443,15 @@ fn scrolling(owner: HWND, at: POINT, dir: &Path) -> AppResult<()> {
             position
         )? == Continue(())
     );
-    ensure!(m.stack[0].panel.bounds(0).is_none());
+    ensure!(m.stack[0].panel.layout.bounds(0).is_none());
     for key in [VK_HOME, VK_NEXT, VK_PRIOR, VK_END] {
         ensure!(m.press_key(&|| true, key)? == Continue(()));
     }
     let panel = &m.stack[0].panel;
-    ensure!(panel.selected == Some(159) && panel.bounds(159) == Some(panel.item(159)));
+    ensure!(
+        panel.layout.selected == Some(159)
+            && panel.layout.bounds(159) == Some(panel.layout.item(159))
+    );
     capture(&m, &dir.join("scroll-end.png"))?;
     ensure!(m.press_key(&|| true, VK_RETURN)? == Break(Some(159)));
     println!(
@@ -512,7 +524,7 @@ fn dynamic(owner: HWND, at: POINT, dir: &Path) -> AppResult<()> {
             })
         };
         let mut m = Session::open(owner, at, &rows, style)?.with_loader(&load);
-        let point = center(m.stack[0].panel.item(1));
+        let point = center(m.stack[0].panel.layout.item(1));
         ensure!(m.pointer(0, WM_MOUSEMOVE, point)? == Continue(()));
         ensure!(calls.get() == 0);
         capture(&m, &dir.join(format!("lazy-{name}.png")))?;
@@ -522,9 +534,9 @@ fn dynamic(owner: HWND, at: POINT, dir: &Path) -> AppResult<()> {
         for key in [VK_LEFT, VK_RIGHT, VK_DOWN] {
             ensure!(m.press_key(&|| true, key)? == Continue(()));
         }
-        ensure!(calls.get() == 1 && m.stack[1].panel.selected == Some(1));
+        ensure!(calls.get() == 1 && m.stack[1].panel.layout.selected == Some(1));
         capture(&m, &dir.join(format!("lazy-{name}.2.png")))?;
-        let point = center(m.stack[1].panel.item(1));
+        let point = center(m.stack[1].panel.layout.item(1));
         for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
             ensure!(m.pointer(1, msg, point)? == Continue(()));
         }
@@ -675,17 +687,13 @@ fn simulated(rows: &[Row]) -> AppResult<()> {
                 for (x, y) in [(work.left, work.top), (work.right - 1, work.bottom - 1)] {
                     let selected = screen(&layout, POINT { x, y })?;
                     ensure!(selected == monitor);
-                    let scale = Scale {
-                        style,
-                        dpi: selected.dpi,
-                    };
-                    let skin = Skin::new(scale, false, true)?;
-                    let mut anchor = Point { x, y };
-                    let mut parent = None;
+                    let scale = Scale { dpi: selected.dpi };
+                    let skin = Skin::new(scale, style, false, true)?;
+                    let mut anchor = Anchor::Root(Point { x, y });
                     let mut list = rows;
                     for i in [4, 1, 6] {
                         let mut p =
-                            Panel::new(list, scale, work, anchor, parent, skin.width(list)?)?;
+                            Panel::new(list, scale, work, anchor, skin.width(list)?)?.layout;
                         p.select(Some(i));
                         let r = p.area;
                         ensure!(
@@ -695,12 +703,11 @@ fn simulated(rows: &[Row]) -> AppResult<()> {
                                 && r.bottom <= work.bottom
                         );
                         ensure!(p.hit(center(p.item(i))) == Hit::Item(i));
-                        ensure!(parent.is_none() || p.leftward == (x == work.right - 1));
-                        parent = Some((r, p.leftward));
-                        anchor = Point {
-                            x: r.right,
-                            y: p.item(i).top,
-                        };
+                        ensure!(
+                            matches!(anchor, Anchor::Root(_))
+                                || p.leftward == (x == work.right - 1)
+                        );
+                        anchor = p.child_anchor(i);
                         list = &list[i].children;
                     }
                     cases += 1;
@@ -730,14 +737,7 @@ pub(super) fn run(owner: HWND, dir: &Path) -> AppResult<()> {
     scrolling(owner, at, dir)?;
     dynamic(owner, at, dir)?;
     for (high, composed, name) in [(true, true, "contrast"), (false, false, "no-dwm")] {
-        let skin = Skin::new(
-            Scale {
-                dpi: monitor.dpi,
-                style: Style::Custom,
-            },
-            high,
-            composed,
-        )?;
+        let skin = Skin::new(Scale { dpi: monitor.dpi }, Style::Custom, high, composed)?;
         let mut m = Session::create(owner, at, &rows, skin, monitor.work)?;
         ensure!(m.stack[0].alpha.is_none());
         ensure!(m.press_key(&|| true, VK_HOME)? == Continue(()));
@@ -805,7 +805,7 @@ fn private_materials() -> AppResult<()> {
                         for key in [VK_HOME, VK_DOWN, VK_DOWN] {
                             ensure!(menu.press_key(&|| true, key)? == Continue(()));
                         }
-                        ensure!(menu.stack[0].panel.selected == Some(4));
+                        ensure!(menu.stack[0].panel.layout.selected == Some(4));
                         capture(&menu, &output.join(format!("{name}-{material:?}.png")))?;
                         ensure!(menu.press_key(&|| true, VK_RIGHT)? == Continue(()));
                         inspect(&menu.stack[0], true)?;
@@ -824,14 +824,7 @@ fn private_materials() -> AppResult<()> {
         }
         prefs.in_menu(|| {
             for (high, name) in [(true, "contrast"), (false, "no-dwm")] {
-                let skin = Skin::new(
-                    Scale {
-                        style: Style::Custom,
-                        dpi: m.dpi,
-                    },
-                    high,
-                    high,
-                )?;
+                let skin = Skin::new(Scale { dpi: m.dpi }, Style::Custom, high, high)?;
                 ensure!(
                     skin.material
                         == if high {

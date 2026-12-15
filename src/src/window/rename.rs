@@ -2,6 +2,7 @@
 //! parents that surface. No separate label is painted during editing.
 use super::*;
 use crate::{model::Frame, pixels::Dib, text::Font};
+use file_policy::names::{self, Edit, MAX_UTF16};
 use std::path::Path;
 use windows::Win32::UI::Controls::{EM_GETLINECOUNT, EM_GETRECT, EM_LIMITTEXT, EM_SETSEL};
 
@@ -9,8 +10,10 @@ use windows::Win32::UI::Controls::{EM_GETLINECOUNT, EM_GETRECT, EM_LIMITTEXT, EM
 pub(super) mod tests;
 
 pub(super) fn extension_changed(old: &str, new: &str) -> bool {
-    let extension = |s: &str| Path::new(s).extension()?.to_str().map(str::to_lowercase);
-    extension(old).is_some_and(|old| extension(new).as_ref() != Some(&old))
+    fn extension(s: &str) -> Option<&str> {
+        Path::new(s).extension()?.to_str()
+    }
+    names::extension_changed(extension(old), extension(new))
 }
 
 pub(super) fn confirm_extension(owner: HWND, item: &Bound, next: &str) -> AppResult<bool> {
@@ -37,46 +40,21 @@ pub(super) fn confirm_extension(owner: HWND, item: &Bound, next: &str) -> AppRes
     Ok(choice == IDOK)
 }
 
-struct Name<'a> {
-    visible: &'a str,
-    hidden: &'a str,
-    selection: usize,
+fn edit_name<'a>(leaf: &'a str, display: &str, directory: bool) -> Edit<'a> {
+    let stem = Path::new(leaf)
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or(leaf);
+    Edit::new(leaf, stem, display, directory)
 }
 
-impl<'a> Name<'a> {
-    fn new(leaf: &'a str, display: &str, directory: bool) -> Self {
-        let path = Path::new(leaf);
-        let stem = if directory {
-            leaf
-        } else {
-            path.file_stem().and_then(|n| n.to_str()).unwrap_or(leaf)
-        };
-        // Shell labels may be localized or aliased. Only the actual stem
-        // proves that the extension is hidden. A shortcut is never its target.
-        let hide = display == stem
-            || path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-        Self {
-            visible: if hide { stem } else { leaf },
-            hidden: if hide { &leaf[stem.len()..] } else { "" },
-            selection: stem.encode_utf16().count(),
-        }
+fn read_name(hwnd: HWND, name: &Edit<'_>) -> AppResult<Option<String>> {
+    let mut buf = [0u16; MAX_UTF16 + 1];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+    if n != 0 && unsafe { GetWindowTextLengthW(hwnd) } as usize != n {
+        return Err("文件名过长".into());
     }
-
-    fn read(&self, hwnd: HWND) -> AppResult<Option<String>> {
-        let mut buf = [0u16; 256];
-        let n = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
-        if n == 0 {
-            return Ok(None);
-        }
-        if unsafe { GetWindowTextLengthW(hwnd) } as usize != n {
-            return Err("文件名过长".into());
-        }
-        let mut text = String::from_utf16(&buf[..n]).map_err(|_| "无效文件名")?;
-        text.push_str(self.hidden);
-        Ok(Some(text))
-    }
+    name.finish(&buf[..n]).map_err(|_| "无效文件名".into())
 }
 
 struct Placement {
@@ -177,7 +155,7 @@ impl Sizing {
     }
 
     fn update(&mut self, hwnd: HWND) -> AppResult<()> {
-        let mut buf = [0u16; 256];
+        let mut buf = [0u16; MAX_UTF16 + 1];
         let n = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
         if self.last == buf[..n] {
             return Ok(());
@@ -242,7 +220,7 @@ impl Surface {
                 s.desktop.screen(frame.id).physical_dpi.max(96),
                 s.desktop.native_title_width(),
                 s.desktop.label_font().clone(),
-                Name::new(leaf, &s.items[frame.id].name, directory),
+                edit_name(leaf, &s.items[frame.id].name, directory),
             )
         };
         let font = Font::for_label(&label_font, dpi, native_width.is_some())?;
@@ -277,12 +255,7 @@ impl Surface {
                 Some(WPARAM(font.0.0 as usize)),
                 Some(LPARAM(1)),
             );
-            SendMessageW(
-                hwnd,
-                EM_LIMITTEXT,
-                Some(WPARAM(255 - name.hidden.encode_utf16().count())),
-                None,
-            );
+            SendMessageW(hwnd, EM_LIMITTEXT, Some(WPARAM(name.limit())), None);
             let mut sizing = Sizing::new(hwnd, placement, &font)?;
             self.state.borrow_mut().canvas.editing = Some(frame.id);
             self.redraw();
@@ -307,7 +280,7 @@ impl Surface {
                     return Ok(None);
                 }
                 if GetFocus() != hwnd {
-                    return name.read(hwnd);
+                    return read_name(hwnd, &name);
                 }
                 let mut msg = MSG::default();
                 if !PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE).as_bool() {
@@ -345,7 +318,7 @@ impl Surface {
                     )
                 {
                     composition.state.confirm_or_cancel(hwnd, VK_RETURN);
-                    return name.read(hwnd);
+                    return read_name(hwnd, &name);
                 }
                 if !PeekMessageW(
                     &mut msg,
@@ -399,7 +372,7 @@ impl Surface {
                         continue;
                     }
                     match key {
-                        VK_RETURN => return name.read(hwnd),
+                        VK_RETURN => return read_name(hwnd, &name),
                         VK_ESCAPE => return Ok(None),
                         _ => {}
                     }

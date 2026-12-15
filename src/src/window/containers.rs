@@ -5,18 +5,16 @@ use crate::{
     animation::motion_enabled,
     menu::containers::{Command, History, Scope},
     model::board::{Board, Intent, Part},
-    shelf::{Checkpoint, Layout as Shape, PanelId, Store, Workspace},
+    shelf::{Journal, Layout as Shape, PanelId, Store, Workspace, placement},
 };
 
 mod actions;
 mod input;
-mod placement;
 mod pulse;
 pub(super) use pulse::Pulse;
 #[cfg(test)]
 mod tests;
 
-const LIMIT: usize = 16;
 pub(super) const FRAME_TIMER: usize = 0x5348;
 
 #[derive(Clone, Copy)]
@@ -29,8 +27,7 @@ pub(super) struct Context {
 
 pub(super) struct Session {
     store: Store,
-    undo: Vec<Checkpoint>,
-    redo: Vec<Checkpoint>,
+    journal: Journal,
     wheel: Option<(PanelId, i32)>,
 }
 
@@ -44,41 +41,13 @@ fn session(value: &mut Option<AppResult<Session>>) -> AppResult<&mut Session> {
 
 impl Session {
     fn history(&self) -> History {
-        History {
-            undo: !self.undo.is_empty(),
-            redo: !self.redo.is_empty(),
-        }
+        self.journal.history()
     }
 
-    fn commit(
-        &mut self,
-        before: &Workspace,
-        next: &Workspace,
-        history: Option<Command>,
-    ) -> AppResult<()> {
-        if before == next && history.is_none() {
-            return Ok(());
-        }
-        self.store.save(next)?;
-        let checkpoint = Checkpoint::new(before, next);
-        match history {
-            Some(Command::Undo) => {
-                self.redo.push(checkpoint);
-                self.undo.pop();
-            }
-            Some(Command::Redo) => {
-                self.undo.push(checkpoint);
-                self.redo.pop();
-            }
-            _ => {
-                if self.undo.len() == LIMIT {
-                    self.undo.remove(0);
-                }
-                self.undo.push(checkpoint);
-                self.redo.clear();
-            }
-        }
-        Ok(())
+    fn commit(&mut self, before: &Workspace, next: &Workspace) -> AppResult<()> {
+        self.journal
+            .commit(before, next, |ws| self.store.save(ws))
+            .map(|_| ())
     }
 }
 
@@ -109,8 +78,7 @@ impl State {
             .install_board(initial, &self.layout.monitors, animate);
         self.shelf = Some(Ok(Session {
             store,
-            undo: Vec::new(),
-            redo: Vec::new(),
+            journal: Journal::default(),
             wheel: None,
         }));
     }
@@ -156,11 +124,7 @@ impl State {
     pub(super) fn commit_shelf_drop(&mut self, p: Point) -> AppResult<()> {
         let mut next = self.desktop.clone();
         let result = next.drop_shelf(p).and_then(|()| {
-            session(&mut self.shelf)?.commit(
-                self.desktop.board.workspace(),
-                next.board.workspace(),
-                None,
-            )
+            session(&mut self.shelf)?.commit(self.desktop.board.workspace(), next.board.workspace())
         });
         if result.is_ok() {
             // A manual release outside the shelf may also have made a real
@@ -183,7 +147,7 @@ impl State {
         let answer = action(&mut candidate)?;
         let before = &self.desktop.board;
         if before.revision() != candidate.revision() {
-            session(&mut self.shelf)?.commit(before.workspace(), candidate.workspace(), None)?;
+            session(&mut self.shelf)?.commit(before.workspace(), candidate.workspace())?;
         }
         self.desktop.board = candidate;
         self.desktop.sync_board();
@@ -211,13 +175,7 @@ impl Surface {
     }
 
     fn shelf_delay(&self, state: &State) -> Option<Duration> {
-        if self.closed.get()
-            || state.suspended
-            || !state.desktop.view().visible
-            || matches!(
-                self.mode.get(),
-                Mode::Menu | Mode::Open | Mode::File | Mode::Display
-            )
+        if !self.activity.allows_shelf_motion() || state.suspended || !state.desktop.view().visible
         {
             return None;
         }

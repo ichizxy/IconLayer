@@ -186,7 +186,7 @@ fn edit(app: &Window, root: &Path, save: bool, wallpaper: u32) -> AppResult<Work
     if let Some(err) = plan.failure {
         return Err(err);
     }
-    assert!(!app.state.borrow().settings_open && app.mode.get() == Mode::Idle);
+    assert!(!app.state.borrow().settings_open && app.activity.ready());
     assert_eq!(plan.shots.len(), LEVELS.len(), "未完成真实收纳设置预览");
     expected.rename(expected.panels[0].active, "工作稿")?;
     let style = &mut expected.panels[0].style;

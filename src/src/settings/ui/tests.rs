@@ -187,7 +187,7 @@ fn private_motion() -> AppResult<()> {
         d.motion.test_clock(true, true);
         let h = |id| child(d.hwnd, id);
         let layout = d.look.borrow().layout;
-        let area = |id| layout.scale(layout.at(id));
+        let area = |id| native(layout.bounds(id));
         let marker = |id| d.motion.indicator(id, area(id));
         let face = |id| -> AppResult<Vec<u32>> {
             let mut r = RECT::default();
@@ -255,17 +255,22 @@ fn private_motion() -> AppResult<()> {
         click(h(MENUS));
         assert!(d.menus.get());
         d.motion.test_elapsed(53);
-        let left = marker(APPEAR);
-        let right = marker(MENUS);
+        let top = d.motion.side_indicator(APPEAR, area(APPEAR));
+        let bottom = d.motion.side_indicator(MENUS, area(MENUS));
         assert_eq!(
-            left.center - right.center,
-            f64::from(area(MENUS).left - area(APPEAR).left)
+            top.center - bottom.center,
+            f64::from(area(MENUS).top - area(APPEAR).top)
         );
+        // The moving accent crosses both native clips at the sidebar seam.
         let pixel = |id| -> AppResult<u32> {
             let r = area(id);
             let w = (r.right - r.left) as usize;
-            let row = (r.bottom - r.top - 2) as usize * w;
-            Ok(face(id)?[row + if id == APPEAR { w - 1 } else { 0 }] & 0xffffff)
+            let row = if id == APPEAR {
+                r.bottom - r.top - 1
+            } else {
+                0
+            };
+            Ok(face(id)?[row as usize * w + 1] & 0xffffff)
         };
         assert_eq!(pixel(APPEAR)?, theme::Palette::LIGHT.accent);
         assert_eq!(pixel(MENUS)?, theme::Palette::LIGHT.accent);
@@ -614,10 +619,17 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
             send(tree, TVM_GETNEXTITEM, TVGN_NEXTVISIBLE as usize, last),
             0
         );
-        assert_ne!(
-            send(tree, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE as usize, 0),
-            send(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0)
-        );
+        let first = send(tree, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE as usize, 0);
+        assert_ne!(first, send(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0));
+        // Switching theme must not shift a scrolled menu or lose its selection.
+        for id in FIRST_DESIGN..=LAST_DESIGN {
+            click(ctrl(id));
+            assert_eq!(
+                send(tree, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE as usize, 0),
+                first
+            );
+            assert_eq!(send(tree, TVM_GETNEXTITEM, TVGN_CARET as usize, 0), last);
+        }
         click(ctrl(SAVE));
         assert_eq!(d.answer.get(), Some(true));
         let saved = d.run(owner)?.ok_or("Save cancelled")?;
@@ -699,7 +711,7 @@ fn working_area_bounds() -> AppResult<()> {
         (192, 1024, 720),
         (192, 800, 704),
     ] {
-        let l = Layout::new(dpi, layout::rect(0, 0, w, h))?;
+        let l = Layout::for_work_area(dpi, w, h, frame::HEADER);
         for id in [
             APPEAR,
             MENUS,
@@ -744,8 +756,12 @@ fn working_area_bounds() -> AppResult<()> {
         assert_eq!(l.at(GLASS).right, l.at(NATIVE).right);
         assert!(l.at(PLAIN).top > l.at(SYSTEM).bottom);
         assert!(l.at(LARGE).bottom < l.at(BADGES).top);
-        assert!(l.at(BADGES).right < l.at(CHECKS).left);
-        assert!(l.at(BADGES).bottom < l.at(SHOW_LABELS).top);
+        if l.sidebar() {
+            assert!(l.at(BADGES).bottom < l.at(CHECKS).top);
+        } else {
+            assert!(l.at(BADGES).right < l.at(CHECKS).left);
+        }
+        assert!(l.at(CHECKS).bottom < l.at(SHOW_LABELS).top);
         assert!(l.preview().right < l.at(FAMILY_TITLE).left);
         assert!(l.at(FAMILY_TITLE).right < l.at(FAMILY).left);
         assert!(l.at(FAMILY).bottom < l.at(POINTS).top);

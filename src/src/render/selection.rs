@@ -146,6 +146,38 @@ impl Theme {
     }
 }
 
+pub(super) fn check(out: &mut Paint<'_>, r: Rect, checked: bool, mask: Option<&Image>) {
+    let side = r.right - r.left;
+    if let Some(mask) = mask {
+        if side >= mask.w {
+            out.image(mask.view(), r.left, r.top, side, side, 255);
+        } else if let Some(part) = r.intersection(out.clip()) {
+            // The theme has a one-pixel outline. Map both endpoints
+            // when shrinking it, or the right and bottom edges vanish.
+            let last = (side - 1).max(1);
+            let sample = |n: i32| (n * (mask.w - 1) + last / 2) / last;
+            for y in part.top..part.bottom {
+                let row = sample(y - r.top) * mask.w;
+                for x in part.left..part.right {
+                    out.dot(x, y, mask.data[(row + sample(x - r.left)) as usize]);
+                }
+            }
+        }
+        return;
+    }
+    out.fill(r, 0xffffffff);
+    out.edge(r, 0xff606060);
+    if !checked {
+        return;
+    }
+    for x in side / 6..side - side / 6 {
+        let y = side * 7 / 10 - (x - side * 2 / 5).abs();
+        for offset in 0..(side / 10).max(1) {
+            out.dot(r.left + x, r.top + y + offset, 0xff303030);
+        }
+    }
+}
+
 #[test]
 fn mixed_dpi_checkbox_keeps_all_four_edges_on_partial_repaint() {
     let area = Rect {
@@ -171,12 +203,12 @@ fn mixed_dpi_checkbox_keeps_all_four_edges_on_partial_repaint() {
             right: x + 1,
             ..area
         };
-        Paint {
+        check(
+            &mut Paint::new(area, clip, &mut data),
             area,
-            clip,
-            data: &mut data,
-        }
-        .check(area, false, Some(&mask));
+            false,
+            Some(&mask),
+        );
     }
     for (i, pixel) in data.into_iter().enumerate() {
         let edge = matches!(i / 13, 0 | 12) || matches!(i % 13, 0 | 12);

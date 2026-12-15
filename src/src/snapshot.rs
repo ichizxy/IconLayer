@@ -3,10 +3,9 @@
 #[cfg(test)]
 mod layout_tests;
 mod source;
-use crate::{AppResult, Item, fixture, shell};
+use crate::{AppResult, Item, fixture, model::reconcile, shell};
 pub use source::{Entry, Source, Visibility};
 use std::{
-    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs,
     path::Path,
@@ -36,6 +35,10 @@ pub struct Stamp {
     size: u64,
 }
 
+fn ticks(time: FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
 impl Stamp {
     // Cross-process rendezvous is scoped to this executable on disk, not
     // merely its path or the crate version shared by development builds.
@@ -44,7 +47,6 @@ impl Stamp {
             Identity::File(volume, id) => format!("f{volume:016x}{:032x}", u128::from_le_bytes(id)),
             Identity::Legacy(volume, hi, lo) => format!("l{volume:08x}{hi:08x}{lo:08x}"),
         };
-        let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
         format!(
             "{file}.{:016x}.{:016x}.{:016x}",
             ticks(self.created),
@@ -53,8 +55,15 @@ impl Stamp {
         )
     }
 
+    fn file_key(&self) -> reconcile::File<&Identity> {
+        reconcile::File {
+            id: &self.id,
+            created: ticks(self.created),
+        }
+    }
+
     pub fn same_file(&self, other: &Self) -> bool {
-        self.id == other.id && self.created == other.created
+        self.file_key() == other.file_key()
     }
     pub fn is_directory(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
@@ -153,9 +162,7 @@ impl Bound {
                 ),
             },
             size: self.version.filter(|v| !v.is_directory()).map(|v| v.size),
-            modified: self.version.map(|v| {
-                (u64::from(v.written.dwHighDateTime) << 32) | u64::from(v.written.dwLowDateTime)
-            }),
+            modified: self.version.map(|v| ticks(v.written)),
         }
     }
 
@@ -361,65 +368,86 @@ pub(crate) fn mapping_with_retained(
     now: &[Option<Stamp>],
     retained: impl Fn(&OsStr) -> bool,
 ) -> Vec<Option<usize>> {
-    let names: HashMap<_, _> = old
-        .iter()
-        .enumerate()
-        .map(|(i, item)| (&item.source, i))
-        .collect();
-    let mut used = HashSet::new();
-    let mut previous: Vec<_> = items
+    let current = items
         .iter()
         .zip(now)
-        .map(|(i, stamp)| {
-            names
-                .get(&i.source)
-                .copied()
-                .filter(|&id| {
-                    !Path::new(&i.source).is_absolute()
-                        || before[id]
-                            .zip(*stamp)
-                            .is_some_and(|(prev, cur)| prev.same_file(&cur))
-                        || (i.name == fixture::MISSING_NAME
-                            && before[id].is_none()
-                            && stamp.is_none())
-                })
-                .filter(|id| used.insert(*id))
-        })
-        .collect();
-    let mut by_id = HashMap::new();
-    for (i, value) in before.iter().enumerate() {
-        if !used.contains(&i)
-            && let Some(v) = value
+        .map(|(item, stamp)| observation(item, stamp, &retained));
+    reconcile::mapping(identities(old, before), current)
+}
+
+fn identities<'a>(
+    items: &'a [Item],
+    stamps: &'a [Option<Stamp>],
+) -> impl ExactSizeIterator<Item = (&'a OsStr, Option<reconcile::File<&'a Identity>>)> + Clone {
+    items
+        .iter()
+        .zip(stamps)
+        .map(|(item, stamp)| (item.source.as_os_str(), stamp.as_ref().map(Stamp::file_key)))
+}
+
+fn observation<'a>(
+    item: &'a Item,
+    stamp: &'a Option<Stamp>,
+    retained: impl Fn(&OsStr) -> bool,
+) -> (&'a OsStr, reconcile::Observation<&'a Identity>) {
+    use reconcile::Observation;
+    let observation = match stamp {
+        Some(stamp) if retained(&item.source) => Observation::Retained(stamp.file_key()),
+        Some(stamp) => Observation::Live(stamp.file_key()),
+        None if !Path::new(&item.source).is_absolute() => Observation::Virtual,
+        None if item.name == fixture::MISSING_NAME => Observation::Placeholder,
+        None => Observation::Unresolved,
+    };
+    (&item.source, observation)
+}
+
+impl Source {
+    /// Only a display transition. History observes the original read, and
+    /// bindings are always rebuilt from this source, including blocked rows.
+    pub(crate) fn transition(
+        &self,
+        origin_changed: bool,
+        items: &[Item],
+        stamps: &[Option<Stamp>],
+        parsing: &[OsString],
+        mut rows: Vec<Entry>,
+    ) -> Option<(Vec<Entry>, reconcile::Plan)> {
+        let previous = reconcile::Previous::new(identities(items, stamps));
+        let incomplete = self.incomplete();
+        let disconnected = |name: &OsStr| incomplete && self.disconnected(name);
+        previous.merge(
+            &mut rows,
+            |row| row.item.source.as_os_str(),
+            incomplete,
+            disconnected,
+            |id| Entry {
+                item: items[id].clone(),
+                version: stamps[id],
+                parsing: parsing[id].clone(),
+            },
+            |rows| self.unique(rows),
+        );
+        if !origin_changed
+            && rows.len() == items.len()
+            && rows.iter().enumerate().all(|(id, row)| {
+                row.item == items[id] && row.version == stamps[id] && row.parsing == parsing[id]
+            })
         {
-            by_id
-                .entry(v.id)
-                .and_modify(|entry| *entry = None)
-                .or_insert(Some(i));
+            return None;
         }
+        let current = rows
+            .iter()
+            .map(|row| observation(&row.item, &row.version, disconnected));
+        let plan = previous.plan(
+            current,
+            origin_changed,
+            |old, id| {
+                Path::new(&items[old].source).parent() == Path::new(&rows[id].item.source).parent()
+            },
+            |old, id| parsing[old] == rows[id].parsing,
+        );
+        Some((rows, plan))
     }
-    // A single old link and two new names is just as ambiguous as the
-    // reverse. Do not let enumeration order decide which inherits focus.
-    let mut candidates = HashSet::new();
-    for ((prior, value), item) in previous.iter().zip(now).zip(items) {
-        let Some(v) = value else { continue };
-        // An offline row keeps its own place but isn't evidence that this
-        // name still refers to that link. Don't infer a sibling's rename
-        // by eliminating the retained name from an otherwise ambiguous set.
-        if retained(&item.source) || (prior.is_none() && !candidates.insert(v.id)) {
-            by_id.remove(&v.id);
-        }
-    }
-    for (slot, value) in previous.iter_mut().zip(now) {
-        if slot.is_none()
-            && let Some(v) = value
-        {
-            *slot = by_id
-                .remove(&v.id)
-                .flatten()
-                .filter(|&i| before[i].is_some_and(|s| s.same_file(v)));
-        }
-    }
-    previous
 }
 
 pub const CHANGED: u32 = WM_APP + 31;
@@ -542,6 +570,78 @@ pub fn acknowledge(w: WPARAM, l: LPARAM) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transition_rebinds_offline_rows_even_if_the_display_is_unchanged() -> AppResult<()> {
+        crate::check::isolate();
+        let path = fixture::fresh_dir("sync")?.join("one.txt");
+        fs::write(&path, b"one").unwrap();
+        let items = [Item {
+            name: "one.txt".into(),
+            source: path.into(),
+        }];
+        let offline = Source::layout_fixture(&items, Some(0))?;
+        let mut online = offline.clone();
+        let fresh = online.read().pop().unwrap();
+        let stamps = [fresh.version];
+        let parsing = [fresh.parsing.clone()];
+        let transition = |source: &Source, old: &Source, rows| {
+            source.transition(source.origin_changed(old), &items, &stamps, &parsing, rows)
+        };
+        assert!(transition(&online, &online, vec![fresh.clone()]).is_none());
+
+        let mut failed = fresh.clone();
+        failed.version = None;
+        failed.item.name.clear();
+        failed.parsing.clear();
+        let (rows, plan) = transition(&offline, &online, vec![failed]).unwrap();
+        assert_eq!(plan.layout(), [Some(0)]);
+        assert_eq!(plan.images(), [Some(0)]);
+        assert_eq!(rows[0].item.name, fresh.item.name);
+        assert_eq!(rows[0].version, fresh.version);
+        assert_eq!(rows[0].parsing, fresh.parsing);
+        let retained = offline.bind(&rows[0].item, rows[0].version);
+        assert!(!retained.valid());
+        assert!(transition(&offline, &offline, vec![]).is_none());
+
+        let (rows, plan) = transition(&online, &offline, vec![fresh.clone()]).unwrap();
+        assert_eq!(plan.layout(), [Some(0)]);
+        let rebound = online.bind(&rows[0].item, rows[0].version);
+        rebound.validate()?;
+        assert!(!rebound.keeps_image_of(&retained));
+        let mut renamed = fresh;
+        renamed.parsing.push("-new");
+        let (_, plan) = transition(&online, &online, vec![renamed]).unwrap();
+        assert_eq!(plan.layout(), [Some(0)]);
+        assert_eq!(plan.images(), [None]);
+        Ok(())
+    }
+
+    #[test]
+    fn continuity_uses_the_full_creation_time_but_not_mutable_metadata() {
+        let item = [Item {
+            name: fixture::MISSING_NAME.into(),
+            source: Path::new(r"C:\fixtures").join(fixture::MISSING_NAME).into(),
+        }];
+        let file = Stamp {
+            id: Identity::File(1, [7; 16]),
+            created: FILETIME::default(),
+            written: FILETIME::default(),
+            attributes: FILE_ATTRIBUTE_NORMAL.0,
+            size: 1,
+        };
+        let mut edited = file;
+        edited.written.dwLowDateTime += 1;
+        edited.size += 1;
+        let mut reused = edited;
+        reused.created.dwHighDateTime += 1;
+        let remap = |before, now| mapping(&item, &[before], &item, &[now]);
+        assert_eq!(remap(Some(file), Some(edited)), [Some(0)]);
+        assert_eq!(remap(Some(file), Some(reused)), [None]);
+        assert_eq!(remap(Some(file), None), [None]);
+        assert_eq!(remap(None, Some(file)), [None]);
+        assert_eq!(remap(None, None), [Some(0)]);
+    }
 
     #[test]
     fn only_a_unique_pair_of_unmatched_links_can_follow_a_rename() {

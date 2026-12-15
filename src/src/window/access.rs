@@ -1,7 +1,13 @@
 //! Only the owner STA resolves an automation element to a live model index.
 //! No provider callback borrows State across a Windows or Shell call.
 use super::*;
-use crate::accessibility::{Action, Icon, PanelAction, PanelRequest, Request, View};
+use crate::{
+    accessibility::{Action, PanelAction, PanelRequest, Request, View},
+    model::{
+        Rect,
+        semantics::{Host, Item as AccessibleItem, Viewport},
+    },
+};
 use std::path::Path;
 
 impl State {
@@ -14,77 +20,60 @@ impl State {
 
 impl Surface {
     pub(crate) fn access_data(&self) -> Option<View> {
-        self.access_snapshot(None)
+        self.access_snapshot(None, None)
     }
 
-    pub(crate) fn access_snapshot(&self, previous: Option<&View>) -> Option<View> {
+    pub(crate) fn access_snapshot(
+        &self,
+        previous: Option<&View>,
+        screen: Option<Rect>,
+    ) -> Option<View> {
         // WM_ENABLE arrives after WS_DISABLED changes. Read the HWND, not
         // the message payload: nested activation can already have changed it.
         let native = unsafe { IsWindowEnabled(self.hwnd) }.as_bool();
         let visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
         let s = self.state.try_borrow().ok()?;
         let bounds = s.layout.bounds;
-        let client = |r: crate::model::Rect| crate::model::Rect {
-            left: r.left - bounds.left,
-            top: r.top - bounds.top,
-            right: r.right - bounds.left,
-            bottom: r.bottom - bounds.top,
-        };
-        let enabled = native && !self.closed.get() && !s.suspended;
-        let icons = s
-            .desktop
-            .visible_indices()
-            .into_iter()
-            .map(|index| {
-                let f = s.desktop.icon_frame(index);
-                let r = f.bounds;
-                let available = s.available_icon(index);
-                Icon {
-                    index,
-                    name: s.items[index].name.clone(),
-                    rect: client(r),
-                    native_image: s.desktop.native_pixels().then(|| client(f.icon)),
-                    layer: f.layer,
-                    in_panel: s.desktop.board.owner(index).is_some(),
-                    selected: f.selected,
-                    focused: f.focused,
-                    enabled: enabled && (available || s.placeholder(index)),
-                    invokable: available && self.trial.is_none(),
-                }
-            })
-            .collect();
-        let frames = s.desktop.board.frames();
-        // Paint-only updates need not deep-clone all tab names and slots.
-        // Compare complete frames: a motion tick need not bump the board.
-        let panels = if frames.is_empty() || !s.desktop.view().visible {
-            Default::default()
-        } else if let Some(old) = previous.filter(|view| &*view.panels == frames) {
-            old.panels.clone()
-        } else {
-            frames.into()
-        };
-        Some(View {
-            generation: s.generation,
-            revision: s.revision,
-            enabled,
-            visible,
-            caption: s.desktop.caption_hit_area().map(|(id, r)| (id, client(r))),
+        let viewport = Viewport {
             origin: Point {
                 x: bounds.left,
                 y: bounds.top,
             },
-            board: s.desktop.board.revision(),
-            panel_enabled: visible && !panels.is_empty() && self.panel_ready(&s),
-            panels,
-            icons,
-        })
+            bounds: screen.unwrap_or_else(|| Rect {
+                left: 0,
+                top: 0,
+                right: bounds.right - bounds.left,
+                bottom: bounds.bottom - bounds.top,
+            }),
+        };
+        let host = Host {
+            generation: s.generation,
+            revision: s.revision,
+            enabled: native && !self.activity.closed() && !s.suspended,
+            visible,
+            panel_enabled: self.panel_ready(&s),
+        };
+        Some(View::capture(
+            &s.desktop,
+            viewport,
+            host,
+            previous,
+            |index| {
+                let available = s.available_icon(index);
+                AccessibleItem {
+                    name: s.items[index].name.clone(),
+                    enabled: available || s.placeholder(index),
+                    invokable: available && self.trial.is_none(),
+                }
+            },
+        ))
     }
 
     fn panel_ready(&self, s: &State) -> bool {
         s.desktop.board.enabled()
             && self.controls == Controls::Interactive
             && self.trial.is_none()
-            && self.mode.get() == Mode::Idle
+            && self.activity.ready()
             && s.press.is_none()
             && !s.desktop.board.capturing()
             && matches!(s.shelf, Some(Ok(_)))
@@ -92,8 +81,7 @@ impl Surface {
 
     fn access_ready(&self) -> bool {
         self.trial.is_none()
-            && !self.closed.get()
-            && self.mode.get() == Mode::Idle
+            && self.activity.ready()
             && !self.controller.active()
             && unsafe { IsWindowEnabled(self.hwnd) }.as_bool()
     }
@@ -113,10 +101,10 @@ impl Surface {
             {
                 return None;
             }
-            let rect = req.action.anchor(s.desktop.board.frames())?;
+            let anchor = req.action.anchor(s.desktop.board.frames())?;
             POINT {
-                x: (rect.left + rect.right) / 2 - s.layout.bounds.left,
-                y: (rect.top + rect.bottom) / 2 - s.layout.bounds.top,
+                x: anchor.x - s.layout.bounds.left,
+                y: anchor.y - s.layout.bounds.top,
             }
         };
         unsafe { ClientToScreen(self.hwnd, &mut at) }
@@ -147,15 +135,16 @@ impl Surface {
                 // click, Invoke need not have activated it. SetFocus pumps
                 // messages, so recheck the ticket and anchor afterwards.
                 if unsafe { GetFocus() } != self.hwnd {
-                    self.mode.set(Mode::Open);
-                    let valid = self.check_operation(req.revision).is_ok();
-                    if valid {
+                    let valid = self.activity.quiet(Quiet::Access, || {
+                        if self.check_operation(req.revision).is_err() {
+                            return false;
+                        }
                         unsafe {
                             let _ = SetFocus(Some(self.hwnd));
                         }
-                    }
-                    self.mode.set(Mode::Idle);
-                    if !valid || unsafe { GetFocus() } != self.hwnd {
+                        true
+                    });
+                    if valid != Some(true) || unsafe { GetFocus() } != self.hwnd {
                         return false;
                     }
                     let Some(current) = self.panel_anchor(req) else {
@@ -168,10 +157,11 @@ impl Surface {
             }
         };
         let ctx = self.shelf_context();
-        self.mode.set(Mode::Shelf);
-        let result = self.run_shelf_command(ctx, command, &[], at);
-        self.mode.set(Mode::Idle);
-        result.is_ok()
+        self.activity
+            .quiet(Quiet::Panel, || {
+                self.run_shelf_command(ctx, command, &[], at)
+            })
+            .is_some_and(|result| result.is_ok())
     }
 
     pub(crate) fn access_action(&self, req: Request) -> bool {
@@ -200,27 +190,30 @@ impl Surface {
         }
         // Enter a busy state before resolving a redirected root or setting
         // focus: both can re-enter us and invalidate the original request.
-        self.mode.set(Mode::Open);
-        let target = req.index.map(|i| {
-            let s = self.state.borrow();
-            (s.bind(i), s.placeholder(i), s.available_icon(i))
-        });
-        let valid = target
-            .as_ref()
-            .is_none_or(|(item, placeholder, available)| {
-                *available && item.valid() || *placeholder && req.action != Action::Invoke
-            })
-            && self.check_operation(req.revision).is_ok()
-            && current();
-        if valid && req.action == Action::Focus {
-            unsafe {
-                let _ = SetFocus(Some(self.hwnd));
+        let Some((valid, target)) = self.activity.quiet(Quiet::Access, || {
+            let target = req.index.map(|i| {
+                let s = self.state.borrow();
+                (s.bind(i), s.placeholder(i), s.available_icon(i))
+            });
+            let valid = target
+                .as_ref()
+                .is_none_or(|(item, placeholder, available)| {
+                    *available && item.valid() || *placeholder && req.action != Action::Invoke
+                })
+                && self.check_operation(req.revision).is_ok()
+                && current();
+            if valid && req.action == Action::Focus {
+                unsafe {
+                    let _ = SetFocus(Some(self.hwnd));
+                }
             }
-        }
-        self.mode.set(Mode::Idle);
+            (valid, target)
+        }) else {
+            return false;
+        };
         if !valid
             || !current()
-            || self.closed.get()
+            || self.activity.closed()
             || req.action == Action::Focus && unsafe { GetFocus() } != self.hwnd
         {
             return false;
@@ -232,7 +225,7 @@ impl Surface {
             let Some((item, _, _)) = target else {
                 return false;
             };
-            self.activate(vec![item]);
+            self.perform_item(crate::command::Action::Open, item);
             return self.last_error.borrow().is_none();
         }
         let mut state = self.state.borrow_mut();

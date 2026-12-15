@@ -130,10 +130,11 @@ impl Dialog<'_> {
         }
         match result {
             Ok(image) => {
+                let crop = Crop::centered(image.w, image.h).ok_or("图标预览不可用")?;
                 self.image.replace(image);
                 self.look.borrow().forget_samples();
                 self.picked.set(true);
-                self.reset();
+                self.reset_to(crop);
                 self.status(Status::Ready);
                 unsafe {
                     let _ = SetFocus(Some(self.child(STAGE)));

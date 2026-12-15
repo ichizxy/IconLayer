@@ -1,8 +1,9 @@
 //! Composite only the footprint of the expanded control. Cache the pixels
 //! behind it at entry and on theme changes, not on each spring sample.
-use super::frame::{center, circle, lerp, native, phase};
+use super::frame::{center, circle, lerp, phase};
 use super::*;
 use crate::settings::theme::{Canvas, inset, mix, rgb};
+use crate::shelf::edit::Choice;
 use ui_core::{Family, scene::Projection};
 
 fn blend(a: u32, b: u32, t: f64) -> u32 {
@@ -73,7 +74,7 @@ impl Dialog {
         unsafe {
             let _ = RestoreDC(img.dc, saved);
         }
-        for c in &self.look.borrow().widgets {
+        for c in self.look.borrow().form.widgets() {
             let a = c.area;
             if c.id == QUICK
                 || !c.visible(self.page.get())
@@ -492,7 +493,8 @@ impl Surface<'_> {
             rate: 0.,
         };
         let x = (rail.thumb.left + rail.thumb.right) as f64 * 0.5;
-        let lag = rail.start() as f64 + rail.span() as f64 * self.m.value.value() / 100.;
+        let lag = rail.start() as f64
+            + rail.span() as f64 * (self.m.value.value() - ALPHA_MIN as f64) / ALPHA_SPAN as f64;
         self.look.buffer.paint(b.image.dc, area, |image| {
             let mut local = Canvas {
                 image,
@@ -594,10 +596,11 @@ impl Surface<'_> {
             }
         }
         if reveal > 0.7 {
-            let name = MATERIALS
-                .iter()
-                .find(|m| m.0 == style.material)
-                .map_or("", |m| m.1);
+            let name = self
+                .look
+                .form
+                .choice_label(Choice::Material(style.material))
+                .unwrap_or_default();
             let text = rect(
                 r.left + px(84),
                 y - px(14),

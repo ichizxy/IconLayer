@@ -1,8 +1,4 @@
-use super::{
-    Row, Style,
-    layout::{Panel, Scale},
-    material::Plates,
-};
+use super::{Row, Style, layout::Panel, material::Plates};
 use crate::{
     AppResult,
     pixels::{Dib, Image},
@@ -14,7 +10,7 @@ use crate::{
     text::Font,
 };
 use std::{cell::RefCell, collections::HashMap};
-use ui_core::Family;
+use ui_core::{Family, popup::Scale};
 use windows::{
     Win32::{
         Foundation::*,
@@ -97,11 +93,11 @@ impl Face {
     }
 
     // Use the actual row height for both real and miniature highlights.
-    // Only the paint changes: input and MSAA still share Panel::item.
+    // Only the paint changes: input and MSAA still share Layout::item.
     pub(crate) fn highlight(self, c: &mut Canvas, r: RECT) {
         let a = self.colors;
         let h = r.bottom - r.top;
-        let px = |n| (h * n + 15) / 30;
+        let px = |n| (h * n + Scale::ROW_DIP / 2) / Scale::ROW_DIP;
         let corner = match a.design.family() {
             Family::Island => h / 2,
             Family::Deck => px(3),
@@ -134,6 +130,7 @@ impl Face {
 
 pub(super) struct Skin {
     pub scale: Scale,
+    pub style: Style,
     pub alpha: Option<u8>,
     pub radius: i32,
     pub material: MenuMaterial,
@@ -194,7 +191,7 @@ fn font(px: i32, face: PCWSTR) -> AppResult<Font> {
 }
 
 impl Skin {
-    pub fn detect(scale: Scale) -> AppResult<Self> {
+    pub fn detect(scale: Scale, style: Style) -> AppResult<Self> {
         let mut contrast = HIGHCONTRASTW {
             cbSize: size_of::<HIGHCONTRASTW>() as u32,
             ..Default::default()
@@ -210,19 +207,18 @@ impl Skin {
         .is_err()
             || contrast.dwFlags.contains(HCF_HIGHCONTRASTON);
         let composed = unsafe { DwmIsCompositionEnabled() }.is_ok_and(|v| v.as_bool());
-        Self::new(scale, high, composed)
+        Self::new(scale, style, high, composed)
     }
 
-    pub fn new(scale: Scale, high: bool, composed: bool) -> AppResult<Self> {
+    pub fn new(scale: Scale, style: Style, high: bool, composed: bool) -> AppResult<Self> {
         let face = if high {
             Face::system()
         } else {
-            scale
-                .style
-                .face(settings::menu_design(), settings::menu_material())
+            style.face(settings::menu_design(), settings::menu_material())
         };
         Ok(Self {
             scale,
+            style,
             face,
             material: face.material,
             plates: Plates::default(),
@@ -269,15 +265,10 @@ impl Skin {
         for row in rows {
             let caption = width(dib.dc, &row.caption().0)?;
             let shortcut = width(dib.dc, row.parts().1)?;
-            let gap = if shortcut == 0 { 0 } else { self.scale.px(26) };
-            let check = if row.checked && !row.bitmap.is_invalid() {
-                self.scale.px(23)
-            } else {
-                0
-            };
-            largest = largest.max(caption + gap + shortcut + check);
+            let extra_check = row.checked && !row.bitmap.is_invalid();
+            largest = largest.max(self.scale.row_width(caption, shortcut, extra_check));
         }
-        Ok(largest + self.scale.title() + self.scale.end())
+        Ok(largest)
     }
 
     pub fn render(&self, panel: &Panel, dib: &Dib) -> AppResult<()> {
@@ -321,7 +312,8 @@ impl Skin {
     fn draw(&self, panel: &Panel, dib: &Dib) -> AppResult<()> {
         let dc = dib.dc;
         let c = self.face.colors;
-        let scale = self.scale;
+        let layout = &panel.layout;
+        let scale = layout.scale;
         let w = dib.w;
         let h = dib.h;
         unsafe {
@@ -334,16 +326,16 @@ impl Skin {
             fill(dc, c.paper, 1, 1, w - 1, h - 1, (self.radius - 1).max(0));
         } else {
             self.plates
-                .draw(dib, scale.style, self.material, self.radius)?;
+                .draw(dib, self.style, self.material, self.radius)?;
         }
-        let view = panel.viewport();
-        let offset = panel.area.top;
-        if panel.arrow > 0 {
+        let view = layout.viewport();
+        let offset = layout.area.top;
+        if layout.arrow > 0 {
             for (dir, top, symbol) in [
                 (-1, scale.pad(), "\u{e70e}"),
                 (1, view.bottom - offset, "\u{e70d}"),
             ] {
-                let color = if panel.can_scroll(dir) {
+                let color = if layout.can_scroll(dir) {
                     self.face.icon
                 } else {
                     c.disabled
@@ -352,7 +344,7 @@ impl Skin {
                     left: 0,
                     right: w,
                     top,
-                    bottom: top + panel.arrow,
+                    bottom: top + layout.arrow,
                 };
                 text(dc, r, &self.arrow, color, symbol, DT_CENTER);
             }
@@ -360,9 +352,9 @@ impl Skin {
         unsafe {
             IntersectClipRect(dc, 1, view.top - offset, w - 1, view.bottom - offset);
         }
-        for i in panel.visible() {
+        for i in layout.visible() {
             let row = &panel.rows[i];
-            let r = panel.item(i);
+            let r = layout.item(i);
             let top = r.top - offset;
             let bottom = r.bottom - offset;
             if row.separator() {
@@ -375,7 +367,7 @@ impl Skin {
                 fill(dc, c.line, start, y, w - scale.px(11), y + 1, 0);
                 continue;
             }
-            let hot = panel.selected == Some(i);
+            let hot = layout.selected == Some(i);
             if hot {
                 self.highlight(dc, w, top, bottom)?;
             }
@@ -447,7 +439,7 @@ impl Skin {
                     "\u{e73e}",
                     DT_CENTER,
                 );
-                right -= scale.px(23);
+                right -= scale.check_gap();
             }
             text(
                 dc,

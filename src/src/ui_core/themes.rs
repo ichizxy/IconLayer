@@ -11,6 +11,8 @@ pub struct Glass {
     pub light: u32,
     pub rim: u32,
     pub bevel_dip: i32,
+    /// Extra space below a grid caption, limited by the local cell gap.
+    pub caption_bleed_dip: i32,
     pub key: u32,
     pub shade: u32,
     pub diffuse: bool,

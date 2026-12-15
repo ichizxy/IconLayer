@@ -1,9 +1,10 @@
 //! A modal editing session on the surface thread. Native controls retain
 //! keyboard, IME, checked-state and accessibility behavior. Only Save returns
 //! a draft; the owner is responsible for persistence and reflow.
+#[cfg(test)]
+use super::MenuEntry;
 use super::{
-    Design, LabelStyle, MenuEntry, MenuMaterial, MenuNode, MenuScope, Preferences,
-    catalog::Directory, frame, theme,
+    Design, LabelStyle, MenuMaterial, MenuScope, Preferences, catalog::Directory, frame, theme,
 };
 use crate::{AppResult, menu::Mode, model::IconSize, shell::error};
 use std::cell::{Cell, RefCell};
@@ -26,116 +27,14 @@ mod paint;
 pub(crate) mod tests;
 mod tree;
 
-use layout::{Layout, Placement};
+use desktop_settings::layout::{Layout, controls::*};
+use layout::{Placement, native};
 use paint::Look;
 
 pub(super) const CLASS: PCWSTR = w!("RustIconLayer.Settings");
 
-// Stable control IDs; keep each radio group contiguous in both ID and tab order.
-const SAVE: i32 = IDOK.0;
-const CANCEL: i32 = IDCANCEL.0;
-const APPEAR: i32 = 10;
-const MENUS: i32 = 11;
-const FIRST_DESIGN: i32 = 14;
-const LAST_DESIGN: i32 = FIRST_DESIGN + Design::ALL.len() as i32 - 1;
-const DAY: i32 = 20;
-const _: () = assert!(LAST_DESIGN < DAY);
-const NATIVE: i32 = 22;
-const DEFAULT_BG: i32 = 24;
-const GLASS: i32 = 27;
-const SYSTEM: i32 = 30;
-const LARGE: i32 = 33;
-const PLAIN: i32 = 35;
-const DARK: i32 = 37;
-const BADGES: i32 = 40;
-const CHECKS: i32 = 41;
-const SHOW_LABELS: i32 = 42;
-const FAMILY: i32 = 43;
-const POINTS: i32 = 44;
-const FAMILY_TITLE: i32 = 45;
-const POINTS_TITLE: i32 = 46;
-const PLATE_TITLE: i32 = 47;
-const WALLPAPER_BLUR: i32 = 48;
-const SCOPE: i32 = 50;
-const SEARCH: i32 = 51;
-const RESET: i32 = 52;
-const TREE: i32 = 53;
-const NOTICE: i32 = 54;
-const RESTORE: i32 = 55;
-const NEW_FOLDER: i32 = 56;
-const GROUP: i32 = 57;
-const MOVE: i32 = 58;
-const MORE: i32 = 59;
-const MODES: [(Mode, &str); 3] = [
-    (Mode::Builtin, "白天模式"),
-    (Mode::Custom, "夜晚模式"),
-    (Mode::Native, "原生模式"),
-];
-const MATERIALS: [(MenuMaterial, &str); 4] = [
-    (MenuMaterial::Default, "默认"),
-    (MenuMaterial::Cloud, "水云"),
-    (MenuMaterial::Acrylic, "亚克力"),
-    (MenuMaterial::Glass, "玻璃"),
-];
-const SIZES: [(Option<IconSize>, &str); 4] = [
-    (None, "跟随系统"),
-    (Some(IconSize::Small), "小"),
-    (Some(IconSize::Medium), "中"),
-    (Some(IconSize::Large), "大"),
-];
-const LABELS: [(LabelStyle, &str); 3] = [
-    (LabelStyle::Native, "原生"),
-    (LabelStyle::Light, "浅底"),
-    (LabelStyle::Dark, "深底"),
-];
-
-fn label(id: i32) -> &'static str {
-    match id {
-        APPEAR => "外观",
-        MENUS => "右键菜单",
-        FIRST_DESIGN..=LAST_DESIGN => Design::ALL[(id - FIRST_DESIGN) as usize].label(),
-        DAY..=NATIVE => MODES[(id - DAY) as usize].1,
-        DEFAULT_BG..=GLASS => MATERIALS[(id - DEFAULT_BG) as usize].1,
-        SYSTEM..=LARGE => SIZES[(id - SYSTEM) as usize].1,
-        PLAIN..=DARK => LABELS[(id - PLAIN) as usize].1,
-        BADGES => "显示角标",
-        CHECKS => "显示复选框",
-        SHOW_LABELS => "显示图标文字",
-        WALLPAPER_BLUR => "实时模糊壁纸",
-        FAMILY_TITLE => "字体",
-        POINTS_TITLE => "字号",
-        PLATE_TITLE => "底色",
-        RESET => "显示全部菜单项",
-        RESTORE => "恢复未识别项",
-        NEW_FOLDER => "新建文件夹",
-        GROUP => "一键收纳",
-        MOVE => "移动到",
-        MORE => "更多",
-        SAVE => "保存",
-        CANCEL => "取消",
-        _ => "",
-    }
-}
-
-fn appearance() -> impl Iterator<Item = i32> {
-    // Shift+Tab from the initial page tab reaches the design picker. Tab
-    // still leads straight to that page's first setting.
-    (FIRST_DESIGN..=LAST_DESIGN)
-        .chain([APPEAR, MENUS])
-        .chain(DAY..=NATIVE)
-        .chain(DEFAULT_BG..=GLASS)
-        .chain(SYSTEM..=LARGE)
-        .chain([BADGES, CHECKS, SHOW_LABELS])
-        .chain([FAMILY_TITLE, FAMILY, POINTS_TITLE, POINTS, PLATE_TITLE])
-        .chain(PLAIN..=DARK)
-        .chain([WALLPAPER_BLUR])
-}
-
-fn controls() -> impl Iterator<Item = i32> {
-    appearance().chain([
-        SCOPE, SEARCH, NEW_FOLDER, GROUP, MOVE, MORE, TREE, NOTICE, RESTORE, RESET, SAVE, CANCEL,
-    ])
-}
+// Keep native Enter/Escape dispatch bound to the shared command IDs.
+const _: () = assert!(SAVE == IDOK.0 && CANCEL == IDCANCEL.0);
 
 fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     if hwnd.is_invalid() {
@@ -171,12 +70,10 @@ struct Dialog {
     motion: theme::Controls,
     menus: Cell<bool>,
     rebuilding: Cell<bool>,
-    rows: RefCell<Vec<tree::Row>>,
+    view: RefCell<tree::View>,
     drag: Cell<Option<usize>>,
     drag_at: Cell<Option<LPARAM>>,
     feedback: RefCell<Option<String>>,
-    masked: RefCell<std::collections::BTreeSet<isize>>,
-    notice: Cell<Option<tree::Notice>>,
     answer: Cell<Option<bool>>,
     failure: RefCell<Option<String>>,
 }
@@ -203,7 +100,7 @@ fn open(
         .ok()
         .map_err(error)?;
     }
-    let look = Look::new(place.layout.styled(current.design), &current.label_font)?;
+    let look = Look::new(place.layout, current)?;
     let fonts = fonts::Families::load(current.label_font.family.as_deref())?;
     let hwnd = place.create(owner)?;
     let dialog = Box::new(Dialog {
@@ -217,12 +114,10 @@ fn open(
         look: RefCell::new(look),
         menus: Cell::new(false),
         rebuilding: Cell::new(false),
-        rows: RefCell::default(),
+        view: RefCell::default(),
         drag: Cell::default(),
         drag_at: Cell::default(),
         feedback: RefCell::default(),
-        masked: RefCell::default(),
-        notice: Cell::new(None),
         answer: Cell::new(None),
         failure: RefCell::new(None),
     });
@@ -287,6 +182,7 @@ impl Dialog {
 
     fn controls(&self, p: &Preferences) -> AppResult<()> {
         let menus = self.directory.initial.is_some();
+        self.motion.set_design(p.design);
         for id in appearance() {
             let on = match id {
                 FAMILY_TITLE..=PLATE_TITLE => {
@@ -300,7 +196,7 @@ impl Dialog {
                 APPEAR => !menus,
                 MENUS => menus,
                 FIRST_DESIGN..=LAST_DESIGN => p.design == Design::ALL[(id - FIRST_DESIGN) as usize],
-                DAY..=NATIVE => p.mode == MODES[(id - DAY) as usize].0,
+                DAY..=NATIVE => p.mode == Mode::ALL[(id - DAY) as usize],
                 DEFAULT_BG..=GLASS => p.material == MATERIALS[(id - DEFAULT_BG) as usize].0,
                 SYSTEM..=LARGE => p.size == SIZES[(id - SYSTEM) as usize].0,
                 PLAIN..=DARK => p.label_style == LABELS[(id - PLAIN) as usize].0,
@@ -363,7 +259,7 @@ impl Dialog {
             WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         )?;
         send(edit, EM_SETCUEBANNER, 1, w!("搜索菜单项").0 as isize);
-        send(edit, EM_SETLIMITTEXT, 256, 0);
+        send(edit, EM_SETLIMITTEXT, tree::SEARCH_LIMIT, 0);
         for id in [NEW_FOLDER, GROUP, MOVE, MORE] {
             self.add(WC_BUTTON, id, WS_TABSTOP | WS_GROUP)?;
         }
@@ -388,14 +284,9 @@ impl Dialog {
         let mut client = RECT::default();
         unsafe { GetClientRect(self.hwnd, &mut client) }.map_err(error)?;
         let dpi = self.look.borrow().layout.dpi;
-        let layout =
-            Layout::fit(dpi, client.right, client.bottom).styled(self.draft.borrow().design);
-        self.motion.set_design(layout.design);
+        let layout = Layout::fit(dpi, client.right, client.bottom, frame::HEADER);
         let _old = if dpi != layout.dpi {
-            Some(
-                self.look
-                    .replace(Look::new(layout, &self.draft.borrow().label_font)?),
-            )
+            Some(self.look.replace(Look::new(layout, &self.draft.borrow())?))
         } else {
             self.look.borrow_mut().layout = layout;
             None
@@ -403,12 +294,8 @@ impl Dialog {
         let font = self.look.borrow().body.0;
         for id in controls() {
             let ctrl = child(self.hwnd, id);
-            let r = layout.scale(layout.at(id));
-            let height = if id == SCOPE {
-                layout.px(34)
-            } else {
-                r.bottom - r.top
-            };
+            let r = native(layout.bounds(id));
+            let height = r.bottom - r.top;
             send(ctrl, WM_SETFONT, font.0 as usize, 0);
             match id {
                 TREE => {
@@ -431,11 +318,7 @@ impl Dialog {
                     r.left,
                     r.top,
                     r.right - r.left,
-                    if matches!(id, FAMILY | POINTS) {
-                        layout.px(260)
-                    } else {
-                        r.bottom - r.top
-                    },
+                    layout.dropdown_height(id).unwrap_or(height),
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 )
                 .map_err(error)?;
@@ -479,49 +362,36 @@ impl Dialog {
         let tree = child(self.hwnd, TREE);
         send(tree, TVM_SETBKCOLOR, 0, theme::rgb(a.paper).0 as isize);
         send(tree, TVM_SETTEXTCOLOR, 0, theme::rgb(a.ink).0 as isize);
-        // The picker itself and the footer keep their hit rectangles when
-        // changing designs. Moving other HWNDs won't invalidate these.
+        // Theme changes repaint in place; no HWND is moved by the switch.
         invalidate(self.hwnd);
         for id in controls() {
             invalidate(child(self.hwnd, id));
         }
     }
 
-    fn change_design(&self, id: i32) -> AppResult<()> {
+    fn change_design(&self, id: i32) {
         let next = Design::ALL[(id - FIRST_DESIGN) as usize];
-        let layout = self.look.borrow().layout;
-        if layout.design == next {
-            return Ok(());
+        if self.look.borrow().design == next {
+            return;
         }
-        // Only this rail has the same geometry across layouts.
         // Continue from its displayed lens, even on a mid-flight reversal.
-        let mut r = layout.scale(layout.at(id));
+        let layout = self.look.borrow().layout;
+        let mut r = native(layout.bounds(id));
         let lens = self.motion.indicator(id, r);
         r.left += (lens.center - lens.width / 2.).round() as i32;
         r.right = r.left + lens.width.round() as i32;
         self.motion.set_design(next);
         self.motion.select(FIRST_DESIGN..=LAST_DESIGN, r, false);
         self.draft.borrow_mut().design = next;
-        // Do not rebuild the controls or the menu tree: the native cursor,
-        // search composition, expanded branches and unsaved edits stay put.
-        self.arrange()?;
+        self.look.borrow_mut().design = next;
+        // Keep the native edit caret, tree scroll position and row heights.
+        self.select();
         self.show_control(WALLPAPER_BLUR);
         self.recolor();
-        Ok(())
     }
 
     fn show_control(&self, id: i32) {
-        let menus = self.menus.get();
-        let visible = match id {
-            DAY..=PLATE_TITLE => !menus,
-            WALLPAPER_BLUR => {
-                let design = self.look.borrow().layout.design;
-                !menus && design.capabilities().wallpaper_blur
-            }
-            SCOPE..=TREE | NEW_FOLDER..=MORE => menus,
-            NOTICE | RESTORE => false,
-            _ => true,
-        };
+        let visible = visible(id, self.menus.get(), self.look.borrow().design);
         unsafe {
             let _ = ShowWindow(
                 child(self.hwnd, id),
@@ -564,7 +434,7 @@ impl Dialog {
         ] {
             if let Some(id) = ids.clone().find(|&id| checked(self.hwnd, id)) {
                 let enabled = unsafe { IsWindowEnabled(child(self.hwnd, id)) }.as_bool();
-                let r = layout.scale(layout.at(id));
+                let r = native(layout.bounds(id));
                 if layout.sidebar() && matches!(id, APPEAR | MENUS) {
                     self.motion.select_side(ids, r, enabled);
                 } else {
@@ -580,12 +450,12 @@ impl Dialog {
     fn command(&self, id: i32, code: u32) -> AppResult<()> {
         match (id, code) {
             (SAVE | CANCEL, BN_CLICKED) => self.finish(id == SAVE),
-            (FIRST_DESIGN..=LAST_DESIGN, BN_CLICKED) => self.change_design(id)?,
+            (FIRST_DESIGN..=LAST_DESIGN, BN_CLICKED) => self.change_design(id),
             (APPEAR | MENUS, BN_CLICKED) if self.menus.get() != (id == MENUS) => {
                 self.page(id == MENUS)?
             }
             (DAY..=NATIVE, BN_CLICKED) => {
-                let mode = MODES[(id - DAY) as usize].0;
+                let mode = Mode::ALL[(id - DAY) as usize];
                 self.draft.borrow_mut().mode = mode;
                 self.update_materials(mode);
                 invalidate(self.hwnd);
@@ -627,7 +497,8 @@ impl Dialog {
             (SEARCH, EN_SETFOCUS | EN_KILLFOCUS) => invalidate(self.hwnd),
             (NEW_FOLDER..=MORE, BN_CLICKED) => self.toolbar(id)?,
             (RESTORE, BN_CLICKED) => {
-                if let Some(note) = self.notice.get() {
+                let notice = self.view.borrow().model.notice;
+                if let Some(note) = notice {
                     self.draft
                         .borrow_mut()
                         .hidden
@@ -750,11 +621,9 @@ impl Dialog {
         let Some(r) = self.caption.resized(place.area, place.layout.dpi) else {
             return Ok(());
         };
-        let old = {
-            let p = self.draft.borrow();
-            self.look
-                .replace(Look::new(place.layout.styled(p.design), &p.label_font)?)
-        };
+        let old = self
+            .look
+            .replace(Look::new(place.layout, &self.draft.borrow())?);
         unsafe {
             SetWindowPos(
                 self.hwnd,

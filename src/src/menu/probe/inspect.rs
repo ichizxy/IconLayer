@@ -112,7 +112,7 @@ fn body(test: Option<&Test>, menu: HMENU, count: i32) -> AppResult<(std::ops::Ra
     };
     let modes = test.selector.get();
     let group = unsafe { GetSubMenu(menu, count - 1) };
-    let size = crate::menu::mode::MODES.len() as i32;
+    let size = Mode::ALL.len() as i32;
     if test.root.get() != menu
         || count < 1
         || modes.is_invalid()
@@ -121,8 +121,8 @@ fn body(test: Option<&Test>, menu: HMENU, count: i32) -> AppResult<(std::ops::Ra
             .any(|i| unsafe { GetSubMenu(group, i) } == modes)
         || unsafe { GetMenuItemCount(Some(modes)) } != size
         || (0..size).any(|i| {
-            Mode::from_id(unsafe { GetMenuItemID(modes, i) })
-                != Some(crate::menu::mode::MODES[i as usize].0)
+            mode::from_selector_id(unsafe { GetMenuItemID(modes, i) })
+                != Some(Mode::ALL[i as usize])
         })
     {
         return Err("无法识别桌面管理和菜单样式".into());

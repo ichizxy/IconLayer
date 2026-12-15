@@ -101,6 +101,35 @@ fn frost_turn_keeps_a_single_seam_and_reverses_in_place() -> AppResult<()> {
 }
 
 #[test]
+fn glass_focus_borrows_the_gap_without_making_it_clickable() -> AppResult<()> {
+    let m = monitor(rect(0, 0, 960, 720), 144);
+    let ms = [m];
+    let d = sample(&ms, &["图标"])?;
+    let mut ws = Workspace::default();
+    let grid = ws.create(Layout::Grid, "工作", placement(&ms[0], 20, 20, 320, 240))?;
+    let panel = ws.panel_mut(grid).unwrap();
+    panel.style.gap = 10;
+    let tab = panel.active;
+    ws.move_items(d.layout_items(), &[0], Some(tab), 0)?;
+    let mut board = Board::new(ws, d.layout_items(), &ms, false);
+    for design in [Design::Frost, Design::Liquid, Design::Island] {
+        board.set_design(design);
+        let f = &board.frames()[0];
+        let slot = f.slots[0];
+        let colors = Palette::for_panel(f, None);
+        let ring = colors.focus_ring(f, &slot);
+        let gap = crate::model::Point {
+            x: slot.bounds.middle().x,
+            y: slot.bounds.bottom,
+        };
+        assert_eq!(ring.contains(gap), colors.glass.is_some());
+        assert_eq!(board.hit(gap).unwrap().part, Part::Body);
+        assert_eq!(board.target(slot.id).unwrap().bounds, slot.bounds);
+    }
+    Ok(())
+}
+
+#[test]
 fn frost_local_accent_survives_design_changes() -> AppResult<()> {
     crate::check::menus::private(|| {
         let m = monitor(rect(0, 0, 640, 480), 96);

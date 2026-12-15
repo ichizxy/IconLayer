@@ -154,17 +154,8 @@ fn clipped_images_keep_the_unclipped_sampling_grid() {
     for (w, h, alpha) in [(5, 3, 255), (9, 7, 148), (16, 12, 107), (0, 2, 255)] {
         let mut actual = [0x80402010; 240];
         let mut expected = actual;
-        Paint {
-            area,
-            clip,
-            data: &mut actual,
-        }
-        .image(&image, -9, 8, w, h, alpha);
-        let mut reference = Paint {
-            area,
-            clip,
-            data: &mut expected,
-        };
+        Paint::new(area, clip, &mut actual).image(image.view(), -9, 8, w, h, alpha);
+        let mut reference = Paint::new(area, clip, &mut expected);
         for y in 0..h {
             for x in 0..w {
                 let src = image.data[(y * image.h / h * image.w + x * image.w / w) as usize];
@@ -173,6 +164,18 @@ fn clipped_images_keep_the_unclipped_sampling_grid() {
         }
         assert_eq!(actual, expected);
     }
+}
+
+#[test]
+fn drag_bitmap_uses_the_displayed_footprint_not_the_thumbnail_size() {
+    let thumbnail = Image {
+        w: 1,
+        h: 2,
+        data: vec![0x80402010, 0x00123456],
+    };
+    let image = drag_bitmap(&thumbnail, 3);
+    assert_eq!((image.w, image.h), (3, 3));
+    assert_eq!(image.data, [0, 0x80402010, 0, 0, 0x80402010, 0, 0, 0, 0]);
 }
 
 #[test]

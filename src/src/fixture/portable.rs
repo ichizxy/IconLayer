@@ -82,9 +82,16 @@ fn receiver_check() -> AppResult<()> {
 
 fn run() -> AppResult<()> {
     let target = runtime::fresh_test_target()?;
-    if menu::parse(&[])? != (menu::Source::Preview, menu::Mode::Native) {
-        return Err("默认入口不是隔离预览".into());
+    // Check the installed image's selector, never dispatch a desktop session.
+    let (entry, expected) = if cfg!(feature = "desktop") {
+        ("desktop", menu::parse(&["--takeover".into()])?)
+    } else {
+        ("preview", (menu::Source::Preview, menu::Mode::Native))
+    };
+    if crate::interactive_mode(&[])? != expected {
+        return Err("程序的默认启动模式与构建类型不符".into());
     }
+    println!(r#"{{"case":"entry","no_arguments":"{entry}","status":"pass"}}"#);
     let (guard, items) = Samples::create()?;
     if guard.dir.parent() != Some(&target)
         || items.len() != 12

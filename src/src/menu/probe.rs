@@ -491,7 +491,7 @@ impl Test {
             let Some((id, false)) = self.selected.get() else {
                 return self.key(VK_HOME);
             };
-            if Mode::from_id(id) != Some(mode) {
+            if mode::from_selector_id(id) != Some(mode) {
                 return self.key(VK_DOWN);
             }
             if !self.expanded.replace(true) {
@@ -635,7 +635,7 @@ pub(super) fn start(
             }
             let command = (0..GetMenuItemCount(Some(selector)))
                 .map(|i| GetMenuItemID(selector, i))
-                .find(|&id| Mode::from_id(id) == Some(mode))
+                .find(|&id| mode::from_selector_id(id) == Some(mode))
                 .ok_or("无模式命令")?;
             test.submenu.set(index);
             test.default.set(command);

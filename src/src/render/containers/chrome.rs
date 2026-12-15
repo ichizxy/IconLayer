@@ -19,7 +19,7 @@ fn stroke(out: &mut Paint<'_>, a: (f32, f32), b: (f32, f32), width: f32, color: 
         right: (a.0.max(b.0) + radius).ceil() as i32,
         bottom: (a.1.max(b.1) + radius).ceil() as i32,
     };
-    let Some(area) = intersection(out.clip, bounds) else {
+    let Some(area) = intersection(out.clip(), bounds) else {
         return;
     };
     for y in area.top..area.bottom {
@@ -304,15 +304,14 @@ pub(super) fn header(
     f: &PanelFrame,
     c: Palette,
 ) -> AppResult<()> {
-    let old = out.clip;
-    let Some(grip) = intersection(old, f.grip) else {
+    let Some(mut grip) = out.clipped(f.grip) else {
         return Ok(());
     };
-    out.clip = grip;
+    let out = &mut grip;
     let strip = !f.tabs.is_empty() || !f.paint.tabs.is_empty();
     let closed = u32::from(f.paint.closed);
     if f.paint.bud && c.high.is_none() {
-        let alpha = (closed - 128) * 255 / 127;
+        let alpha = f.paint.bud_alpha();
         round(out, f.grip, h(f.grip) / 2, fade(c.accent, alpha));
         let mut r = f.grip;
         r.left += dp(f.dpi, 35) * (255 - alpha) as i32 / 255;
@@ -331,13 +330,12 @@ pub(super) fn header(
                 ..Type::new(dp(f.dpi, 13), Some(surface::mix(c.ink, lifted, alpha)))
             },
         )?;
-        out.clip = old;
         return Ok(());
     }
     let mut strip_alpha = f.paint.strip_alpha();
     let mut morph = f.paint.title_progress();
     if c.high.is_some() {
-        strip_alpha = if strip_alpha < 128 { 0 } else { 255 };
+        strip_alpha = if f.paint.strip_interactive() { 255 } else { 0 };
         morph = 255 - strip_alpha;
     }
     let mut caption = None;
@@ -391,7 +389,6 @@ pub(super) fn header(
     if let Some(r) = f.fold {
         button(out, f, c, r, Part::Fold);
     }
-    out.clip = old;
     Ok(())
 }
 

@@ -40,7 +40,7 @@ pub(super) struct Popup {
 
 impl Popup {
     pub fn open(owner: HWND, skin: &Skin, panel: Panel, title: String) -> AppResult<Self> {
-        let r = panel.area;
+        let r = panel.layout.area;
         let (width, height) = (r.right - r.left, r.bottom - r.top);
         let dib = Dib::new(width, height)?;
         skin.render(&panel, &dib)?;
@@ -118,7 +118,7 @@ impl Popup {
             let _ = UpdateWindow(hwnd);
         }
         access::notify(hwnd, EVENT_SYSTEM_MENUPOPUPSTART, None);
-        access::notify(hwnd, EVENT_OBJECT_FOCUS, popup.panel.selected);
+        access::notify(hwnd, EVENT_OBJECT_FOCUS, popup.panel.layout.selected);
         if crate::check::isolated() {
             crate::check::accessibility::popup(hwnd)?;
         }
@@ -145,7 +145,7 @@ impl Popup {
         } else {
             EVENT_OBJECT_FOCUS
         };
-        access::notify(self.hwnd, event, panel.selected);
+        access::notify(self.hwnd, event, panel.layout.selected);
         Ok(())
     }
 }

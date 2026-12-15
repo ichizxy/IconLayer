@@ -11,7 +11,7 @@ mod selection;
 mod upload;
 
 pub(crate) use labels::LabelStyle;
-pub(crate) use live::Wallpaper;
+pub(crate) use ui_core::material::Texture as Wallpaper;
 
 use crate::{
     AppResult,
@@ -21,6 +21,8 @@ use crate::{
     text,
 };
 use std::{collections::HashMap, sync::Arc};
+use ui_core::damage::{Band, Damage, Sparse};
+use ui_core::raster::{Paint, mix};
 use windows::Win32::{
     Graphics::Gdi::*,
     UI::{
@@ -114,14 +116,6 @@ pub enum Background {
     Solid(u32),
 }
 
-/// Blend pairs of channels without dropping a bit of coverage at the ends.
-pub(in crate::render) fn mix(a: u32, b: u32, t: u32) -> u32 {
-    let lerp = |x, y| {
-        (((x & 0xff00ffu32) * (256 - t) + (y & 0xff00ffu32) * t + 0x800080u32) >> 8) & 0xff00ffu32
-    };
-    lerp(a, b) | lerp(a >> 8, b >> 8) << 8
-}
-
 fn wallpaper(w: i32, h: i32) -> Vec<u32> {
     let mut result = vec![0; (w * h) as usize];
     let blend = |from, to, t: f32| {
@@ -176,7 +170,7 @@ pub struct Canvas {
     containers: containers::Cache,
     previous: Option<Scene>,
     pending: Option<Rect>,
-    sparse: Option<upload::Patches>,
+    sparse: Option<Sparse>,
     raster: u64,
     pub(crate) contrast: Option<Contrast>,
     pub(crate) label_style: LabelStyle,
@@ -189,7 +183,7 @@ pub(crate) struct LayerFrame {
     pub dc: HDC,
     pub bounds: Rect,
     pub dirty: Option<Rect>,
-    sparse: Option<upload::Patches>,
+    sparse: Option<Sparse>,
     raster: u64,
 }
 
@@ -216,13 +210,6 @@ enum Pass {
     Cell,
     Image,
     Whole,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Band {
-    rect: Rect,
-    fill: u32,
-    edge: u32,
 }
 
 /// A compressed cell keeps its normal hit rectangle. Only its text expands,
@@ -343,77 +330,7 @@ fn intersection(a: Rect, b: Rect) -> Option<Rect> {
 }
 
 fn enclosing(a: Rect, b: Rect) -> Rect {
-    Rect {
-        left: a.left.min(b.left),
-        top: a.top.min(b.top),
-        right: a.right.max(b.right),
-        bottom: a.bottom.max(b.bottom),
-    }
-}
-
-// Keep distant ghosts and perpendicular marquee strips separate. Coalesce
-// neighbouring patches if doing so adds no pixels. Bound the number of scene
-// traversals for bulk changes such as a reflow or a whole batch of thumbnails.
-fn include_patch(patches: &mut Vec<Rect>, r: Rect) {
-    let pixels = |r: Rect| i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
-    if let Some(last) = patches.last_mut() {
-        let both = enclosing(*last, r);
-        if pixels(both) <= pixels(*last) + pixels(r) {
-            *last = both;
-            return;
-        }
-    }
-    if patches.len() == 16 {
-        let all = patches.drain(..).fold(r, enclosing);
-        patches.push(all);
-    } else {
-        patches.push(r);
-    }
-}
-
-fn band_damage(old: Option<Band>, new: Option<Band>, mut include: impl FnMut(Rect)) {
-    if old == new {
-        return;
-    }
-    // Zero-width/height marquees still paint their two edges.
-    let padded = |r: Rect| Rect {
-        left: r.left - 1,
-        top: r.top - 1,
-        right: r.right + 1,
-        bottom: r.bottom + 1,
-    };
-    if let Some((a, b)) = old.zip(new)
-        && a.fill == b.fill
-        && a.edge == b.edge
-        && intersection(a.rect, b.rect).is_some()
-    {
-        // The common interior already has exactly the desired blend. Include
-        // both positions of each moving edge and everything it swept across.
-        let (a, b) = (a.rect, b.rect);
-        let span = enclosing(a, b);
-        for (from, to) in [(a.left, b.left), (a.right, b.right)] {
-            if from != to {
-                include(Rect {
-                    left: from.min(to) - 1,
-                    right: from.max(to) + 1,
-                    ..span
-                });
-            }
-        }
-        for (from, to) in [(a.top, b.top), (a.bottom, b.bottom)] {
-            if from != to {
-                include(Rect {
-                    top: from.min(to) - 1,
-                    bottom: from.max(to) + 1,
-                    ..span
-                });
-            }
-        }
-    } else {
-        for band in [old, new].into_iter().flatten() {
-            include(padded(band.rect));
-        }
-    }
+    a.enclosing(b)
 }
 
 impl Scene {
@@ -488,24 +405,21 @@ impl Scene {
 
     #[cfg(test)]
     fn damage(&self, old: &Self, area: Rect) -> Vec<Rect> {
-        self.frame_damage(old, area).0
+        self.frame_damage(old, area).finish(None).0
     }
 
-    fn frame_damage(&self, old: &Self, area: Rect) -> (Vec<Rect>, bool) {
+    fn frame_damage(&self, old: &Self, area: Rect) -> Damage {
+        let mut dirty = Damage::new(area);
         if self.native != old.native
             || self.font != old.font
             || self.contrast != old.contrast
             || self.label_style != old.label_style
             || self.cut != old.cut
         {
-            return (vec![area], false);
+            dirty.include(area);
+            return dirty;
         }
-        let mut dirty = Vec::new();
-        let mut include = |r: Rect| {
-            if let Some(clip) = intersection(r, area) {
-                include_patch(&mut dirty, clip);
-            }
-        };
+        let mut include = |r| dirty.include(r);
         if self.caption != old.caption {
             for scene in [old, self] {
                 if let Some(c) = &scene.caption {
@@ -536,10 +450,9 @@ impl Scene {
             }
         }
         containers::damage(old, self, &mut include);
-        band_damage(old.band, self.band, include);
-        let light_only = dirty.is_empty() && self.wallpaper.is_some() && old.wallpaper.is_some();
+        dirty.band(old.band, self.band);
         self.wallpaper_damage(old, area, &mut dirty);
-        (dirty, light_only)
+        dirty
     }
 }
 
@@ -656,10 +569,8 @@ impl Canvas {
             .collect();
         let mut sparse = None;
         let mut damage = self.previous.take().map(|old| {
-            let (patches, light_only) = scene.frame_damage(&old, self.bounds);
-            if light_only && self.pending.is_none() {
-                sparse = upload::Patches::separated(&patches);
-            }
+            let (patches, split) = scene.frame_damage(&old, self.bounds).finish(self.pending);
+            sparse = split;
             patches
         });
         self.relight(&scene, images, daylight, &mut damage)?;
@@ -723,12 +634,7 @@ impl Canvas {
     fn paint(&mut self, scene: &Scene, images: &Images, clip: Rect) -> AppResult<()> {
         self.mark_dirty(clip);
         self.labels.select(&scene.font);
-        let mut out = Paint {
-            area: self.bounds,
-            clip,
-            data: self.dib.pixels(),
-        };
-        out.restore(clip, &self.backdrop);
+        Paint::new(self.bounds, clip, self.dib.pixels()).restore(clip, &self.backdrop);
         let frames = &scene.frames[..scene.panels.start];
         let split = if scene.panels.is_empty() {
             frames.len()
@@ -736,11 +642,7 @@ impl Canvas {
             frames.partition_point(|f| !f.ghost)
         };
         self.paint_items(scene, images, clip, &frames[..split])?;
-        let mut out = Paint {
-            area: self.bounds,
-            clip,
-            data: self.dib.pixels(),
-        };
+        let mut out = Paint::new(self.bounds, clip, self.dib.pixels());
         if let Some(c) = &scene.caption
             && intersection(c.rect, clip).is_some()
         {
@@ -748,7 +650,7 @@ impl Canvas {
                 (palette.window, palette.text)
             });
             let r = c.rect;
-            let plate = scene.label_style.plate(c.dpi, 0);
+            let plate = labels::Plate::for_style(scene.label_style, c.dpi, 0);
             let label = text::raster_width(
                 self.labels.font(c.dpi, false)?,
                 r.bottom - r.top - 4,
@@ -763,18 +665,14 @@ impl Canvas {
                 out.fill(r, background);
                 label
             };
-            out.image(&label, r.left, r.top, label.w, label.h, 255);
+            out.image(label.view(), r.left, r.top, label.w, label.h, 255);
         }
         self.paint_panels(scene, images, clip)?;
         if split < frames.len() {
             self.paint_items(scene, images, clip, &frames[split..])?;
         }
         if let Some(band) = scene.band {
-            let mut out = Paint {
-                area: self.bounds,
-                clip,
-                data: self.dib.pixels(),
-            };
+            let mut out = Paint::new(self.bounds, clip, self.dib.pixels());
             out.fill(band.rect, band.fill);
             out.edge(band.rect, band.edge);
         }
@@ -788,11 +686,7 @@ impl Canvas {
         clip: Rect,
         frames: &[Frame],
     ) -> AppResult<()> {
-        let mut out = Paint {
-            area: self.bounds,
-            clip,
-            data: self.dib.pixels(),
-        };
+        let mut canvas = Paint::new(self.bounds, clip, self.dib.pixels());
         // Native images can be closer than one cell. Keep every compact
         // title below every image, then draw an unfolded panel and ghosts
         // above both. Generated layouts need just the single whole pass.
@@ -814,10 +708,9 @@ impl Canvas {
             } else {
                 extent(f)
             };
-            let Some(part) = intersection(area, clip) else {
+            let Some(mut out) = canvas.clipped(area) else {
                 continue;
             };
-            out.clip = part;
             if pass == Pass::Image || f.layer == Layer::Unfolded && !f.ghost {
                 // Rebuild this region over the original background, even
                 // through the transparent corners of an imported image.
@@ -858,14 +751,19 @@ impl Canvas {
             let alpha = if f.ghost { 148 } else { 255 };
             if pass != Pass::Cell {
                 let image = images.peek(f.id, f.image_size);
-                out.icon(image, f.icon, if scene.is_cut(f.id) { 107 } else { alpha });
+                out.icon(
+                    image.view(),
+                    f.icon,
+                    if scene.is_cut(f.id) { 107 } else { alpha },
+                );
             }
             if pass != Pass::Image
                 && !f.lines.is_empty()
                 && scene.caption.as_ref().is_none_or(|c| !c.replaces(f))
             {
                 let width = f.label.right - f.label.left + 4;
-                let plate = scene.label_style.plate(f.dpi, f.label.left - r.left);
+                let plate =
+                    labels::Plate::for_style(scene.label_style, f.dpi, f.label.left - r.left);
                 let key = (
                     scene.native,
                     f.dpi,
@@ -910,7 +808,7 @@ impl Canvas {
                 let height = f.label.bottom - f.label.top + 4;
                 let width = ((label.w * height + label.h / 2) / label.h).max(1);
                 out.image(
-                    label,
+                    label.view(),
                     f.label.left - 2 - plate.map_or(0, |p| p.extra) + (label.w - width) / 2,
                     f.label.top,
                     width,
@@ -921,7 +819,8 @@ impl Canvas {
             if pass != Pass::Cell
                 && let Some(box_rect) = f.checkbox
             {
-                out.check(
+                selection::check(
+                    &mut out,
                     box_rect,
                     f.selected,
                     theme.and_then(|t| t.checkbox(f.selected)),
@@ -949,183 +848,13 @@ impl Canvas {
     }
 }
 
-struct Paint<'a> {
-    area: Rect,
-    clip: Rect,
-    data: &'a mut [u32],
-}
-
 // Hand Shell exactly the bitmap footprint under the pointer. A thumbnail
 // or the stock fallback need not have the dimensions of the displayed icon.
 pub(crate) fn drag_bitmap(image: &Image, size: i32) -> Image {
-    let area = Rect {
-        left: 0,
-        top: 0,
-        right: size,
-        bottom: size,
-    };
-    let mut data = vec![0; (size * size) as usize];
-    Paint {
-        area,
-        clip: area,
-        data: &mut data,
-    }
-    .icon(image, area, 255);
     Image {
-        w: size,
-        h: size,
-        data,
-    }
-}
-
-impl Paint<'_> {
-    fn icon(&mut self, image: &Image, r: Rect, alpha: u32) {
-        let size = r.right - r.left;
-        let max = image.w.max(image.h);
-        let (w, h) = (image.w * size / max, image.h * size / max);
-        self.image(
-            image,
-            r.left + (size - w) / 2,
-            r.top + (size - h) / 2,
-            w,
-            h,
-            alpha,
-        );
-    }
-
-    fn restore(&mut self, r: Rect, backdrop: &[u32]) {
-        let Some(r) = intersection(r, self.clip) else {
-            return;
-        };
-        let a = self.area;
-        for y in r.top..r.bottom {
-            let row = (y - a.top) * (a.right - a.left);
-            let span = (row + r.left - a.left) as usize..(row + r.right - a.left) as usize;
-            self.data[span.clone()].copy_from_slice(&backdrop[span]);
-        }
-    }
-
-    fn fill(&mut self, r: Rect, color: u32) {
-        let Some(r) = intersection(r, self.clip) else {
-            return;
-        };
-        let a = self.area;
-        let (left, right) = (r.left.max(a.left), r.right.min(a.right));
-        if left >= right {
-            return;
-        }
-        for y in r.top.max(a.top)..r.bottom.min(a.bottom) {
-            let row = (y - a.top) * (a.right - a.left);
-            let pixels =
-                &mut self.data[(row + left - a.left) as usize..(row + right - a.left) as usize];
-            for p in pixels {
-                *p = over(*p, color);
-            }
-        }
-    }
-    fn dot(&mut self, x: i32, y: i32, color: u32) {
-        let a = self.area;
-        if self.clip.contains(crate::model::Point { x, y }) {
-            let p = &mut self.data[((y - a.top) * (a.right - a.left) + (x - a.left)) as usize];
-            *p = over(*p, color);
-        }
-    }
-    fn edge(&mut self, r: Rect, color: u32) {
-        for x in r.left.max(self.clip.left)..r.right.min(self.clip.right) {
-            self.dot(x, r.top, color);
-            self.dot(x, r.bottom - 1, color);
-        }
-        for y in (r.top + 1).max(self.clip.top)..(r.bottom - 1).min(self.clip.bottom) {
-            self.dot(r.left, y, color);
-            self.dot(r.right - 1, y, color);
-        }
-    }
-    fn focus(&mut self, r: Rect) {
-        // The desktop inverts alternate RGB samples on the transparent
-        // list-view buffer, before compositing it over the wallpaper.
-        let a = self.area;
-        let mut mark = |x: i32, y: i32| {
-            if (x + y) & 1 != 0 && self.clip.contains(crate::model::Point { x, y }) {
-                let pixel =
-                    &mut self.data[((y - a.top) * (a.right - a.left) + (x - a.left)) as usize];
-                let rgb = *pixel ^ 0xffffff;
-                // Keep the DWM source premultiplied even if inversion made
-                // a component brighter than the original alpha.
-                let alpha = rgb.to_be_bytes().into_iter().max().unwrap();
-                *pixel = (u32::from(alpha) << 24) | (rgb & 0xffffff);
-            }
-        };
-        for x in r.left + 1..r.right - 1 {
-            mark(x, r.top + 1);
-            mark(x, r.bottom - 2);
-        }
-        for y in r.top + 2..r.bottom - 2 {
-            mark(r.left + 1, y);
-            mark(r.right - 2, y);
-        }
-    }
-    fn image(&mut self, image: &Image, left: i32, top: i32, w: i32, h: i32, alpha: u32) {
-        let dest = Rect {
-            left,
-            top,
-            right: left + w,
-            bottom: top + h,
-        };
-        let Some(r) = intersection(dest, self.clip) else {
-            return;
-        };
-        // A thin patch may only cut through one column of an icon. Keep
-        // sampling relative to the *original* footprint, not the clipped one.
-        let a = self.area;
-        let width = (r.right - r.left) as usize;
-        for y in r.top..r.bottom {
-            let source = (y - top) * image.h / h * image.w;
-            let at = ((y - a.top) * (a.right - a.left) + (r.left - a.left)) as usize;
-            let row = &mut self.data[at..at + width];
-            for (x, out) in (r.left - left..r.right - left).zip(row) {
-                let u = if image.w == w { x } else { x * image.w / w };
-                let pixel = image.data[(source + u) as usize];
-                if pixel >> 24 != 0 {
-                    let ink = if alpha == 255 {
-                        pixel
-                    } else {
-                        fade(pixel, alpha)
-                    };
-                    *out = over(*out, ink);
-                }
-            }
-        }
-    }
-    fn check(&mut self, r: Rect, checked: bool, mask: Option<&Image>) {
-        let side = r.right - r.left;
-        if let Some(mask) = mask {
-            if side >= mask.w {
-                self.image(mask, r.left, r.top, side, side, 255);
-            } else if let Some(part) = intersection(r, self.clip) {
-                // The theme has a one-pixel outline. Map both endpoints
-                // when shrinking it, or the right and bottom edges vanish.
-                let last = (side - 1).max(1);
-                let sample = |n: i32| (n * (mask.w - 1) + last / 2) / last;
-                for y in part.top..part.bottom {
-                    let row = sample(y - r.top) * mask.w;
-                    for x in part.left..part.right {
-                        self.dot(x, y, mask.data[(row + sample(x - r.left)) as usize]);
-                    }
-                }
-            }
-            return;
-        }
-        self.fill(r, 0xffffffff);
-        self.edge(r, 0xff606060);
-        if !checked {
-            return;
-        }
-        for x in side / 6..side - side / 6 {
-            let y = side * 7 / 10 - (x - side * 2 / 5).abs();
-            for offset in 0..(side / 10).max(1) {
-                self.dot(r.left + x, r.top + y + offset, 0xff303030);
-            }
-        }
+        w: size.max(0),
+        h: size.max(0),
+        data: image.view().icon_bitmap(size),
     }
 }
 

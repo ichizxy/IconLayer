@@ -109,7 +109,7 @@ fn provider_denied(cmd: Command, blocked: usize) -> AppResult<()> {
             assert_eq!(exec(ops, dir, Undo)?, Outcome::done(3));
         }
         let mut calls = 0;
-        let out = ops.replay_with(cmd, &|| Ok(()), |step, gate| {
+        let out = replay_with(ops.enter()?, cmd, &|| Ok(()), |step, gate| {
             assert_eq!(matches!(step.action, Action::Restore(..)), restoring);
             calls += 1;
             if calls == blocked + 1 {
@@ -177,7 +177,7 @@ fn collision_continues_but_unconfirmed_recycle_is_never_retried() -> AppResult<(
         );
         let copies = ops.paste_targets();
         let mut calls = 0;
-        let out = ops.replay_with(Undo, &|| Ok(()), |step, gate| {
+        let out = replay_with(ops.enter()?, Undo, &|| Ok(()), |step, gate| {
             calls += 1;
             let hr = match calls {
                 1 => HRESULT::from_win32(ERROR_FILE_EXISTS.0),
@@ -214,8 +214,7 @@ fn moved_conflict_retries_only_blocked_item() -> AppResult<()> {
         let a = put(&root.join("a.txt"), b"first")?;
         let b = put(&root.join("b.txt"), b"second")?;
         let old = put(&root.join("out/a.txt"), b"collision")?;
-        let cut = clipboard::Offer::private(&[a.clone(), b.clone()], true)?;
-        ops.clip.remember(true, cut.clone());
+        let cut = ops.private_offer(&[a.clone(), b.clone()], true)?;
         let result = ops.paste_offer(&cut, dir, false, &|| Ok(()), &transfer::volume, &|_| true)?;
         assert_eq!((result.completed, result.renamed), (2, 1));
         let moved = ops.paste_targets();
@@ -248,10 +247,7 @@ fn copy_link_drop_and_prior_cut_are_independent() -> AppResult<()> {
     sample(|ops, root, dir| {
         let staged = put(&root.join("staged.txt"), b"cut")?;
         let src = put(&root.join("original.txt"), b"copy")?;
-        ops.clip.remember(
-            true,
-            clipboard::Offer::private(std::slice::from_ref(&staged), true)?,
-        );
+        ops.private_offer(std::slice::from_ref(&staged), true)?;
         for link in [false, true] {
             let kind = if link { PasteLink } else { Copy };
             let copy = ops.drop_copy(std::slice::from_ref(&src), dir, link, &|| Ok(()))?;
@@ -280,8 +276,7 @@ fn committed_copies_only_never_adopt_namesakes() -> AppResult<()> {
         let d = put(&root.join("d.txt"), b"dddd")?;
         let collision = put(&root.join("out/d.txt"), b"skip")?;
         let group = [a, b, c, d];
-        ops.clip
-            .remember(true, clipboard::Offer::private(&group, false)?);
+        ops.private_offer(&group, false)?;
         let out = exec(ops, dir, Paste)?;
         assert_eq!((out.completed, out.skipped, out.failed), (3, 1, 0));
         let copies = ops.paste_targets();
@@ -320,8 +315,7 @@ fn lease_loss_cancellation_and_clear_never_replay_success() -> AppResult<()> {
         let a = put(&root.join("a.txt"), b"first")?;
         let b = put(&root.join("b.txt"), b"second")?;
         let items = [a, b];
-        ops.clip
-            .remember(true, clipboard::Offer::private(&items, true)?);
+        ops.private_offer(&items, true)?;
         assert_eq!(exec(ops, dir, Paste)?, Outcome::done(2));
         let moved = ops.paste_targets();
         let nested = Cell::new(false);
@@ -404,8 +398,7 @@ fn changed_directory_tampered_bin_and_parent_replacement_refused() -> AppResult<
     sample(|ops, root, dir| {
         let folder = folder(&root.join("empty"))?;
         let run = |cmd, items: &[Bound]| ops.execute(cmd, items, dir, None, &|| Ok(()));
-        ops.clip
-            .remember(true, clipboard::Offer::private(&[folder], true)?);
+        ops.private_offer(&[folder], true)?;
         assert_eq!(run(Paste, &[])?, Outcome::done(1));
         assert_eq!(ops.history_kind(Undo), Some(Cut));
         assert_eq!(run(Undo, &[])?, Outcome::done(1));
@@ -421,8 +414,7 @@ fn changed_directory_tampered_bin_and_parent_replacement_refused() -> AppResult<
         let parent = root.join("parent");
         fs::create_dir(&parent).map_err(io)?;
         let test = put(&parent.join("sample.txt"), b"version")?;
-        let cut = clipboard::Offer::private(&[test], true)?;
-        ops.clip.remember(true, cut);
+        ops.private_offer(&[test], true)?;
         assert_eq!(run(Paste, &[])?, Outcome::done(1));
         fs::rename(&parent, root.join("former")).map_err(io)?;
         fs::create_dir(&parent).map_err(io)?;
@@ -456,7 +448,7 @@ fn rename_survives_cancel_but_not_a_new_commit() -> AppResult<()> {
             &|| Ok(()),
         )?;
         assert!(out.cancelled && !out.changed());
-        let offer = clipboard::Offer::private(std::slice::from_ref(&copy), false)?;
+        let offer = ops.private_offer(std::slice::from_ref(&copy), false)?;
         let out = ops.paste_offer(&offer, dir, false, &|| Ok(()), &transfer::volume, &|_| {
             false
         })?;
@@ -483,7 +475,7 @@ fn mixed_cut_and_copied_only_have_distinct_inverses() -> AppResult<()> {
     sample(|ops, root, dir| {
         let moving = put(&root.join("moving.txt"), b"move")?;
         let retained = put(&root.join("retained.txt"), b"copy only")?;
-        let offer = clipboard::Offer::private(&[moving.clone(), retained.clone()], true)?;
+        let offer = ops.private_offer(&[moving.clone(), retained.clone()], true)?;
         let out = ops.paste_offer(
             &offer,
             dir,

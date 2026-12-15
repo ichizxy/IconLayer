@@ -22,7 +22,7 @@ impl Surface {
         if !state.source.layer
             || !state.layered
             || state.suspended
-            || self.closed.get()
+            || self.activity.closed()
             || self.controls != Controls::Interactive
             || self.trial.is_some()
             || self.tray.is_none()
@@ -54,7 +54,7 @@ impl Surface {
     }
 
     fn clear_wallpaper(&self) {
-        if self.state.borrow_mut().canvas.set_wallpaper(None) && !self.closed.get() {
+        if self.state.borrow_mut().canvas.set_wallpaper(None) && !self.activity.closed() {
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
