@@ -15,14 +15,14 @@ pub(crate) enum Action {
     Direct(Run),
     Child(process::Worker),
     Sta(Run),
-    Driver(Run),
+    PrivateSta(Run),
     Suite(&'static process::Suite),
     Perf(Option<&'static perf::Job>),
 }
 
 impl Action {
     pub(crate) fn joins_only(self) -> bool {
-        matches!(self, Self::Driver(_) | Self::Suite(_) | Self::Perf(_))
+        matches!(self, Self::PrivateSta(_) | Self::Suite(_) | Self::Perf(_))
     }
 
     pub(crate) fn run(self) -> AppResult<()> {
@@ -31,7 +31,8 @@ impl Action {
                 super::isolate();
                 fixture::portable::check()
             }
-            Self::Direct(run) | Self::Sta(run) | Self::Driver(run) => run(),
+            Self::Direct(run) | Self::Sta(run) => run(),
+            Self::PrivateSta(run) => menus::private(run),
             Self::Child(worker) => process::child(worker),
             Self::Suite(suite) => suite.run(),
             Self::Perf(job) => perf::run(job),
@@ -75,42 +76,24 @@ fn entries() -> impl Iterator<Item = Entry> {
         only("--trial-owner", Direct(live::trial::owner)),
         only("--check-trial-peer", Direct(live::trial::peer)),
         only("--check-perf", Perf(None)),
-        only(
-            "--probe-menu-source",
-            Sta(|| menus::private(super::probe_source)),
-        ),
-        only(
-            "--check-shell-view",
-            Sta(|| menus::private(super::shell_view::run)),
-        ),
-        only(
-            "--check-shell-owner",
-            Sta(|| menus::private(super::shell_view::owners)),
-        ),
+        only("--probe-menu-source", PrivateSta(super::probe_source)),
+        only("--check-shell-view", PrivateSta(super::shell_view::run)),
+        only("--check-shell-owner", PrivateSta(super::shell_view::owners)),
         only(
             "--check-shell-services",
-            Sta(|| menus::private(super::shell_view::services)),
+            PrivateSta(super::shell_view::services),
         ),
         only(
             "--check-menu-integration",
-            Driver(|| menus::private(super::menu_integration::run)),
+            PrivateSta(super::menu_integration::run),
         ),
         regular("--probe-menu", Sta(menus::observe)),
-        regular("--check-menu-modes", Sta(|| menus::private(menus::modes))),
-        regular(
-            "--check-menu-interaction",
-            Sta(|| menus::private(menus::interactions)),
-        ),
-        regular(
-            "--check-menu-actions",
-            Sta(|| menus::private(menus::actions)),
-        ),
+        regular("--check-menu-modes", PrivateSta(menus::modes)),
+        regular("--check-menu-interaction", PrivateSta(menus::interactions)),
+        regular("--check-menu-actions", PrivateSta(menus::actions)),
         regular("--check-model", Sta(crate::model::check_scenarios)),
         regular("--check-drag-drop", Sta(crate::ole::check)),
-        regular(
-            "--check-shell",
-            Driver(|| menus::private(super::actions::run)),
-        ),
+        regular("--check-shell", PrivateSta(super::actions::run)),
         regular("--check-context-menu", Sta(super::actions::menus)),
         regular("--check-cross-screen", Sta(super::cross::run)),
         regular("--check", Sta(|| crate::compare(true))),
@@ -186,23 +169,53 @@ mod tests {
     }
 
     #[test]
+    fn private_sta_joins_without_changing_argument_rules() {
+        for (flag, standalone) in [
+            ("--probe-menu-source", true),
+            ("--check-shell-view", true),
+            ("--check-shell-owner", true),
+            ("--check-shell-services", true),
+            ("--check-menu-integration", true),
+            ("--check-menu-modes", false),
+            ("--check-menu-interaction", false),
+            ("--check-menu-actions", false),
+            ("--check-shell", false),
+        ] {
+            let action = resolve(&[flag.into()]).unwrap().unwrap();
+            assert!(matches!(action, Action::PrivateSta(_)), "{flag}");
+            assert!(action.joins_only(), "{flag}");
+            let mixed = resolve(&[flag.into(), "--menu".into()]);
+            if standalone {
+                assert!(mixed.is_err(), "{flag}");
+            } else {
+                assert!(mixed.unwrap().is_none(), "{flag}");
+            }
+        }
+    }
+
+    #[test]
     fn startup_contracts() {
         let action = |flag: &str| resolve(&[flag.into()]).unwrap().unwrap();
         assert!(matches!(action("--check-portable"), Action::Portable));
         assert!(matches!(action("--check-trial-peer"), Action::Direct(_)));
-        assert!(matches!(action("--check"), Action::Sta(_)));
-        assert!(matches!(action("--check-shell-view"), Action::Sta(_)));
+        for flag in [
+            "--probe-menu",
+            "--check-model",
+            "--check-drag-drop",
+            "--check-context-menu",
+            "--check-cross-screen",
+            "--check",
+        ] {
+            let command = action(flag);
+            assert!(matches!(command, Action::Sta(_)), "{flag}");
+            assert!(!command.joins_only(), "{flag}");
+        }
         assert!(
             resolve(&["--compare".into(), "--check".into()])
                 .unwrap()
                 .is_none()
         );
-        for flag in [
-            "--compare",
-            "--check-shell",
-            "--check-menu-integration",
-            "--check-perf",
-        ] {
+        for flag in ["--compare", "--check-perf"] {
             assert!(action(flag).joins_only(), "{flag}");
         }
         for suite in process::SUITES {

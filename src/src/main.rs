@@ -92,8 +92,8 @@ fn run(args: &[OsString]) -> AppResult<()> {
     if let Some(direct @ (Action::Child(_) | Action::Direct(_))) = action {
         return direct.run();
     }
-    // The integration driver only joins its private desktop thread here.
-    // An idle first STA could block COM while that worker unwinds.
+    // Leave COM to the workers: a launcher blocked in join cannot pump
+    // messages for a first STA while a private desktop worker unwinds.
     let _com = if action.is_some_and(Action::joins_only)
         || matches!(args,
             [arg] if arg == "--restore"

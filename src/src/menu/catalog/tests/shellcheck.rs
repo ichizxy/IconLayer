@@ -216,6 +216,8 @@ fn private_desktop_background() -> AppResult<()> {
 #[test]
 #[ignore = "current STA desktop background only; no window, tracking, input or invocation"]
 fn current_desktop_root() -> AppResult<()> {
+    const EVERYTHING: &str = "everything";
+    const PASTE_INTO_FILE: &str = "paste into file";
     crate::fixture::project_target()?;
     crate::check::isolate();
     let _sta = shell::Apartment::enter()?;
@@ -251,6 +253,39 @@ fn current_desktop_root() -> AppResult<()> {
             Arrangement::read(&crate::model::Desktop::default()),
         );
         shell.layout.as_ref().unwrap().configure(&policy.view)?;
+        // Start from the provider, before projection or file-command redirects
+        // can remove a label. Markers select test cases, never command IDs.
+        let original = entries(&shell)?;
+        let verify = |resolve: &dyn Fn(&Entry) -> AppResult<Choice>| -> AppResult<_> {
+            let mut verified = [0; 2];
+            for (marker, count) in [EVERYTHING, PASTE_INTO_FILE].into_iter().zip(&mut verified) {
+                for entry in original.iter().filter(|e| {
+                    e.enabled
+                        && e.child.is_invalid()
+                        && e.name.to_ascii_lowercase().contains(marker)
+                }) {
+                    let choice = resolve(entry)?;
+                    let Choice::Native { offset, .. } = choice else {
+                        return Err(format!("{marker}: 不是原始系统命令"));
+                    };
+                    assert_eq!(Some(offset), entry.offset);
+                    assert!(probe::permit(choice).is_err());
+                    let command = req.popup_verb(&shell, req.owner, offset);
+                    assert!(std::ptr::eq(command.context, &shell.context));
+                    assert_eq!(command.offset, offset);
+                    assert!(matches!(
+                        command.origin,
+                        Origin::Popup { dir: target, items: [], .. } if std::ptr::eq(target, &dir)
+                    ));
+                    dir.validate()?;
+                    files::guard(&shell, offset, &policy)?;
+                    assert_eq!(resolve(entry)?, choice);
+                    *count += 1;
+                }
+            }
+            Ok(verified)
+        };
+        let verified;
         let rows: Vec<_> = if mode == Mode::Native {
             let controls = files::Session::attach(&shell, &policy, true)?;
             let group = manager::Group::attach(&shell, &req, Some(&policy), false)?;
@@ -261,6 +296,13 @@ fn current_desktop_root() -> AppResult<()> {
                 root.last()
                     .is_some_and(|e| e.enabled && e.child == group.menu)
             );
+            verified = verify(&|entry| {
+                assert!(root.contains(entry));
+                assert!(filter.allowed(entry.id));
+                shell
+                    .selected(entry.id, Some(&controls), Some(group))?
+                    .ok_or_else(|| "原生菜单缺少扩展命令".into())
+            })?;
             root.into_iter()
                 .filter(|e| !e.separator)
                 .map(|e| (e.name, e.enabled))
@@ -272,6 +314,15 @@ fn current_desktop_root() -> AppResult<()> {
                     .last()
                     .is_some_and(|r| r.enabled && r.forward_accelerators)
             );
+            verified = verify(&|entry| {
+                let id = list
+                    .rows
+                    .iter()
+                    .find(|r| r.enabled && r.label == entry.name)
+                    .and_then(|r| r.command)
+                    .ok_or("投影菜单缺少扩展命令")?;
+                list.resolve(&shell, id)
+            })?;
             list.rows
                 .into_iter()
                 .filter(|r| !r.label.is_empty())
@@ -286,12 +337,14 @@ fn current_desktop_root() -> AppResult<()> {
                 .map(|r| r.1)
         };
         println!(
-            "visible={} disabled={} management=true everything={:?} paste_into_file={:?} nvidia={:?} popups=0 commands=0",
+            "visible={} disabled={} management=true everything={:?} paste_into_file={:?} nvidia={:?} everything_verified={} paste_into_file_verified={} popups=0 commands=0",
             rows.len(),
             rows.iter().filter(|r| !r.1).count(),
-            state("everything"),
-            state("paste into file"),
-            state("nvidia app")
+            state(EVERYTHING),
+            state(PASTE_INTO_FILE),
+            state("nvidia app"),
+            verified[0],
+            verified[1],
         );
     }
     assert!(unsafe { GetFocus() } == focus);
