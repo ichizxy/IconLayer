@@ -1,7 +1,7 @@
 //! Only the owner STA resolves an automation element to a live model index.
 //! No provider callback borrows State across a Windows or Shell call.
 use super::*;
-use crate::accessibility::{Action, Icon, Request, View};
+use crate::accessibility::{Action, Icon, PanelAction, PanelRequest, Request, View};
 use std::path::Path;
 
 impl State {
@@ -14,6 +14,10 @@ impl State {
 
 impl Surface {
     pub(crate) fn access_data(&self) -> Option<View> {
+        self.access_snapshot(None)
+    }
+
+    pub(crate) fn access_snapshot(&self, previous: Option<&View>) -> Option<View> {
         // WM_ENABLE arrives after WS_DISABLED changes. Read the HWND, not
         // the message payload: nested activation can already have changed it.
         let native = unsafe { IsWindowEnabled(self.hwnd) }.as_bool();
@@ -49,6 +53,16 @@ impl Surface {
                 }
             })
             .collect();
+        let frames = s.desktop.board.frames();
+        // Paint-only updates need not deep-clone all tab names and slots.
+        // Compare complete frames: a motion tick need not bump the board.
+        let panels = if frames.is_empty() || !s.desktop.view().visible {
+            Default::default()
+        } else if let Some(old) = previous.filter(|view| &*view.panels == frames) {
+            old.panels.clone()
+        } else {
+            frames.into()
+        };
         Some(View {
             generation: s.generation,
             revision: s.revision,
@@ -59,21 +73,109 @@ impl Surface {
                 x: bounds.left,
                 y: bounds.top,
             },
-            panels: if s.desktop.view().visible {
-                s.desktop.board.frames().to_vec()
-            } else {
-                Vec::new()
-            },
+            board: s.desktop.board.revision(),
+            panel_enabled: visible && !panels.is_empty() && self.panel_ready(&s),
+            panels,
             icons,
         })
     }
 
+    fn panel_ready(&self, s: &State) -> bool {
+        s.desktop.board.enabled()
+            && self.controls == Controls::Interactive
+            && self.trial.is_none()
+            && self.mode.get() == Mode::Idle
+            && s.press.is_none()
+            && !s.desktop.board.capturing()
+            && matches!(s.shelf, Some(Ok(_)))
+    }
+
+    fn access_ready(&self) -> bool {
+        self.trial.is_none()
+            && !self.closed.get()
+            && self.mode.get() == Mode::Idle
+            && !self.controller.active()
+            && unsafe { IsWindowEnabled(self.hwnd) }.as_bool()
+    }
+
+    fn panel_anchor(&self, req: PanelRequest) -> Option<POINT> {
+        if !self.access_ready() || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            return None;
+        }
+        let mut at = {
+            let s = self.state.try_borrow().ok()?;
+            if !self.panel_ready(&s)
+                || s.suspended
+                || !s.desktop.view().visible
+                || s.generation != req.generation
+                || s.revision != req.revision
+                || s.desktop.board.revision() != req.board
+            {
+                return None;
+            }
+            let rect = req.action.anchor(s.desktop.board.frames())?;
+            POINT {
+                x: (rect.left + rect.right) / 2 - s.layout.bounds.left,
+                y: (rect.top + rect.bottom) / 2 - s.layout.bounds.top,
+            }
+        };
+        unsafe { ClientToScreen(self.hwnd, &mut at) }
+            .as_bool()
+            .then_some(at)
+    }
+
+    pub(crate) fn access_panel(&self, req: PanelRequest) -> bool {
+        use crate::menu::containers::Command;
+        if crate::check::isolated() {
+            // No shelf actions are permitted by the release reader or its
+            // file-invocation witness. Unit tests pin just one exact ticket.
+            #[cfg(not(test))]
+            return false;
+            #[cfg(test)]
+            if TEST_PANEL.take() != Some((self.hwnd, req)) {
+                return false;
+            }
+        }
+        let Some(mut at) = self.panel_anchor(req) else {
+            return false;
+        };
+        let command = match req.action {
+            PanelAction::Activate(_, tab) => Command::Activate(tab),
+            PanelAction::Collapse(panel, collapsed) => Command::Collapse(panel, collapsed),
+            PanelAction::More(panel) => {
+                // The popup closes if the owner lacks focus. Unlike a mouse
+                // click, Invoke need not have activated it. SetFocus pumps
+                // messages, so recheck the ticket and anchor afterwards.
+                if unsafe { GetFocus() } != self.hwnd {
+                    self.mode.set(Mode::Open);
+                    let valid = self.check_operation(req.revision).is_ok();
+                    if valid {
+                        unsafe {
+                            let _ = SetFocus(Some(self.hwnd));
+                        }
+                    }
+                    self.mode.set(Mode::Idle);
+                    if !valid || unsafe { GetFocus() } != self.hwnd {
+                        return false;
+                    }
+                    let Some(current) = self.panel_anchor(req) else {
+                        return false;
+                    };
+                    at = current;
+                }
+                self.panel_menu(panel, at);
+                return self.last_error.borrow().is_none();
+            }
+        };
+        let ctx = self.shelf_context();
+        self.mode.set(Mode::Shelf);
+        let result = self.run_shelf_command(ctx, command, &[], at);
+        self.mode.set(Mode::Idle);
+        result.is_ok()
+    }
+
     pub(crate) fn access_action(&self, req: Request) -> bool {
-        if self.trial.is_some()
-            || self.closed.get()
-            || self.mode.get() != Mode::Idle
-            || self.controller.active()
-            || !unsafe { IsWindowEnabled(self.hwnd) }.as_bool()
+        if !self.access_ready()
             || (crate::check::isolated() && !crate::check::accessibility::allow(&req))
         {
             return false;
@@ -144,5 +246,27 @@ impl Surface {
         drop(state);
         self.redraw();
         true
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PANEL: Cell<Option<(HWND, PanelRequest)>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+impl Surface {
+    pub(crate) fn permit_panel_test(&self, action: PanelAction) {
+        let s = self.state.borrow();
+        assert!(
+            crate::check::isolated() && !s.source.layer && !s.files.live() && s.shelf.is_some()
+        );
+        let request = PanelRequest {
+            generation: s.generation,
+            revision: s.revision,
+            board: s.desktop.board.revision(),
+            action,
+        };
+        assert!(TEST_PANEL.replace(Some((self.hwnd, request))).is_none());
     }
 }

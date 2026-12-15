@@ -25,11 +25,7 @@ pub use memory::{
 pub use scenarios::check_scenarios;
 pub use store::LayoutStore;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Point {
-    pub x: i32,
-    pub y: i32,
-}
+pub use ui_core::{Point, Rect};
 
 /// One Explorer snapshot in physical desktop pixels. Each entry is the
 /// top-left of the icon image, not of its label or selection rectangle.
@@ -40,34 +36,6 @@ pub(crate) struct NativeLayout {
     pub(crate) step: Point,
     pub(crate) grid: bool,
     pub(crate) auto: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Rect {
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
-}
-
-impl Rect {
-    pub fn contains(self, p: Point) -> bool {
-        (self.left..self.right).contains(&p.x) && (self.top..self.bottom).contains(&p.y)
-    }
-
-    fn overlaps(self, other: Self) -> bool {
-        self.left.max(other.left) < self.right.min(other.right)
-            && self.top.max(other.top) < self.bottom.min(other.bottom)
-    }
-
-    fn between(a: Point, b: Point) -> Self {
-        Self {
-            left: a.x.min(b.x),
-            top: a.y.min(b.y),
-            right: a.x.max(b.x),
-            bottom: a.y.max(b.y),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -777,14 +745,18 @@ impl Desktop {
         });
     }
 
-    pub fn move_to(&mut self, p: Point) {
+    /// Return whether the move needs a repaint. Gestures and panels can
+    /// change geometry even when the hovered item stays the same.
+    pub fn move_to(&mut self, p: Point) -> bool {
         if !self.view.visible {
-            return;
+            return false;
         }
-        if self.pinned_title.is_some_and(|r| !r.contains(p)) {
+        let unpinned = self.pinned_title.is_some_and(|r| !r.contains(p));
+        if unpinned {
             self.pinned_title = None;
         }
         let Some(mut gesture) = self.gesture.take() else {
+            let mut redraw = unpinned;
             if self.board.enabled() {
                 let over = self
                     .board
@@ -794,10 +766,12 @@ impl Desktop {
                 self.board.move_to(p);
                 if over {
                     self.sync_board();
+                    redraw = true;
                 }
             }
+            let previous = self.hot;
             self.hot = self.hit(p);
-            return;
+            return redraw || self.hot != previous;
         };
         self.hot = None;
         match &mut gesture {
@@ -866,6 +840,7 @@ impl Desktop {
             }
         }
         self.gesture = Some(gesture);
+        true
     }
 
     pub fn up(&mut self, p: Point) {

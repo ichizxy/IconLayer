@@ -37,6 +37,92 @@ fn test_policy(choose: &dyn Fn(Question) -> AppResult<Choice>) -> Policy<'_> {
 }
 
 #[test]
+fn spare_names_never_displace_an_original_in_either_order() -> AppResult<()> {
+    let _sta = crate::shell::Apartment::enter()?;
+    for reverse in [false, true] {
+        for keep in [false, true] {
+            let (ops, root, dir) = fixture()?;
+            let target = root.join("target");
+            let old = put(&target.join("A.txt"), b"old")?;
+            let mut sources = [
+                put(&root.join("A.txt"), b"first")?,
+                put(&root.join("A (2).txt"), b"second")?,
+            ];
+            if reverse {
+                sources.reverse();
+            }
+            let offer = clipboard::Offer::private(&sources, false)?;
+            let spare = target.join("A (3).txt");
+            let out = ops.run_paste(
+                &offer,
+                &dir,
+                false,
+                &|| Ok(()),
+                test_policy(&|q| {
+                    assert!(q.skip && q.title.contains("2 项中有 1 项重名"));
+                    assert_eq!(
+                        q.text,
+                        format!("{}\r\n→ {}", root.join("A.txt").display(), spare.display())
+                    );
+                    Ok(if keep { Choice::Accept } else { Choice::Skip })
+                }),
+            )?;
+            assert_eq!(
+                out,
+                Outcome {
+                    renamed: usize::from(keep),
+                    skipped: usize::from(!keep),
+                    ..Outcome::done(1 + usize::from(keep))
+                }
+            );
+            assert!(old.valid() && sources.iter().all(Bound::valid));
+            assert_eq!(fs::read(&old.source).map_err(io)?, b"old");
+            assert_eq!(fs::read(target.join("A (2).txt")).map_err(io)?, b"second");
+            if keep {
+                assert_eq!(fs::read(spare).map_err(io)?, b"first");
+            } else {
+                assert!(vacant(&spare));
+                assert_eq!(ops.indexed_paste_targets()[0].0, usize::from(!reverse));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_duplicates_and_same_folder_copies_respect_original_names() -> AppResult<()> {
+    let (_, root, dir) = fixture()?;
+    folder(&root.join("other"))?;
+    let items = [
+        put(&root.join("A.txt"), b"first")?,
+        put(&root.join("other/a.txt"), b"second")?,
+        put(&root.join("A (2).txt"), b"third")?,
+        put(&root.join("target/B.txt"), b"local")?,
+        put(&root.join("B - 副本.txt"), b"original")?,
+    ];
+    let plans = plan(
+        &items,
+        false,
+        &dir,
+        false,
+        &test_policy(&|_| unreachable!()),
+        &Progress::new(None, &|| Ok(())),
+    )?;
+    let names = [
+        "A.txt",
+        "a (3).txt",
+        "A (2).txt",
+        "B - 副本 (2).txt",
+        "B - 副本.txt",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        assert_eq!(plans[i].target, root.join("target").join(name));
+        assert_eq!(plans[i].conflict, i == 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn skipped_copy_keeps_the_complete_selection_for_each_new_destination() -> AppResult<()> {
     let _sta = crate::shell::Apartment::enter()?;
     let (ops, root, first) = fixture()?;
@@ -58,7 +144,7 @@ fn skipped_copy_keeps_the_complete_selection_for_each_new_destination() -> AppRe
     assert_eq!(
         out,
         Outcome {
-            failed: 1,
+            skipped: 1,
             ..Outcome::done(1)
         }
     );
@@ -99,7 +185,7 @@ fn skipped_cut_survives_paste_link_until_the_move() -> AppResult<()> {
     assert_eq!(
         out,
         Outcome {
-            failed: 1,
+            skipped: 1,
             ..Outcome::done(1)
         }
     );
@@ -148,7 +234,10 @@ fn conflict_and_partial_retry() -> AppResult<()> {
             Ok(Choice::Skip)
         }),
     )?;
-    assert_eq!((out.completed, out.failed, out.uncertain), (1, 1, 0));
+    assert_eq!(
+        (out.completed, out.skipped, out.failed, out.uncertain),
+        (1, 1, 0, 0)
+    );
     let message = ops.show_paste_report(&out).unwrap_err();
     assert!(
         message.contains("已跳过重名项") && message.contains("A.txt") && message.contains("B.txt")
@@ -485,8 +574,18 @@ fn uncertain_cut_excludes_current_but_keeps_unexecuted_suffix() -> AppResult<()>
         },
     )?;
     assert_eq!(
-        (result.completed, result.uncertain, result.failed),
-        (0, 1, 1)
+        (
+            result.completed,
+            result.uncertain,
+            result.failed,
+            result.unattempted
+        ),
+        (0, 1, 0, 1)
+    );
+    assert!(
+        ops.show_paste_report(&result)
+            .unwrap_err()
+            .contains("未尝试：上一项结果未确认")
     );
     assert!(
         a.valid()
@@ -754,6 +853,7 @@ fn revoked_after_first_commit() -> AppResult<()> {
         test_policy(&|_| panic!("unexpected prompt")),
     )?;
     assert!(outcome.cancelled && outcome.completed == 1 && ops.offer().is_err());
+    assert_eq!((outcome.unattempted, outcome.failed), (1, 0));
     assert!(b.valid() && !root.join("target/B.txt").exists());
     assert!(same(&a, &Bound::capture(&root.join("target/A.txt"))?));
     Ok(())

@@ -22,6 +22,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -108,7 +109,14 @@ const IMAGE_BYTES: usize = 64 << 20;
 struct Cached {
     value: Loaded,
     serial: u64,
-    reload: bool,
+    reload: Reload,
+}
+
+#[derive(Clone, Copy)]
+enum Reload {
+    Idle,
+    Now,
+    Retry { at: Instant, step: usize },
 }
 
 enum Request {
@@ -145,7 +153,8 @@ pub struct Images {
     bytes: usize,
     serial: u64,
     visible: HashSet<Key>,
-    retry: bool,
+    queue_full: bool,
+    next_retry: Option<Instant>,
     sources: Vec<Bound>,
     generation: Arc<AtomicU64>,
     thumbnails: Arc<AtomicBool>,
@@ -254,8 +263,37 @@ impl Images {
             bytes: 0,
             serial: 0,
             visible: HashSet::new(),
-            retry: false,
+            queue_full: false,
+            next_retry: None,
         })
+    }
+
+    // A stock-only canvas may supply its own artwork at projected cache
+    // keys. Never let a sample mask a real listing or a pending Shell reply.
+    pub(crate) fn cache_sample(&mut self, id: usize, px: i32, image: &Image) {
+        let key = (id, px);
+        if self.tx.is_some() || !self.sources.is_empty() || self.ready.contains_key(&key) {
+            return;
+        }
+        if self.bytes >= IMAGE_BYTES {
+            self.reclaim();
+        }
+        let value = Loaded {
+            key,
+            image: Some(image.clone()),
+            badge: Default::default(),
+            kind: Kind::Icon,
+        };
+        self.bytes += value.bytes();
+        self.serial += 1;
+        self.ready.insert(
+            key,
+            Cached {
+                value,
+                serial: self.serial,
+                reload: Reload::Idle,
+            },
+        );
     }
 
     // One pinned folder in the copy-only sample. No per-file handler,
@@ -275,7 +313,7 @@ impl Images {
             Cached {
                 value,
                 serial: 1,
-                reload: false,
+                reload: Reload::Idle,
             },
         );
         Ok(images)
@@ -373,7 +411,8 @@ impl Images {
             bytes: 0,
             serial: 0,
             visible: HashSet::new(),
-            retry: false,
+            queue_full: false,
+            next_retry: None,
         })
     }
 
@@ -382,7 +421,8 @@ impl Images {
     fn cancel_requests(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.pending.clear();
-        self.retry = false;
+        self.queue_full = false;
+        self.next_retry = None;
     }
 
     // A fresh Shell read invalidates jobs, not the pixels currently on screen.
@@ -399,7 +439,7 @@ impl Images {
             bin.rebind(&self.sources);
         }
         for cached in self.ready.values_mut() {
-            cached.reload = true;
+            cached.reload = Reload::Now;
         }
     }
 
@@ -432,11 +472,27 @@ impl Images {
         self.sources = sources;
     }
 
+    fn request(&mut self, key: Key) {
+        if let Some(entry) = self.ready.get(&key) {
+            match entry.reload {
+                Reload::Idle => return,
+                Reload::Now => {}
+                Reload::Retry { at, .. } => {
+                    // A previously hidden or remapped row may be visible again.
+                    if self.visible.contains(&key) && !self.pending.contains(&key) {
+                        self.wake_at(at);
+                    }
+                    return;
+                }
+            }
+        }
+        self.enqueue(key);
+    }
+
     // Bound all work ahead of the one STA, including decoded results that
     // have not been installed yet. A full queue never blocks window input.
-    fn request(&mut self, key: Key) {
+    fn enqueue(&mut self, key: Key) {
         if self.pending.len() >= MAX_JOBS
-            || self.ready.get(&key).is_some_and(|entry| !entry.reload)
             || self.pending.contains(&key)
             || (self.ready.len() + self.pending.len() >= MAX_IMAGES
                 && !self.ready.contains_key(&key))
@@ -474,7 +530,7 @@ impl Images {
                 }
                 // Superseded jobs can still be in the worker's queue even
                 // after pending was cleared by a directory change.
-                Err(TrySendError::Full(_)) => self.retry = true,
+                Err(TrySendError::Full(_)) => self.queue_full = true,
                 Err(TrySendError::Disconnected(_)) => {}
             }
         }
@@ -534,8 +590,66 @@ impl Images {
         }
     }
 
+    fn wake_at(&mut self, at: Instant) {
+        self.next_retry = Some(self.next_retry.map_or(at, |next| next.min(at)));
+    }
+
+    fn missing(&mut self, key: Key, now: Instant) -> Reload {
+        if let Some(bin) = &mut self.bin
+            && bin.row == Some(key.0)
+        {
+            bin.force = true;
+            return Reload::Idle;
+        }
+        let step = match self.ready.get(&key) {
+            Some(old) if old.value.image.is_some() => return Reload::Idle,
+            Some(Cached {
+                reload: Reload::Retry { step, .. },
+                ..
+            }) => step + 1,
+            _ => 0,
+        };
+        const DELAYS: [Duration; 2] = [Duration::from_millis(300), Duration::from_secs(2)];
+        let Some(delay) = DELAYS.get(step) else {
+            return Reload::Idle;
+        };
+        let at = now + *delay;
+        self.wake_at(at);
+        Reload::Retry { at, step }
+    }
+
+    // The existing image timer can dispatch a retry directly, without a
+    // paint. Deadlines belong to cached versions, not reusable row numbers.
+    fn retry_visible(&mut self, now: Instant) {
+        if self.next_retry.is_none_or(|at| at > now) || self.pending.len() >= MAX_JOBS {
+            return;
+        }
+        let mut next = None;
+        let mut due = Vec::new();
+        for (&key, entry) in &self.ready {
+            if let Reload::Retry { at, .. } = entry.reload
+                && self.visible.contains(&key)
+                && !self.pending.contains(&key)
+            {
+                if at <= now && due.len() < MAX_JOBS - self.pending.len() {
+                    due.push(key);
+                } else {
+                    next = Some(next.map_or(at, |t: Instant| t.min(at)));
+                }
+            }
+        }
+        self.next_retry = next;
+        for key in due {
+            self.enqueue(key);
+        }
+    }
+
     pub fn poll(&mut self) -> bool {
-        let mut changed = std::mem::take(&mut self.retry);
+        self.poll_at(Instant::now())
+    }
+
+    fn poll_at(&mut self, now: Instant) -> bool {
+        let mut changed = std::mem::take(&mut self.queue_full);
         let saturated = self.pending.len() == MAX_JOBS;
         while let Ok((epoch, reply)) = self.rx.try_recv() {
             if epoch != self.generation.load(Ordering::Relaxed) {
@@ -558,15 +672,11 @@ impl Images {
             if !self.pending.remove(&entry.key) {
                 continue;
             }
-            // Retry a missing resource on the next sweep, not every paint.
+            let mut reload = Reload::Idle;
             if entry.image.is_none() {
-                if let Some(bin) = &mut self.bin
-                    && bin.row == Some(entry.key.0)
-                {
-                    bin.force = true;
-                }
+                reload = self.missing(entry.key, now);
                 if let Some(old) = self.ready.get_mut(&entry.key) {
-                    old.reload = false;
+                    old.reload = reload;
                     continue;
                 }
             }
@@ -579,7 +689,7 @@ impl Images {
             }
             if let Some(old) = self.ready.get_mut(&entry.key) {
                 if self.bytes - old.value.bytes() + entry.bytes() > IMAGE_BYTES {
-                    old.reload = false;
+                    old.reload = Reload::Idle;
                     continue;
                 }
                 self.bytes -= old.value.bytes();
@@ -600,12 +710,13 @@ impl Images {
                 Cached {
                     value: entry,
                     serial: self.serial,
-                    reload: false,
+                    reload,
                 },
             );
             changed = true;
         }
         self.poll_bin();
+        self.retry_visible(now);
         // A whole refresh batch may fail without changing any pixel. In
         // that case prepare() still has to submit the next visible batch.
         changed || (saturated && self.pending.len() < MAX_JOBS)
@@ -667,7 +778,8 @@ fn a_late_thumbnail_cannot_clear_a_new_request_or_overwrite_new_pixels() {
         bytes: 0,
         serial: 0,
         visible: HashSet::new(),
-        retry: false,
+        queue_full: false,
+        next_retry: None,
         tx: Some(tx),
         rx,
         generation: Arc::new(AtomicU64::new(0)),

@@ -2,7 +2,8 @@
 //! keyboard, IME, checked-state and accessibility behavior. Only Save returns
 //! a draft; the owner is responsible for persistence and reflow.
 use super::{
-    LabelStyle, MenuEntry, MenuMaterial, MenuNode, MenuScope, Preferences, catalog::Directory,
+    Design, LabelStyle, MenuEntry, MenuMaterial, MenuNode, MenuScope, Preferences,
+    catalog::Directory, frame, theme,
 };
 use crate::{AppResult, menu::Mode, model::IconSize, shell::error};
 use std::cell::{Cell, RefCell};
@@ -35,7 +36,10 @@ const SAVE: i32 = IDOK.0;
 const CANCEL: i32 = IDCANCEL.0;
 const APPEAR: i32 = 10;
 const MENUS: i32 = 11;
+const FIRST_DESIGN: i32 = 14;
+const LAST_DESIGN: i32 = FIRST_DESIGN + Design::ALL.len() as i32 - 1;
 const DAY: i32 = 20;
+const _: () = assert!(LAST_DESIGN < DAY);
 const NATIVE: i32 = 22;
 const DEFAULT_BG: i32 = 24;
 const GLASS: i32 = 27;
@@ -51,6 +55,7 @@ const POINTS: i32 = 44;
 const FAMILY_TITLE: i32 = 45;
 const POINTS_TITLE: i32 = 46;
 const PLATE_TITLE: i32 = 47;
+const WALLPAPER_BLUR: i32 = 48;
 const SCOPE: i32 = 50;
 const SEARCH: i32 = 51;
 const RESET: i32 = 52;
@@ -88,6 +93,7 @@ fn label(id: i32) -> &'static str {
     match id {
         APPEAR => "外观",
         MENUS => "右键菜单",
+        FIRST_DESIGN..=LAST_DESIGN => Design::ALL[(id - FIRST_DESIGN) as usize].label(),
         DAY..=NATIVE => MODES[(id - DAY) as usize].1,
         DEFAULT_BG..=GLASS => MATERIALS[(id - DEFAULT_BG) as usize].1,
         SYSTEM..=LARGE => SIZES[(id - SYSTEM) as usize].1,
@@ -95,6 +101,7 @@ fn label(id: i32) -> &'static str {
         BADGES => "显示角标",
         CHECKS => "显示复选框",
         SHOW_LABELS => "显示图标文字",
+        WALLPAPER_BLUR => "实时模糊壁纸",
         FAMILY_TITLE => "字体",
         POINTS_TITLE => "字号",
         PLATE_TITLE => "底色",
@@ -111,14 +118,17 @@ fn label(id: i32) -> &'static str {
 }
 
 fn appearance() -> impl Iterator<Item = i32> {
-    [APPEAR, MENUS]
-        .into_iter()
+    // Shift+Tab from the initial page tab reaches the design picker. Tab
+    // still leads straight to that page's first setting.
+    (FIRST_DESIGN..=LAST_DESIGN)
+        .chain([APPEAR, MENUS])
         .chain(DAY..=NATIVE)
         .chain(DEFAULT_BG..=GLASS)
         .chain(SYSTEM..=LARGE)
         .chain([BADGES, CHECKS, SHOW_LABELS])
         .chain([FAMILY_TITLE, FAMILY, POINTS_TITLE, POINTS, PLATE_TITLE])
         .chain(PLAIN..=DARK)
+        .chain([WALLPAPER_BLUR])
 }
 
 fn controls() -> impl Iterator<Item = i32> {
@@ -152,11 +162,13 @@ fn invalidate(hwnd: HWND) {
 
 struct Dialog {
     hwnd: HWND,
+    caption: frame::CaptionDrag,
     directory: Directory,
     draft: RefCell<Preferences>,
     fonts: fonts::Families,
     dropdown: Cell<Option<(i32, usize)>>,
     look: RefCell<Look>,
+    motion: theme::Controls,
     menus: Cell<bool>,
     rebuilding: Cell<bool>,
     rows: RefCell<Vec<tree::Row>>,
@@ -191,15 +203,17 @@ fn open(
         .ok()
         .map_err(error)?;
     }
-    let look = Look::new(place.layout, &current.label_font)?;
+    let look = Look::new(place.layout.styled(current.design), &current.label_font)?;
     let fonts = fonts::Families::load(current.label_font.family.as_deref())?;
     let hwnd = place.create(owner)?;
     let dialog = Box::new(Dialog {
         hwnd,
+        caption: frame::CaptionDrag::default(),
         draft: RefCell::new(current.clone()),
         fonts,
         dropdown: Cell::default(),
         directory,
+        motion: theme::Controls::new(hwnd, look.contrast),
         look: RefCell::new(look),
         menus: Cell::new(false),
         rebuilding: Cell::new(false),
@@ -234,6 +248,8 @@ fn open(
 
 impl Drop for Dialog {
     fn drop(&mut self) {
+        self.caption.stop(self.hwnd);
+        self.motion.stop();
         unsafe {
             if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) == (self as *const Self) as isize {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -246,7 +262,7 @@ impl Drop for Dialog {
 
 impl Dialog {
     fn add(&self, class: PCWSTR, id: i32, style: WINDOW_STYLE) -> AppResult<HWND> {
-        unsafe {
+        let h = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class,
@@ -261,8 +277,12 @@ impl Dialog {
                 Some(GetModuleHandleW(None).map_err(error)?.into()),
                 None,
             )
-            .map_err(error)
+            .map_err(error)?
+        };
+        if matches!(id, FAMILY | POINTS | SCOPE) {
+            theme::style_combo(h);
         }
+        Ok(h)
     }
 
     fn controls(&self, p: &Preferences) -> AppResult<()> {
@@ -279,6 +299,7 @@ impl Dialog {
                 }
                 APPEAR => !menus,
                 MENUS => menus,
+                FIRST_DESIGN..=LAST_DESIGN => p.design == Design::ALL[(id - FIRST_DESIGN) as usize],
                 DAY..=NATIVE => p.mode == MODES[(id - DAY) as usize].0,
                 DEFAULT_BG..=GLASS => p.material == MATERIALS[(id - DEFAULT_BG) as usize].0,
                 SYSTEM..=LARGE => p.size == SIZES[(id - SYSTEM) as usize].0,
@@ -286,6 +307,7 @@ impl Dialog {
                 BADGES => p.badges,
                 CHECKS => p.checkboxes,
                 SHOW_LABELS => p.show_labels,
+                WALLPAPER_BLUR => p.wallpaper_blur,
                 _ => false,
             };
             let kind = if id >= BADGES {
@@ -296,7 +318,16 @@ impl Dialog {
             let mut style = WINDOW_STYLE((kind | BS_PUSHLIKE) as u32);
             if matches!(
                 id,
-                APPEAR | DAY | DEFAULT_BG | SYSTEM | PLAIN | BADGES | CHECKS | SHOW_LABELS
+                FIRST_DESIGN
+                    | APPEAR
+                    | DAY
+                    | DEFAULT_BG
+                    | SYSTEM
+                    | PLAIN
+                    | BADGES
+                    | CHECKS
+                    | SHOW_LABELS
+                    | WALLPAPER_BLUR
             ) {
                 style |= WS_GROUP;
             }
@@ -347,14 +378,29 @@ impl Dialog {
         )?;
         self.add(WC_BUTTON, CANCEL, WS_TABSTOP)?;
         self.arrange()?;
+        self.recolor();
         self.page(menus)
     }
 
     fn arrange(&self) -> AppResult<()> {
-        let (layout, font) = {
-            let look = self.look.borrow();
-            (look.layout, look.body.0)
+        // Use the actual client on fractional scales. Keep old fonts
+        // alive until all children have received WM_SETFONT.
+        let mut client = RECT::default();
+        unsafe { GetClientRect(self.hwnd, &mut client) }.map_err(error)?;
+        let dpi = self.look.borrow().layout.dpi;
+        let layout =
+            Layout::fit(dpi, client.right, client.bottom).styled(self.draft.borrow().design);
+        self.motion.set_design(layout.design);
+        let _old = if dpi != layout.dpi {
+            Some(
+                self.look
+                    .replace(Look::new(layout, &self.draft.borrow().label_font)?),
+            )
+        } else {
+            self.look.borrow_mut().layout = layout;
+            None
         };
+        let font = self.look.borrow().body.0;
         for id in controls() {
             let ctrl = child(self.hwnd, id);
             let r = layout.scale(layout.at(id));
@@ -369,7 +415,6 @@ impl Dialog {
                     send(ctrl, TVM_SETINDENT, layout.px(18) as usize, 0);
                 }
                 SCOPE | FAMILY | POINTS => {
-                    send(ctrl, CB_SETITEMHEIGHT, usize::MAX, (height - 6) as isize);
                     if id != SCOPE {
                         send(ctrl, CB_SETMINVISIBLE, 12, 0);
                     }
@@ -395,6 +440,12 @@ impl Dialog {
                 )
                 .map_err(error)?;
                 if matches!(id, SCOPE | FAMILY | POINTS) {
+                    send(
+                        ctrl,
+                        CB_SETITEMHEIGHT,
+                        usize::MAX,
+                        (height - 6).max(1) as isize,
+                    );
                     // Windows may enforce a smaller closed height than the
                     // requested selection field, especially on classic themes.
                     let mut actual = RECT::default();
@@ -413,28 +464,76 @@ impl Dialog {
                 }
             }
         }
+        frame::arrange(self.hwnd, layout.dpi)?;
         if self.menus.get() {
             self.layout_tree()?;
         }
+        self.select();
         invalidate(self.hwnd);
         Ok(())
+    }
+
+    fn recolor(&self) {
+        let a = self.look.borrow().palette();
+        invalidate(child(self.hwnd, frame::CLOSE));
+        let tree = child(self.hwnd, TREE);
+        send(tree, TVM_SETBKCOLOR, 0, theme::rgb(a.paper).0 as isize);
+        send(tree, TVM_SETTEXTCOLOR, 0, theme::rgb(a.ink).0 as isize);
+        // The picker itself and the footer keep their hit rectangles when
+        // changing designs. Moving other HWNDs won't invalidate these.
+        invalidate(self.hwnd);
+        for id in controls() {
+            invalidate(child(self.hwnd, id));
+        }
+    }
+
+    fn change_design(&self, id: i32) -> AppResult<()> {
+        let next = Design::ALL[(id - FIRST_DESIGN) as usize];
+        let layout = self.look.borrow().layout;
+        if layout.design == next {
+            return Ok(());
+        }
+        // Only this rail has the same geometry across layouts.
+        // Continue from its displayed lens, even on a mid-flight reversal.
+        let mut r = layout.scale(layout.at(id));
+        let lens = self.motion.indicator(id, r);
+        r.left += (lens.center - lens.width / 2.).round() as i32;
+        r.right = r.left + lens.width.round() as i32;
+        self.motion.set_design(next);
+        self.motion.select(FIRST_DESIGN..=LAST_DESIGN, r, false);
+        self.draft.borrow_mut().design = next;
+        // Do not rebuild the controls or the menu tree: the native cursor,
+        // search composition, expanded branches and unsaved edits stay put.
+        self.arrange()?;
+        self.show_control(WALLPAPER_BLUR);
+        self.recolor();
+        Ok(())
+    }
+
+    fn show_control(&self, id: i32) {
+        let menus = self.menus.get();
+        let visible = match id {
+            DAY..=PLATE_TITLE => !menus,
+            WALLPAPER_BLUR => {
+                let design = self.look.borrow().layout.design;
+                !menus && design.capabilities().wallpaper_blur
+            }
+            SCOPE..=TREE | NEW_FOLDER..=MORE => menus,
+            NOTICE | RESTORE => false,
+            _ => true,
+        };
+        unsafe {
+            let _ = ShowWindow(
+                child(self.hwnd, id),
+                if visible { SW_SHOWNA } else { SW_HIDE },
+            );
+        }
     }
 
     fn page(&self, menus: bool) -> AppResult<()> {
         self.menus.set(menus);
         for id in controls() {
-            let visible = match id {
-                DAY..=PLATE_TITLE => !menus,
-                SCOPE..=TREE | NEW_FOLDER..=MORE => menus,
-                NOTICE | RESTORE => false,
-                _ => true,
-            };
-            unsafe {
-                let _ = ShowWindow(
-                    child(self.hwnd, id),
-                    if visible { SW_SHOWNA } else { SW_HIDE },
-                );
-            }
+            self.show_control(id);
         }
         if menus {
             self.refresh_tree()?;
@@ -453,9 +552,35 @@ impl Dialog {
         }
     }
 
+    fn select(&self) {
+        let layout = self.look.borrow().layout;
+        for ids in [
+            FIRST_DESIGN..=LAST_DESIGN,
+            APPEAR..=MENUS,
+            DAY..=NATIVE,
+            DEFAULT_BG..=GLASS,
+            SYSTEM..=LARGE,
+            PLAIN..=DARK,
+        ] {
+            if let Some(id) = ids.clone().find(|&id| checked(self.hwnd, id)) {
+                let enabled = unsafe { IsWindowEnabled(child(self.hwnd, id)) }.as_bool();
+                let r = layout.scale(layout.at(id));
+                if layout.sidebar() && matches!(id, APPEAR | MENUS) {
+                    self.motion.select_side(ids, r, enabled);
+                } else {
+                    self.motion.select(ids, r, enabled);
+                }
+            }
+        }
+        for id in [BADGES, CHECKS, SHOW_LABELS, WALLPAPER_BLUR] {
+            self.motion.toggle(id, checked(self.hwnd, id), true);
+        }
+    }
+
     fn command(&self, id: i32, code: u32) -> AppResult<()> {
         match (id, code) {
             (SAVE | CANCEL, BN_CLICKED) => self.finish(id == SAVE),
+            (FIRST_DESIGN..=LAST_DESIGN, BN_CLICKED) => self.change_design(id)?,
             (APPEAR | MENUS, BN_CLICKED) if self.menus.get() != (id == MENUS) => {
                 self.page(id == MENUS)?
             }
@@ -463,15 +588,18 @@ impl Dialog {
                 let mode = MODES[(id - DAY) as usize].0;
                 self.draft.borrow_mut().mode = mode;
                 self.update_materials(mode);
+                invalidate(self.hwnd);
             }
             (DEFAULT_BG..=GLASS, BN_CLICKED) if self.draft.borrow().mode != Mode::Native => {
                 self.draft.borrow_mut().material = MATERIALS[(id - DEFAULT_BG) as usize].0;
+                invalidate(self.hwnd);
                 for id in DAY..NATIVE {
                     invalidate(child(self.hwnd, id));
                 }
             }
             (SYSTEM..=LARGE, BN_CLICKED) => {
-                self.draft.borrow_mut().size = SIZES[(id - SYSTEM) as usize].0
+                self.draft.borrow_mut().size = SIZES[(id - SYSTEM) as usize].0;
+                invalidate(self.hwnd);
             }
             (PLAIN..=DARK, BN_CLICKED) => {
                 self.draft.borrow_mut().label_style = LABELS[(id - PLAIN) as usize].0;
@@ -479,6 +607,9 @@ impl Dialog {
             }
             (BADGES, BN_CLICKED) => self.draft.borrow_mut().badges = checked(self.hwnd, BADGES),
             (CHECKS, BN_CLICKED) => self.draft.borrow_mut().checkboxes = checked(self.hwnd, CHECKS),
+            (WALLPAPER_BLUR, BN_CLICKED) => {
+                self.draft.borrow_mut().wallpaper_blur = checked(self.hwnd, id);
+            }
             (SHOW_LABELS, BN_CLICKED) => {
                 let visible = checked(self.hwnd, SHOW_LABELS);
                 self.draft.borrow_mut().show_labels = visible;
@@ -513,12 +644,18 @@ impl Dialog {
             }
             _ => {}
         }
+        if code == BN_CLICKED
+            && matches!(id, APPEAR..=MENUS | DAY..=GLASS | SYSTEM..=SHOW_LABELS | WALLPAPER_BLUR)
+        {
+            self.select();
+        }
         Ok(())
     }
 
     fn finish(&self, save: bool) {
         if self.answer.get().is_none() {
             self.answer.set(Some(save));
+            self.caption.stop(self.hwnd);
             // A synchronous close can arrive inside GetMessageW.
             unsafe {
                 let _ = PostMessageW(None, WM_NULL, WPARAM(0), LPARAM(0));
@@ -583,7 +720,9 @@ impl Dialog {
                     _ => {}
                 }
                 if (msg.hwnd == self.hwnd || IsChild(self.hwnd, msg.hwnd).as_bool())
-                    && (self.shortcut(&msg) || IsDialogMessageW(self.hwnd, &msg).as_bool())
+                    && (self.caption.filter(self.hwnd, &msg)
+                        || self.shortcut(&msg)
+                        || IsDialogMessageW(self.hwnd, &msg).as_bool())
                 {
                     continue;
                 }
@@ -608,10 +747,14 @@ impl Dialog {
     fn dpi_changed(&self, dpi: u32, suggested: RECT) -> AppResult<()> {
         self.cancel_drag();
         let place = Placement::monitor(Some((dpi, suggested)))?;
-        let old = self
-            .look
-            .replace(Look::new(place.layout, &self.draft.borrow().label_font)?);
-        let r = place.area;
+        let Some(r) = self.caption.resized(place.area, place.layout.dpi) else {
+            return Ok(());
+        };
+        let old = {
+            let p = self.draft.borrow();
+            self.look
+                .replace(Look::new(place.layout.styled(p.design), &p.label_font)?)
+        };
         unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -634,7 +777,31 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Dialog;
         if let Some(d) = ptr.as_ref() {
+            if d.motion.message(msg, w) {
+                d.caption.frame(hwnd, &d.motion);
+                return LRESULT(0);
+            }
+            if d.caption
+                .message(hwnd, msg, w, l, &d.motion, || d.look.borrow().layout.dpi)
+            {
+                return LRESULT(0);
+            }
             match msg {
+                WM_SYSCOLORCHANGE if d.look.borrow().contrast => d.recolor(),
+                WM_SETTINGCHANGE => {
+                    let contrast = theme::high_contrast();
+                    d.motion.preferences(contrast);
+                    d.caption.request_frame(hwnd, &d.motion);
+                    if d.look.borrow().contrast != contrast {
+                        d.look.borrow_mut().contrast = contrast;
+                        d.recolor();
+                    }
+                }
+                WM_NCHITTEST => return frame::hit(hwnd, l, d.look.borrow().layout.dpi),
+                WM_COMMAND if w.0 == frame::CLOSE as usize => {
+                    d.finish(false);
+                    return LRESULT(0);
+                }
                 WM_CLOSE => {
                     d.finish(false);
                     return LRESULT(0);
@@ -688,24 +855,51 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     if let Err(e) = d.dpi_changed((w.0 & 0xffff) as u32, *(l.0 as *const RECT)) {
                         d.failed(e);
                     }
+                    d.caption.request_frame(hwnd, &d.motion);
                     return LRESULT(0);
                 }
+                WM_WINDOWPOSCHANGED if let Some((dpi, area)) = d.caption.retry_size(hwnd) => {
+                    let result = DefWindowProcW(hwnd, msg, w, l);
+                    if let Err(e) = d.dpi_changed(dpi, area) {
+                        d.failed(e);
+                    }
+                    return result;
+                }
                 WM_ERASEBKGND => return LRESULT(1),
-                WM_CTLCOLORSTATIC
+                theme::COMBO | theme::COMBO_HOT => {
+                    let h = HWND(w.0 as _);
+                    if [SCOPE, FAMILY, POINTS]
+                        .into_iter()
+                        .any(|id| child(hwnd, id) == h)
+                    {
+                        return LRESULT(d.look.borrow().combo(
+                            h,
+                            HDC(l.0 as _),
+                            msg == theme::COMBO_HOT,
+                        ) as isize);
+                    }
+                }
+                WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT
                     if matches!(
                         GetDlgCtrlID(HWND(l.0 as _)),
-                        NOTICE | FAMILY_TITLE..=PLATE_TITLE
+                        NOTICE | SEARCH | FAMILY_TITLE..=PLATE_TITLE
                     ) =>
                 {
                     let dc = HDC(w.0 as _);
-                    SetBkColor(dc, COLORREF(GetSysColor(COLOR_WINDOW)));
+                    let a = d.look.borrow().palette();
+                    let paper = theme::rgb(a.paper);
+                    SetBkColor(dc, paper);
+                    SetDCBrushColor(dc, paper);
                     let ctrl = HWND(l.0 as _);
-                    if ctrl == child(hwnd, NOTICE) {
-                        SetTextColor(dc, d.look.borrow().note_color());
-                    } else if IsWindowEnabled(ctrl).as_bool() {
-                        SetTextColor(dc, d.look.borrow().ink());
-                    }
-                    return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+                    let ink = if !IsWindowEnabled(ctrl).as_bool() {
+                        a.disabled
+                    } else if ctrl == child(hwnd, NOTICE) {
+                        a.muted
+                    } else {
+                        a.ink
+                    };
+                    SetTextColor(dc, theme::rgb(ink));
+                    return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
                 }
                 WM_PAINT | WM_PRINTCLIENT => {
                     let mut ps = PAINTSTRUCT::default();

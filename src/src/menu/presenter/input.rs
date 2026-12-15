@@ -8,7 +8,8 @@ use super::{
 };
 use crate::{
     AppResult,
-    model::{Point, Rect},
+    menu::shortcuts,
+    model::{Mods, Point, Rect},
     screens::{Layout, Monitor},
     shell::error,
 };
@@ -228,22 +229,11 @@ impl<'a> Session<'a> {
         }
         // Only dispatch a unique, provider-bound accelerator. A Shell label
         // is not authority to bind a key. Highlighting overrides the default.
-        let shift = down(VK_SHIFT);
-        let binding = match (system, ctrl, alt, key) {
-            (false, false, false, VK_F2) if !shift => Some("F2"),
-            (_, true, true, VK_V) if !shift => Some("Ctrl+Alt+V"),
-            (false, true, false, VK_Z) if !shift => Some("Ctrl+Z"),
-            (false, true, false, VK_Y) if !shift => Some("Ctrl+Y"),
-            (false, true, false, VK_C) => Some("Ctrl+C"),
-            (false, true, false, VK_X) => Some("Ctrl+X"),
-            (false, true, false, VK_V) => Some("Ctrl+V"),
-            (_, true, true, VK_M) => Some("Ctrl+Alt+M"),
-            (_, false, true, VK_RETURN) => Some("Alt+Enter"),
-            (false, false, false, VK_DELETE) => Some("Del"),
-            (false, false, false, VK_F5) => Some("F5"),
-            _ => None,
+        let keys = Mods {
+            ctrl,
+            shift: down(VK_SHIFT),
         };
-        if let Some(shortcut) = binding {
+        if let Some(shortcut) = shortcuts::popup(key, keys, alt, system) {
             if panel.rows.iter().any(|r| r.folder) {
                 if let Some(command) = folder_command(&panel.rows, shortcut) {
                     return Ok(Break(Some(command)));

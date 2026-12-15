@@ -8,11 +8,12 @@ use std::{
     os::windows::{
         ffi::OsStringExt,
         fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
     },
     path::{Path, PathBuf},
 };
 use windows::{
-    Win32::{Storage::FileSystem::*, System::Registry::*},
+    Win32::{Foundation::HANDLE, Storage::FileSystem::*, System::Registry::*},
     core::HSTRING,
 };
 
@@ -127,24 +128,31 @@ impl Kind {
             fs::create_dir(path)?;
             Ok(None)
         } else {
-            File::options()
-                .write(true)
-                .create_new(true)
-                .share_mode(FILE_SHARE_READ.0)
-                .open(path)
-                .map(Some)
+            with_optional_delete(|access| new_file(path, access)).map(Some)
         }
     }
     pub fn create(self, root: &Bound) -> AppResult<Bound> {
-        self.create_with(root, |p| self.allocate(p))
+        self.create_with(
+            root,
+            |p| self.allocate(p),
+            |file, source| {
+                if let Some(mut source) = source {
+                    io::copy(&mut source, file)?;
+                } else {
+                    file.write_all(self.initial())?;
+                }
+                file.flush()
+            },
+        )
     }
     fn create_with(
         self,
         root: &Bound,
         mut allocate: impl FnMut(&Path) -> io::Result<Option<File>>,
+        initialize: impl FnOnce(&mut File, Option<File>) -> io::Result<()>,
     ) -> AppResult<Bound> {
         let _lease = root.lock_directory()?;
-        let mut source = if let Self::Office(ext) = self {
+        let source = if let Self::Office(ext) = self {
             let path = template(ext).ok_or("Office 模板已不可用")?;
             Some(
                 File::options()
@@ -167,12 +175,21 @@ impl Kind {
                 Err(e) => return Err(failure(e)),
             };
             if let Some(mut file) = file {
-                if let Some(source) = &mut source {
-                    io::copy(source, &mut file).map_err(failure)?;
-                } else {
-                    file.write_all(self.initial()).map_err(failure)?;
+                if let Err(error) = initialize(&mut file, source) {
+                    let reason = failure(error);
+                    // A disposition can be pending until another reader closes.
+                    if discard_partial(file).is_err()
+                        || !path
+                            .symlink_metadata()
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    {
+                        return Err(format!(
+                            "{reason}；可能残留未完成的文件：{}",
+                            path.display()
+                        ));
+                    }
+                    return Err(reason);
                 }
-                file.flush().map_err(failure)?;
                 let created = Bound::capture(&path)?;
                 drop(file);
                 let closed = root.child(&path)?;
@@ -190,6 +207,41 @@ impl Kind {
         Err("没有可用的新名称".into())
     }
 }
+
+fn new_file(path: &Path, access: FILE_ACCESS_RIGHTS) -> io::Result<File> {
+    File::options()
+        .write(true)
+        .access_mode(access.0)
+        .create_new(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(path)
+}
+
+// A directory can allow creation but deny rollback. Only retry a denied
+// request at the same name, before a file has been allocated.
+fn with_optional_delete(
+    mut create: impl FnMut(FILE_ACCESS_RIGHTS) -> io::Result<File>,
+) -> io::Result<File> {
+    match create(FILE_GENERIC_WRITE | DELETE) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => create(FILE_GENERIC_WRITE),
+        result => result,
+    }
+}
+
+// Never close and reopen the writer: another application could have
+// committed its own bytes to the very same file in between.
+fn discard_partial(file: File) -> windows::core::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of_val(&info) as u32,
+        )
+    }
+}
+
 fn failure(e: io::Error) -> String {
     match e.kind() {
         io::ErrorKind::PermissionDenied => "目录或文件无写入权限".into(),
@@ -234,8 +286,7 @@ pub fn rename(root: &Bound, item: &Bound, name: &str) -> AppResult<()> {
     }
     // FileRenameInfo targets the handle we validated, not a future file
     // occupying its path. ReplaceIfExists stays FALSE; never overwrite.
-    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
-    use windows::Win32::Foundation::HANDLE;
+    use std::os::windows::ffi::OsStrExt;
     let file = File::options()
         .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
         .share_mode(FILE_SHARE_READ.0)
@@ -293,13 +344,126 @@ fn denied_create_does_not_try_a_second_name_or_location() -> AppResult<()> {
     let root = Bound::directory(&dir)?;
     for kind in [Kind::Folder, Kind::Text("json")] {
         let mut attempts = Vec::new();
-        let result = kind.create_with(&root, |path| {
-            attempts.push(path.to_owned());
-            Err(io::Error::from_raw_os_error(5))
-        });
+        let result = kind.create_with(
+            &root,
+            |path| {
+                attempts.push(path.to_owned());
+                Err(io::Error::from_raw_os_error(5))
+            },
+            |_, _| unreachable!(),
+        );
         assert!(result.is_err_and(|e| e.contains("权限")));
         assert_eq!(attempts, [dir.join(kind.candidate(1))]);
         assert_eq!(fs::read_dir(&dir).map_err(failure)?.count(), 0);
     }
+    Ok(())
+}
+
+#[test]
+fn interrupted_write_only_rolls_back_the_new_file() -> AppResult<()> {
+    let dir = crate::fixture::fresh_dir("menu-partial")?;
+    let root = Bound::directory(&dir)?;
+    let kind = Kind::Text("json");
+    let existing = dir.join(kind.candidate(1));
+    let next = dir.join(kind.candidate(2));
+    fs::write(&existing, b"keep").map_err(failure)?;
+    let error = kind
+        .create_with(
+            &root,
+            |p| kind.allocate(p),
+            |file, _| {
+                file.write_all(b"{")?;
+                Err(io::Error::other("写入中断"))
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error, "写入中断");
+    assert_eq!(fs::read(&existing).map_err(failure)?, b"keep");
+    assert!(!next.try_exists().map_err(failure)?);
+    assert_eq!(fs::read_dir(&dir).map_err(failure)?.count(), 1);
+    let made = kind.create(&root)?;
+    assert_eq!(Path::new(&made.source), next);
+    assert_eq!(fs::read(next).map_err(failure)?, kind.initial());
+    Ok(())
+}
+
+#[test]
+fn rollback_uses_the_original_writer_while_it_still_excludes_writes() -> AppResult<()> {
+    let dir = crate::fixture::fresh_dir("menu-rollback")?;
+    let root = Bound::directory(&dir)?;
+    let kind = Kind::Text("json");
+    let path = dir.join(kind.candidate(1));
+    let mut lease = None;
+    let error = kind
+        .create_with(
+            &root,
+            |p| kind.allocate(p),
+            |file, _| {
+                file.write_all(b"{")?;
+                // Keeping the writer alive also blocks reopening for DELETE.
+                // Only the original handle can mark this file for removal.
+                lease = Some(file.try_clone()?);
+                assert!(File::options().write(true).open(&path).is_err());
+                Err(io::Error::other("写入中断"))
+            },
+        )
+        .unwrap_err();
+    assert!(error.starts_with("写入中断"));
+    drop(lease);
+    assert!(!path.try_exists().map_err(failure)?);
+    Ok(())
+}
+
+#[cfg(test)]
+fn create_without_delete(path: &Path) -> io::Result<Option<File>> {
+    let mut denied = false;
+    with_optional_delete(|access| {
+        if !denied {
+            assert_eq!(access, FILE_GENERIC_WRITE | DELETE);
+            denied = true;
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        assert_eq!(access, FILE_GENERIC_WRITE);
+        new_file(path, access)
+    })
+    .map(Some)
+}
+
+#[test]
+fn write_permission_alone_still_allows_creation() -> AppResult<()> {
+    let dir = crate::fixture::fresh_dir("menu-write-only")?;
+    let root = Bound::directory(&dir)?;
+    let kind = Kind::Text("json");
+    let item = kind.create_with(&root, create_without_delete, |file, _| {
+        file.write_all(kind.initial())
+    })?;
+    assert_eq!(Path::new(&item.source), dir.join(kind.candidate(1)));
+    assert_eq!(fs::read(&item.source).map_err(failure)?, kind.initial());
+    Ok(())
+}
+
+#[test]
+fn blocked_cleanup_reports_partial_file_without_retrying() -> AppResult<()> {
+    let dir = crate::fixture::fresh_dir("menu-partial-held")?;
+    let root = Bound::directory(&dir)?;
+    let kind = Kind::Text("json");
+    let path = dir.join(kind.candidate(1));
+    let mut reader = None;
+    let error = kind
+        .create_with(&root, create_without_delete, |file, _| {
+            file.write_all(b"{")?;
+            reader = Some(
+                File::options()
+                    .read(true)
+                    .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+                    .open(&path)?,
+            );
+            Err(io::Error::other("写入中断"))
+        })
+        .unwrap_err();
+    drop(reader);
+    assert!(error.contains("写入中断") && error.contains(&path.display().to_string()));
+    assert_eq!(fs::read(&path).map_err(failure)?, b"{");
+    assert_eq!(fs::read_dir(&dir).map_err(failure)?.count(), 1);
     Ok(())
 }

@@ -2,9 +2,10 @@
 //! never see a shelf command. Candidates reach disk only on a real commit.
 use super::*;
 use crate::{
+    animation::motion_enabled,
     menu::containers::{Command, History, Scope},
     model::board::{Board, Intent, Part},
-    shelf::{Layout as Shape, PanelId, Store, Workspace},
+    shelf::{Checkpoint, Layout as Shape, PanelId, Store, Workspace},
 };
 
 mod actions;
@@ -28,8 +29,8 @@ pub(super) struct Context {
 
 pub(super) struct Session {
     store: Store,
-    undo: Vec<Workspace>,
-    redo: Vec<Workspace>,
+    undo: Vec<Checkpoint>,
+    redo: Vec<Checkpoint>,
     wheel: Option<(PanelId, i32)>,
 }
 
@@ -59,38 +60,25 @@ impl Session {
             return Ok(());
         }
         self.store.save(next)?;
+        let checkpoint = Checkpoint::new(before, next);
         match history {
             Some(Command::Undo) => {
-                self.redo.push(before.clone());
+                self.redo.push(checkpoint);
                 self.undo.pop();
             }
             Some(Command::Redo) => {
-                self.undo.push(before.clone());
+                self.undo.push(checkpoint);
                 self.redo.pop();
             }
             _ => {
                 if self.undo.len() == LIMIT {
                     self.undo.remove(0);
                 }
-                self.undo.push(before.clone());
+                self.undo.push(checkpoint);
                 self.redo.clear();
             }
         }
         Ok(())
-    }
-}
-
-fn motion_enabled() -> bool {
-    let mut enabled = 0i32;
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some((&raw mut enabled).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .is_ok()
-            && enabled != 0
     }
 }
 
@@ -218,6 +206,7 @@ impl Surface {
     pub(super) fn stop_shelf(&self) {
         if self.shelf_frame.take().is_some() {
             self.shelf_pulse.stop();
+            self.resume_wallpaper();
         }
     }
 
@@ -263,6 +252,7 @@ impl Surface {
             return;
         };
         let Some(delay) = self.shelf_delay(&state) else {
+            drop(state);
             self.stop_shelf();
             return;
         };
@@ -297,27 +287,31 @@ impl Surface {
             return;
         };
         if self.shelf_delay(&state).is_none() {
+            drop(state);
             self.stop_shelf();
             return;
         }
         let now = Instant::now();
         self.shelf_frame.set(Some(now));
         let mut changed = state.desktop.board.tick(now - last);
-        if let Some(delay) = state.desktop.board.frame_delay() {
-            if !self.shelf_pulse.arm(delay) {
-                self.stop_shelf();
-                state.desktop.board.set_motion(false);
-                changed = true;
-            }
-        } else {
-            self.stop_shelf();
+        let delay = state.desktop.board.frame_delay();
+        let armed = delay.is_some_and(|d| self.shelf_pulse.arm(d));
+        if !armed && delay.is_some() {
+            state.desktop.board.set_motion(false);
+            changed = true;
         }
         if changed {
             state.desktop.sync_board();
         }
         drop(state);
+        if !armed {
+            self.stop_shelf();
+        }
         if changed {
             self.redraw();
+        } else {
+            // Rounding can leave the pose unchanged, with no WM_PAINT.
+            self.resume_wallpaper();
         }
     }
 }

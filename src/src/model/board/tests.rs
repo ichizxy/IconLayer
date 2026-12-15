@@ -2,6 +2,10 @@ use super::*;
 use crate::model::ObjectKey;
 use geometry::{center, rect, w};
 
+mod designs;
+mod liquid;
+mod transitions;
+
 fn items(n: usize) -> Vec<LayoutItem> {
     (0..n)
         .map(|id| LayoutItem {

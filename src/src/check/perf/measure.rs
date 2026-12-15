@@ -1,4 +1,4 @@
-use super::{AppResult, Probe, Report};
+use super::{AppResult, Limit, Probe, Report};
 use crate::{check::INPUT, shell::error};
 use std::{
     cell::Cell,
@@ -187,25 +187,42 @@ impl Trend {
         println!(
             r#"{{"point":"idle_scans","periodic":{periodic},"scheduled":{events},"read_wall_us":{read_us}}}"#
         );
-        report.record("idle",
-            format!(r#"{{"min_s":{seconds},"one_core_pct_max":1,"private_growth_max":16777216,"gdi_growth_max":3,"user_growth_max":3}}"#),
-            format!(r#"{{"elapsed_us":{},"one_core_pct":{cpu:.6},"private_growth":{bytes},"gdi_growth":{gdi},"user_growth":{user},"frames":{frames}}}"#, us(elapsed)),
-            elapsed.as_secs() >= u64::from(seconds) && cpu <= 1. && bytes <= 16 << 20 && gdi <= 3 && user <= 3);
+        let idle_cpu = report.job.tier.idle_cpu;
+        report.record_metrics("idle",
+            format!(r#"{{"min_s":{seconds},"one_core_pct_max":{},"one_core_pct_op":"{}","private_growth_max":16777216,"gdi_growth_max":3,"user_growth_max":3}}"#, idle_cpu.threshold(), idle_cpu.op()),
+            format!(r#"{{"elapsed_us":{},"one_core_pct":{cpu},"private_growth":{bytes},"gdi_growth":{gdi},"user_growth":{user},"frames":{frames}}}"#, us(elapsed)),
+            true,
+            &[
+                Limit::AtLeast(u64::from(seconds)).check("elapsed_s", elapsed.as_secs()),
+                idle_cpu.check("one_core_pct", cpu),
+                Limit::AtMost(16 << 20).check("private_growth", bytes),
+                Limit::AtMost(3).check("gdi_growth", gdi),
+                Limit::AtMost(3).check("user_growth", user),
+            ]);
         let limit = report.job.tier.memory_mib << 20;
-        report.record(
+        report.record_metrics(
             "resources",
             format!(r#"{{"sampled_private_max":{limit},"gdi_max":200,"user_max":200}}"#),
             format!(
                 r#"{{"samples":{},"sampled_private_peak":{},"gdi_peak":{},"user_peak":{}}}"#,
                 self.samples, self.peak.bytes, self.peak.gdi, self.peak.user
             ),
-            self.peak.bytes <= limit && self.peak.gdi <= 200 && self.peak.user <= 200,
+            true,
+            &[
+                Limit::AtMost(limit).check("sampled_private_peak", self.peak.bytes),
+                Limit::AtMost(200).check("gdi_peak", self.peak.gdi),
+                Limit::AtMost(200).check("user_peak", self.peak.user),
+            ],
         );
         Ok(())
     }
 }
 
-fn pump(p: &Probe, deadline: Instant, mut permit: impl FnMut(&MSG) -> bool) -> AppResult<()> {
+pub(super) fn pump(
+    p: &Probe,
+    deadline: Instant,
+    mut permit: impl FnMut(&MSG) -> bool,
+) -> AppResult<()> {
     unsafe {
         let mut m = MSG::default();
         if PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
@@ -347,10 +364,14 @@ impl Trend {
             r#"{{"series":"{name}","columns_us":["post_to_ulw","queue","dispatch_to_draw","draw","ulw"],"rows":{rows:?}}}"#
         );
         let median = if zoom { "null" } else { "16700" };
-        report.record(name,
+        report.record_metrics(name,
             format!(r#"{{"frames":{count},"p50_us_max":{median},"p95_us_max":{limit}}}"#),
             format!(r#"{{"frames":{},"p50_us":{p50},"p95_us":{p95},"peak_us":{},"dispatch_to_draw_p50_us":{},"draw_p50_us":{},"ulw_p50_us":{}}}"#,rows.len(),percentile(&rows,0,100),percentile(&rows,2,50),percentile(&rows,3,50),percentile(&rows,4,50)),
-            rows.len() == count && (zoom || p50 <= 16700) && p95 <= limit);
+            rows.len() == count,
+            &[
+                if zoom { None } else { Limit::AtMost(16700).check("p50_us", p50) },
+                Limit::AtMost(limit).check("p95_us", p95),
+            ]);
         self.checkpoint(name)
     }
 }

@@ -7,12 +7,16 @@ use crate::{
     shelf::{Bindings, Edge, Header, Layout, Panel, PanelId, Placement, Style, TabId, Workspace},
 };
 use std::{collections::HashMap, time::Duration};
+use ui_core::Design;
 
 mod geometry;
 mod gesture;
+mod liquid;
 mod motion;
 
 use gesture::Press;
+use liquid::Release;
+pub(crate) use liquid::{Contact, Transfer};
 use motion::Motion;
 
 /// Paint back to front, then the drop hint and any desktop drag ghosts.
@@ -20,6 +24,7 @@ use motion::Motion;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PanelFrame {
     pub id: PanelId,
+    pub design: Design,
     pub active: TabId,
     pub name: String,
     pub dpi: u32,
@@ -44,6 +49,57 @@ pub(crate) struct PanelFrame {
     pub hot: Option<Part>,
     /// 0..=255, for hover affordances, not panel transparency.
     pub heat: u8,
+    pub paint: TransitionPaint,
+}
+
+/// Outgoing pixels never join hit testing, drag targets or accessibility.
+/// At most one previous viewport, even when cycling rapidly across pages.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TransitionPaint {
+    /// A captured surface joining its new tab. Never a live second panel.
+    pub transfer: Option<Transfer>,
+    /// Magnification footprint and strength, never an extra hit target.
+    pub lens: Option<(Rect, u8)>,
+    /// Detached pill is still giving way to a full header.
+    pub bud: bool,
+    /// Physical left face of a page turn. Survives a swap of live/retired slots.
+    pub turn_left: Option<TabId>,
+    pub slots: Vec<Slot>,
+    /// The island's live miniature strip is artwork, not a file viewport.
+    pub peek: Vec<Slot>,
+    pub tabs: Vec<TabFrame>,
+    pub indicator: Option<Rect>,
+    pub title: Option<Rect>,
+    pub empty: u8,
+    /// 0 = expanded, 255 = capsule. Independent of the semantic fold state.
+    pub closed: u8,
+}
+
+impl TransitionPaint {
+    const STRIP_END: u32 = 96;
+
+    /// Clear neighbouring titles before the active name crosses the strip.
+    pub(crate) fn strip_alpha(&self) -> u32 {
+        Self::STRIP_END.saturating_sub(self.closed.into()) * 255 / Self::STRIP_END
+    }
+
+    pub(crate) fn title_progress(&self) -> u32 {
+        u32::from(self.closed).saturating_sub(Self::STRIP_END) * 255 / (255 - Self::STRIP_END)
+    }
+}
+
+impl PanelFrame {
+    pub(crate) fn artwork(&self) -> impl Iterator<Item = &Slot> {
+        self.paint
+            .slots
+            .iter()
+            .chain(&self.paint.peek)
+            .chain(&self.slots)
+    }
+
+    pub(crate) fn exposed(rect: Rect, above: &[Self]) -> bool {
+        geometry::exposed(rect, above)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +189,7 @@ pub(crate) struct Hint {
 #[derive(Clone, Default)]
 pub(crate) struct Board {
     enabled: bool,
+    design: Design,
     workspace: Workspace,
     bindings: Bindings,
     monitors: Vec<Monitor>,
@@ -171,6 +228,10 @@ impl Board {
 
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub(crate) fn design(&self) -> Design {
+        self.design
     }
 
     pub(crate) fn workspace(&self) -> &Workspace {
@@ -240,7 +301,7 @@ impl Board {
     /// Only a *different listing* needs to throw away old slot identities.
     pub(crate) fn replace(&mut self, mut workspace: Workspace, items: &[LayoutItem]) {
         self.bindings = workspace.refresh(items);
-        self.publish(workspace);
+        self.publish(workspace, None);
     }
 
     pub(crate) fn rebind(&mut self, items: &[LayoutItem]) {
@@ -273,7 +334,7 @@ impl Board {
         }
     }
 
-    fn publish(&mut self, workspace: Workspace) {
+    fn publish(&mut self, workspace: Workspace, release: Option<Release>) {
         self.press = None;
         self.dropping = false;
         if self.workspace != workspace {
@@ -286,7 +347,7 @@ impl Board {
                     .any(|f| f.tabs.iter().any(|t| t.id == *id))
             });
         }
-        self.refresh(false);
+        self.refresh_after(false, release);
     }
 
     fn reset_input(&mut self) {

@@ -10,6 +10,36 @@ const DISPLAY: Visibility = Visibility {
 };
 
 #[test]
+fn automatic_comparison_checks_late_aliases_and_does_not_follow_redirection() -> AppResult<()> {
+    crate::check::isolate();
+    let dir = fixture::fresh_dir("sync")?;
+    let primary = dir.join("primary");
+    let public = dir.join("public");
+    fs::create_dir(&primary).unwrap();
+    fs::create_dir(&public).unwrap();
+    let name = primary.join("one.txt");
+    let alias = dir.join("outside.txt");
+    fs::write(&name, b"first").unwrap();
+    let mut source = Source::isolated(&primary, &public, vec![])?;
+    let before = source.read();
+    assert_eq!(before.len(), 1);
+    if inventory::read(&source.root).is_some() {
+        assert!(source.unchanged(&before, true));
+    }
+    fs::hard_link(&name, &alias).unwrap();
+    fs::write(&alias, b"through alias").unwrap();
+    assert!(!source.unchanged(&before, false));
+    let after = source.read();
+    assert_ne!(after[0].version, before[0].version);
+    fs::write(public.join("new.txt"), b"new").unwrap();
+    assert!(!source.unchanged(&after, true));
+    let both = source.read();
+    source.check_redirect(false, Some(&public))?;
+    assert!(!source.unchanged(&both, true));
+    Ok(())
+}
+
+#[test]
 fn stale_directory_pair_must_not_mask_a_write_through_another_name() -> AppResult<()> {
     let dir = fixture::fresh_dir("sync")?;
     let _lease = Bound::directory(&dir)?.lock_directory()?;

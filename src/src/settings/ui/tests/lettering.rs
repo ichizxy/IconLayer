@@ -243,3 +243,53 @@ fn exercise(owner: HWND) -> AppResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn private_frost_preview() -> AppResult<()> {
+    private_session(|owner| {
+        let d = open(
+            owner,
+            &Preferences::default(),
+            &fixture(),
+            Placement::on(120, layout::rect(0, 0, 1600, 900), None)?,
+        )?;
+        let l = d.look.borrow().layout;
+        let mark = |id| d.motion.indicator(id, l.scale(l.at(id)));
+        let pick = |id| click(child(d.hwnd, id));
+        d.look.borrow_mut().contrast = false;
+        d.motion.test_clock(true, true);
+        let original = preview(&d)?;
+        let start = mark(DAY);
+        pick(DAY + 1);
+        let night = preview(&d)?;
+        assert!(night != original);
+        pick(GLASS);
+        assert!(night != preview(&d)?);
+        pick(LARGE);
+        let large = preview(&d)?;
+        d.motion.test_elapsed(41);
+        let mid = mark(DAY);
+        assert!(mid.center > start.center && mid.velocity > 0.);
+        capture(d.hwnd, "frost-motion-041")?;
+        pick(DAY);
+        assert_eq!(
+            (mid.center, mid.velocity),
+            (mark(DAY).center, mark(DAY).velocity)
+        );
+        pick(SYSTEM + 1);
+        assert!(large != preview(&d)?);
+        d.motion.test_elapsed(12);
+        capture(d.hwnd, "frost-motion-reverse-012")?;
+        d.motion.test_elapsed(1200);
+        assert!(!d.motion.running());
+        assert_eq!(mark(DAY).center, start.center);
+        d.motion.test_clock(false, true);
+        pick(DEFAULT_BG);
+        let small = preview(&d)?;
+        pick(SYSTEM);
+        assert!(small != preview(&d)?);
+        assert!(preview(&d)? == original);
+        assert!(!d.motion.running());
+        Ok(())
+    })
+}

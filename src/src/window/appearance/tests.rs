@@ -84,7 +84,7 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
                 STEP.set(3);
                 // Re-selecting Settings must not create a second editor.
                 SendMessageW(TARGET.get(), tray::OPEN_SETTINGS, None, None);
-                for id in [21, 33, 37, 40, 41, 11] {
+                for id in [15, 21, 33, 37, 40, 41, 11] {
                     click(id)
                 }
                 if let Ok(tree) = GetDlgItem(Some(hwnd), 53) {
@@ -111,9 +111,15 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
                 }
                 click(IDOK.0);
             }
-            4 if checked(21) && checked(33) && checked(37) && !checked(40) && !checked(41) => {
+            4 if checked(15)
+                && checked(21)
+                && checked(33)
+                && checked(37)
+                && !checked(40)
+                && !checked(41) =>
+            {
                 STEP.set(5);
-                for id in [20, 31, 36, 40, 41] {
+                for id in [16, 20, 31, 36, 40, 41] {
                     click(id)
                 }
                 let _ = PostMessageW(
@@ -383,6 +389,8 @@ fn tray_and_menu_apply_cancel_persist_and_exit_in_the_private_editor() -> AppRes
         assert_eq!(app.menu_mode.get(), menu::Mode::Custom);
         let stored = Session::fixture(root.clone()).current();
         assert_eq!(stored.mode, menu::Mode::Custom);
+        assert_eq!(stored.design, Design::Deck);
+        assert_eq!(app.state.borrow().desktop.board.design(), stored.design);
         assert_eq!(stored.label_style, LabelStyle::Dark);
         assert_eq!(app.state.borrow().canvas.label_style, stored.label_style);
         let hidden = menu::default_entries()
@@ -412,6 +420,7 @@ fn tray_and_menu_apply_cancel_persist_and_exit_in_the_private_editor() -> AppRes
         });
         assert_eq!(STEP.get(), 5);
         assert_eq!(app.settings.current(), stored);
+        assert_eq!(app.state.borrow().desktop.board.design(), stored.design);
         assert_eq!(Session::fixture(root.clone()).current(), stored);
         assert_eq!(app.state.borrow().canvas.label_style, stored.label_style);
         app.set_menu_mode(menu::Mode::Native)?;
@@ -439,6 +448,7 @@ fn tray_and_menu_apply_cancel_persist_and_exit_in_the_private_editor() -> AppRes
         changed.bounds.bottom += 1;
         app.resize(changed)?;
         assert_eq!(app.state.borrow().canvas.label_style, stored.label_style);
+        assert_eq!(app.state.borrow().desktop.board.design(), stored.design);
         println!(
             "labels: native -> dark saved, reopened; light cancelled by Esc; dark after undo/redo + F5 (2 items) + canvas rebuild"
         );
@@ -486,8 +496,16 @@ fn settings_write_conflict_keeps_the_render_and_undo_state() -> AppResult<()> {
     crate::check::menus::private(|| {
         let root = crate::fixture::fresh_dir("settings-conflict")?;
         let mut app = app()?;
+        let preview = app.settings.current();
+        assert_eq!(preview.mode, menu::Mode::Native);
+        assert_eq!(preview.size, app.state.borrow().desktop.icon_size());
+        assert_eq!(preview.design, Design::Frost);
+        assert_eq!(app.state.borrow().desktop.board.design(), preview.design);
         app.0.settings = Session::fixture(root.clone());
         let initial = app.settings.current();
+        assert_eq!(initial.design, preview.design);
+        app.paint(None)?;
+        let pixels = app.state.borrow_mut().canvas.dib.image().data;
         let prior = app.state.borrow().desktop.frames();
         let original_mode = app.menu_mode.get();
         let conflicting = Appearance {
@@ -499,6 +517,7 @@ fn settings_write_conflict_keeps_the_render_and_undo_state() -> AppResult<()> {
             &initial,
             Appearance {
                 mode: menu::Mode::Custom,
+                design: Design::Index,
                 size: Some(crate::model::IconSize::Large),
                 label_style: LabelStyle::Light,
                 label_font: crate::text::LabelFont {
@@ -513,6 +532,7 @@ fn settings_write_conflict_keeps_the_render_and_undo_state() -> AppResult<()> {
         );
         assert!(failed.is_err());
         assert_eq!(app.settings.current(), initial);
+        assert_eq!(app.state.borrow().desktop.board.design(), initial.design);
         assert_eq!(app.menu_mode.get(), original_mode);
         assert_eq!(app.state.borrow().canvas.label_style, initial.label_style);
         assert_eq!(app.state.borrow().desktop.label_font(), &initial.label_font);
@@ -522,7 +542,97 @@ fn settings_write_conflict_keeps_the_render_and_undo_state() -> AppResult<()> {
         );
         assert_eq!(app.state.borrow().desktop.frames(), prior);
         assert!(!app.state.borrow().desktop.can_apply(LayoutAction::Undo));
+        app.paint(None)?;
+        assert!(app.state.borrow_mut().canvas.dib.image().data == pixels);
         assert_eq!(Session::fixture(root).current(), conflicting);
         app.check_error()
+    })
+}
+
+#[test]
+fn private_design_restores_before_install_and_updates_the_existing_shelf() -> AppResult<()> {
+    use crate::{
+        settings,
+        shelf::{Layout as Shape, Placement, Store, Workspace},
+    };
+    crate::check::menus::private(|| {
+        let root = crate::fixture::fresh_dir("appearance-design")?;
+        println!("design_dir={}", root.display());
+        let mut app = app()?;
+        Session::fixture(root.clone()).commit(Appearance {
+            design: Design::Deck,
+            ..Default::default()
+        })?;
+        app.0.settings = Session::fixture(root.clone());
+        let mut workspace = Workspace::default();
+        {
+            let mut s = app.state.borrow_mut();
+            s.restore_appearance(&app.settings)?;
+            assert!(!s.desktop.board.enabled());
+            assert_eq!(s.desktop.board.design(), Design::Deck);
+            let id = workspace.create(
+                Shape::Grid,
+                "收藏",
+                Placement {
+                    screen: s.layout.monitors[0].id.clone(),
+                    x: 148,
+                    y: 60,
+                    width: 310,
+                    height: 210,
+                },
+            )?;
+            let style = &mut workspace.panel_mut(id).unwrap().style;
+            style.accent = 0x7b3291;
+            style.radius = 13;
+            style.dark = true;
+            s.install_test_shelf(&root, workspace.clone(), false)?;
+        }
+        let revision = app.state.borrow().desktop.board.revision();
+        let mut last = None;
+        for design in [Design::Deck, Design::Index, Design::Frost, Design::Island] {
+            let before = app.settings.current();
+            if before.design != design {
+                app.apply_settings(
+                    &before,
+                    Appearance {
+                        design,
+                        ..before.clone()
+                    },
+                )?;
+            }
+            assert_eq!(app.settings.in_menu(settings::menu_design), design);
+            assert_eq!(Session::fixture(root.clone()).current().design, design);
+            app.paint(None)?;
+            let mut s = app.state.borrow_mut();
+            let board = &s.desktop.board;
+            assert_eq!(board.revision(), revision);
+            assert_eq!(board.workspace(), &workspace);
+            assert_eq!(board.design(), design);
+            assert_eq!(board.frames()[0].design, design);
+            let image = s.canvas.dib.image();
+            image.save(&root.join(format!("{design:?}.png")))?;
+            assert!(last.as_ref() != Some(&image.data));
+            last = Some(image.data);
+            let monitors = s.layout.monitors.clone();
+            s.desktop.install_board(workspace.clone(), &monitors, true);
+            assert_eq!(s.desktop.board.frames()[0].design, design);
+        }
+        assert!(Store::isolated(&root)?.record().is_none());
+        app.check_error()?;
+        drop(app);
+
+        // The last save used the v1 encoding, where Island has no design line.
+        let mut reopened = self::app()?;
+        reopened.0.settings = Session::fixture(root);
+        reopened
+            .state
+            .borrow_mut()
+            .restore_appearance(&reopened.settings)?;
+        assert_eq!(reopened.settings.current().design, Design::Island);
+        assert_eq!(
+            reopened.state.borrow().desktop.board.design(),
+            Design::Island
+        );
+        reopened.check_error()
     })
 }

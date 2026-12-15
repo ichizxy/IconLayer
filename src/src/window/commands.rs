@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     menu::Action,
-    operations::{Command, Outcome},
+    operations::{Command, Outcome, cut_ids},
 };
 use std::path::Path;
 
@@ -93,17 +93,7 @@ impl Surface {
     pub(super) fn refresh_cut(&self) {
         let staged = self.files.cut_items();
         let mut s = self.state.borrow_mut();
-        let ids = s
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(id, i)| {
-                staged
-                    .iter()
-                    .any(|c| c.source == i.source && c.version == s.stamps[id])
-                    .then_some(id)
-            })
-            .collect::<Vec<_>>();
+        let ids = cut_ids(&staged, &s.items, &s.stamps);
         if s.canvas.cut != ids {
             s.canvas.cut = ids;
             drop(s);
@@ -283,24 +273,50 @@ impl Surface {
         if paste && !self.closed.get() && self.files.show_paste_report(&outcome)? {
             return Ok(());
         }
-        if outcome.failed != 0 || outcome.uncertain != 0 {
+        if outcome.needs_report() {
             return Err(format!("{}。", Self::file_summary(&outcome)));
-        }
-        if outcome.cancelled && outcome.completed != 0 {
-            return Err(format!("已完成 {} 项，其余操作已取消。", outcome.completed));
         }
         Ok(())
     }
 
     pub(super) fn file_summary(outcome: &Outcome) -> String {
-        let stopped = if outcome.cancelled {
-            "操作已停止。"
-        } else {
-            ""
-        };
-        format!(
-            "{stopped}已完成 {} 项，失败 {} 项，结果未确认 {} 项",
-            outcome.completed, outcome.failed, outcome.uncertain
-        )
+        let mut parts = Vec::new();
+        if outcome.cancelled && outcome.interrupted == 0 {
+            parts.push("操作已停止".to_string());
+        }
+        for (label, count) in [
+            ("已完成", outcome.completed),
+            ("已跳过", outcome.skipped),
+            ("失败", outcome.failed),
+            ("结果未确认", outcome.uncertain),
+            ("已取消", outcome.interrupted),
+            ("未尝试", outcome.unattempted),
+        ] {
+            if count > 0 {
+                parts.push(format!("{label} {count} 项"));
+            }
+        }
+        parts.join("，")
     }
+}
+
+#[test]
+fn partial_file_summary_separates_failures_from_untouched_items() {
+    let out = Outcome {
+        completed: 1,
+        failed: 1,
+        unattempted: 1,
+        ..Default::default()
+    };
+    assert!(out.needs_report());
+    assert_eq!(
+        Surface::file_summary(&out),
+        "已完成 1 项，失败 1 项，未尝试 1 项"
+    );
+    let cancelled = Outcome {
+        cancelled: true,
+        unattempted: 3,
+        ..Default::default()
+    };
+    assert!(!cancelled.needs_report());
 }

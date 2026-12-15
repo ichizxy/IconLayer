@@ -9,7 +9,8 @@ pub(super) struct Type {
     pub px: i32,
     pub ink: Option<u32>,
     pub strong: bool,
-    pub left: bool,
+    /// Horizontal alignment: 0 = flush left, 255 = centred.
+    pub center: u32,
     pub alpha: u32,
 }
 
@@ -19,7 +20,7 @@ impl Type {
             px,
             ink,
             strong: false,
-            left: false,
+            center: 255,
             alpha: 255,
         }
     }
@@ -157,7 +158,7 @@ impl Cache {
         } else {
             self.raster(key)?
         };
-        let x = r.left + if ty.left { 0 } else { (w(r) - mask.w) / 2 };
+        let x = r.left + (w(r) - mask.w) * ty.center as i32 / 510;
         let y = r.top + (h(r) - mask.h) / 2 + i32::from(scale == 1);
         let old = out.clip;
         out.clip = clip;

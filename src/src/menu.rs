@@ -8,6 +8,7 @@ mod layout;
 mod manager;
 mod mirror;
 mod mode;
+pub(crate) mod shortcuts;
 pub(crate) use catalog::{default_entries, history_keys};
 pub mod probe;
 pub use catalog::{Action, ShelfAction};

@@ -2,6 +2,7 @@
 //! cursor movement, clipboard, real shell items or preference store.
 use super::*;
 use crate::pixels::Dib;
+mod design;
 mod lettering;
 mod organize;
 mod scene;
@@ -13,7 +14,7 @@ fn open(
     entries: &[MenuEntry],
     place: Placement,
 ) -> AppResult<Box<Dialog>> {
-    super::open(
+    let d = super::open(
         owner,
         prefs,
         Directory {
@@ -23,7 +24,13 @@ fn open(
             unknown: Default::default(),
         },
         place,
-    )
+    )?;
+    // Ordinary screenshots are endpoint references. The motion test below
+    // enables the clock explicitly and captures intermediate frames as well.
+    if std::env::var_os("ICON_LAYER_SETTINGS_CAPTURE").is_some() {
+        d.motion.test_clock(false, true);
+    }
+    Ok(d)
 }
 
 fn entry(scope: MenuScope, key: &str, label: &str, trail: &[&str]) -> MenuEntry {
@@ -95,8 +102,258 @@ fn capture(hwnd: HWND, name: &str) -> AppResult<()> {
 }
 
 #[test]
+fn caption_mixed_dpi_seam() -> AppResult<()> {
+    crate::check::menus::process::private_test(|| {
+        with_owner(|owner| {
+            let place = Placement::on(144, layout::rect(0, 0, 1600, 1060), None)?;
+            let d = open(owner, &Preferences::default(), &fixture(), place)?;
+            frame::tests::mixed_seam(d.hwnd, &d.caption, &d.motion)
+        })
+    })
+}
+
+#[test]
+fn caption_drag() -> AppResult<()> {
+    crate::check::menus::process::private_test(|| {
+        with_owner(|owner| {
+            let place = Placement::on(144, layout::rect(0, 0, 1600, 1060), None)?;
+            let d = open(owner, &Preferences::default(), &fixture(), place)?;
+            click(child(d.hwnd, MENUS));
+            let edit = child(d.hwnd, SEARCH);
+            unsafe { SetWindowTextW(edit, w!("小图")) }.map_err(error)?;
+            let draft = d.draft.borrow().clone();
+            frame::tests::track(d.hwnd, &d.caption, &d.motion, edit, (8, 25), || {
+                Ok(d.run(owner)?.is_none())
+            })?;
+            assert_eq!(*d.draft.borrow(), draft);
+            let mut text = [0u16; 16];
+            let n = unsafe { GetWindowTextW(edit, &mut text) };
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "小图");
+            Ok(())
+        })
+    })
+}
+
+#[test]
 fn private_window_session() -> AppResult<()> {
     private_session(scenarios)
+}
+
+#[test]
+#[ignore = "real-time HWND diagnostics; see tools/Motion.md"]
+fn measure_frost_motion() -> AppResult<()> {
+    crate::check::menus::process::private_test(|| {
+        with_owner(|owner| {
+            if std::env::var_os("ICON_LAYER_SETTINGS_CAPTURE").is_some() {
+                return Err("请先取消 ICON_LAYER_SETTINGS_CAPTURE，截图模式停用真实时钟".into());
+            }
+            let output = crate::check::perf::motion::fastest()?;
+            let prefs = Preferences {
+                design: Design::Frost,
+                ..Default::default()
+            };
+            let d = open(
+                owner,
+                &prefs,
+                &fixture(),
+                Placement::on(output.dpi, output.work, None)?,
+            )?;
+            let cells = [child(d.hwnd, LARGE), child(d.hwnd, SYSTEM)];
+            output.observe(
+                "settings_segment",
+                d.hwnd,
+                |i| click(cells[i % 2]),
+                || d.motion.travel(SYSTEM),
+                || d.motion.running(),
+            )?;
+            assert!(checked(d.hwnd, SYSTEM));
+            assert!(d.failure.borrow().is_none());
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn private_motion() -> AppResult<()> {
+    private_session(|owner| {
+        let place = Placement::on(144, layout::rect(0, 0, 1920, 1080), None)?;
+        // This pixel reference exercises the original blue Island controls.
+        let prefs = Preferences {
+            design: Design::Island,
+            ..Default::default()
+        };
+        let d = open(owner, &prefs, &fixture(), place)?;
+        d.look.borrow_mut().contrast = false;
+        d.motion.test_clock(true, true);
+        let h = |id| child(d.hwnd, id);
+        let layout = d.look.borrow().layout;
+        let area = |id| layout.scale(layout.at(id));
+        let marker = |id| d.motion.indicator(id, area(id));
+        let face = |id| -> AppResult<Vec<u32>> {
+            let mut r = RECT::default();
+            unsafe { GetClientRect(h(id), &mut r) }.map_err(error)?;
+            let mut dib = Dib::new(r.right, r.bottom)?;
+            send(h(id), WM_PRINT, dib.dc.0 as _, PRF_CLIENT as _);
+            Ok(dib.pixels().to_vec())
+        };
+        let original = face(SAVE)?;
+        send(h(SAVE), BM_SETSTATE, 1, 0);
+        let _ = face(SAVE)?;
+        d.motion.test_elapsed(48);
+        let squeezed = face(SAVE)?;
+        let blue = |pixels: &[u32]| {
+            pixels
+                .iter()
+                .filter(|&&p| p & 255 > (p >> 16 & 255) + 50)
+                .count()
+        };
+        assert!(blue(&squeezed) < blue(&original));
+        capture(d.hwnd, "press-048")?;
+        send(h(SAVE), BM_SETSTATE, 0, 0);
+        let _ = face(SAVE)?;
+        d.motion.test_elapsed(20);
+        capture(d.hwnd, "release-020")?;
+        d.motion.test_elapsed(47);
+        capture(d.hwnd, "release-067")?;
+        d.motion.test_elapsed(500);
+        assert_eq!(face(SAVE)?, original);
+        let before = checked(d.hwnd, BADGES);
+        click(h(BADGES));
+        click(h(LARGE));
+        assert_eq!(d.draft.borrow().badges, !before);
+        assert_eq!(d.draft.borrow().size, Some(IconSize::Large));
+        assert!(d.motion.running());
+        let start = marker(SYSTEM);
+        d.motion.test_elapsed(48);
+        let mid = marker(SYSTEM);
+        assert!(
+            mid.center > start.center
+                && mid.center < f64::from(area(LARGE).left - area(SYSTEM).left)
+        );
+        assert!(
+            mid.width < start.width && mid.width > f64::from(area(LARGE).right - area(LARGE).left)
+        );
+        let knob = d.motion.toggle(BADGES, !before, true);
+        assert!(knob.value() > 0. && knob.value() < 1.);
+        capture(d.hwnd, "glide-048")?;
+        click(h(BADGES));
+        click(h(SYSTEM));
+        assert_eq!(d.draft.borrow().badges, before);
+        assert_eq!(marker(SYSTEM).center, mid.center);
+        assert_eq!(marker(SYSTEM).velocity, mid.velocity);
+        let reverse = d.motion.toggle(BADGES, before, true);
+        assert_eq!(reverse.value(), knob.value());
+        assert_eq!(reverse.velocity(), knob.velocity());
+        d.motion.test_elapsed(32);
+        capture(d.hwnd, "reverse-032")?;
+        d.motion.test_elapsed(54);
+        capture(d.hwnd, "reverse-086")?;
+        d.motion.test_elapsed(600);
+        assert_eq!(marker(SYSTEM).center, start.center);
+        assert!(!d.motion.running());
+        capture(d.hwnd, "settled-600")?;
+        click(h(MENUS));
+        assert!(d.menus.get());
+        d.motion.test_elapsed(53);
+        let left = marker(APPEAR);
+        let right = marker(MENUS);
+        assert_eq!(
+            left.center - right.center,
+            f64::from(area(MENUS).left - area(APPEAR).left)
+        );
+        let pixel = |id| -> AppResult<u32> {
+            let r = area(id);
+            let w = (r.right - r.left) as usize;
+            let row = (r.bottom - r.top - 2) as usize * w;
+            Ok(face(id)?[row + if id == APPEAR { w - 1 } else { 0 }] & 0xffffff)
+        };
+        assert_eq!(pixel(APPEAR)?, theme::Palette::LIGHT.accent);
+        assert_eq!(pixel(MENUS)?, theme::Palette::LIGHT.accent);
+        capture(d.hwnd, "tabs-053")?;
+        d.motion.test_clock(false, true);
+        click(h(APPEAR));
+        click(h(LARGE));
+        assert!(!d.motion.running());
+        assert_eq!(
+            marker(LARGE).center,
+            f64::from(area(LARGE).right - area(LARGE).left) / 2.
+        );
+        capture(d.hwnd, "reduced-000")?;
+        // Lastly exercise the real private-HWND clock and message route.
+        d.motion.test_clock(true, false);
+        click(h(SYSTEM));
+        let started = std::time::Instant::now();
+        let mut frames = 0;
+        let mut last = marker(SYSTEM).center;
+        while d.motion.running() {
+            assert!(started.elapsed().as_secs() < 4, "clock failed to settle");
+            let mut msg = MSG::default();
+            if unsafe { PeekMessageW(&mut msg, Some(d.hwnd), 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&msg) };
+                let x = marker(SYSTEM).center;
+                if last != x {
+                    frames += 1;
+                    last = x;
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        assert!(frames > 0);
+        assert_eq!(last, start.center);
+        println!(
+            "private settings: {frames} distinct wake samples in {:?}",
+            started.elapsed()
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn private_scaled_fields() -> AppResult<()> {
+    private_session(|owner| {
+        for dpi in [96, 120, 192] {
+            let place = Placement::on(dpi, layout::rect(0, 0, 2560, 1440), None)?;
+            let d = open(owner, &Preferences::default(), &fixture(), place)?;
+            let layout = d.look.borrow().layout;
+            let mut client = RECT::default();
+            unsafe { GetClientRect(d.hwnd, &mut client) }.map_err(error)?;
+            let save = layout.scale(layout.at(SAVE));
+            assert!(save.bottom + layout.px(10) <= client.bottom);
+            // Cover the real client, including the last fractional DIP.
+            let mut image = Dib::new(client.right, client.bottom)?;
+            send(d.hwnd, WM_PRINTCLIENT, image.dc.0 as _, PRF_CLIENT as _);
+            let paper = d.look.borrow().palette().paper;
+            assert_eq!(image.pixels().last().unwrap() & 0xffffff, paper);
+            for id in [FAMILY, POINTS, SCOPE] {
+                if id == SCOPE {
+                    click(child(d.hwnd, MENUS));
+                }
+                let h = child(d.hwnd, id);
+                let mut actual = RECT::default();
+                unsafe { GetWindowRect(h, &mut actual) }.map_err(error)?;
+                let desired = layout.scale(if id == SCOPE {
+                    layout.search()
+                } else {
+                    layout.at(id)
+                });
+                // A combo's closed size is not its drop-list height.
+                let height = actual.bottom - actual.top;
+                assert!(
+                    height > layout.px(14) && height <= desired.bottom - desired.top + 2,
+                    "combo {id} at {dpi} DPI: {actual:?}, desired={desired:?}"
+                );
+                unsafe {
+                    let _ = SetFocus(Some(h));
+                }
+                assert_eq!(unsafe { GetFocus() }, h);
+                if id == FAMILY || id == SCOPE {
+                    capture(d.hwnd, &format!("focused-{id}-{dpi}"))?;
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn private_session(scenarios: fn(HWND) -> AppResult<()>) -> AppResult<()> {

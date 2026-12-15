@@ -104,7 +104,13 @@ pub(super) fn first_run(desktop: &Desktop, monitors: &[Monitor]) -> AppResult<Wo
     let occupied = (0..desktop.layout_items().len())
         .map(|id| desktop.icon_frame(id).bounds)
         .collect::<Vec<_>>();
-    seed(occupied, monitors)
+    let mut ws = seed(occupied, monitors)?;
+    if let Some(colors) = desktop.board.design().initial_panel_colors() {
+        for panel in &mut ws.panels {
+            (panel.style.tint, panel.style.accent) = colors;
+        }
+    }
+    Ok(ws)
 }
 
 fn seed(mut occupied: Vec<Rect>, monitors: &[Monitor]) -> AppResult<Workspace> {

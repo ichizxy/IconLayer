@@ -55,18 +55,14 @@ pub(super) struct Drag {
     crop: Crop,
 }
 
-fn point(l: LPARAM) -> POINT {
-    POINT {
-        x: l.0 as i16 as i32,
-        y: (l.0 >> 16) as i16 as i32,
-    }
-}
-
 impl Dialog<'_> {
     pub fn end_drag(&self) {
         unsafe {
-            if self.drag.take().is_some() && GetCapture() == self.child(STAGE) {
-                let _ = ReleaseCapture();
+            if self.drag.take().is_some() {
+                self.contact(false);
+                if GetCapture() == self.child(STAGE) {
+                    let _ = ReleaseCapture();
+                }
             }
         }
     }
@@ -83,7 +79,10 @@ impl Dialog<'_> {
                 delta(origin.x - p.x),
                 delta(origin.y - p.y),
             );
-            self.update(next);
+            // Panning never alters the native zoom thumb.
+            if next != self.crop.get() {
+                self.reflect(next);
+            }
         }
     }
 
@@ -92,6 +91,7 @@ impl Dialog<'_> {
             return;
         }
         self.end_drag();
+        self.status(Status::Idle);
         let crop = self.crop.get();
         // Always advance by at least one source pixel, even for small ICOs.
         let scaled = (crop.side as f64 * 2f64.powf(-steps as f64 / 6.0)).round() as i32;
@@ -117,6 +117,7 @@ impl Dialog<'_> {
             VK_ADD | VK_OEM_PLUS => self.zoom(1),
             VK_SUBTRACT | VK_OEM_MINUS => self.zoom(-1),
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
+                self.status(Status::Idle);
                 let step = if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 {
                     10
                 } else {
@@ -151,12 +152,14 @@ pub(super) unsafe extern "system" fn stage_proc(
             match msg {
                 WM_GETDLGCODE => return LRESULT(DLGC_WANTARROWS as isize),
                 WM_LBUTTONDOWN if d.editable() => {
+                    d.status(Status::Idle);
                     let _ = SetFocus(Some(hwnd));
                     SetCapture(hwnd);
                     d.drag.set(Some(Drag {
                         origin: point(l),
                         crop: d.crop.get(),
                     }));
+                    d.contact(true);
                     return LRESULT(0);
                 }
                 WM_MOUSEMOVE | WM_LBUTTONUP if d.drag.get().is_some() => {
@@ -166,7 +169,7 @@ pub(super) unsafe extern "system" fn stage_proc(
                     }
                     return LRESULT(0);
                 }
-                WM_CAPTURECHANGED => d.drag.set(None),
+                WM_CAPTURECHANGED if d.drag.take().is_some() => d.contact(false),
                 WM_CANCELMODE | WM_KILLFOCUS => {
                     d.end_drag();
                     invalidate(hwnd);

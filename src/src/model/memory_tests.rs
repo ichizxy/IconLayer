@@ -317,6 +317,164 @@ fn sort_and_auto_stay_on_each_monitor() {
 }
 
 #[test]
+fn dense_manual_sort_survives_reflow_restore_and_return_to_fewer_rows() {
+    let mut rows = items(8);
+    rows.reverse();
+    let mut dense = screen("main", 30, 0, 300, 330, 72, 8);
+    dense.physical_dpi = 192;
+    let sorted = |d: &Desktop| {
+        assert!(!d.view().auto);
+        assert_eq!(d.view().sort, Some(Sort::Name));
+        let mut order = (0..8).collect::<Vec<_>>();
+        order.sort_by_key(|&id| d.cells[id]);
+        assert_eq!(order, [7, 6, 5, 4, 3, 2, 1, 0]);
+        nonoverlap(d);
+    };
+    for height in [330, 480] {
+        dense.work.bottom = height;
+        let mut d = listed(rows.clone(), vec![panel(8)], None);
+        d.reflow(vec![dense.clone()]).unwrap();
+        let before = d.cells.clone();
+        assert!(d.apply(LayoutAction::Sort(Sort::Name)).unwrap());
+        sorted(&d);
+        let packed = d.cells.clone();
+        let record = d.record();
+        d.reflow(vec![dense.clone()]).unwrap();
+        sorted(&d);
+        assert_eq!(d.cells, packed);
+        d.apply(Undo).unwrap();
+        assert_eq!(d.cells, before);
+        d.apply(Redo).unwrap();
+        assert_eq!(d.cells, packed);
+        let mut restored = listed(rows.clone(), vec![dense.clone()], Some(&record));
+        sorted(&restored);
+        assert_eq!(restored.cells, packed);
+        restored.reflow(vec![panel(8)]).unwrap();
+        sorted(&restored);
+        assert_eq!(restored.record(), record);
+    }
+}
+
+#[test]
+fn dense_manual_sort_survives_a_relist_but_does_not_follow_a_rename() {
+    let mut rows = items(8);
+    rows.reverse();
+    let mut dense = screen("main", 30, 0, 300, 330, 72, 8);
+    dense.physical_dpi = 192;
+    let mut d = listed(rows.clone(), vec![dense.clone()], None);
+    d.apply(LayoutAction::Sort(Sort::Name)).unwrap();
+    let packed = d.cells.clone();
+    let mapping = (0..rows.len()).map(Some).collect::<Vec<_>>();
+    for renamed in [false, true] {
+        if renamed {
+            rows[0].name = "first".into();
+            rows[0].key.as_mut().unwrap().leaf = b"first".to_vec();
+        }
+        let mut next = d.relisted(rows.clone(), &mapping).unwrap();
+        next.reflow(vec![dense.clone()]).unwrap();
+        d.replace(next, &mapping).unwrap();
+        assert_eq!(d.cells, packed);
+        assert_eq!(d.view().sort, (!renamed).then_some(Sort::Name));
+    }
+}
+
+#[test]
+fn dense_sort_orders_two_returning_guests_without_auto_arranging_later_changes() {
+    let mut rows = items(8);
+    rows.reverse();
+    let dual = |n| vec![panel(n), second(n)];
+    let mut d = listed(rows.clone(), dual(8), None);
+    click(&mut d, 0, PLAIN);
+    click(&mut d, 1, CTRL);
+    drag(&mut d, 0, Point { x: -365, y: 135 });
+    let original = d.cells.clone();
+    assert!(original[0] < original[1] && original[0].screen == 1 && original[1].screen == 1);
+    let mut dense = screen("main", 30, 0, 300, 230, 72, 8);
+    dense.physical_dpi = 192;
+    d.reflow(vec![dense.clone()]).unwrap();
+    let unsorted = d.record();
+    assert_eq!(
+        listed(rows.clone(), dual(8), Some(&unsorted)).cells,
+        original
+    );
+    d.apply(LayoutAction::Sort(Sort::Name)).unwrap();
+    assert!(d.cells[1] < d.cells[0]);
+    let sorted = d.record();
+    let check = |d: &Desktop| {
+        assert_eq!([d.cells[1], d.cells[0]], [original[0], original[1]]);
+        assert!(d.cells[2..].iter().all(|cell| cell.screen == 0));
+        assert_eq!(d.view().sort, Some(Sort::Name));
+        nonoverlap(d);
+    };
+    d.reflow(dual(8)).unwrap();
+    check(&d);
+    let ordered = d.cells.clone();
+    d.apply(Undo).unwrap();
+    assert_eq!(d.cells, original);
+    d.apply(Redo).unwrap();
+    check(&d);
+    check(&listed(rows.clone(), dual(8), Some(&sorted)));
+    let mut restored = listed(rows.clone(), vec![dense], Some(&sorted));
+    restored.reflow(dual(8)).unwrap();
+    check(&restored);
+    for rename in [true, false] {
+        let mut changed = rows.clone();
+        if rename {
+            changed[0] = row(7, "first");
+        } else {
+            changed.push(row(8, "first"));
+        }
+        let panels = dual(changed.len());
+        let next = listed(changed, panels, Some(&sorted));
+        assert_eq!(next.cells[..8], ordered);
+        assert_eq!(next.view().sort, None);
+    }
+}
+
+#[test]
+fn dense_sort_keeps_guests_and_an_explicit_drag_still_wins() {
+    let mut rows = items(8);
+    rows.reverse();
+    let mut d = listed(rows.clone(), vec![panel(8), second(8)], None);
+    drag(&mut d, 1, Point { x: -365, y: 135 });
+    let guest = d.homes[1].clone();
+    let mut dense = screen("main", 30, 0, 300, 330, 72, 8);
+    dense.physical_dpi = 192;
+    d.reflow(vec![dense.clone()]).unwrap();
+    d.apply(LayoutAction::Sort(Sort::Name)).unwrap();
+    assert_eq!(d.homes[1], guest);
+    let record = d.record();
+    let mut restored = listed(items(8), vec![dense.clone()], Some(&record));
+    assert_eq!(
+        restored.cells,
+        d.cells.iter().rev().copied().collect::<Vec<_>>()
+    );
+    assert_eq!(restored.view().sort, Some(Sort::Name));
+    restored.reflow(vec![second(8), panel(8)]).unwrap();
+    assert_eq!(restored.homes[6], guest);
+    assert_eq!(restored.cells[6].screen, 0);
+    assert!(
+        restored
+            .cells
+            .iter()
+            .enumerate()
+            .all(|(i, c)| i == 6 || c.screen == 1)
+    );
+    nonoverlap(&restored);
+
+    let packed = d.cells.clone();
+    let destination = d.center(packed[7]);
+    drag(&mut d, 3, destination);
+    assert_eq!(d.view().sort, None);
+    assert_eq!(d.homes[1], guest);
+    d.reflow(vec![dense]).unwrap();
+    assert_eq!(d.cells[3], packed[7]);
+    d.apply(Undo).unwrap();
+    assert_eq!(d.cells, packed);
+    assert_eq!(d.view().sort, Some(Sort::Name));
+}
+
+#[test]
 fn dense_free_collisions_never_overlap_and_unfit_changes_are_atomic() {
     let panels = vec![
         screen("main", 0, 0, 345, 415, 144, 16),

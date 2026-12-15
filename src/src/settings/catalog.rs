@@ -29,13 +29,21 @@ pub(super) fn with<R>(catalog: &Rc<RefCell<Catalog>>, f: impl FnOnce() -> R) -> 
     f()
 }
 
-pub(crate) fn menu_material() -> MenuMaterial {
+fn preference<T: Default>(read: impl FnOnce(&Preferences) -> T) -> T {
     ACTIVE.with_borrow(|active| {
         active
             .as_ref()
-            .map(|v| v.catalog.borrow().current.material)
+            .map(|v| read(&v.catalog.borrow().current))
             .unwrap_or_default()
     })
+}
+
+pub(crate) fn menu_material() -> MenuMaterial {
+    preference(|prefs| prefs.material)
+}
+
+pub(crate) fn menu_design() -> Design {
+    preference(|prefs| prefs.design)
 }
 
 pub(crate) fn menu_scope(scope: MenuScope) {

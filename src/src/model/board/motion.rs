@@ -2,11 +2,28 @@
 //! is no frame-count or global animation loop. Only changing panels tween.
 use super::*;
 use geometry::{center, h, rect, shift, w};
+mod spring;
+use spring::Spring;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pace {
+    Fold,
+    Peek,
+    Page,
+    Lens,
+    Standard,
+}
 
 #[derive(Clone)]
 pub(super) struct Motion {
+    // Start is indexed like the target, including items entering from a
+    // previous page. Double-buffer only this visible viewport, not the listing.
     start: PanelFrame,
     target: PanelFrame,
+    next: PanelFrame,
+    pace: Pace,
+    spring: Option<Spring>,
+    coast: Option<(Point, Rect)>,
     elapsed: Duration,
     duration: Duration,
 }
@@ -28,14 +45,111 @@ fn rebase(r: Rect, from: Rect, to: Rect) -> Rect {
     }
 }
 
-fn sample(start: &PanelFrame, target: &PanelFrame, t: f64) -> PanelFrame {
-    let blend = |a: i32, b: i32| (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as i32;
-    let mix = |a: Rect, b: Rect| Rect {
-        left: blend(a.left, b.left),
-        top: blend(a.top, b.top),
-        right: blend(a.right, b.right),
-        bottom: blend(a.bottom, b.bottom),
+fn strip(f: &PanelFrame) -> Rect {
+    let mut r = f.grip;
+    if let Some(button) = f.more.or(f.fold) {
+        r.right = button.left;
+    }
+    r
+}
+
+fn smooth(t: f64) -> f64 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+fn visibility(closed: u8) -> f64 {
+    smooth((0.82 - f64::from(closed) / 255.) / 0.74)
+}
+
+fn fold_slot(slot: &mut Slot, natural: &Slot, style: Style) {
+    // Give captions their full baseline first. Only the square artwork and
+    // the breathing room around it may shrink; never raster half a line.
+    let mut zone = slot.bounds;
+    if let (Some(label), Some(line)) = (&mut slot.label, natural.label) {
+        let list = style.layout == Layout::List;
+        let line_height = if list {
+            geometry::px(slot.dpi, style.font_size + 6)
+        } else {
+            h(line)
+        };
+        if h(zone) <= line_height {
+            slot.alpha = 0;
+            slot.label = None;
+        } else if list {
+            label.top = zone.top;
+            label.bottom = zone.bottom;
+        } else {
+            label.bottom = zone.bottom;
+            label.top = zone.bottom - line_height;
+            // Below half visibility the label is not painted. Recover its
+            // space gradually rather than crushing the artwork into a sliver.
+            zone.bottom -= line_height * i32::from(slot.alpha.min(128)) / 128;
+        }
+    }
+    if !slot.interactive() {
+        slot.label = None;
+    }
+    let size = w(slot.icon).min(h(slot.icon)).min(h(zone)).max(1);
+    let x = center(slot.icon).x - size / 2;
+    let y = (center(slot.icon).y - size / 2)
+        .min(zone.bottom - size)
+        .max(zone.top);
+    slot.icon = rect(x, y, size, size);
+}
+
+fn origins(start: &mut PanelFrame, target: &PanelFrame, bindings: &Bindings, pace: Pace) {
+    // Returning to the previous page promotes its current pixels. A third
+    // page retains just the stronger outgoing layer, never a trail of pages.
+    // The preview never enters PanelFrame::slots. Within a private starting
+    // sample only, let those same IDs seed either a page turn or a full open.
+    if !start.paint.peek.is_empty() {
+        start.slots = std::mem::take(&mut start.paint.peek);
+    }
+    let incoming = if target.collapsed {
+        &target.paint.peek
+    } else {
+        &target.slots
     };
+    let folded = target.collapsed && incoming.is_empty();
+    let old = &mut start.slots;
+    let fading = &mut start.paint.slots;
+    let returning = !folded && fading.first().is_some_and(|s| s.tab == target.active);
+    let strength = |slots: &[Slot]| slots.first().map_or(0, |s| s.alpha);
+    if returning || ((start.active != target.active || folded) && strength(old) >= strength(fading))
+    {
+        std::mem::swap(old, fading);
+    }
+    fading.retain(|s| bindings.owner(s.id) == Some(s.tab));
+    if old.iter().map(|s| s.id).eq(incoming.iter().map(|s| s.id)) {
+        return;
+    }
+    let previous: HashMap<_, _> = old.drain(..).map(|s| (s.id, s)).collect();
+    for slot in incoming {
+        if let Some(s) = previous.get(&slot.id) {
+            old.push(*s);
+            continue;
+        }
+        let dy = if pace == Pace::Standard {
+            geometry::px(slot.dpi, 10).min(target.content.bottom - slot.bounds.bottom)
+        } else {
+            0
+        };
+        let enter = |r| rebase(shift(r, 0, dy), target.content, start.content);
+        old.push(Slot {
+            bounds: enter(slot.bounds),
+            icon: enter(slot.icon),
+            label: slot.label.map(enter),
+            alpha: 0,
+            ..*slot
+        });
+    }
+}
+
+fn sample(start: &PanelFrame, target: &PanelFrame, frame: &mut PanelFrame, pace: Pace, t: f64) {
+    let blend = |a: i32, b: i32| (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as i32;
+    let mix = |a: Rect, b: Rect| a.interpolate(b, t);
+    let motion = start.design.panel_motion();
     let opt = |a: Option<Rect>, b: Option<Rect>| {
         b.map(|r| {
             mix(
@@ -44,66 +158,191 @@ fn sample(start: &PanelFrame, target: &PanelFrame, t: f64) -> PanelFrame {
             )
         })
     };
-    let mut frame = target.clone();
     frame.bounds = mix(start.bounds, target.bounds);
     frame.radius = blend(start.radius, target.radius);
     frame.grip = mix(start.grip, target.grip);
-    frame.content = mix(start.content, target.content);
-    frame.title = opt(start.title, target.title);
-    frame.fold = opt(start.fold, target.fold);
-    frame.more = opt(start.more, target.more);
-    frame.scroll = opt(start.scroll, target.scroll);
-    frame.indicator = opt(start.indicator, target.indicator);
-    frame.heat = blend(start.heat.into(), target.heat.into()) as u8;
-    for tab in &mut frame.tabs {
-        if let Some(old) = start.tabs.iter().find(|s| s.id == tab.id) {
-            tab.bounds = mix(old.bounds, tab.bounds);
+    let mut content = target.content;
+    if pace == Pace::Peek && h(content) == 0 && start.content.bottom <= start.grip.top {
+        content.top = target.grip.top;
+        content.bottom = target.grip.top;
+    }
+    frame.content = mix(start.content, content);
+    // A bottom-anchored strip and the full body are on opposite sides of
+    // the header. Reveal the incoming art from behind the moving rail.
+    if frame.content.overlaps(frame.grip) {
+        if frame.grip.top - frame.content.top > frame.content.bottom - frame.grip.bottom {
+            frame.content.bottom = frame.grip.top.max(frame.content.top);
         } else {
-            tab.bounds = mix(rebase(tab.bounds, target.grip, start.grip), tab.bounds);
+            frame.content.top = frame.grip.bottom.min(frame.content.bottom);
         }
+    }
+    let control = |old: Option<Rect>, new: Option<Rect>| {
+        new.map(|v| mix(old.unwrap_or_else(|| rebase(v, target.grip, start.grip)), v))
+    };
+    frame.fold = control(start.fold, target.fold);
+    frame.more = control(start.more, target.more);
+    frame.scroll = opt(start.scroll, target.scroll);
+    frame.heat = blend(start.heat.into(), target.heat.into()).clamp(0, 255) as u8;
+    frame.paint.closed =
+        blend(start.paint.closed.into(), target.paint.closed.into()).clamp(0, 255) as u8;
+    frame.paint.lens = match (start.paint.lens, target.paint.lens) {
+        (None, None) => None,
+        (Some((from, a)), Some((to, b))) => {
+            let mut r = mix(from, to);
+            // Elongate along the actual travel axis. The previous footprint
+            // already includes any residual stretch at reversal.
+            let travel = if target.horizontal() {
+                (center(to).x - center(from).x).abs()
+            } else {
+                (center(to).y - center(from).y).abs()
+            };
+            let reach = (travel / 5).min(geometry::px(frame.dpi, 10));
+            let extra = (f64::from(reach) * 4. * t.max(0.) * (1. - t)).round() as i32;
+            if target.horizontal() {
+                r.left -= extra;
+                r.right += extra;
+            } else {
+                r.top -= extra;
+                r.bottom += extra;
+            }
+            Some((r, blend(a.into(), b.into()).clamp(0, 255) as u8))
+        }
+        (Some((r, a)), None) => Some((r, blend(a.into(), 0).clamp(0, 255) as u8)),
+        (None, Some((r, b))) => Some((r, blend(0, b.into()).clamp(0, 255) as u8)),
+    };
+    frame.paint.bud = start.paint.bud && frame.paint.closed > 128;
+    if frame.paint.bud {
+        frame.fold = None;
+        frame.more = None;
+    }
+    frame.paint.empty =
+        blend(start.paint.empty.into(), target.paint.empty.into()).clamp(0, 255) as u8;
+
+    // A missing title or indicator originates on the rail, never at a
+    // fraction of the body height. Keep the controls' width out of the strip.
+    let (a, b, r) = (strip(start), strip(target), strip(frame));
+    let header = |old: Option<Rect>, new: Option<Rect>| {
+        new.map(|v| mix(old.unwrap_or_else(|| rebase(v, b, a)), v))
+    };
+    frame.title = header(start.title, target.title);
+    frame.paint.title = start
+        .title
+        .filter(|_| target.title.is_none() && pace == Pace::Fold)
+        .map(|v| rebase(v, a, r));
+    if frame.tabs.is_empty() && !target.tabs.is_empty() {
+        std::mem::swap(&mut frame.tabs, &mut frame.paint.tabs);
+    }
+    frame.indicator = header(start.indicator, target.indicator);
+    if pace == Pace::Page
+        && motion.stretch_dip > 0
+        && let (Some(old), Some(pill), Some(goal)) =
+            (start.indicator, &mut frame.indicator, target.indicator)
+    {
+        // The leading edge travels a little faster than the trailing edge.
+        // Both remain inside the rail, including a retarget during a stretch.
+        let travel = (center(goal).x - center(old).x).abs();
+        let reach = f64::from((travel / 8).min(geometry::px(frame.dpi, motion.stretch_dip)));
+        let extra = (reach * 4. * t.max(0.) * (1. - t)).round() as i32;
+        pill.left = (pill.left - extra).max(r.left);
+        pill.right = (pill.right + extra).min(r.right);
+    }
+    frame.paint.indicator = None;
+    for (tab, to) in frame.tabs.iter_mut().zip(&target.tabs) {
+        let from = start.tabs.iter().find(|s| s.id == tab.id).map(|s| s.bounds);
+        tab.bounds = header(from, Some(to.bounds)).unwrap();
+    }
+    if target.collapsed {
+        for (tab, from) in frame.paint.tabs.iter_mut().zip(&start.tabs) {
+            tab.bounds = rebase(from.bounds, a, r);
+        }
+        frame.paint.indicator = start.indicator.map(|v| rebase(v, a, r));
+    } else if frame.paint.strip_alpha() < 128 {
+        // The strip isn't actionable until it has replaced the capsule.
+        std::mem::swap(&mut frame.tabs, &mut frame.paint.tabs);
+        frame.paint.indicator = frame.indicator.take();
     }
 
-    // Only the destination page is actionable. Existing icons slide to
-    // their new positions; newly exposed ones rise and fade into their row.
-    let same_order = start
-        .slots
-        .iter()
-        .map(|s| s.id)
-        .eq(target.slots.iter().map(|s| s.id));
-    let old: HashMap<_, _> = if same_order {
-        HashMap::new()
-    } else {
-        start.slots.iter().map(|s| (s.id, s)).collect()
-    };
-    for (i, slot) in frame.slots.iter_mut().enumerate() {
-        let previous = if same_order {
-            start.slots.get(i)
-        } else {
-            old.get(&slot.id).copied()
-        };
-        if let Some(a) = previous {
-            slot.bounds = mix(a.bounds, slot.bounds);
-            slot.icon = mix(a.icon, slot.icon);
-            slot.label = opt(a.label, slot.label);
-            slot.alpha = blend(a.alpha.into(), 255) as u8;
-        } else {
-            let dy = geometry::px(slot.dpi, 10).min(target.content.bottom - slot.bounds.bottom);
-            let enter = |r| mix(rebase(shift(r, 0, dy), target.content, start.content), r);
-            slot.bounds = enter(slot.bounds);
-            slot.icon = enter(slot.icon);
-            slot.label = slot.label.map(enter);
-            slot.alpha = blend(0, 255) as u8;
+    let opacity = match pace {
+        Pace::Fold => {
+            let from = visibility(start.paint.closed);
+            let to = visibility(target.paint.closed);
+            if from == to {
+                t
+            } else {
+                (visibility(frame.paint.closed) - from) / (to - from)
+            }
         }
-        let size = w(slot.icon).min(h(slot.icon)).max(1);
-        let c = center(slot.icon);
-        slot.icon = rect(c.x - size / 2, c.y - size / 2, size, size);
+        _ => t,
+    };
+    let forward = start
+        .indicator
+        .zip(target.indicator)
+        .is_none_or(|(x, y)| center(x).x <= center(y).x);
+    let dissolve = |slot: &Slot| {
+        if pace != Pace::Page {
+            return opacity;
+        }
+        // The page turns in indicator order, rather than superimposing every
+        // pair of icons and captions at the same instant.
+        let vertical = motion.vertical(target.style.edge.vertical(), target.horizontal());
+        let spread = motion.spread;
+        let axis = if vertical {
+            f64::from(center(slot.bounds).y - frame.content.top)
+                / f64::from(h(frame.content).max(1))
+        } else {
+            f64::from(center(slot.bounds).x - frame.content.left)
+                / f64::from(w(frame.content).max(1))
+        };
+        let rank = if forward { axis } else { 1. - axis }.clamp(0., 1.);
+        smooth((t - rank * spread) / (1. - spread))
+    };
+    let (slots, incoming) = if target.collapsed {
+        (&mut frame.paint.peek, &target.paint.peek)
+    } else {
+        (&mut frame.slots, &target.slots)
+    };
+    for ((slot, a), b) in slots.iter_mut().zip(&start.slots).zip(incoming) {
+        slot.bounds = mix(a.bounds, b.bounds);
+        slot.icon = mix(a.icon, b.icon);
+        slot.label = if a.label.is_none() && a.alpha >= 128 && frame.paint.closed > 128 {
+            None
+        } else {
+            opt(a.label, b.label)
+        };
+        slot.alpha = (f64::from(a.alpha) + f64::from(255 - a.alpha) * dissolve(slot)).round() as u8;
+        if matches!(pace, Pace::Fold | Pace::Peek) {
+            fold_slot(slot, b, target.style);
+            if !frame.content.contains(center(slot.icon)) {
+                slot.alpha = 0;
+            }
+        } else {
+            let size = w(slot.icon).min(h(slot.icon)).max(1);
+            let c = center(slot.icon);
+            slot.icon = rect(c.x - size / 2, c.y - size / 2, size, size);
+        }
     }
-    frame
+    for (slot, from) in frame.paint.slots.iter_mut().zip(&start.paint.slots) {
+        *slot = *from;
+        slot.alpha = (f64::from(from.alpha) * (1. - dissolve(slot))).round() as u8;
+        if matches!(pace, Pace::Fold | Pace::Peek) {
+            let place = |v| rebase(v, start.content, frame.content);
+            slot.bounds = place(from.bounds);
+            slot.icon = place(from.icon);
+            slot.label = from.label.map(place);
+            fold_slot(slot, from, target.style);
+        }
+    }
 }
 
 impl Motion {
-    fn begin(start: Option<PanelFrame>, target: PanelFrame) -> Self {
-        let start = start.unwrap_or_else(|| {
+    fn begin(
+        old: Option<PanelFrame>,
+        target: PanelFrame,
+        bindings: &Bindings,
+        previous: Option<&Self>,
+        coast: Option<(Point, Rect)>,
+    ) -> Self {
+        let mut start = old.unwrap_or_else(|| {
             let mut seed = target.clone();
             let middle = center(target.bounds);
             let width = w(target.bounds) * 9 / 10;
@@ -123,12 +362,88 @@ impl Motion {
         let hover = start.active == target.active
             && start.style == target.style
             && start.collapsed == target.collapsed;
-        let duration = Duration::from_millis(
-            (target.style.duration_ms as u64 / if hover { 2 } else { 1 }).max(1),
-        );
+        let pace = if start.paint.closed != target.paint.closed {
+            Pace::Fold
+        } else if start.collapsed
+            && target.collapsed
+            && start.active == target.active
+            && h(start.content) != h(target.content)
+        {
+            if h(start.content) == 0 && target.content.bottom <= target.grip.top {
+                start.content.top = start.grip.top;
+                start.content.bottom = start.grip.top;
+            }
+            Pace::Peek
+        } else if start.active != target.active || !start.paint.slots.is_empty() {
+            Pace::Page
+        } else if hover
+            && target.style.layout == Layout::Dock
+            && start
+                .slots
+                .iter()
+                .map(|s| s.id)
+                .eq(target.slots.iter().map(|s| s.id))
+        {
+            Pace::Lens
+        } else {
+            Pace::Standard
+        };
+        let ms = target.style.duration_ms as u64;
+        let duration = match pace {
+            _ if coast.is_some() || start.paint.transfer.is_some() => ms,
+            Pace::Lens => ms / 3,
+            Pace::Peek => ms * 3 / 4,
+            Pace::Fold => ms * u64::from(start.paint.closed.abs_diff(target.paint.closed)) / 255,
+            Pace::Standard if hover => ms / 2,
+            _ => ms,
+        };
+        let duration = Duration::from_millis(duration.max(1));
+        let spring = if coast.is_some() {
+            Some(Spring::new(6.4, 0.))
+        } else {
+            Spring::retarget(pace, previous, &start, &target, duration)
+        };
+        if start.tabs.is_empty() {
+            start.tabs = std::mem::take(&mut start.paint.tabs);
+            start.indicator = start.paint.indicator.take();
+        }
+        start.title = start.title.or(start.paint.title.take());
+        origins(&mut start, &target, bindings, pace);
+        let mut next = target.clone();
+        next.paint.slots.clone_from(&start.paint.slots);
+        if pace == Pace::Page
+            && target.design.panel_motion().rolling
+            && target.style.layout != Layout::Dock
+            && !target.collapsed
+            && let Some(old) = next.paint.slots.first()
+            && old.tab != target.active
+        {
+            // A cropped or stretched indicator can already be at its destination
+            // when the user reverses. Keep each face on its original side.
+            next.paint.turn_left = Some(match start.paint.turn_left {
+                Some(id) if id == target.active || id == old.tab => id,
+                _ if start
+                    .indicator
+                    .zip(target.indicator)
+                    .is_some_and(|(a, b)| center(a).x > center(b).x) =>
+                {
+                    old.tab
+                }
+                _ => target.active,
+            });
+        }
+        if target.collapsed {
+            next.paint.tabs.clone_from(&start.tabs);
+        }
+        sample(&start, &target, &mut next, pace, 0.);
+        next.paint.transfer = start.paint.transfer.and_then(|s| s.sample(&target, 0.));
         Self {
             start,
             target,
+            next,
+            pace,
+            spring,
+            coast,
             elapsed: Duration::ZERO,
             duration,
         }
@@ -136,13 +451,39 @@ impl Motion {
 
     fn advance(&mut self, frame: &mut PanelFrame, dt: Duration) -> bool {
         self.elapsed = self.elapsed.saturating_add(dt);
-        if self.elapsed >= self.duration {
-            frame.clone_from(&self.target);
-            return false;
-        }
-        let t = self.elapsed.as_secs_f64() / self.duration.as_secs_f64();
-        *frame = sample(&self.start, &self.target, 1. - (1. - t).powi(3));
-        true
+        let next = if self.elapsed >= self.duration {
+            &mut self.target
+        } else {
+            let phase = self.elapsed.as_secs_f64() / self.duration.as_secs_f64();
+            let t = self.spring.as_ref().map_or_else(
+                || 1. - (1. - phase).powi(3),
+                |spring| spring.sample(phase).0,
+            );
+            sample(&self.start, &self.target, &mut self.next, self.pace, t);
+            self.next.paint.transfer = self
+                .start
+                .paint
+                .transfer
+                .and_then(|s| s.sample(&self.target, phase));
+            if let Some((kick, work)) = self.coast {
+                // Under-damped impulse about the committed trajectory. No
+                // integration drift, no overshoot through the work edge.
+                let wave = 1.84 * (8. * phase).sin() * (-3.6 * phase).exp() * (1. - phase * phase);
+                let r = self.next.bounds;
+                let delta = |v, lo: i32, hi: i32| {
+                    ((f64::from(v) * wave).round() as i32).clamp(lo.min(0), hi.max(0))
+                };
+                self.next.translate(
+                    delta(kick.x, work.left - r.left, work.right - r.right),
+                    delta(kick.y, work.top - r.top, work.bottom - r.bottom),
+                );
+            }
+            &mut self.next
+        };
+        next.hot = frame.hot;
+        let changed = *frame != *next;
+        std::mem::swap(frame, next);
+        changed
     }
 }
 
@@ -170,6 +511,27 @@ impl FoldTimer {
 }
 
 impl Board {
+    /// Visual choice only. Keep the user's active drag, scroll offsets, timer
+    /// and in-flight trajectory. Switching away can retract a transient peek.
+    pub(crate) fn set_design(&mut self, design: Design) {
+        if self.design == design {
+            return;
+        }
+        self.design = design;
+        for f in &mut self.frames {
+            f.design = design;
+        }
+        for m in self.motion.values_mut() {
+            // Keep the starting sample's trajectory until the next gesture.
+            m.next.design = design;
+            m.target.design = design;
+        }
+        if let Some(p) = &mut self.press {
+            p.start.design = design;
+        }
+        self.refresh(false);
+    }
+
     /// The caller has already activated and raised the destination. Only
     /// change the viewport and its auto-collapse timer, never the Workspace.
     pub(crate) fn reveal(&mut self, panel: PanelId, item: Option<usize>) {
@@ -225,12 +587,10 @@ impl Board {
             let Some(motion) = self.motion.get_mut(&frame.id) else {
                 continue;
             };
-            let before = frame.clone();
-            if !motion.advance(frame, dt) {
+            changed |= motion.advance(frame, dt);
+            if motion.elapsed >= motion.duration {
                 self.motion.remove(&frame.id);
             }
-            frame.hot = before.hot;
-            changed |= *frame != before;
         }
         let mut expired = false;
         for (&id, timer) in &mut self.away {
@@ -253,32 +613,54 @@ impl Board {
 
     fn transition(
         &mut self,
-        old: Option<PanelFrame>,
+        mut old: Option<PanelFrame>,
         target: PanelFrame,
         immediate: bool,
+        release: Option<Release>,
+        work: Rect,
     ) -> PanelFrame {
         let id = target.id;
-        if immediate
-            || !self.animate
-            || target.style.duration_ms == 0
-            || old.as_ref() == Some(&target)
-        {
+        if immediate || !self.animate || target.style.duration_ms == 0 {
             self.motion.remove(&id);
             return target;
         }
-        if self.motion.get(&id).is_some_and(|m| m.target == target)
-            && let Some(current) = old.as_ref()
-        {
-            return current.clone();
+        let mut coast = None;
+        let launch = match release {
+            Some(Release::Join(to, shape)) if to == id => {
+                if let Some(f) = &mut old {
+                    f.paint.transfer = Some(shape);
+                }
+                true
+            }
+            Some(Release::Split(tab, pill)) if target.active == tab && old.is_none() => {
+                old = Some(target.bud(pill));
+                true
+            }
+            Some(Release::Coast(to, impulse)) if id == to => {
+                coast = Some((impulse, work));
+                true
+            }
+            _ => false,
+        };
+        let previous = self.motion.get(&id);
+        if !launch && old.as_ref() == Some(&target) && previous.is_none_or(|m| m.coast.is_none()) {
+            self.motion.remove(&id);
+            return target;
         }
-        let mut m = Motion::begin(old, target);
-        let mut frame = m.start.clone();
-        m.advance(&mut frame, Duration::ZERO);
+        if !launch && previous.is_some_and(|m| m.target == target) {
+            return old.unwrap_or(target);
+        }
+        let m = Motion::begin(old, target, &self.bindings, previous, coast);
+        let frame = m.next.clone();
         self.motion.insert(id, m);
         frame
     }
 
     pub(super) fn refresh(&mut self, immediate: bool) {
+        self.refresh_after(immediate, None);
+    }
+
+    pub(super) fn refresh_after(&mut self, immediate: bool, release: Option<Release>) {
         if !self.enabled {
             return;
         }
@@ -325,7 +707,7 @@ impl Board {
                 .pointer
                 .filter(|_| active && dragging.is_none() && !self.dropping);
             let old = previous.remove(&id);
-            let target = if let Some(press) = self
+            let mut target = if let Some(press) = self
                 .press
                 .as_ref()
                 .filter(|p| p.dragging && p.start.id == id)
@@ -336,12 +718,36 @@ impl Board {
             } else {
                 geometry::project(panel, monitor, items, first, pointer, collapsed, None)
             };
+            target.design = self.design();
+            if target.design.panel_motion().magnetic
+                && target.style.layout == Layout::Dock
+                && let Some(point) = pointer
+                && target.content.contains(point)
+            {
+                target.paint.lens = target.lens(point).map(|r| (r, 255));
+            }
+            if target.design.panel_motion().preview
+                && panel.collapsed
+                && over == Some(id)
+                && dragging.is_none()
+                && old
+                    .as_ref()
+                    .is_some_and(|f| f.collapsed && f.paint.closed == 255)
+            {
+                target.peek(monitor, panel, items, first);
+            }
             if dragging != Some(id)
                 && let Some(slot) = target.slots.first()
             {
                 self.offsets.insert(target.active, slot.index);
             }
-            let next = self.transition(old, target, immediate || dragging == Some(id));
+            let next = self.transition(
+                old,
+                target,
+                immediate || dragging == Some(id),
+                release,
+                monitor.work,
+            );
             self.frames.push(next);
         }
         for id in previous.keys() {

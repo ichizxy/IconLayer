@@ -177,15 +177,12 @@ impl Step {
         if self.kind != Command::Rename {
             return true;
         }
-        self.vacant()
-            && rows.is_none_or(|rows| {
-                rows.iter()
-                    .any(|e| e.item.source == self.item.source && e.version == self.item.version)
-                    && !rows.iter().any(|e| {
-                        self.target()
-                            .is_some_and(|t| Path::new(&e.item.source) == t.path)
-                    })
-            })
+        // The old name can be temporarily occupied. Check vacancy when
+        // offering and applying the command, not when retiring receipts.
+        rows.is_none_or(|rows| {
+            rows.iter()
+                .any(|e| e.item.source == self.item.source && e.version == self.item.version)
+        })
     }
 
     fn apply(
@@ -378,7 +375,7 @@ impl Operations {
         };
         let mut out = Outcome {
             failed: batch.unavailable,
-            ..Outcome::default()
+            ..Outcome::batch(batch.pending.len())
         };
         let denied = Cell::new(false);
         let gate = || {
@@ -396,7 +393,7 @@ impl Operations {
                 if denied.get() {
                     out.cancelled = true;
                 } else {
-                    out.failed += 1;
+                    out.add(ResultItem::Failed);
                 }
                 next.pending.extend_from_slice(&batch.pending[index..]);
                 break;

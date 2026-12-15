@@ -10,7 +10,7 @@ mod commands;
 mod store;
 #[cfg(test)]
 mod tests;
-pub(crate) use binding::Bindings;
+pub(crate) use binding::{Bindings, Checkpoint};
 pub(crate) use store::Store;
 
 const MAX_PANELS: usize = 128;

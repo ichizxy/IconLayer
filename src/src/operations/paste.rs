@@ -47,6 +47,8 @@ pub(super) enum Commit {
     CopiedOnly(Bound, String),
     Failed(String),
     Uncertain(String),
+    Skipped,
+    Unattempted(String),
     Aborted,
     Cancelled,
 }
@@ -65,6 +67,8 @@ impl Commit {
             Self::Renamed(_) => ResultItem::Renamed,
             Self::CopiedOnly(..) | Self::Failed(_) => ResultItem::Failed,
             Self::Uncertain(_) => ResultItem::Uncertain,
+            Self::Skipped => ResultItem::Skipped,
+            Self::Unattempted(_) => ResultItem::Unattempted,
             Self::Aborted => ResultItem::Aborted,
             Self::Cancelled => ResultItem::Cancelled,
         }
@@ -99,7 +103,9 @@ impl Report {
                     format!("已复制，原件未移动：{reason}"),
                     Path::new(&dst.source),
                 ),
-                Commit::Failed(reason) => (format!("未执行：{reason}"), plan.target.as_path()),
+                Commit::Failed(reason) => (format!("失败：{reason}"), plan.target.as_path()),
+                Commit::Skipped => ("已跳过重名项".into(), plan.target.as_path()),
+                Commit::Unattempted(reason) => (format!("未尝试：{reason}"), plan.target.as_path()),
                 Commit::Uncertain(reason) => (format!("请核对：{reason}"), plan.target.as_path()),
                 Commit::Aborted => ("已停止，请核对目标".into(), plan.target.as_path()),
                 Commit::Cancelled => ("已取消".into(), plan.target.as_path()),
@@ -171,7 +177,7 @@ fn plan(
     Operations::display_path(folder)?;
     let target_volume = if cut { (policy.volume)(dir)? } else { 0 };
     let mut reserved = HashSet::new();
-    let mut plans = Vec::new();
+    let mut plans = Vec::with_capacity(items.len());
     for src in items {
         let path = Path::new(&src.source);
         Operations::display_path(path)?;
@@ -192,15 +198,13 @@ fn plan(
         } else {
             Effect::CopyInstead
         };
-        let mut target = folder.join(path.file_name().ok_or("无效的源")?);
+        // Original names have priority over every generated alternative.
+        // Among equal originals the first source still claims the name.
+        let target = folder.join(path.file_name().ok_or("无效的源")?);
         let conflict = !link
             && !here
             && (!vacant(&target)
-                || reserved.contains(&Operations::display_path(&target)?.to_uppercase()));
-        if conflict || link || here {
-            target = spare(src, folder, link, here, &reserved)?;
-        }
-        reserved.insert(Operations::display_path(&target)?.to_uppercase());
+                || !reserved.insert(Operations::display_path(&target)?.to_uppercase()));
         plans.push(Plan {
             source: src.clone(),
             parent,
@@ -209,6 +213,19 @@ fn plan(
             conflict,
             skip: false,
         });
+    }
+    for (index, plan) in plans.iter_mut().enumerate() {
+        let here = same(&plan.parent, dir);
+        if plan.conflict || link || here {
+            progress.tick(
+                "正在检查重名项",
+                &plan.target,
+                index as u64,
+                items.len() as u64,
+            )?;
+            plan.target = spare(&plan.source, folder, link, here, &reserved)?;
+            reserved.insert(Operations::display_path(&plan.target)?.to_uppercase());
+        }
     }
     Ok(plans)
 }
@@ -548,10 +565,7 @@ impl Operations {
         let planning = plan(items, cut, dir, link, &policy, &progress);
         if progress.stopped() {
             revoke();
-            return Ok(Outcome {
-                cancelled: true,
-                ..Default::default()
-            });
+            return Ok(Outcome::cancelled(items.len()));
         }
         let mut plans = planning?;
         progress.pause();
@@ -566,39 +580,37 @@ impl Operations {
             if !unique(items) || progress.check().is_err() {
                 revoke();
             }
-            return Ok(Outcome {
-                cancelled: true,
-                ..Default::default()
-            });
+            return Ok(Outcome::cancelled(items.len()));
         }
         if !unique(items) {
             revoke();
             return Err("确认期间源已变化，请重新选择".into());
         }
-        let mut out = Outcome::default();
+        let mut out = Outcome::batch(items.len());
         let mut report = Report::default();
         let mut history = history::Batch::default();
         let mut pending = Vec::new();
-        let mut stopped = false;
         let mut moved_all = cut;
         for plan in plans {
-            let result = if out.cancelled {
-                Commit::Cancelled
-            } else if stopped {
-                Commit::Failed("上一项结果未确认".into())
-            } else if let Err(e) = progress
-                .tick(
-                    "正在粘贴",
-                    &plan.target,
-                    report.items.len() as u64,
-                    items.len() as u64,
-                )
-                .and_then(|_| progress.check())
-            {
-                out.cancelled = true;
-                Commit::Failed(e)
-            } else if plan.skip {
-                Commit::Failed("已跳过重名项".into())
+            let blocked = if out.cancelled {
+                Some("操作已取消".into())
+            } else if out.uncertain > 0 {
+                Some("上一项结果未确认".into())
+            } else {
+                progress
+                    .tick(
+                        "正在粘贴",
+                        &plan.target,
+                        report.items.len() as u64,
+                        items.len() as u64,
+                    )
+                    .and_then(|_| progress.check())
+                    .err()
+            };
+            let result = if plan.skip {
+                Commit::Skipped
+            } else if let Some(reason) = blocked {
+                Commit::Unattempted(reason)
             } else {
                 match execute(&plan, dir, &progress, policy.retire) {
                     Ok(Commit::Done(dst)) if plan.conflict => Commit::Renamed(dst),
@@ -609,9 +621,15 @@ impl Operations {
             };
             out.add(result.status());
             out.copied_only += usize::from(matches!(result, Commit::CopiedOnly(..)));
-            stopped |= matches!(result, Commit::Uncertain(_));
             out.cancelled |= progress.stopped();
-            if cut && matches!(result, Commit::Failed(_)) && !out.cancelled && local(&plan.source) {
+            if cut
+                && !out.cancelled
+                && matches!(
+                    result,
+                    Commit::Failed(_) | Commit::Skipped | Commit::Unattempted(_)
+                )
+                && local(&plan.source)
+            {
                 pending.push(plan.source.clone());
             }
             moved_all &= matches!(result, Commit::Done(_) | Commit::Renamed(_))
@@ -646,7 +664,7 @@ impl Operations {
         let Some(report) = self.paste_report.take() else {
             return Ok(false);
         };
-        if out.failed + out.uncertain == 0 && !(out.cancelled && out.completed > 0) {
+        if !out.needs_report() {
             return Ok(false);
         }
         let text = report.details();

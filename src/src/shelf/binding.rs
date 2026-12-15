@@ -6,6 +6,56 @@ use std::collections::{HashMap, HashSet};
 
 const UNKNOWN: &str = "无法确认所选项目的身份，请刷新后重试";
 
+/// A presentation edit must not undo identity evidence learned on later scans.
+/// Only changes to membership or item order need a snapshot of object keys.
+pub(crate) struct Checkpoint {
+    before: Workspace,
+    keep_members: bool,
+}
+
+impl Checkpoint {
+    pub(crate) fn new(before: &Workspace, after: &Workspace) -> Self {
+        fn assignments(ws: &Workspace) -> HashMap<TabId, &[ObjectKey]> {
+            ws.panels
+                .iter()
+                .flat_map(|p| &p.tabs)
+                .filter(|tab| !tab.members.is_empty())
+                .map(|tab| (tab.id, tab.members.as_slice()))
+                .collect()
+        }
+        let keep_members = assignments(before) == assignments(after);
+        let mut before = before.clone();
+        if keep_members {
+            before.peers.clear();
+            for tab in before.panels.iter_mut().flat_map(|p| &mut p.tabs) {
+                tab.members = Vec::new();
+            }
+        }
+        Self {
+            before,
+            keep_members,
+        }
+    }
+
+    pub(crate) fn restore(&self, current: Workspace) -> Workspace {
+        let mut restored = self.before.clone();
+        if self.keep_members {
+            let mut members: HashMap<_, _> = current
+                .panels
+                .into_iter()
+                .flat_map(|p| p.tabs)
+                .filter(|t| !t.members.is_empty())
+                .map(|t| (t.id, t.members))
+                .collect();
+            for tab in restored.panels.iter_mut().flat_map(|p| &mut p.tabs) {
+                tab.members = members.remove(&tab.id).unwrap_or_default();
+            }
+            restored.peers = current.peers;
+        }
+        restored
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Bindings {
     owners: Vec<TabId>,

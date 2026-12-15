@@ -3,7 +3,7 @@
 use super::*;
 use crate::{pixels::Dib, shelf::Placement};
 
-fn fixture() -> AppResult<(Workspace, PanelId)> {
+pub(super) fn fixture() -> AppResult<(Workspace, PanelId)> {
     let mut w = Workspace::default();
     let id = w.create(
         Layout::Grid,
@@ -22,10 +22,23 @@ fn fixture() -> AppResult<(Workspace, PanelId)> {
 
 #[test]
 fn exact_limits_and_sizing() -> AppResult<()> {
+    for design in Design::ALL {
+        limits_and_sizing(design)?;
+    }
+    Ok(())
+}
+
+fn limits_and_sizing(design: Design) -> AppResult<()> {
     let (mut w, id) = fixture()?;
     for dpi in [96, 120, 144, 192] {
-        for (width, height) in [(420, 390), (820, 615), (1800, 1100)] {
-            let pos = Position::on(dpi, rect(0, 0, width, height), POINT { x: 20, y: 20 }, None)?;
+        for (width, height) in [(420, 390), (590, 560), (620, 468), (820, 615), (1800, 1100)] {
+            let pos = Position::on(
+                design,
+                dpi,
+                rect(0, 0, width, height),
+                POINT { x: 20, y: 20 },
+                None,
+            )?;
             let r = pos.window;
             assert!(r.left >= 0 && r.top >= 0 && r.right <= width && r.bottom <= height);
             let widgets = pos.scale.widgets();
@@ -67,7 +80,7 @@ fn exact_limits_and_sizing() -> AppResult<()> {
     Ok(())
 }
 
-fn capture(d: &Dialog, name: &str) -> AppResult<()> {
+pub(super) fn capture(d: &Dialog, name: &str) -> AppResult<()> {
     let mut client = RECT::default();
     unsafe { GetClientRect(d.hwnd, &mut client) }.map_err(error)?;
     for c in &d.look.borrow().widgets {
@@ -98,25 +111,189 @@ fn capture(d: &Dialog, name: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn open(owner: HWND, w: &Workspace, id: PanelId, compact: bool) -> AppResult<Box<Dialog>> {
+pub(super) fn open(
+    owner: HWND,
+    w: &Workspace,
+    id: PanelId,
+    compact: bool,
+) -> AppResult<Box<Dialog>> {
+    open_with(owner, w, id, compact, Design::Island)
+}
+
+pub(super) fn open_with(
+    owner: HWND,
+    w: &Workspace,
+    id: PanelId,
+    compact: bool,
+    design: Design,
+) -> AppResult<Box<Dialog>> {
     let (dpi, work) = if compact {
         (96, rect(0, 0, 420, 392))
     } else {
         (144, rect(0, 0, 1600, 1060))
     };
-    Dialog::open(
+    let d = Dialog::open(
         owner,
-        Position::on(dpi, work, POINT { x: 0, y: 200 }, None)?,
+        Position::on(design, dpi, work, POINT { x: 0, y: 200 }, None)?,
         w,
         id,
         vec![
             ("first".into(), "主显示器    2560 × 1400".into()),
             ("second".into(), "显示器 2    1920 × 1080".into()),
         ],
-    )
+    )?;
+    if std::env::var_os("ICON_LAYER_CONTAINERS_CAPTURE").is_some() {
+        d.motion.test_clock(false, true);
+    }
+    Ok(d)
 }
 
-fn post(h: HWND, msg: u32, w: usize, l: isize) -> AppResult<()> {
+#[test]
+#[ignore = "real-time HWND diagnostics; see tools/Motion.md"]
+fn measure_frost_motion() -> AppResult<()> {
+    use crate::check::perf::motion;
+    isolated(|owner| {
+        let output = motion::fastest()?;
+        let work = output.work;
+        let anchor = POINT {
+            x: (work.left + work.right) / 2,
+            y: (work.top + work.bottom) / 2,
+        };
+        let pos = Position::on(Design::Frost, output.dpi, work, anchor, None)?;
+        let (w, id) = fixture()?;
+        let d = Dialog::open(owner, pos, &w, id, vec![("first".into(), "样本".into())])?;
+        send(d.child(PAGE + 1), BM_CLICK, 0, 0);
+        let track = d.child(ALPHA + TRACK);
+        let mut r = RECT::default();
+        unsafe {
+            GetClientRect(track, &mut r).map_err(error)?;
+            let _ = UpdateWindow(track);
+        }
+        let mut thumb = RECT::default();
+        send(track, TBM_GETTHUMBRECT, 0, (&raw mut thumb) as isize);
+        let point = |x| (((thumb.top + thumb.bottom) / 2) << 16 | x) as isize;
+        let start = point((thumb.left + thumb.right) / 2);
+        let ends = [point(r.right * 4 / 5), point(r.right / 5)];
+        output.observe(
+            "opacity_track",
+            d.hwnd,
+            |i| {
+                if i == 0 {
+                    send(track, WM_LBUTTONDOWN, 1, start);
+                }
+                let end = ends[i % 2];
+                send(track, WM_MOUSEMOVE, 1, end);
+                if i + 1 == motion::STEPS {
+                    send(track, WM_LBUTTONUP, 0, end);
+                }
+            },
+            || d.motion.travel(ALPHA + TRACK),
+            || d.motion.running(),
+        )?;
+        let value = send(track, GET_POS, 0, 0) as i32;
+        assert_eq!(read(d.child(ALPHA)), value.to_string());
+        assert_eq!(d.current().panel(id).unwrap().style.transparency, value);
+        assert!(d.failure.borrow().is_none());
+        Ok(())
+    })
+}
+
+#[test]
+fn private_motion() -> AppResult<()> {
+    isolated(|owner| {
+        let (w, panel) = fixture()?;
+        let d = open(owner, &w, panel, false)?;
+        d.look.borrow_mut().contrast = false;
+        d.motion.test_clock(true, true);
+        let h = |id| d.child(id);
+        let click = |id| {
+            send(h(id), BM_CLICK, 0, 0);
+        };
+        let step = |id, key: VIRTUAL_KEY| {
+            d.key(&MSG {
+                hwnd: h(id),
+                message: WM_KEYDOWN,
+                wParam: WPARAM(key.0 as _),
+                ..Default::default()
+            })
+        };
+        unsafe {
+            SetFocus(Some(h(WIDTH))).map_err(error)?;
+            ValidateRect(Some(d.hwnd), None).ok().map_err(error)?;
+        }
+        assert!(step(WIDTH, VK_UP)?);
+        assert_eq!(d.current().panel(panel).unwrap().placement.width, 421);
+        d.motion.test_elapsed(28);
+        let impulse = d.motion.impulse(WIDTH);
+        assert!(impulse > 0.);
+        let mut update = RECT::default();
+        assert!(unsafe { GetUpdateRect(d.hwnd, Some(&mut update), false) }.as_bool());
+        assert_eq!(update, d.look.borrow().field(d.widget(WIDTH).unwrap()));
+        unsafe { UpdateWindow(d.hwnd).ok().map_err(error)? };
+        capture(&d, "number-028")?;
+        assert!(step(WIDTH, VK_DOWN)?);
+        assert_eq!(d.motion.impulse(WIDTH), impulse);
+        d.motion.test_elapsed(500);
+        assert_eq!(d.motion.impulse(WIDTH), 0.);
+        click(PAGE + 1);
+        d.motion.test_elapsed(500);
+        let slider = h(ALPHA + TRACK);
+        let thumb = || {
+            let mut thumb = RECT::default();
+            send(slider, TBM_GETTHUMBRECT, 0, (&raw mut thumb) as isize);
+            ((thumb.top + thumb.bottom) / 2) << 16 | ((thumb.left + thumb.right) / 2)
+        };
+        let mut client = RECT::default();
+        unsafe { GetClientRect(slider, &mut client) }.map_err(error)?;
+        let snapshot = || -> AppResult<Vec<u32>> {
+            let mut dib = Dib::new(client.right, client.bottom)?;
+            send(slider, WM_PRINT, dib.dc.0 as _, PRF_CLIENT as _);
+            Ok(dib.pixels().to_vec())
+        };
+        let _ = snapshot()?;
+        let start = thumb() as isize;
+        send(slider, WM_LBUTTONDOWN, 1, start);
+        let _ = snapshot()?;
+        d.motion.test_elapsed(36);
+        send(slider, WM_MOUSEMOVE, 1, start + 84);
+        let pos = send(slider, GET_POS, 0, 0);
+        assert_eq!(
+            d.current().panel(panel).unwrap().style.transparency,
+            pos as i32
+        );
+        assert_eq!(read(h(ALPHA)), pos.to_string());
+        let dragged = snapshot()?;
+        assert!(d.motion.running());
+        capture(&d, "drag-036")?;
+        send(slider, WM_LBUTTONUP, 0, start + 84);
+        let _ = snapshot()?;
+        d.motion.test_elapsed(64);
+        capture(&d, "recoil-064")?;
+        d.motion.test_elapsed(500);
+        let resting = snapshot()?;
+        assert_ne!(resting, dragged);
+        assert!(!d.motion.running());
+        write(h(ALPHA), "77")?;
+        let _ = snapshot()?;
+        assert_eq!(send(slider, GET_POS, 0, 0), 77);
+        assert!(d.motion.running());
+        click(THEME + 1);
+        click(MATERIAL + 2);
+        d.motion.test_elapsed(60);
+        capture(&d, "dark-slide-060")?;
+        click(PAGE + 3);
+        d.motion.test_elapsed(48);
+        capture(&d, "dock-tabs-048")?;
+        d.motion.test_clock(false, true);
+        click(AUTO);
+        assert!(!d.motion.running());
+        assert!(d.current().panel(panel).unwrap().style.auto_collapse);
+        capture(&d, "dark-reduced-000")?;
+        Ok(())
+    })
+}
+
+pub(super) fn post(h: HWND, msg: u32, w: usize, l: isize) -> AppResult<()> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(w), LPARAM(l)) }.map_err(error)
 }
 
@@ -179,8 +356,13 @@ fn scenarios(owner: HWND) -> AppResult<()> {
         send(track, WM_LBUTTONUP, 0, start + 36);
         assert!(panel().style.transparency > Style::new(Layout::Grid).transparency);
         for n in [0, 50, 100] {
+            // A valid slide repaints the number and slider, not the whole dialog.
+            unsafe {
+                ValidateRect(Some(d.hwnd), None).ok().map_err(error)?;
+            }
             send(track, TBM_SETPOS, 1, n);
             send(d.hwnd, WM_HSCROLL, 0, track.0 as _);
+            assert!(!unsafe { GetUpdateRect(d.hwnd, None, false) }.as_bool());
             assert_eq!(panel().style.transparency, n as i32);
             assert_eq!(read(d.child(ALPHA)), n.to_string());
         }
@@ -301,8 +483,7 @@ fn scenarios(owner: HWND) -> AppResult<()> {
     Ok(())
 }
 
-#[test]
-fn private_window() -> AppResult<()> {
+pub(super) fn isolated(test: fn(HWND) -> AppResult<()>) -> AppResult<()> {
     crate::check::menus::process::private_test(|| unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let owner = CreateWindowExW(
@@ -320,22 +501,231 @@ fn private_window() -> AppResult<()> {
             None,
         )
         .map_err(error)?;
-        let result = scenarios(owner).and_then(|_| {
-            let (workspace, panel) = fixture()?;
-            post(owner, WM_CLOSE, 0, 0)?;
-            let answer = edit(
-                owner,
-                POINT { x: 80, y: 80 },
-                &workspace,
-                panel,
-                &mut |_| Err("宿主关闭后不应预览".into()),
-            )?;
-            assert!(answer.is_none() && !IsWindow(Some(owner)).as_bool());
-            Ok(())
-        });
+        let result = test(owner);
         if IsWindow(Some(owner)).as_bool() {
             DestroyWindow(owner).map_err(error)?;
         }
         result
+    })
+}
+
+#[test]
+fn only_the_active_page_moves_with_the_dialog() -> AppResult<()> {
+    isolated(|owner| unsafe {
+        let (w, id) = fixture()?;
+        let d = open(owner, &w, id, false)?;
+        let name = d.child(NAME);
+        let inactive = d.inactive;
+        let slider = d.child(ALPHA + TRACK);
+        assert!(!IsWindowVisible(inactive).as_bool());
+        SetWindowPos(
+            d.hwnd,
+            None,
+            107,
+            83,
+            0,
+            0,
+            SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+        .map_err(error)?;
+        for page in (PAGE..=LAST_PAGE).chain([PAGE]) {
+            d.focus_page(page)?;
+            assert_eq!(GetFocus(), d.child(page));
+            for c in &d.look.borrow().widgets {
+                let h = d.child(c.id);
+                assert!(!h.is_invalid());
+                // Hiding a child is not enough: it must leave the moving tree.
+                assert_eq!(IsChild(d.hwnd, h).as_bool(), c.visible(page), "{c:?}");
+                if c.page == page && c.kind != Kind::Screen {
+                    let mut r = RECT::default();
+                    GetWindowRect(h, &mut r).map_err(error)?;
+                    let mut p = POINT {
+                        x: r.left,
+                        y: r.top,
+                    };
+                    ScreenToClient(d.hwnd, &mut p).ok().map_err(error)?;
+                    assert_eq!((p.x, p.y), (c.area.left, c.area.top), "{c:?}");
+                }
+            }
+        }
+        assert_eq!(
+            GetNextDlgTabItem(d.hwnd, Some(d.child(PAGE)), false).unwrap(),
+            name
+        );
+        assert_eq!(d.child(ALPHA + TRACK), slider);
+        assert!(!d.dirty.get());
+        drop(d);
+        for h in [inactive, name, slider] {
+            assert!(!IsWindow(Some(h)).as_bool());
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn caption_drag() -> AppResult<()> {
+    isolated(|owner| {
+        let (mut w, id) = fixture()?;
+        let p = w.panel_mut(id).unwrap();
+        p.style.dark = true;
+        p.placement.screen = "second".into();
+        p.placement.width = 555;
+        p.placement.height = 216;
+        let d = open(owner, &w, id, false)?;
+        let edit = d.child(WIDTH);
+        let draft = d.current();
+        frame::tests::track(d.hwnd, &d.caption, &d.motion, edit, (435, 40), || {
+            Ok(d.run(owner, &mut |_| Err("标题拖动不应触发预览".into()))?
+                .is_none())
+        })?;
+        assert_eq!(d.current(), draft);
+        assert_eq!(read(edit), "555");
+        Ok(())
+    })
+}
+
+#[test]
+fn private_window() -> AppResult<()> {
+    isolated(|owner| unsafe {
+        scenarios(owner)?;
+        let (workspace, panel) = fixture()?;
+        post(owner, WM_CLOSE, 0, 0)?;
+        let answer = edit(
+            owner,
+            POINT { x: 80, y: 80 },
+            &workspace,
+            panel,
+            Design::Island,
+            &mut |_| Err("宿主关闭后不应预览".into()),
+        )?;
+        assert!(answer.is_none() && !IsWindow(Some(owner)).as_bool());
+        Ok(())
+    })
+}
+
+#[test]
+fn frost_local_colors_reset_and_explicit_swatches() -> AppResult<()> {
+    isolated(|owner| {
+        let (w, id) = fixture()?;
+        let d = open_with(owner, &w, id, false, Design::Frost)?;
+        let click = |key| send(d.child(key), BM_CLICK, 0, 0);
+        let colors = || {
+            let s = d.current().panel(id).unwrap().style;
+            (s.tint, s.accent)
+        };
+        click(PAGE + 1);
+        assert_eq!(colors(), (0xe9f2ff, 0x326be8));
+        click(RESET);
+        let theme = Design::Frost.colors(false);
+        assert_eq!(colors(), (theme.soft, theme.accent));
+        capture(&d, "frost-defaults")?;
+        click(TINT + 1);
+        click(ACCENT + 1);
+        assert_eq!(colors(), (0xe9f2ff, 0x326be8));
+        capture(&d, "frost-explicit")?;
+        click(RESET);
+        write(d.child(ACCENT), "#326BE8")?;
+        write(d.child(TINT), "#E9F2FE")?;
+        assert_eq!(colors(), (0xe9f2fe, 0x326be8));
+        post(d.child(SAVE), BM_CLICK, 0, 0)?;
+        let saved = d.run(owner, &mut |_| Ok(()))?.unwrap();
+        drop(d);
+        let d = open_with(owner, &saved, id, false, Design::Frost)?;
+        send(d.child(PAGE + 1), BM_CLICK, 0, 0);
+        assert_eq!(read(d.child(TINT)), "#E9F2FE");
+        assert_eq!(read(d.child(ACCENT)), "#326BE8");
+        drop(d);
+
+        let d = open_with(owner, &saved, id, false, Design::Liquid)?;
+        assert_eq!(*d.current(), saved);
+        send(d.child(PAGE + 1), BM_CLICK, 0, 0);
+        send(d.child(RESET), BM_CLICK, 0, 0);
+        let local = d.current().panel(id).unwrap().style;
+        let colors = Design::Liquid.colors(false);
+        assert_eq!((local.tint, local.accent), (colors.soft, colors.accent));
+        capture(&d, "liquid-defaults")?;
+        post(d.child(CANCEL), BM_CLICK, 0, 0)?;
+        assert!(d.run(owner, &mut |_| Ok(()))?.is_none());
+        assert_eq!(saved.panel(id).unwrap().style.tint, 0xe9f2fe);
+        Ok(())
+    })
+}
+
+// Modal chrome and opacity remain one transaction. This runs through
+// real button/trackbar HWNDs on a non-input desktop, never the user store.
+#[test]
+fn frost_window() -> AppResult<()> {
+    isolated(|owner| {
+        let (mut w, id) = fixture()?;
+        w.convert(id, Layout::Dock)?;
+        let d = open_with(owner, &w, id, false, Design::Frost)?;
+        assert_eq!(read(d.hwnd), "Dock 设置");
+        let close = d.child(frame::CLOSE);
+        assert_eq!(read(close), "关闭");
+        let mut client = RECT::default();
+        let mut window = RECT::default();
+        unsafe {
+            GetClientRect(d.hwnd, &mut client).map_err(error)?;
+            GetWindowRect(d.hwnd, &mut window).map_err(error)?;
+            assert_eq!(GetWindowLongW(d.hwnd, GWL_STYLE) as u32 & WS_CAPTION.0, 0);
+        }
+        assert_eq!(client.right, window.right - window.left);
+        assert_eq!(client.bottom, window.bottom - window.top);
+        let scale = d.look.borrow().scale;
+        let hit = |x: i32, y: i32| {
+            let at = (window.left + x) as u16 as u32 | (((window.top + y) as u16 as u32) << 16);
+            send(d.hwnd, WM_NCHITTEST, 0, at as isize)
+        };
+        assert_eq!(hit(client.right / 2, scale.px(20)), HTCAPTION as isize);
+        assert_eq!(
+            hit(client.right - scale.px(28), scale.px(24)),
+            HTCLIENT as isize
+        );
+        assert_eq!(hit(client.right / 2, scale.px(48)), HTCLIENT as isize);
+        capture(&d, "frost-dock")?;
+        send(d.child(PAGE + 1), BM_CLICK, 0, 0);
+        let track = d.child(ALPHA + TRACK);
+        let mut r = RECT::default();
+        send(track, TBM_GETTHUMBRECT, 0, (&raw mut r) as isize);
+        let start = (((r.top + r.bottom) / 2) << 16 | ((r.left + r.right) / 2)) as isize;
+        send(track, WM_LBUTTONDOWN, 1, start);
+        for delta in [45, 100, 64, 110, 8, 84] {
+            send(track, WM_MOUSEMOVE, 1, start + scale.px(delta) as isize);
+            let value = send(track, GET_POS, 0, 0);
+            assert_eq!(read(d.child(ALPHA)), value.to_string());
+            assert_eq!(
+                d.current().panel(id).unwrap().style.transparency,
+                value as i32
+            );
+        }
+        send(track, WM_LBUTTONUP, 0, start + scale.px(84) as isize);
+        let value = send(track, GET_POS, 0, 0) as i32;
+        assert_ne!(value, w.panel(id).unwrap().style.transparency);
+        post(d.child(SAVE), BM_CLICK, 0, 0)?;
+        let mut seen = Vec::new();
+        let saved = d
+            .run(owner, &mut |preview| {
+                seen.push(preview.panel(id).unwrap().style.transparency);
+                Ok(())
+            })?
+            .unwrap();
+        assert_eq!(seen, [value]);
+        drop(d);
+        let d = open_with(owner, &saved, id, true, Design::Frost)?;
+        send(d.child(PAGE + 1), BM_CLICK, 0, 0);
+        assert_eq!(read(d.child(ALPHA)), value.to_string());
+        assert_eq!(send(d.child(ALPHA + TRACK), GET_POS, 0, 0), value as isize);
+        write(d.child(ALPHA), "100")?;
+        post(d.child(frame::CLOSE), BM_CLICK, 0, 0)?;
+        assert!(
+            d.run(owner, &mut |preview| {
+                seen.push(preview.panel(id).unwrap().style.transparency);
+                Ok(())
+            })?
+            .is_none()
+        );
+        assert_eq!(seen, [value, 100]);
+        assert_eq!(saved.panel(id).unwrap().style.transparency, value);
+        Ok(())
     })
 }

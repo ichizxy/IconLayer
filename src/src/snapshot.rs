@@ -351,6 +351,16 @@ pub fn mapping(
     items: &[Item],
     now: &[Option<Stamp>],
 ) -> Vec<Option<usize>> {
+    mapping_with_retained(old, before, items, now, |_| false)
+}
+
+pub(crate) fn mapping_with_retained(
+    old: &[Item],
+    before: &[Option<Stamp>],
+    items: &[Item],
+    now: &[Option<Stamp>],
+    retained: impl Fn(&OsStr) -> bool,
+) -> Vec<Option<usize>> {
     let names: HashMap<_, _> = old
         .iter()
         .enumerate()
@@ -390,11 +400,12 @@ pub fn mapping(
     // A single old link and two new names is just as ambiguous as the
     // reverse. Do not let enumeration order decide which inherits focus.
     let mut candidates = HashSet::new();
-    for (prior, value) in previous.iter().zip(now) {
-        if prior.is_none()
-            && let Some(v) = value
-            && !candidates.insert(v.id)
-        {
+    for ((prior, value), item) in previous.iter().zip(now).zip(items) {
+        let Some(v) = value else { continue };
+        // An offline row keeps its own place but isn't evidence that this
+        // name still refers to that link. Don't infer a sibling's rename
+        // by eliminating the retained name from an otherwise ambiguous set.
+        if retained(&item.source) || (prior.is_none() && !candidates.insert(v.id)) {
             by_id.remove(&v.id);
         }
     }

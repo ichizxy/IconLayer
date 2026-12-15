@@ -90,7 +90,7 @@ fn unpublished_or_conflicting_save_leaves_prior_record_and_external_data() {
     s.save(&sample(3)).unwrap();
     let mut interrupted = encode(&sample(4), 2, VERSION).unwrap();
     interrupted.truncate(interrupted.len() / 2);
-    fs::write(dir.join(".pending-interrupted"), interrupted).unwrap();
+    fs::write(dir.join(".pending-interrupted"), &interrupted).unwrap();
     drop(s);
     let (mut s, recovered) = LayoutStore::open(&dir).unwrap();
     assert_eq!(recovered, Some(sample(3)));
@@ -99,10 +99,38 @@ fn unpublished_or_conflicting_save_leaves_prior_record_and_external_data() {
     assert!(s.save(&sample(4)).is_err());
     assert_eq!(s.generation(), 1);
     assert_eq!(fs::read(foreign).unwrap(), b"concurrent replacement");
+    let pending = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".pending-")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(pending, [dir.join(".pending-interrupted")]);
+    assert_eq!(fs::read(&pending[0]).unwrap(), interrupted);
     assert_eq!(
         decode(&fs::read(dir.join(SLOTS[0])).unwrap()).unwrap(),
         (1, sample(3))
     );
+}
+
+#[test]
+fn a_staged_write_only_owns_its_new_file_even_when_commit_fails() {
+    let dir = workspace();
+    let stage = dir.join(".pending-owned");
+    let slot = dir.join(SLOTS[0]);
+    fs::write(&slot, b"other writer").unwrap();
+    let pending = pending::Pending::write(&stage, b"ours").unwrap();
+    assert!(fs::rename(&stage, dir.join("substitute")).is_err());
+    assert!(pending.publish(&slot, false).is_err());
+    assert!(!stage.exists());
+    assert_eq!(fs::read(&slot).unwrap(), b"other writer");
+    fs::write(&stage, b"preexisting").unwrap();
+    assert!(pending::Pending::write(&stage, b"ours").is_err());
+    assert_eq!(fs::read(&stage).unwrap(), b"preexisting");
 }
 
 #[test]

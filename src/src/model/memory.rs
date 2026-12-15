@@ -414,6 +414,36 @@ impl Desktop {
         }
     }
 
+    pub(super) fn remember_arrangement(&mut self, order: &[usize]) {
+        if self.native.is_some() || self.view.auto || self.view.sort.is_none() {
+            self.remember_visible();
+            return;
+        }
+        // A one-shot sort owns local slots even at reduced scale. For
+        // guests, reorder only the slots they already own on each display.
+        self.priority.copy_from_slice(order);
+        let mut guests: HashMap<_, (Vec<_>, Vec<_>)> = HashMap::new();
+        for &id in order {
+            let screen = &self.grids[self.cells[id].screen].screen;
+            if screen.id.starts_with("transient:") {
+                continue;
+            }
+            if let Some(home) = self.homes[id].take_if(|h| h.screen != screen.id) {
+                let (ids, slots) = guests.entry(home.screen.clone()).or_default();
+                ids.push(id);
+                slots.push(home);
+            } else {
+                self.remember(id, true);
+            }
+        }
+        for (ids, mut slots) in guests.into_values() {
+            slots.sort_by_key(|h| (h.col, h.row, h.dx, h.dy));
+            for (id, home) in ids.into_iter().zip(slots) {
+                self.homes[id] = Some(home);
+            }
+        }
+    }
+
     pub(super) fn commit_drag(&mut self, cells: Vec<Cell>) {
         if self.view.auto || self.cells == cells {
             return;

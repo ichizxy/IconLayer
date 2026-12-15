@@ -10,13 +10,6 @@ use crate::{
 use std::{cell::RefCell, collections::VecDeque};
 use windows::Win32::{Foundation::RECT, Graphics::Gdi::*};
 
-pub(super) fn plain(style: Style) -> u32 {
-    match style {
-        Style::Builtin => 0xf9fafc,
-        Style::Custom => 0x24272e,
-    }
-}
-
 fn mix(a: u32, b: u32, t: f32) -> u32 {
     let k = (t.clamp(0., 1.) * 255. + 0.5) as u32;
     fade(a, 255 - k) + fade(b, k)
@@ -34,10 +27,6 @@ fn grain(rgb: u32, noise: i32) -> u32 {
 
 fn paint(pixels: &mut [u32], width: usize, style: Style, material: MenuMaterial, radius: i32) {
     use MenuMaterial::*;
-    if material == Default {
-        pixels.fill(0xff000000 | plain(style));
-        return;
-    }
     let height = pixels.len() / width;
     let radius = radius as f32;
     let tone = |light, dark| if style == Style::Builtin { light } else { dark };
@@ -149,8 +138,12 @@ impl Plates {
     }
 }
 
-/// Settings supplies the clip, labels and selection frame.
+/// Only textured plates use this path. Both plain fills and the selection
+/// come directly from Style::face with the design currently being edited.
 pub(crate) fn material_preview(dc: HDC, r: RECT, style: Style, material: MenuMaterial) -> bool {
+    if material == MenuMaterial::Default {
+        return false;
+    }
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     let Ok(mut dib) = Dib::new(w, h) else {
         return false;

@@ -50,6 +50,46 @@ fn exec(ops: &Operations, dir: &Bound, cmd: Command) -> AppResult<Outcome> {
     ops.execute(cmd, &[], dir, None, &|| Ok(()))
 }
 
+#[test]
+fn rename_survives_an_occupied_name_but_not_a_missing_source() -> AppResult<()> {
+    sample(|ops, root, dir| {
+        let a = root.join("A.txt");
+        let b = root.join("B.txt");
+        let initial = put(&a, b"original")?;
+        let rows = |path: &Path| {
+            snapshot::Entry::from_item(crate::Item {
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                source: path.into(),
+            })
+        };
+        ops.execute(
+            Rename,
+            std::slice::from_ref(&initial),
+            dir,
+            Some("B.txt"),
+            &|| Ok(()),
+        )?;
+        let temporary = put(&a, b"temporary")?;
+        assert!(!ops.available(Undo, &[], dir));
+        ops.observe_history(&[rows(&a), rows(&b)]);
+        assert_eq!(ops.history_kind(Undo), None);
+        assert!(exec(ops, dir, Undo).is_err() && temporary.valid());
+        let parked = root.join("parked.txt");
+        fs::rename(&a, &parked).map_err(io)?;
+        assert_eq!(ops.history_kind(Undo), Some(Rename));
+        assert_eq!(exec(ops, dir, Undo)?, Outcome::done(1));
+        assert!(initial.valid() && vacant(&b));
+        assert_eq!(fs::read(&parked).map_err(io)?, b"temporary");
+        assert_eq!(exec(ops, dir, Redo)?, Outcome::done(1));
+        fs::rename(&b, &a).map_err(io)?;
+        ops.observe_history(&[rows(&a)]);
+        fs::rename(&a, &b).map_err(io)?;
+        assert!(same(&initial, &Bound::capture(&b)?));
+        assert!(exec(ops, dir, Undo).is_err() && vacant(&a));
+        Ok(())
+    })
+}
+
 fn provider_denied(cmd: Command, blocked: usize) -> AppResult<()> {
     use windows::Win32::Foundation::E_ACCESSDENIED;
 
@@ -85,6 +125,7 @@ fn provider_denied(cmd: Command, blocked: usize) -> AppResult<()> {
             out,
             Outcome {
                 failed: 1,
+                unattempted: files.len() - calls,
                 ..Outcome::done(blocked)
             }
         );
@@ -154,6 +195,7 @@ fn collision_continues_but_unconfirmed_recycle_is_never_retried() -> AppResult<(
             Outcome {
                 failed: 1,
                 uncertain: 1,
+                unattempted: 1,
                 ..Default::default()
             }
         );
@@ -241,7 +283,7 @@ fn committed_copies_only_never_adopt_namesakes() -> AppResult<()> {
         ops.clip
             .remember(true, clipboard::Offer::private(&group, false)?);
         let out = exec(ops, dir, Paste)?;
-        assert_eq!((out.completed, out.failed), (3, 1));
+        assert_eq!((out.completed, out.skipped, out.failed), (3, 1, 0));
         let copies = ops.paste_targets();
         assert_eq!(copies.len(), 3);
         assert!(ops.show_paste_report(&out).is_err());
@@ -299,6 +341,7 @@ fn lease_loss_cancellation_and_clear_never_replay_success() -> AppResult<()> {
             Outcome {
                 completed: 1,
                 cancelled: true,
+                unattempted: 1,
                 ..Default::default()
             }
         );
@@ -419,7 +462,7 @@ fn rename_survives_cancel_but_not_a_new_commit() -> AppResult<()> {
         })?;
         assert!(out.cancelled && !out.changed());
         let out = ops.drop_copy(std::slice::from_ref(&copy), dir, false, &|| Ok(()))?;
-        assert_eq!((out.completed, out.failed), (0, 1));
+        assert_eq!((out.completed, out.skipped, out.failed), (0, 1, 0));
         assert_eq!(ops.history_kind(Undo), Some(Rename));
         assert_eq!(exec(ops, dir, Undo)?, Outcome::done(1));
         assert!(old.valid() && occupied.valid() && copy.valid());

@@ -1,6 +1,8 @@
 //! Repeatable render checks on the private worker. Never enumerate desktop
 //! items or capture a screen. All PNGs come from our own DIBs / client area.
 mod matrix;
+#[cfg(test)]
+mod motion;
 mod overlay;
 mod scene;
 

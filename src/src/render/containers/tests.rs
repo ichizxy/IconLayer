@@ -7,6 +7,10 @@ use crate::{
 };
 use std::time::Duration;
 
+mod designs;
+mod gestures;
+mod wallpaper;
+
 fn center(r: Rect) -> Point {
     Point {
         x: r.left + w(r) / 2,
@@ -66,6 +70,179 @@ fn sample(ms: &[Monitor], names: &[&str]) -> AppResult<Desktop> {
 }
 
 #[test]
+fn deck_keycaps_clear_the_caption_and_full_bleed_art_through_zoom() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        for dpi in [96, 144] {
+            let area = rect(0, 0, 780, 520);
+            let ms = [monitor(area, dpi)];
+            let mut d = sample(&ms, &["项目", "海岸"])?;
+            let mut ws = Workspace::default();
+            let grid = ws.create(Layout::Grid, "工作", placement(&ms[0], 30, 28, 340, 178))?;
+            let dock = ws.create(Layout::Dock, "常用", placement(&ms[0], 30, 0, 420, 80))?;
+            for (id, panel) in [grid, dock].into_iter().enumerate() {
+                let tab = ws.panel(panel).unwrap().active;
+                ws.move_items(d.layout_items(), &[id], Some(tab), 0)?;
+            }
+            d.board = Board::new(ws, d.layout_items(), &ms, true);
+            d.board.set_design(Design::Deck);
+            d.sync_board();
+            let key = d.board.slot(0).unwrap().bounds;
+            let rest = *d.board.slot(1).unwrap();
+            let color = 0xffbd1754;
+            let solid = Image {
+                w: 1,
+                h: 1,
+                data: vec![color],
+            };
+            let mut images = Images::stock()?;
+            images.cache_sample(1, rest.image_size, &solid);
+            let mut canvas = Canvas::new(area, Background::Transparent)?;
+            // Compare to the edit state to locate the actual rasterized glyphs
+            // without relying on the installed font's baseline or ink colour.
+            canvas.editing = Some(0);
+            canvas.draw(&d, &mut images, true)?;
+            let bare = canvas.dib.image();
+            canvas.editing = None;
+            canvas.draw(&d, &mut images, true)?;
+            let last = canvas
+                .dib
+                .pixels()
+                .iter()
+                .zip(&bare.data)
+                .rposition(|(a, b)| a != b)
+                .unwrap();
+            assert!(last as i32 / w(area) < key.bottom - dp(dpi, 4));
+
+            let mut pad = None;
+            let mut peak = 0;
+            for (hover, ms) in [(false, 0), (true, 24), (true, 200), (false, 28), (true, 24)] {
+                if hover {
+                    d.move_to(center(rest.icon));
+                } else {
+                    d.leave();
+                }
+                d.board.tick(Duration::from_millis(ms));
+                d.sync_board();
+                canvas.draw(&d, &mut images, true)?;
+                let slot = d.board.slot(1).unwrap();
+                let r = slot.bounds;
+                let strip = rect(r.left, center(r).y, w(r), 1);
+                canvas.check_patches(&d, &images, true, &[area, strip])?;
+                let start = (strip.top * w(area) + r.left) as usize;
+                let scanline = &canvas.dib.pixels()[start..start + w(r) as usize];
+                let margin = scanline.iter().position(|&p| p == color).unwrap();
+                assert_eq!(
+                    scanline.iter().rev().position(|&p| p == color),
+                    Some(margin)
+                );
+                assert!(margin >= dp(dpi, 3) as usize);
+                assert_eq!(*pad.get_or_insert(margin), margin);
+                peak = peak.max(w(slot.icon));
+            }
+            assert!(peak > w(rest.icon));
+            assert_eq!(w(rest.icon), dp(dpi, 48));
+            assert_eq!(peak, w(rest.icon) + w(rest.icon) * 28 / 100);
+            assert_eq!(pad, Some(dp(dpi, 4) as usize));
+
+            // Without a visible keycap the artwork fills the logical icon.
+            let mut ws = d.board.workspace().clone();
+            ws.panel_mut(dock).unwrap().style.transparency = 100;
+            for high in [true, false] {
+                canvas.contrast = high.then_some(Contrast {
+                    window: 0xff000000,
+                    text: 0xffffffff,
+                    highlight: 0xffffff00,
+                    active_text: 0xff000000,
+                });
+                if !high {
+                    d.board = Board::new(ws.clone(), d.layout_items(), &ms, false);
+                    d.board.set_design(Design::Deck);
+                }
+                d.leave();
+                canvas.draw(&d, &mut images, true)?;
+                let r = d.board.slot(1).unwrap().icon;
+                let start = (center(r).y * w(area) + r.left) as usize;
+                assert!(
+                    canvas.dib.pixels()[start..start + w(r) as usize]
+                        .iter()
+                        .all(|&p| p == color)
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn deck_full_bleed_art_never_shrinks_as_the_dock_size_increases() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let color = 0xffbd1754;
+        let solid = Image {
+            w: 1,
+            h: 1,
+            data: vec![color],
+        };
+        let mut images = Images::stock()?;
+        for dpi in [96, 120, 144, 168, 192] {
+            let area = rect(0, 0, dp(dpi, 340), dp(dpi, 240));
+            let ms = [monitor(area, dpi)];
+            let mut d = sample(&ms, &["海岸"])?;
+            let mut ws = Workspace::default();
+            let dock = ws.create(Layout::Dock, "常用", placement(&ms[0], 10, 0, 320, 132))?;
+            let tab = ws.panel(dock).unwrap().active;
+            ws.move_items(d.layout_items(), &[0], Some(tab), 0)?;
+            let mut canvas = Canvas::new(area, Background::Transparent)?;
+            // At 96 DPI, 6% crosses from zero to a single pixel at size 17.
+            for zoom in [6, 80] {
+                let mut previous = [0; 2];
+                for size in 16..=96 {
+                    let style = &mut ws.panel_mut(dock).unwrap().style;
+                    style.icon_size = size;
+                    style.zoom = zoom;
+                    d.board = Board::new(ws.clone(), d.layout_items(), &ms, false);
+                    d.board.set_design(Design::Deck);
+                    d.leave();
+                    let rest = *d.board.slot(0).unwrap();
+                    assert_eq!(w(rest.icon), dp(dpi, size));
+                    images.cache_sample(0, rest.image_size, &solid);
+                    let mut inset = None;
+                    for (hover, last) in [false, true].into_iter().zip(&mut previous) {
+                        if hover {
+                            d.move_to(center(rest.icon));
+                        }
+                        canvas.draw(&d, &mut images, true)?;
+                        let slot = d.board.slot(0).unwrap();
+                        assert_eq!(slot.image_size, rest.image_size);
+                        let r = slot.icon;
+                        let at = (center(r).y * w(area) + r.left) as usize;
+                        let row = &canvas.dib.pixels()[at..at + w(r) as usize];
+                        let width = row.iter().filter(|&&p| p == color).count() as i32;
+                        assert!(
+                            width >= *last,
+                            "{dpi}dpi, size={size}, zoom={zoom}, hover={hover}: {last} -> {width}"
+                        );
+                        *last = width;
+                        let margin = w(r) - width;
+                        assert!(margin >= 2 && width > 0);
+                        assert_eq!(
+                            row.iter().position(|&p| p == color),
+                            Some(margin as usize / 2)
+                        );
+                        assert_eq!(*inset.get_or_insert(margin), margin);
+                        if size == 35 {
+                            let strip = rect(r.left, center(r).y, w(r), 1);
+                            canvas.check_patches(&d, &images, true, &[area, strip])?;
+                        }
+                    }
+                    assert_eq!(previous[1] - previous[0], w(rest.icon) * zoom / 100);
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn opacity_and_contour_have_no_residual_tint() -> AppResult<()> {
     crate::check::menus::private(|| {
         let bounds = rect(-130, 0, 540, 380);
@@ -75,28 +252,31 @@ fn opacity_and_contour_have_no_residual_tint() -> AppResult<()> {
         let id = ws.create(Layout::Grid, "收纳盒", placement(&m, 50, 40, 356, 236))?;
         let mut canvas = Canvas::new(bounds, Background::Transparent)?;
         let mut images = Images::stock()?;
-        for material in [Material::Glass, Material::Mist, Material::Solid] {
-            for (percent, alpha) in [(0, 255), (50, 128), (100, 1)] {
-                let style = &mut ws.panel_mut(id).unwrap().style;
-                style.transparency = percent;
-                style.material = material;
-                desktop.board = Board::new(ws.clone(), &[], std::slice::from_ref(&m), false);
-                canvas.draw(&desktop, &mut images, true)?;
-                let pixels = canvas.dib.pixels();
-                let at = |x, y| pixels[(y * w(bounds) + x) as usize];
-                assert_eq!(at(125, 108) >> 24, alpha);
-                if percent == 100 {
-                    // Header and actionable title remain visible; the entire
-                    // shape, including the shadow beyond its bounds, is gone.
-                    assert!(pixels[..80 * 540].iter().any(|&p| p != 0x01000000));
-                    assert!(pixels[222 * 540..].iter().all(|&p| p == 0x01000000));
-                    assert_eq!(at(50, 40), 0x01000000);
+        for design in [Design::Island, Design::Frost, Design::Liquid] {
+            for material in [Material::Glass, Material::Mist, Material::Solid] {
+                for (percent, alpha) in [(0, 255), (50, 128), (51, 126), (100, 1)] {
+                    let style = &mut ws.panel_mut(id).unwrap().style;
+                    style.transparency = percent;
+                    style.material = material;
+                    desktop.board = Board::new(ws.clone(), &[], std::slice::from_ref(&m), false);
+                    desktop.board.set_design(design);
+                    canvas.draw(&desktop, &mut images, true)?;
+                    let pixels = canvas.dib.pixels();
+                    let at = |x, y| pixels[(y * w(bounds) + x) as usize];
+                    assert_eq!(at(125, 108) >> 24, alpha);
+                    if percent == 100 {
+                        // Header and actionable title remain visible; the entire
+                        // shape, including the shadow beyond its bounds, is gone.
+                        assert!(pixels[..80 * 540].iter().any(|&p| p != 0x01000000));
+                        assert!(pixels[222 * 540..].iter().all(|&p| p == 0x01000000));
+                        assert_eq!(at(50, 40), 0x01000000);
+                    }
+                    assert!(pixels.iter().all(|p| {
+                        p.to_be_bytes()[1..]
+                            .iter()
+                            .all(|&v| u32::from(v) <= p >> 24)
+                    }));
                 }
-                assert!(pixels.iter().all(|p| {
-                    p.to_be_bytes()[1..]
-                        .iter()
-                        .all(|&v| u32::from(v) <= p >> 24)
-                }));
             }
         }
         Ok(())
@@ -177,6 +357,14 @@ fn restacking_skips_bystanders_and_preserves_overlaps() -> AppResult<()> {
         let first = &d.board.frames()[0];
         let from = center(first.grip);
         let to = center(d.board.frames()[1].grip);
+        // Expected physical shadow, independent of the draw command.
+        let extent = |f: &PanelFrame| {
+            if f.style.transparency == 100 {
+                f.bounds
+            } else {
+                inset(f.bounds, -15)
+            }
+        };
         let source = extent(first);
         let target = extent(&d.board.frames()[1]);
         assert!(d.board.down(from));
@@ -347,6 +535,91 @@ fn animation_reorder_drop_and_reload_match_full_redraw() -> AppResult<()> {
         d.apply(LayoutAction::Visible)?;
         compare(&d, &mut canvas, &mut images, true)?;
         assert!(canvas.dib.pixels().iter().all(|&p| p == 0x01000000));
+        Ok(())
+    })
+}
+
+#[test]
+fn frost_filters_only_owned_light_and_rebuilds_clipped_pixels_exactly() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let area = rect(-290, -84, 537, 389);
+        let ms = [monitor(area, 96)];
+        let mut d = sample(&ms, &["项目"])?;
+        let mut ws = Workspace::default();
+        let grid = ws.create(Layout::Grid, "工作", placement(&ms[0], 30, 24, 440, 306))?;
+        let tab = ws.panel(grid).unwrap().active;
+        ws.move_items(d.layout_items(), &[0], Some(tab), 0)?;
+        d.board = Board::new(ws, d.layout_items(), &ms, false);
+        d.board.set_design(Design::Frost);
+        let mut images = Images::stock()?;
+        let slot = *d.board.slot(0).unwrap();
+        let art = Image {
+            w: 1,
+            h: 1,
+            data: vec![0xffb31243],
+        };
+        images.cache_sample(slot.id, slot.image_size, &art);
+        let mut canvas = Canvas::new(area, Background::Preview)?;
+        // Fine stripes above the half-tone break, broad light/dark fields below.
+        for (i, p) in canvas.backdrop.iter_mut().enumerate() {
+            let (x, y) = (i % 537, i / 537);
+            let light = if y < 188 { x % 4 < 2 } else { x < 258 };
+            *p = if light { 0xfffafafa } else { 0xff020202 };
+        }
+        let at = |x: usize, y: usize| y * 537 + x;
+        let icon = center(slot.icon);
+        let center = at((icon.x - area.left) as usize, (icon.y - area.top) as usize);
+        let mut samples = Vec::new();
+        for light in [0, 255, 81, 0] {
+            canvas.set_preview_light(light);
+            canvas.draw(&d, &mut images, true)?;
+            let expected = canvas.dib.image();
+            assert_eq!(expected.data[center], art.data[0]);
+            if light == 0 {
+                let blue = |x| expected.data[at(x, 132)] & 255;
+                let clear = |x| canvas.backdrop[at(x, 132)] & 255;
+                let delta = blue(300).abs_diff(blue(302));
+                let raw = clear(300).abs_diff(clear(302));
+                println!("blue stripe difference: source={raw}, frosted={delta}");
+                assert_eq!(raw, 248);
+                assert!(delta <= 1);
+            }
+            samples.push(expected.data[at(310, 258)]);
+            let scene = canvas.previous.take().unwrap();
+            for clip in [
+                rect(-268, -60, 3, 328),
+                rect(icon.x, -80, 1, 346),
+                rect(5, 35, 101, 9),
+                rect(-290, -59, 500, 1),
+            ] {
+                for y in clip.top..clip.bottom {
+                    for x in clip.left..clip.right {
+                        canvas.dib.pixels()
+                            [at((x - area.left) as usize, (y - area.top) as usize)] = 0;
+                    }
+                }
+                canvas.paint(&scene, &images, clip)?;
+                assert!(canvas.dib.pixels() == expected.data);
+            }
+            canvas.previous = Some(scene);
+        }
+        println!("backdrop reversal, same pane position: {samples:x?}");
+        assert_ne!(samples[0], samples[1]);
+        assert_eq!(samples[0], samples[3]);
+        let mut fallback = Canvas::new(area, Background::Transparent)?;
+        fallback.set_preview_light(255);
+        fallback.draw(&d, &mut images, true)?;
+        assert_eq!(fallback.dib.pixels()[at(220, 224)] >> 24, 214);
+        fallback.check_patches(&d, &images, true, &[area])?;
+        let high = Contrast {
+            window: 0xff000000,
+            text: 0xffffffff,
+            highlight: 0xff2211cc,
+            active_text: 0xffffff00,
+        };
+        canvas.contrast = Some(high);
+        canvas.draw(&d, &mut images, true)?;
+        assert_eq!(canvas.dib.pixels()[at(220, 224)], high.window);
         Ok(())
     })
 }

@@ -8,10 +8,13 @@ mod native;
 mod preferences;
 use preferences::Preferences;
 mod input;
+mod refresh;
 mod rename;
+mod submission;
 mod transfer;
 mod trial;
 mod typing;
+mod wallpaper;
 
 use std::{
     cell::{Cell, RefCell},
@@ -125,6 +128,7 @@ struct Press {
     right: bool,
     click: Option<Click>,
     panel: Option<crate::shelf::PanelId>,
+    unpainted_move: Cell<Option<Instant>>,
 }
 
 enum Click {
@@ -154,12 +158,14 @@ pub struct State {
     parsing: Vec<OsString>,
     generation: u64,
     last_scan: Instant,
+    refresh: refresh::Refresh,
     checkboxes: bool,
     settings_open: bool,
     shelf: Option<AppResult<containers::Session>>,
     pub single_click: bool,
     focused: bool,
     press: Option<Press>,
+    panel_down: [bool; 2],
     rescan_at: Option<Instant>,
     refresh_requested: bool,
     pub session: Option<Weak<crate::live::Session>>,
@@ -264,6 +270,7 @@ impl State {
             parsing: list.parsing,
             generation: 1,
             last_scan: Instant::now(),
+            refresh: Default::default(),
             hwnd,
             items: list.items,
             desktop,
@@ -276,6 +283,7 @@ impl State {
             single_click: !restricted && shell::single_click(),
             focused: false,
             press: None,
+            panel_down: [false; 2],
             rescan_at: None,
             refresh_requested: false,
             session: None,
@@ -336,15 +344,6 @@ impl State {
             .transpose()
     }
 
-    fn schedule(&mut self) {
-        self.rescan_at
-            .get_or_insert_with(|| Instant::now() + Duration::from_millis(150));
-    }
-
-    pub fn rescan_pending(&self) -> bool {
-        self.rescan_at.is_some()
-    }
-
     fn refresh_visuals(&mut self, same_rows: bool, thumbnails: Option<bool>) -> AppResult<()> {
         // A relist already measured all rows. With an unchanged catalog the
         // configured font can be identical while its Windows defaults changed.
@@ -394,6 +393,7 @@ pub struct Surface {
     wheel: Cell<i32>,
     shelf_frame: Cell<Option<Instant>>,
     shelf_pulse: containers::Pulse,
+    wallpaper: crate::wallpaper::Feed,
     preferences: RefCell<Option<Preferences>>,
     fatal: RefCell<Option<String>>,
     observed: Cell<Instant>,
@@ -406,8 +406,18 @@ impl Surface {
     }
 
     fn paint(&self, target: Option<HDC>) -> AppResult<()> {
-        let (layer, r, dc, width, height, sample) = {
+        // The initial popup, a freshly mounted child and a display reframe
+        // all need a complete surface, even if the model did not change.
+        self.paint_frame(target, false)
+    }
+
+    fn paint_frame(&self, target: Option<HDC>, incremental: bool) -> AppResult<()> {
+        let (layer, frame, sample) = {
             let mut state = self.state.borrow_mut();
+            // Only WM_PAINT consumes the invalidation, not WM_PRINTCLIENT.
+            if incremental && let Some(press) = &state.press {
+                press.unpainted_move.set(None);
+            }
             let sample = (state.layered && !state.source.layer && target.is_none())
                 .then(|| (Instant::now(), state.generation));
             let State {
@@ -421,52 +431,37 @@ impl Surface {
             images.poll();
             canvas.draw(desktop, images, *focused)?;
             desktop.painted_caption = canvas.caption().map(|c| (c.id, c.rect));
-            let buf = &canvas.dib;
-            (*layered, canvas.bounds, buf.dc, buf.w, buf.h, sample)
+            (*layered, canvas.layer_frame(), sample)
         };
         // OLE feedback can invalidate the HWND directly, bypassing redraw().
         self.schedule_shelf();
-        unsafe {
-            if layer && target.is_none() {
-                let dest = crate::live::layer_destination(
-                    self.hwnd,
-                    POINT {
-                        x: r.left,
-                        y: r.top,
-                    },
-                )?;
-                let blend = BLENDFUNCTION {
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                    ..Default::default()
-                };
-                let submit = sample.map(|_| Instant::now());
-                UpdateLayeredWindow(
-                    self.hwnd,
-                    None,
-                    Some(&dest),
-                    Some(&SIZE {
-                        cx: width,
-                        cy: height,
-                    }),
-                    Some(dc),
-                    Some(&POINT::default()),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
+        if let Some(dest) = target {
+            let r = frame.bounds;
+            unsafe {
+                BitBlt(
+                    dest,
+                    0,
+                    0,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    Some(frame.dc),
+                    0,
+                    0,
+                    SRCCOPY,
                 )
                 .map_err(error)?;
-                if let (Some((started, generation)), Some(submit)) = (sample, submit) {
-                    crate::check::perf::submitted(started, submit, generation, dc);
-                }
-            } else if let Some(dest) = target {
-                BitBlt(dest, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY).map_err(error)?;
             }
+        } else if layer {
+            self.submit_layer(frame, incremental, sample)?;
+        }
+        if layer {
+            self.sync_wallpaper();
         }
         Ok(())
     }
 
     fn redraw(&self) {
+        self.revoke_wallpaper_if_needed();
         self.schedule_shelf();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -507,57 +502,21 @@ impl Surface {
             .is_some_and(|watch| !watch.incomplete(&self.state.borrow().source))
     }
 
-    fn rescan(&self, force: bool) -> AppResult<()> {
-        if force {
-            self.state.borrow_mut().refresh_requested = true;
-        }
-        self.rescan_after(force, None)
-    }
-
-    fn rescan_after(
+    fn install_read(
         &self,
+        read: refresh::Read,
         force: bool,
+        refresh: bool,
         outcome: Option<&crate::operations::Outcome>,
     ) -> AppResult<()> {
-        let (mut source, revision, previous, timing, refresh) = {
-            let mut s = self.state.borrow_mut();
-            if s.press.is_some() || self.controller.active() {
-                s.schedule();
-                return Ok(());
-            }
-            let refresh = std::mem::take(&mut s.refresh_requested);
-            let previous = (!force
-                && !refresh
-                && !s.source.incomplete()
-                && self
-                    .watch
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|watch| !watch.incomplete(&s.source)))
-            .then(|| {
-                s.items
-                    .iter()
-                    .zip(&s.stamps)
-                    .filter_map(|(item, stamp)| stamp.map(|v| (item.source.clone(), v)))
-                    .collect()
-            });
-            let timing =
-                (s.layered && !s.source.layer).then(|| (s.rescan_at.is_some(), Instant::now()));
-            s.rescan_at = None;
-            (s.source.clone(), s.revision, previous, timing, refresh)
-        };
-        let force = force || refresh;
+        let refresh::Read {
+            source,
+            mut rows,
+            revision,
+            started,
+        } = read;
         let thumbnails = (refresh && source.layer && !crate::check::isolated())
             .then(|| shell::live_preferences().1);
-        // Shell enumeration and registration may pump messages. Do not
-        // borrow the model while making either call.
-        let mut rows = match previous {
-            Some(previous) => source.reconcile(&previous),
-            None => source.read(),
-        };
-        if let Some((event, start)) = timing {
-            crate::check::perf::scanned(event, start.elapsed());
-        }
         // Retire invalid history before merging offline rows, even when
         // the rendered model is unchanged. A later namesake cannot revive it.
         self.files.observe_history(&rows);
@@ -578,7 +537,7 @@ impl Surface {
             s.schedule();
             return Ok(());
         }
-        s.last_scan = Instant::now();
+        s.last_scan = started;
         let order: std::collections::HashMap<_, _> = s
             .items
             .iter()
@@ -619,7 +578,14 @@ impl Surface {
             }
             return Ok(());
         }
-        let mut mapping = snapshot::mapping(&s.items, &s.stamps, &list.items, &list.stamps);
+        let incomplete = source.incomplete();
+        let mut mapping = snapshot::mapping_with_retained(
+            &s.items,
+            &s.stamps,
+            &list.items,
+            &list.stamps,
+            |path| incomplete && source.disconnected(path),
+        );
         if changed {
             for (id, prior) in mapping.iter_mut().enumerate() {
                 let Some(prev) = *prior else { continue };
@@ -667,6 +633,7 @@ impl Surface {
         s.stamps = list.stamps;
         s.parsing = list.parsing;
         s.source = source;
+        s.refresh.relisted();
         s.generation = s.generation.wrapping_add(1);
         let generation = s.generation;
         drop(s);
@@ -752,8 +719,7 @@ impl Surface {
         }
         self.fatal.replace(Some(reason));
         self.closed.set(true);
-        self.stop_shelf();
-        self.state.borrow_mut().suspended = true;
+        self.suspend();
         self.access.close();
         self.invalidate_operation();
         unsafe { PostQuitMessage(1) };
@@ -821,8 +787,7 @@ impl Surface {
             // Only the post-submit, strictly covered frame can resume input.
             if guard.exit_requested()? {
                 self.closed.set(true);
-                self.stop_shelf();
-                self.state.borrow_mut().suspended = true;
+                self.suspend();
                 self.invalidate_operation();
                 unsafe { PostQuitMessage(0) };
                 return Ok(());
@@ -831,6 +796,7 @@ impl Surface {
                 trial.observe(self.hwnd)?;
             } else if submitted && !self.closed.get() {
                 self.state.borrow_mut().suspended = false;
+                self.sync_wallpaper();
                 self.schedule_shelf();
                 self.sync_access();
             }
@@ -843,8 +809,7 @@ impl Surface {
     // and synchronously submitting the new layered bitmap. The caller must
     // confirm the binding again before clearing suspended.
     pub(crate) fn submit_display(&self, layout: Layout) -> AppResult<()> {
-        self.state.borrow_mut().suspended = true;
-        self.stop_shelf();
+        self.suspend();
         self.invalidate_operation();
         let prior = self.mode.replace(Mode::Display);
         let result = (|| {
@@ -856,9 +821,14 @@ impl Surface {
         result
     }
 
-    fn revoke(&self) {
-        self.stop_shelf();
+    fn suspend(&self) {
         self.state.borrow_mut().suspended = true;
+        self.stop_wallpaper();
+        self.stop_shelf();
+    }
+
+    fn revoke(&self) {
+        self.suspend();
         self.closed.set(true);
         self.access.close();
         if self.trial.is_none() && self.state.borrow().source.layer {
@@ -872,6 +842,10 @@ impl Surface {
     }
 
     fn message(&self, msg: u32, w: WPARAM, l: LPARAM) -> AppResult<Option<LRESULT>> {
+        if msg == crate::wallpaper::READY {
+            self.wallpaper_ready();
+            return Ok(Some(LRESULT(0)));
+        }
         if self.controls == Controls::CopyFixture && !trial::fixture_message(msg) {
             return Ok(Some(LRESULT(0)));
         }
@@ -912,8 +886,7 @@ impl Surface {
                 }
                 WM_CLOSE | WM_DESTROY => {
                     self.closed.set(true);
-                    self.stop_shelf();
-                    self.state.borrow_mut().suspended = true;
+                    self.suspend();
                     self.access.close();
                     self.invalidate_operation();
                     if msg == WM_DESTROY {
@@ -933,7 +906,10 @@ impl Surface {
                             self.closed.get() || w.0 == 0 || self.mode.get() == Mode::Display;
                     }
                     if w.0 == 0 {
+                        self.stop_wallpaper();
                         self.invalidate_operation();
+                    } else {
+                        self.sync_wallpaper();
                     }
                     self.schedule_shelf();
                     return Ok(None);
@@ -943,14 +919,18 @@ impl Surface {
                     let mut ps = PAINTSTRUCT::default();
                     let dc = BeginPaint(self.hwnd, &mut ps);
                     let layer = self.state.borrow().layered;
-                    let result = self.paint((!layer).then_some(dc));
+                    let result = self.paint_frame((!layer).then_some(dc), true);
                     let _ = EndPaint(self.hwnd, &ps);
                     result?;
+                    self.wallpaper.painted();
+                    // Offer the gap *after* the motion upload, never reset
+                    // the clock to accommodate a background update.
+                    self.resume_wallpaper();
                 }
                 WM_PRINTCLIENT => self.paint(Some(HDC(w.0 as _)))?,
                 snapshot::CHANGED => {
                     snapshot::acknowledge(w, l);
-                    self.state.borrow_mut().schedule();
+                    self.state.borrow_mut().schedule_shell();
                 }
                 WM_CLIPBOARDUPDATE if !self.closed.get() => {
                     // Clipboard notifications can re-enter a Shell modal loop.
@@ -968,7 +948,9 @@ impl Surface {
                         return Ok(Some(LRESULT(0)));
                     }
                     self.observe()?;
+                    self.wallpaper.retry();
                     if self.shelf_pulse.missed() {
+                        self.resume_wallpaper();
                         self.schedule_shelf();
                     }
                     if self.mode.get() == Mode::Idle && !self.closed.get() {
@@ -993,18 +975,7 @@ impl Surface {
                         let mut state = self.state.borrow_mut();
                         (
                             state.images.poll(),
-                            state.press.is_none()
-                                && (state.rescan_at.is_some_and(|t| Instant::now() >= t)
-                                    || state.last_scan.elapsed()
-                                        >= Duration::from_millis(
-                                            if state.source.incomplete()
-                                                || self.watch.borrow().is_none()
-                                            {
-                                                900
-                                            } else {
-                                                2500
-                                            },
-                                        )),
+                            state.press.is_none() && state.rescan_due(self.healthy(&state.source)),
                         )
                     };
                     if images {
@@ -1028,6 +999,7 @@ impl Surface {
                         s.refresh_requested = true;
                         s.schedule();
                     }
+                    self.revoke_wallpaper_if_needed();
                     if matches!(msg, WM_SETTINGCHANGE | tray::SYSTEM_CHANGE) {
                         return self.settings_changed(WM_SETTINGCHANGE, LPARAM(0));
                     }
@@ -1341,6 +1313,7 @@ impl Window {
                     wheel: Cell::new(0),
                     shelf_frame: Cell::new(None),
                     shelf_pulse: containers::Pulse::new(hwnd),
+                    wallpaper: crate::wallpaper::Feed::new(hwnd),
                     fatal: RefCell::new(None),
                     observed: Cell::new(Instant::now()),
                     last_error: RefCell::new(None),
@@ -1471,6 +1444,7 @@ impl Window {
         let session = session.map(Rc::new);
         self.state.borrow_mut().session = session.as_ref().map(Rc::downgrade);
         let result = ready().and_then(|()| unsafe {
+            self.sync_wallpaper();
             let mut msg = MSG::default();
             loop {
                 match GetMessageW(&mut msg, None, 0, 0).0 {
@@ -1506,6 +1480,7 @@ impl Window {
         }
         if let Some(session) = session {
             self.closed.set(true);
+            self.stop_wallpaper();
             self.invalidate_operation();
             self.revoke();
             let shield = self.trial.as_ref().filter(|t| t.check_shield()).map(|_| {
@@ -1569,6 +1544,8 @@ impl Drop for Window {
         self.revoke();
         crate::check::sync_stage("window_revoked");
         let worker = self.state.borrow_mut().images.stop();
+        let refresh = std::mem::take(&mut self.state.borrow_mut().refresh);
+        record_teardown(refresh.finish());
         if let Some(worker) = worker {
             record_teardown(shell::finish_images(worker));
         }

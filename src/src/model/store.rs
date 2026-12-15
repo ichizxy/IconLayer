@@ -3,12 +3,14 @@
 use super::*;
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[path = "store/pending.rs"]
+mod pending;
 const SLOTS: [&str; 2] = ["layout-a.bin", "layout-b.bin"];
 #[cfg(test)]
 #[path = "store_tests.rs"]
@@ -186,24 +188,15 @@ impl LayoutStore {
     }
 
     fn publish(&self, bytes: &[u8], generation: u64) -> Result<()> {
-        let temporary = self.dir.join(unique(".pending"));
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|_| IO)?;
-        file.write_all(bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|_| IO)?;
-        drop(file);
+        let staged = pending::Pending::write(&self.dir.join(unique(".pending")), bytes)?;
         // A slot edited outside this writer is not ours to replace.
         for (name, prior) in SLOTS.iter().zip(&self.bytes) {
             if read_slot(&self.dir.join(name))? != *prior {
                 return Err("布局记录已在外部改变，已停止写入".into());
             }
         }
-        fs::rename(temporary, self.dir.join(SLOTS[slot(generation)])).map_err(|_| IO)?;
-        Ok(())
+        let index = slot(generation);
+        staged.publish(&self.dir.join(SLOTS[index]), self.bytes[index].is_some())
     }
 }
 

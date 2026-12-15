@@ -88,6 +88,41 @@ fn save(root: &Path, d: &Desktop) -> LayoutRecord {
 }
 
 #[test]
+fn retained_live_link_is_not_proof_of_its_siblings_rename() {
+    let (root, a, _, source) = roots();
+    let (x, y, z) = (a.join("x"), a.join("y"), a.join("z"));
+    fs::write(&x, b"old").unwrap();
+    fs::hard_link(&x, &y).unwrap();
+    let item = |path: &Path| Item {
+        name: path.file_name().unwrap().to_string_lossy().into_owned(),
+        source: path.into(),
+    };
+    let old = [item(&x), item(&y)];
+    let before = old.each_ref().map(|i| stamp(&i.source));
+    let mut desktop = placed([row(&source, &x, true), row(&source, &y, true)]);
+    assert_eq!(desktop.selection().collect::<Vec<_>>(), [1]);
+    fs::rename(&x, &z).unwrap();
+    fs::rename(&y, root.join("withdrawn")).unwrap();
+    fs::write(&x, b"replacement").unwrap();
+    let items = [item(&x), item(&z)];
+    let partial = Source::layout_fixture(&items, Some(0)).unwrap();
+    // The live merge retains the previous x stamp while x is unreadable.
+    let now = [before[0], stamp(z.as_os_str())];
+    let previous = mapping_with_retained(&old, &before, &items, &now, |p| partial.disconnected(p));
+    assert_eq!(previous, [Some(0), None]);
+    let next = [0, 1].map(|id| {
+        let i = &items[id];
+        partial.bind(i, now[id]).layout_item(&i.name, &i.source)
+    });
+    desktop.replace(listed(next), &previous).unwrap();
+    assert_eq!(desktop.focus(), None);
+    assert_eq!(desktop.selection_anchor(), None);
+    assert!(desktop.selection().next().is_none());
+    assert_eq!(point(&desktop, 0), HOMES[0]);
+    assert_ne!(point(&desktop, 1), HOMES[1]);
+}
+
+#[test]
 fn pending_link_cannot_make_the_other_old_link_unique() {
     let (root, a, _, source) = roots();
     let (x, y, z) = (a.join("x"), a.join("y"), a.join("z"));

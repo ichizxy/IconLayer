@@ -1,8 +1,11 @@
 //! Preferences belong to one surface. Only a daily desktop can open user storage.
 mod catalog;
 pub(crate) mod containers;
+pub(crate) mod frame;
+mod motion;
 mod organization;
 mod store;
+pub(crate) mod theme;
 mod ui;
 
 use crate::{AppResult, menu, model::IconSize, render::LabelStyle, text::LabelFont};
@@ -10,7 +13,8 @@ use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 use windows::Win32::Foundation::HWND;
 
 pub(crate) use catalog::{
-    arrangement, hidden, menu_material, menu_scope, migrate_key, observe_menu, organized,
+    arrangement, hidden, menu_design, menu_material, menu_scope, migrate_key, observe_menu,
+    organized,
 };
 pub(crate) use organization::{MenuNode, Organization};
 #[cfg(test)]
@@ -77,10 +81,14 @@ pub(crate) enum MenuMaterial {
     Glass,
 }
 
+pub(crate) use ui_core::Design;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Preferences {
     pub mode: menu::Mode,
     pub material: MenuMaterial,
+    pub design: Design,
+    pub wallpaper_blur: bool,
     pub size: Option<IconSize>,
     pub label_style: LabelStyle,
     pub label_font: LabelFont,
@@ -96,6 +104,8 @@ impl Default for Preferences {
         Self {
             mode: menu::Mode::Builtin,
             material: MenuMaterial::Default,
+            design: Design::INITIAL,
+            wallpaper_blur: false,
             size: None,
             label_style: LabelStyle::Native,
             label_font: LabelFont::default(),
@@ -156,6 +166,15 @@ impl Session {
 
     pub(crate) fn current(&self) -> Preferences {
         self.catalog.borrow().current.clone()
+    }
+
+    /// Committed choice only; the host also checks its source and active design.
+    pub(crate) fn wallpaper_blur(&self) -> bool {
+        self.catalog.borrow().current.wallpaper_blur
+    }
+
+    pub(crate) fn live_wallpaper(&self) -> bool {
+        self.wallpaper_blur() && store::personal() && matches!(*self.store.borrow(), Some(Ok(_)))
     }
 
     pub(crate) fn in_menu<R>(&self, f: impl FnOnce() -> R) -> R {

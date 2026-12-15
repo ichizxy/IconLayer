@@ -57,13 +57,14 @@ fn folder_aborted(base: &Path) -> AppResult<bool> {
     let expected = Outcome {
         cancelled: true,
         uncertain: 1,
+        unattempted: 1,
         ..Default::default()
     };
     Ok(out == expected
         && calls == 1
         && matches!(
             report.items.as_slice(),
-            [(first, Commit::Aborted), (next, Commit::Cancelled)]
+            [(first, Commit::Aborted), (next, Commit::Unattempted(_))]
                 if first.source == tree && first.target == base.join("aborted/nested")
                     && next.source == later
                     && next.target == base.join("aborted/later.txt")
@@ -83,6 +84,28 @@ fn folder_aborted_stops_batch() -> AppResult<()> {
     let base = crate::fixture::fresh_dir("folder-aborted")?;
     println!("folder-aborted={}", base.display());
     assert!(folder_aborted(&base)?);
+    Ok(())
+}
+
+#[test]
+fn cut_ids_use_view_order_exact_names_and_full_versions() -> AppResult<()> {
+    crate::fixture::project_target()?;
+    let root = crate::fixture::fresh_dir("cut-index")?;
+    let a = put(&root.join("a.txt"), b"first")?;
+    let b = put(&root.join("b.txt"), b"second")?;
+    let c = put(&root.join("c.txt"), b"third")?;
+    let alias = root.join("alias.txt");
+    fs::hard_link(&a.source, &alias).map_err(io)?;
+    fs::write(&b.source, b"changed").map_err(io)?;
+    let items = [&a.source, alias.as_os_str(), &b.source, &c.source].map(|source| crate::Item {
+        name: String::new(),
+        source: source.to_owned(),
+    });
+    let stamps = items.each_ref().map(|item| snapshot::stamp(&item.source));
+    assert_eq!(stamps[0], stamps[1]);
+    assert_ne!(stamps[2], b.version);
+    assert_eq!(cut_ids(&[c, b, a], &items, &stamps), [0, 3]);
+    assert!(cut_ids(&[], &items, &stamps).is_empty());
     Ok(())
 }
 
@@ -182,8 +205,16 @@ pub fn check() -> AppResult<()> {
         let value = ops.execute(cmd, items, dir, None, &|| Ok(()));
         match &value {
             Ok(out) => println!(
-                r#"{{"file_result":"{cmd:?}","completed":{},"renamed":{},"failed":{},"uncertain":{},"cancelled":{}}}"#,
-                out.completed, out.renamed, out.failed, out.uncertain, out.cancelled
+                r#"{{"file_result":"{cmd:?}","completed":{},"renamed":{},"failed":{},"copied_only":{},"uncertain":{},"skipped":{},"interrupted":{},"unattempted":{},"cancelled":{}}}"#,
+                out.completed,
+                out.renamed,
+                out.failed,
+                out.copied_only,
+                out.uncertain,
+                out.skipped,
+                out.interrupted,
+                out.unattempted,
+                out.cancelled
             ),
             Err(_) => println!(r#"{{"file_result":"{cmd:?}","refused":true}}"#),
         }
@@ -281,9 +312,11 @@ pub fn check() -> AppResult<()> {
     drop(lock);
     test(
         "partial",
-        "one move two refusals",
+        "one move, one skipped conflict and one locked source",
         partial.completed == 1
-            && partial.failed == 2
+            && partial.skipped == 1
+            && partial.failed == 1
+            && partial.unattempted == 0
             && partial.uncertain == 0
             && has(&key, b"replacement")
             && has(&b.join("示例 α.txt"), b"before-copy")
@@ -516,6 +549,7 @@ pub fn check() -> AppResult<()> {
         "recycle-uncertain",
         "recycle-revoked",
         "recycle-collision",
+        "recycle-denied",
     ]
     .into_iter()
     .enumerate()
@@ -556,6 +590,12 @@ pub fn check() -> AppResult<()> {
                                 src.valid(),
                             );
                         }
+                        4 => {
+                            return erase::recycle_error(
+                                windows::Win32::Foundation::E_ACCESSDENIED,
+                                src.valid(),
+                            );
+                        }
                         _ => {}
                     }
                 }
@@ -570,16 +610,25 @@ pub fn check() -> AppResult<()> {
         let collision = step == 3;
         let expected = Outcome {
             completed: 1 + usize::from(collision),
-            failed: usize::from(collision),
+            failed: usize::from(collision || step == 4),
             uncertain: usize::from(step == 1),
+            interrupted: usize::from(step == 0),
+            unattempted: if step == 2 {
+                2
+            } else {
+                usize::from(!collision)
+            },
             cancelled: step == 0 || step == 2,
             ..Default::default()
         };
         println!(
-            r#"{{"recycle_batch":"{label}","dispatches":{},"completed":{},"uncertain":{},"cancelled":{}}}"#,
+            r#"{{"recycle_batch":"{label}","dispatches":{},"completed":{},"failed":{},"uncertain":{},"interrupted":{},"unattempted":{},"cancelled":{}}}"#,
             visits.get(),
             out.completed,
+            out.failed,
             out.uncertain,
+            out.interrupted,
+            out.unattempted,
             out.cancelled
         );
         test(
@@ -587,7 +636,7 @@ pub fn check() -> AppResult<()> {
             if collision {
                 "continue only after an identified collision; item 2 is intact"
             } else {
-                "private first move only; stop at cancellation, unknown result or revoked lease"
+                "private first move only; stop at cancellation, unknown result, revoked lease or denial"
             },
             visits.get() == 2 + usize::from(collision)
                 && out == expected

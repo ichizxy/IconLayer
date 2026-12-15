@@ -2,8 +2,14 @@
 //! references to Surface, shell objects or the STA's mutable desktop model.
 mod events;
 #[cfg(test)]
+mod panel_tests;
+mod panels;
+#[cfg(test)]
 mod projection_tests;
 mod provider;
+
+use panels::{Controls, Key};
+pub(crate) use panels::{PanelAction, PanelRequest};
 
 use crate::{
     model::{
@@ -39,7 +45,9 @@ pub(crate) struct View {
     pub visible: bool,
     pub caption: Option<(usize, Rect)>,
     pub origin: Point,
-    pub panels: Vec<PanelFrame>,
+    pub panels: Arc<[PanelFrame]>,
+    pub board: u64,
+    pub panel_enabled: bool,
     pub icons: Vec<Icon>,
 }
 
@@ -88,10 +96,17 @@ struct Tree {
     // Same reading order as keyboard navigation, independent of paint order.
     order: Vec<Id>,
     slots: HashMap<Id, usize>,
+    controls: Controls,
 }
 
 impl Tree {
-    fn project(view: View, bounds: Rect, focused: bool, ids: &mut HashMap<usize, Id>) -> Self {
+    fn project(
+        view: View,
+        bounds: Rect,
+        focused: bool,
+        ids: &mut HashMap<usize, Id>,
+        previous: Option<&Tree>,
+    ) -> Self {
         let mut order = Vec::with_capacity(view.icons.len());
         let mut slots = HashMap::with_capacity(view.icons.len());
         let mut focus = focused.then_some(ROOT);
@@ -108,12 +123,19 @@ impl Tree {
         // A provider for an inactive tab must not come back to life when
         // the user later returns to that tab, even in the same listing.
         ids.retain(|_, id| slots.contains_key(id));
+        // The root's multi-selection still contains only desktop icons.
+        // Visible tab strips own their own single-selection children.
+        let controls = Controls::project(&view, bounds, previous, &mut order);
+        for (i, &id) in order.iter().enumerate().skip(view.icons.len()) {
+            slots.insert(id, i);
+        }
         Self {
             view,
             bounds,
             focus,
             order,
             slots,
+            controls,
         }
     }
 
@@ -134,7 +156,9 @@ impl Tree {
         if let Some(hit) = self.view.panels.iter().rev().find_map(|f| f.hit(global)) {
             return match hit.part {
                 Part::Item(index) => id_of(index),
-                _ => ROOT,
+                _ => Key::from_hit(hit)
+                    .and_then(|key| self.controls.id(key))
+                    .unwrap_or(ROOT),
             };
         }
         if let Some((index, rect)) = self.view.caption
@@ -161,19 +185,31 @@ impl Tree {
 
     fn item(&self, id: Id) -> Result<&Icon> {
         let &index = self.slots.get(&id).ok_or(STALE)?;
-        Ok(&self.view.icons[index])
+        self.view.icons.get(index).ok_or_else(|| STALE.into())
     }
 
     fn enabled(&self, id: Id) -> bool {
-        self.view.enabled && (id == ROOT || self.item(id).is_ok_and(|item| item.enabled))
+        self.view.enabled
+            && (id == ROOT
+                || self
+                    .slots
+                    .get(&id)
+                    .and_then(|&i| self.view.icons.get(i))
+                    .is_some_and(|item| item.enabled)
+                || self.view.panel_enabled && self.controls.get(id).is_some())
     }
+}
+
+enum Ticket {
+    Desktop(Request),
+    Panel(PanelRequest),
 }
 
 #[derive(Default)]
 struct State {
     tree: Option<Arc<Tree>>,
     generation: Option<u64>,
-    requests: HashMap<usize, (Id, Request)>,
+    requests: HashMap<usize, (Id, Ticket)>,
 }
 
 struct Shared {
@@ -192,7 +228,7 @@ impl Shared {
         let state = self.lock();
         let tree = state.tree.as_ref().ok_or(STALE)?;
         if state.generation != Some(tree.view.generation)
-            || id != ROOT && !tree.slots.contains_key(&id)
+            || id != ROOT && !tree.slots.contains_key(&id) && tree.controls.get(id).is_none()
         {
             return Err(STALE.into());
         }
@@ -203,6 +239,9 @@ impl Shared {
         if !tree.enabled(id) {
             return Err(DISABLED.into());
         }
+        if tree.controls.get(id).is_some() {
+            return Err(REFUSED.into());
+        }
         let index = if id == ROOT {
             None
         } else {
@@ -212,22 +251,38 @@ impl Shared {
             }
             Some(item.index)
         };
-        let ticket = NEXT_REQUEST.fetch_add(1, Relaxed);
         let req = Request {
             action,
             index,
             generation: tree.view.generation,
             revision: tree.view.revision,
         };
+        self.send(id, tree.view.generation, Ticket::Desktop(req))
+    }
+
+    fn send(&self, id: Id, generation: u64, req: Ticket) -> Result<()> {
+        let ticket = NEXT_REQUEST.fetch_add(1, Relaxed);
+        let menu = matches!(&req, Ticket::Panel(r) if matches!(r.action, PanelAction::More(_)));
         {
             let mut state = self.lock();
-            if state.generation != Some(req.generation) {
+            if state.generation != Some(generation) {
                 return Err(STALE.into());
             }
             state.requests.insert(ticket, (id, req));
         }
         // Never marshal Rust pointers or trust message arguments as commands.
         // Reuse of this HWND cannot redeem a ticket from another Surface.
+        if menu {
+            // A modal menu must not keep Invoke or the caller's COM
+            // apartment waiting. Dispatch revalidates even a delayed ticket.
+            if unsafe { PostMessageW(Some(self.hwnd()), ACTION, WPARAM(ticket), LPARAM(0)) }
+                .is_err()
+            {
+                self.lock().requests.remove(&ticket);
+                return Err(REFUSED.into());
+            }
+            return Ok(());
+        }
         let mut reply = 0;
         let sent = unsafe {
             SendMessageTimeoutW(
@@ -274,7 +329,7 @@ impl Bridge {
         self.attached.set(true);
         app.sync_access();
         self.shared.tree(ROOT).ok()?;
-        let root = provider::simple(&self.shared, ROOT);
+        let root = provider::root(&self.shared);
         Some(unsafe { UiaReturnRawElementProvider(app.hwnd, w, l, &root) })
     }
     pub(crate) fn dispatch(&self, app: &Surface, w: WPARAM) -> LRESULT {
@@ -282,8 +337,18 @@ impl Bridge {
         let ok = !self.closed.get()
             && req.is_some_and(|(id, r)| {
                 self.shared.tree(id).is_ok_and(|tree| {
-                    tree.enabled(id) && tree.item(id).ok().map(|i| i.index) == r.index
-                }) && app.access_action(r)
+                    tree.enabled(id)
+                        && match r {
+                            Ticket::Desktop(req) => {
+                                tree.item(id).ok().map(|i| i.index) == req.index
+                                    && app.access_action(req)
+                            }
+                            Ticket::Panel(req) => {
+                                tree.controls.id(req.action.key()) == Some(id)
+                                    && app.access_panel(req)
+                            }
+                        }
+                })
             });
         LRESULT(ok as isize)
     }
@@ -338,7 +403,8 @@ impl Surface {
             }
             GetFocus() == self.hwnd
         };
-        let Some(mut view) = self.access_data() else {
+        let previous = bridge.shared.lock().tree.clone();
+        let Some(mut view) = self.access_snapshot(previous.as_ref().map(|tree| &tree.view)) else {
             return;
         };
         let focused = focused && view.enabled;
@@ -359,7 +425,6 @@ impl Surface {
             rect.top += origin.y;
             rect.bottom += origin.y;
         }
-        let previous = bridge.shared.lock().tree.clone();
         if previous
             .as_ref()
             .is_some_and(|t| t.view == view && t.bounds == bounds && t.focus.is_some() == focused)
@@ -371,6 +436,7 @@ impl Surface {
             bounds,
             focused,
             &mut bridge.ids.borrow_mut(),
+            previous.as_deref(),
         ));
         {
             let mut state = bridge.shared.lock();

@@ -37,6 +37,40 @@ fn imports_supported_formats_by_content() {
 }
 
 #[test]
+fn unpack_matches_rgba_reference_for_mixed_pixels_and_odd_widths() {
+    let sample = RgbaImage::from_fn(17, 5, |x, y| {
+        Rgba([
+            x as u8 * 15,
+            y as u8 * 60,
+            (x + y) as u8 * 7,
+            (x * y) as u8 * 3,
+        ])
+    });
+    let sample = DynamicImage::ImageRgba8(sample);
+    for src in [
+        DynamicImage::ImageLuma8(sample.to_luma8()),
+        DynamicImage::ImageLumaA8(sample.to_luma_alpha8()),
+        DynamicImage::ImageRgb8(sample.to_rgb8()),
+        DynamicImage::ImageRgba16(sample.to_rgba16()),
+        sample,
+    ] {
+        let mut encoded = Cursor::new(Vec::new());
+        src.write_to(&mut encoded, ImageFormat::Png).unwrap();
+        let expected = src
+            .to_rgba8()
+            .pixels()
+            .map(|&Rgba([r, g, b, a])| fade(u32::from_be_bytes([255, r, g, b]), a.into()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decode(encoded.into_inner()).unwrap().data,
+            expected,
+            "{:?}",
+            src.color()
+        );
+    }
+}
+
+#[test]
 fn uses_only_first_gif_frame() {
     let mut bytes = Vec::new();
     let mut encoder = GifEncoder::new(&mut bytes);

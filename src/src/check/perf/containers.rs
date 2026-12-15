@@ -2,6 +2,9 @@
 //! $env:ICON_LAYER_SHELF_FRAMES='1'
 //! cargo test --manifest-path src/Cargo.toml --target-dir target --offline --locked -j3 check::perf::containers::layered_motion -- --exact --nocapture --test-threads=1
 //! Timings end at successful UpdateLayeredWindow, not DWM presentation.
+//! Measure-Motion.ps1 also offers a single-work-area layout ("adaptive").
+mod glass;
+
 use super::{
     AppResult, Bound, File, Probe, fixture, fs,
     measure::{event, frame, pump_timer, us, wait},
@@ -34,23 +37,31 @@ use windows::Win32::UI::{
 const COUNT: usize = 91;
 const FRAME_TIMER: usize = 0x5348; // window::containers::FRAME_TIMER
 
-#[test]
-fn layered_motion() -> AppResult<()> {
-    if std::env::var("ICON_LAYER_SHELF_FRAMES").as_deref() != Ok("1") {
-        return Ok(());
-    }
-    fixture::project_target()?;
-    process::private_test(exercise)
+#[derive(Clone, Copy)]
+enum Study {
+    Motion,
+    Glass,
 }
 
-fn samples(root: &Path) -> AppResult<Vec<File>> {
+#[test]
+fn layered_motion() -> AppResult<()> {
+    let adaptive = match std::env::var("ICON_LAYER_SHELF_FRAMES").as_deref() {
+        Ok("1") => false,
+        Ok("adaptive") => true,
+        _ => return Ok(()),
+    };
+    fixture::project_target()?;
+    process::private_test(|| exercise(adaptive, Study::Motion))
+}
+
+fn samples(root: &Path, count: usize) -> AppResult<Vec<File>> {
     let mut pins = vec![Bound::directory(root)?.lock_directory()?];
     for folder in ["primary", "public"] {
         let path = root.join(folder);
         fs::create_dir(&path).map_err(|e| e.to_string())?;
         pins.push(Bound::directory(&path)?.lock_directory()?);
     }
-    for id in 0..COUNT {
+    for id in 0..count {
         let dir = root.join(if id % 2 == 0 { "primary" } else { "public" });
         match id % 6 {
             0 => fs::create_dir(dir.join(format!("{id:02} 项目"))),
@@ -71,21 +82,61 @@ fn samples(root: &Path) -> AppResult<Vec<File>> {
     Ok(pins)
 }
 
-fn install(p: &Probe) -> AppResult<[PanelId; 3]> {
+fn install(
+    p: &Probe,
+    adaptive: bool,
+    count: usize,
+    design: ui_core::Design,
+) -> AppResult<([PanelId; 3], Point)> {
     let layout = screens::Layout::physical()?;
     let monitors = &layout.monitors;
     let mut s = p.window.state.borrow_mut();
     let size = (s.canvas.dib.w, s.canvas.dib.h);
     println!("surface={size:?}, items={}", s.items.len());
-    verify!(size == (5120, 1440) && s.items.len() == COUNT);
-    verify!(
-        monitors.len() == 2
-            && monitors
-                .iter()
-                .enumerate()
-                .all(|(i, m)| m.dpi == 144 && m.work.left == i as i32 * 2560)
+    verify!(s.items.len() == count);
+    let bounds = s.canvas.bounds;
+    let (screen, [a, b, d], y, blank) = if adaptive {
+        // Keep both grids, the bottom Dock and a blank strip on one display.
+        // Reserve >= 450 DIP of travel so the first of 100 moves starts a drag.
+        let (i, width, work) = monitors
+            .iter()
+            .enumerate()
+            .find_map(|(i, m)| {
+                let work = m.work;
+                let dip = |pixels: i32| pixels * 96 / m.dpi.max(1) as i32;
+                let width = dip(work.right - work.left);
+                (width >= 864 && dip(work.bottom - work.top) >= 480).then_some((i, width, work))
+            })
+            .ok_or("Adaptive motion requires one work area of at least 864 x 480 DIP")?;
+        if size.0 > i16::MAX.into() || size.1 > i16::MAX.into() {
+            return Err("Virtual desktop exceeds signed mouse coordinates".into());
+        }
+        let blank = Point {
+            x: work.right - 64,
+            y: work.top + 12,
+        };
+        (i, [16, width - 396, (width - 720) / 2], 36, blank)
+    } else {
+        verify!(size == (5120, 1440) && s.items.len() == COUNT);
+        verify!(
+            monitors.len() == 2
+                && monitors
+                    .iter()
+                    .enumerate()
+                    .all(|(i, m)| m.dpi == 144 && m.work.left == i as i32 * 2560)
+        );
+        verify!(bounds.left == 0 && bounds.top == 0);
+        let blank = Point {
+            x: bounds.right - 64,
+            y: bounds.top + 64,
+        };
+        (1, [936, 570, 400], 165, blank)
+    };
+    println!(
+        "monitors={} target_dpi={}",
+        monitors.len(),
+        monitors[screen].dpi
     );
-    verify!(s.canvas.bounds.left == 0 && s.canvas.bounds.top == 0);
     let mut ws = Workspace::default();
     let mut add = |name: &str, screen: usize, x, range: std::ops::Range<usize>, shape| {
         let (width, height) = if shape == Layout::Dock {
@@ -99,7 +150,7 @@ fn install(p: &Probe) -> AppResult<[PanelId; 3]> {
             Placement {
                 screen: monitors[screen].id.clone(),
                 x,
-                y: 165,
+                y,
                 width,
                 height,
             },
@@ -114,12 +165,22 @@ fn install(p: &Probe) -> AppResult<[PanelId; 3]> {
         Ok::<_, String>(id)
     };
     let ids = [
-        add("灵感", 0, 936, 0..12, Layout::Grid)?,
-        add("工作", 1, 570, 12..24, Layout::Grid)?,
-        add("常用", 1, 400, 24..34, Layout::Dock)?,
+        add(
+            "灵感",
+            if adaptive { screen } else { 0 },
+            a,
+            0..12,
+            Layout::Grid,
+        )?,
+        add("工作", screen, b, 12..24, Layout::Grid)?,
+        add("常用", screen, d, 24..34, Layout::Dock)?,
     ];
     s.install_test_shelf(p.dir, ws, true)?;
-    Ok(ids)
+    s.desktop.board.set_design(design);
+    s.desktop.sync_board();
+    verify!(s.desktop.board.design() == design);
+    println!("design={:?}", s.desktop.board.design());
+    Ok((ids, blank))
 }
 
 fn panel(p: &Probe, id: PanelId) -> PanelFrame {
@@ -140,11 +201,15 @@ fn capture(p: &Probe, name: &str, region: Rect) -> AppResult<()> {
     let mut s = p.window.state.borrow_mut();
     let f = frame()?;
     verify!(f.generation == s.sync_status().0 && f.bitmap == s.canvas.dib.bitmap.0 as usize);
+    let origin = s.canvas.bounds;
     let dib = &mut s.canvas.dib;
-    let (l, t) = ((region.left - 36).max(0), (region.top - 36).max(0));
+    let (l, t) = (
+        (region.left - origin.left - 36).max(0),
+        (region.top - origin.top - 36).max(0),
+    );
     let (r, b) = (
-        (region.right + 36).min(dib.w),
-        (region.bottom + 36).min(dib.h),
+        (region.right - origin.left + 36).min(dib.w),
+        (region.bottom - origin.top + 36).min(dib.h),
     );
     let stride = dib.w as usize;
     let bits = dib.pixels();
@@ -172,24 +237,27 @@ struct Trace {
     wakes: [usize; 2],
 }
 
+// The physical cursor can never be over a non-input desktop. Win32
+// immediately queues a leave in response to TrackMouseEvent. Keep our
+// own hover alive until the next scripted move or explicit leave.
+fn move_pointer(p: &Probe, at: Point) -> bool {
+    p.mouse(WM_MOUSEMOVE, at, 0);
+    unsafe {
+        PeekMessageW(
+            &mut MSG::default(),
+            Some(p.window.hwnd),
+            WM_MOUSELEAVE,
+            WM_MOUSELEAVE,
+            PM_REMOVE,
+        )
+    }
+    .as_bool()
+}
+
 impl Trace {
-    // The physical cursor can never be over a non-input desktop. Win32
-    // immediately queues a leave in response to TrackMouseEvent. Keep our
-    // own hover alive until the next scripted move or explicit leave; do
-    // not touch the system cursor, the host code, or any other window.
     fn hover(&mut self, p: &Probe, scene: &str, run: usize, at: Point) -> AppResult<()> {
         let start = Instant::now();
-        p.mouse(WM_MOUSEMOVE, at, 0);
-        let left = unsafe {
-            PeekMessageW(
-                &mut MSG::default(),
-                Some(p.window.hwnd),
-                WM_MOUSELEAVE,
-                WM_MOUSELEAVE,
-                PM_REMOVE,
-            )
-        }
-        .as_bool();
+        let left = move_pointer(p, at);
         let f = wait(p, 1, |f| f.draw >= start)?;
         writeln!(
             self.rows,
@@ -215,7 +283,8 @@ impl Trace {
         at: Point,
         flags: usize,
     ) -> AppResult<()> {
-        let packed = at.x | (at.y << 16);
+        let origin = p.window.state.borrow().canvas.bounds;
+        let packed = (at.x - origin.left) | ((at.y - origin.top) << 16);
         let e = event(p, msg, flags, packed as isize)?;
         let [total, queue, pre, draw, ulw] = e.us;
         writeln!(
@@ -281,7 +350,13 @@ impl Trace {
     }
 }
 
-fn drag(p: &Probe, trace: &mut Trace, source: PanelId, target: PanelId) -> AppResult<()> {
+fn drag(
+    p: &Probe,
+    trace: &mut Trace,
+    source: PanelId,
+    target: PanelId,
+    adaptive: bool,
+) -> AppResult<()> {
     let a = panel(p, source);
     let from = center(a.grip);
     let to = center(panel(p, target).grip);
@@ -295,7 +370,7 @@ fn drag(p: &Probe, trace: &mut Trace, source: PanelId, target: PanelId) -> AppRe
         trace.input(p, "drag", 0, WM_MOUSEMOVE, at, 1)?;
         let r = panel(p, source).bounds;
         verify!(r.left - a.bounds.left == at.x - from.x && r.top == a.bounds.top);
-        if i == 44 {
+        if i == 44 && !adaptive {
             verify!(r.left < 2560 && r.right > 2560);
             capture(p, "seam", r)?;
         }
@@ -347,16 +422,18 @@ fn pages(p: &Probe, trace: &mut Trace, id: PanelId) -> AppResult<()> {
     Ok(())
 }
 
+fn widths(p: &Probe, id: PanelId) -> Vec<i32> {
+    panel(p, id)
+        .slots
+        .iter()
+        .map(|s| s.icon.right - s.icon.left)
+        .collect()
+}
+
 fn dock(p: &Probe, trace: &mut Trace, id: PanelId) -> AppResult<()> {
     let rest = panel(p, id);
     verify!(rest.slots.len() == 10);
-    let sizes = || {
-        panel(p, id)
-            .slots
-            .iter()
-            .map(|s| s.icon.right - s.icon.left)
-            .collect::<Vec<_>>()
-    };
+    let sizes = || widths(p, id);
     let base = sizes();
     for (run, index) in [1, 4, 8, 3, 6].into_iter().enumerate() {
         let at = center(rest.slots[index].icon);
@@ -388,26 +465,38 @@ fn dock(p: &Probe, trace: &mut Trace, id: PanelId) -> AppResult<()> {
     Ok(())
 }
 
-fn exercise() -> AppResult<()> {
+fn exercise(adaptive: bool, study: Study) -> AppResult<()> {
     // libtest does not run main's DPI initialization. This STA belongs to
     // the isolated child only; no thread or process settings of the caller.
     let prior = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     verify!(!prior.0.is_null());
-    let root = fixture::fresh_dir("sync-shelf-frames")?;
+    let root = fixture::fresh_dir(match study {
+        Study::Motion => "sync-shelf-frames",
+        Study::Glass => "sync-motion-glass",
+    })?;
     println!("fixture={}", fixture::evidence(&root));
-    let _pins = samples(&root)?;
+    // All 34 panel items; omit only the reference layout's loose desktop items.
+    let count = if adaptive { 34 } else { COUNT };
+    let _pins = samples(&root, count)?;
     let p = Probe {
         window: Window::check_layer(&root.join("primary"), &root.join("public"))?,
         dir: &root,
     };
-    let [a, b, d] = install(&p)?;
+    let design = match study {
+        Study::Motion => crate::check::motion_design()?,
+        Study::Glass => {
+            p.window.test_frost()?;
+            ui_core::Design::Frost
+        }
+    };
+    let ([a, b, d], blank) = install(&p, adaptive, count, design)?;
     p.show()?;
     let mut kinds = [0; 2];
     wait(&p, 10, |_| {
         let state = p.window.state.borrow();
         let frames = state.desktop.frames();
         kinds.fill(0);
-        frames.len() == COUNT
+        frames.len() == count
             && frames.iter().all(|f| {
                 match state.images.kind(f.id, f.image_size) {
                     Some(Kind::Icon) => kinds[0] += 1,
@@ -418,6 +507,9 @@ fn exercise() -> AppResult<()> {
             })
     })?;
     println!("icons={} thumbnails={}", kinds[0], kinds[1]);
+    if let Study::Glass = study {
+        return glass::compare(&p, d, a);
+    }
     let mut trace = Trace {
         origin: Instant::now(),
         wakes: [0; 2],
@@ -428,7 +520,7 @@ fn exercise() -> AppResult<()> {
     let bounds = p.window.state.borrow().canvas.bounds;
     capture(&p, "ready", bounds)?;
     let result = (|| {
-        drag(&p, &mut trace, a, b)?;
+        drag(&p, &mut trace, a, b, adaptive)?;
         pages(&p, &mut trace, b)?;
         dock(&p, &mut trace, d)?;
         let initial = frame()?.id;
@@ -440,6 +532,26 @@ fn exercise() -> AppResult<()> {
             us(start.elapsed())
         );
         verify!(ticks == 0 && submitted == 0);
+        let initial = frame()?.id;
+        for i in 0..24 {
+            let at = Point {
+                x: blank.x - i * 8,
+                y: blank.y,
+            };
+            {
+                let s = p.window.state.borrow();
+                verify!(
+                    s.desktop.in_work_area(at)
+                        && s.desktop.hit(at).is_none()
+                        && s.desktop.board.hit(at).is_none()
+                );
+            }
+            move_pointer(&p, at);
+            trace.observe(&p, "blank", i as usize, 16)?;
+        }
+        let submitted = frame()?.id - initial;
+        println!("blank_moves=24 submitted={submitted}");
+        verify!(submitted == 0);
         p.window.check_error()
     })();
     let [precise, fallback] = trace.wakes;

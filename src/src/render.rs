@@ -1,13 +1,17 @@
 //! One renderer for the normal preview, DWM layer, and reference capture.
+mod backdrop;
 mod containers;
 #[cfg(test)]
 mod label_tests;
 mod labels;
+mod live;
 #[cfg(test)]
 mod motion;
 mod selection;
+mod upload;
 
 pub(crate) use labels::LabelStyle;
+pub(crate) use live::Wallpaper;
 
 use crate::{
     AppResult,
@@ -16,7 +20,7 @@ use crate::{
     shell::Images,
     text,
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use windows::Win32::{
     Graphics::Gdi::*,
     UI::{
@@ -110,6 +114,14 @@ pub enum Background {
     Solid(u32),
 }
 
+/// Blend pairs of channels without dropping a bit of coverage at the ends.
+pub(in crate::render) fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let lerp = |x, y| {
+        (((x & 0xff00ffu32) * (256 - t) + (y & 0xff00ffu32) * t + 0x800080u32) >> 8) & 0xff00ffu32
+    };
+    lerp(a, b) | lerp(a >> 8, b >> 8) << 8
+}
+
 fn wallpaper(w: i32, h: i32) -> Vec<u32> {
     let mut result = vec![0; (w * h) as usize];
     let blend = |from, to, t: f32| {
@@ -157,18 +169,35 @@ pub struct Canvas {
     pub(crate) cut: Vec<usize>,
     pub(crate) editing: Option<usize>,
     backdrop: Vec<u32>,
+    preview: Option<backdrop::Preview>,
+    wallpaper: Option<Arc<Wallpaper>>,
     desktop_theme: Option<HashMap<u32, selection::Theme>>,
     labels: Labels,
     containers: containers::Cache,
     previous: Option<Scene>,
+    pending: Option<Rect>,
+    sparse: Option<upload::Patches>,
+    raster: u64,
     pub(crate) contrast: Option<Contrast>,
     pub(crate) label_style: LabelStyle,
+}
+
+// A print or capture may advance the raster without updating the HWND.
+// Keep its damage until the matching submission succeeds.
+#[derive(Clone, Copy)]
+pub(crate) struct LayerFrame {
+    pub dc: HDC,
+    pub bounds: Rect,
+    pub dirty: Option<Rect>,
+    sparse: Option<upload::Patches>,
+    raster: u64,
 }
 
 // Compare the inputs to the actual raster, not just the model revision:
 // asynchronous images, an expanded label, focus and even a vanished ghost
 // can all change pixels without changing the stored arrangement.
 struct Scene {
+    wallpaper: Option<Arc<Wallpaper>>,
     frames: Vec<Frame>,
     panels: containers::Projection,
     native: bool,
@@ -310,13 +339,7 @@ fn extent(f: &Frame) -> Rect {
 }
 
 fn intersection(a: Rect, b: Rect) -> Option<Rect> {
-    let r = Rect {
-        left: a.left.max(b.left),
-        top: a.top.max(b.top),
-        right: a.right.min(b.right),
-        bottom: a.bottom.min(b.bottom),
-    };
-    (r.left < r.right && r.top < r.bottom).then_some(r)
+    a.intersection(b)
 }
 
 fn enclosing(a: Rect, b: Rect) -> Rect {
@@ -409,8 +432,16 @@ impl Scene {
             frame.checkbox = None;
             frame.layer = Layer::Front;
         }
-        let panels = containers::Projection::capture(desktop, &mut frames, canvas.editing);
+        let panels =
+            containers::Projection::capture(desktop, &mut frames, canvas.editing, canvas.contrast);
+        // Keep the lookup order local to the scene, independent of the
+        // clipboard source. Window IDs normally arrive sorted already.
+        let mut cut = canvas.cut.clone();
+        cut.sort_unstable();
         Ok(Self {
+            wallpaper: canvas.wallpaper.clone().filter(|_| {
+                canvas.contrast.is_none() && panels.glass(canvas.bounds).next().is_some()
+            }),
             caption: if canvas.editing.is_some() {
                 None
             } else {
@@ -440,7 +471,7 @@ impl Scene {
                 };
                 Band { rect, fill, edge }
             }),
-            cut: canvas.cut.clone(),
+            cut,
             contrast: canvas.contrast,
             label_style: if canvas.contrast.is_some() {
                 LabelStyle::Native
@@ -451,14 +482,23 @@ impl Scene {
         })
     }
 
+    fn is_cut(&self, id: usize) -> bool {
+        self.cut.binary_search(&id).is_ok()
+    }
+
+    #[cfg(test)]
     fn damage(&self, old: &Self, area: Rect) -> Vec<Rect> {
+        self.frame_damage(old, area).0
+    }
+
+    fn frame_damage(&self, old: &Self, area: Rect) -> (Vec<Rect>, bool) {
         if self.native != old.native
             || self.font != old.font
             || self.contrast != old.contrast
             || self.label_style != old.label_style
             || self.cut != old.cut
         {
-            return vec![area];
+            return (vec![area], false);
         }
         let mut dirty = Vec::new();
         let mut include = |r: Rect| {
@@ -497,7 +537,9 @@ impl Scene {
         }
         containers::damage(old, self, &mut include);
         band_damage(old.band, self.band, include);
-        dirty
+        let light_only = dirty.is_empty() && self.wallpaper.is_some() && old.wallpaper.is_some();
+        self.wallpaper_damage(old, area, &mut dirty);
+        (dirty, light_only)
     }
 }
 
@@ -567,18 +609,44 @@ impl Canvas {
             dib,
             bounds,
             backdrop,
+            wallpaper: None,
+            preview: matches!(background, Background::Preview).then(backdrop::Preview::default),
             desktop_theme: matches!(background, Background::Transparent).then(HashMap::new),
             cut: Vec::new(),
             editing: None,
             labels: Labels::default(),
             containers: containers::Cache::default(),
             previous: None,
+            pending: None,
+            sparse: None,
+            raster: 0,
             contrast: None,
             label_style: LabelStyle::Native,
         })
     }
 
+    /// Crossfade two owned skies, 0 = dusk, 255 = dawn. The host drives
+    /// progress; no wallpaper polling, timers or reads from the window.
+    pub(crate) fn set_preview_light(&mut self, daylight: u8) {
+        if self.contrast.is_none()
+            && let Some(preview) = &mut self.preview
+            && preview.set_light(&mut self.backdrop, self.dib.w, self.dib.h, daylight)
+        {
+            self.previous = None;
+        }
+    }
+
     pub fn draw(&mut self, desktop: &Desktop, images: &mut Images, focused: bool) -> AppResult<()> {
+        self.draw_frame(desktop, images, focused, None)
+    }
+
+    fn draw_frame(
+        &mut self,
+        desktop: &Desktop,
+        images: &mut Images,
+        focused: bool,
+        daylight: Option<u8>,
+    ) -> AppResult<()> {
         let mut scene = Scene::new(desktop, focused, self)?;
         images.prepare(&scene.frames);
         scene.textures = scene
@@ -586,20 +654,74 @@ impl Canvas {
             .iter()
             .map(|f| images.serial(f.id, f.image_size))
             .collect();
-        if let Some(old) = self.previous.take() {
+        let mut sparse = None;
+        let mut damage = self.previous.take().map(|old| {
+            let (patches, light_only) = scene.frame_damage(&old, self.bounds);
+            if light_only && self.pending.is_none() {
+                sparse = upload::Patches::separated(&patches);
+            }
+            patches
+        });
+        self.relight(&scene, images, daylight, &mut damage)?;
+        if let Some(patches) = damage {
             // Each patch restores the backdrop first, so overlaps never
             // double-blend translucent selection or ghost pixels.
-            for clip in scene.damage(&old, self.bounds) {
+            for clip in patches {
                 self.paint(&scene, images, clip)?;
+            }
+            if sparse.is_some() {
+                self.sparse = sparse;
             }
         } else {
             self.paint(&scene, images, self.bounds)?;
+        }
+        if scene.wallpaper.is_none() {
+            self.wallpaper = None;
         }
         self.previous = Some(scene);
         Ok(())
     }
 
+    pub(crate) fn layer_frame(&self) -> LayerFrame {
+        LayerFrame {
+            dc: self.dib.dc,
+            bounds: self.bounds,
+            dirty: self.pending,
+            sparse: self.sparse,
+            raster: self.raster,
+        }
+    }
+
+    pub(crate) fn matches(&self, frame: LayerFrame) -> bool {
+        self.dib.dc == frame.dc && self.raster == frame.raster && self.bounds == frame.bounds
+    }
+
+    pub(crate) fn submitted(&mut self, frame: LayerFrame) -> bool {
+        // Windows can synchronously re-enter paint or replace the entire
+        // canvas. Never acknowledge a newer raster with an older receipt.
+        if !self.matches(frame) {
+            self.invalidate_upload();
+            return false;
+        }
+        self.pending = None;
+        self.sparse = None;
+        true
+    }
+
+    pub(crate) fn invalidate_upload(&mut self) {
+        self.mark_dirty(self.bounds);
+    }
+
+    fn mark_dirty(&mut self, clip: Rect) {
+        self.raster = upload::next_raster();
+        // A second raster before submission (e.g. WM_PRINTCLIENT) must
+        // include *all* previous damage, not just its latest glass panes.
+        self.sparse = None;
+        self.pending = Some(self.pending.map_or(clip, |r| enclosing(r, clip)));
+    }
+
     fn paint(&mut self, scene: &Scene, images: &Images, clip: Rect) -> AppResult<()> {
+        self.mark_dirty(clip);
         self.labels.select(&scene.font);
         let mut out = Paint {
             area: self.bounds,
@@ -643,7 +765,7 @@ impl Canvas {
             };
             out.image(&label, r.left, r.top, label.w, label.h, 255);
         }
-        self.containers.paint(&mut out, scene, images)?;
+        self.paint_panels(scene, images, clip)?;
         if split < frames.len() {
             self.paint_items(scene, images, clip, &frames[split..])?;
         }
@@ -736,11 +858,7 @@ impl Canvas {
             let alpha = if f.ghost { 148 } else { 255 };
             if pass != Pass::Cell {
                 let image = images.peek(f.id, f.image_size);
-                out.icon(
-                    image,
-                    f.icon,
-                    if self.cut.contains(&f.id) { 107 } else { alpha },
-                );
+                out.icon(image, f.icon, if scene.is_cut(f.id) { 107 } else { alpha });
             }
             if pass != Pass::Image
                 && !f.lines.is_empty()

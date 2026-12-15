@@ -2,6 +2,7 @@
 //! for item gestures so that release exercises the non-OLE path.
 mod focus;
 mod journey;
+mod peek;
 use super::*;
 use crate::{check, fixture, menu::ShelfAction, model::Rect, screens::Monitor};
 
@@ -247,6 +248,114 @@ fn request_ids_history_and_saved_empty() -> AppResult<()> {
     })
 }
 
+#[test]
+fn tab_history_follows_renamed_link_when_a_sibling_reuses_its_name() -> AppResult<()> {
+    check::menus::process::private_test(|| {
+        use std::fs;
+        let root = fixture::fresh_dir("host-history")?;
+        let dir = fixture::fresh_dir("host-links")?;
+        let [a, b, c, d] = ["A.txt", "B.txt", "C.txt", "D.txt"].map(|n| dir.join(n));
+        fs::write(&a, b"link").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        let items = [&a, &b].map(|path| Item {
+            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            source: path.as_os_str().into(),
+        });
+        let app = Window::new(items.into(), false)?;
+        let at = screen(app.hwnd, Point { x: 240, y: 96 })?;
+        let (panel, first, second) = {
+            let mut s = app.state.borrow_mut();
+            let mut ws = placement::first_run(&s.desktop, &s.layout.monitors)?;
+            let panel = ws.panels[0].id;
+            let first = ws.panels[0].active;
+            let second = ws.add_tab(panel, "其他")?;
+            ws.move_items(s.desktop.layout_items(), &[0], Some(first), 0)?;
+            s.install_test_shelf(&root, ws, false)?;
+            (panel, first, second)
+        };
+        let run = |cmd| app.run_shelf_command(app.shelf_context(), cmd, &[], at);
+        let active = || {
+            app.state
+                .borrow()
+                .desktop
+                .board
+                .workspace()
+                .panel(panel)
+                .unwrap()
+                .active
+        };
+        let owner = |path: &std::path::Path| {
+            let s = app.state.borrow();
+            let i = s.items.iter().position(|item| item.source == path).unwrap();
+            s.desktop.board.owner(i)
+        };
+        let rename = |from, to| {
+            fs::rename(from, to).unwrap();
+            app.rescan(true)
+        };
+        assert_eq!(owner(&a), Some(first));
+        run(Command::Activate(second))?;
+        assert_eq!(active(), second);
+        rename(&a, &c)?;
+        assert_eq!(owner(&c), Some(first));
+        rename(&b, &a)?;
+        assert_eq!(owner(&c), Some(first));
+        run(Command::Undo)?;
+        assert_eq!(active(), first);
+        assert_eq!(owner(&c), Some(first));
+        assert_eq!(owner(&a), None);
+        rename(&c, &d)?;
+        rename(&a, &c)?;
+        run(Command::Redo)?;
+        assert_eq!(active(), second);
+        assert_eq!(owner(&d), Some(first));
+        assert_eq!(owner(&c), None);
+        assert_eq!(
+            Store::isolated(&root)?.record(),
+            Some(app.state.borrow().desktop.board.workspace())
+        );
+        Store::isolated(&root)?.save(&Workspace::default())?;
+        assert!(run(Command::Undo).is_err());
+        assert_eq!(active(), second);
+        assert_eq!(owner(&d), Some(first));
+        let history = session(&mut app.state.borrow_mut().shelf)?.history();
+        assert!(history.undo && !history.redo);
+        app.check_error()
+    })
+}
+
+#[test]
+fn tab_creation_reuses_first_unused_number_without_renaming_existing_tabs() -> AppResult<()> {
+    check::menus::process::private_test(|| {
+        let root = fixture::fresh_dir("host-tabs")?;
+        let app = Window::new(vec![item(&root)?], false)?;
+        let at = screen(app.hwnd, Point { x: 240, y: 96 })?;
+        let panel = {
+            let mut s = app.state.borrow_mut();
+            let mut ws = placement::first_run(&s.desktop, &s.layout.monitors)?;
+            let panel = ws.panels[0].id;
+            ws.rename(ws.panels[0].active, "标签页 1")?;
+            let middle = ws.add_tab(panel, "标签页 2")?;
+            ws.add_tab(panel, "标签页 3")?;
+            ws.remove_tab(middle)?;
+            s.install_test_shelf(&root, ws, false)?;
+            panel
+        };
+        app.run_shelf_command(app.shelf_context(), Command::NewTab(panel), &[], at)?;
+        let store = Store::isolated(&root)?;
+        let p = store.record().unwrap().panel(panel).unwrap();
+        assert_eq!(p.active_tab().name, "标签页 2");
+        assert_eq!(
+            p.tabs
+                .iter()
+                .map(|tab| tab.name.as_str())
+                .collect::<Vec<_>>(),
+            ["标签页 1", "标签页 3", "标签页 2"]
+        );
+        app.check_error()
+    })
+}
+
 fn show_private(app: &Window) {
     unsafe {
         let _ = ShowWindow(app.hwnd, SW_SHOWNORMAL);
@@ -256,6 +365,107 @@ fn show_private(app: &Window) {
         let _ = SetFocus(Some(app.hwnd));
     }
     app.menu_mode.set(menu::Mode::Builtin);
+}
+
+#[test]
+fn captured_moves_flush_starved_paint_at_latest_position() -> AppResult<()> {
+    check::menus::process::private_test(|| {
+        let root = fixture::fresh_dir("sync-drag-paint")?;
+        let (a, b) = (root.join("primary"), root.join("public"));
+        for path in [&a, &b] {
+            std::fs::create_dir(path).map_err(|e| e.to_string())?;
+        }
+        let app = Window::check_layer(&a, &b)?;
+        let hwnd = app.hwnd;
+        let grip = {
+            let mut s = app.state.borrow_mut();
+            let mut ws = Workspace::default();
+            let m = &s.layout.monitors[0];
+            let at = placement::at(m, center(m.work), Shape::Grid);
+            ws.create(Shape::Grid, "示例", at)?;
+            s.install_test_shelf(&root, ws, false)?;
+            center(s.desktop.board.frames()[0].grip)
+        };
+        show_private(&app);
+        let origin = app.state.borrow().canvas.bounds;
+        let at = |dx| Point {
+            x: grip.x - origin.left + dx,
+            y: grip.y - origin.top,
+        };
+        send(hwnd, WM_LBUTTONDOWN, 1, at(0));
+        unsafe { UpdateWindow(hwnd) }.ok().map_err(error)?;
+        let pending = || unsafe { GetUpdateRect(hwnd, None, false) }.as_bool();
+        let since = || {
+            let s = app.state.borrow();
+            s.press.as_ref().unwrap().unpainted_move.get()
+        };
+        let first = app.state.borrow().canvas.layer_frame();
+        send(hwnd, WM_MOUSEMOVE, 1, at(1));
+        assert!(pending() && since().is_none() && app.state.borrow().canvas.matches(first));
+        send(hwnd, WM_MOUSEMOVE, 1, at(-48));
+        assert!(pending() && since().is_some() && app.state.borrow().canvas.matches(first));
+        // Age the first unpainted sample without pumping the queue or
+        // relying on scheduler timing. Printing is not a visible upload.
+        app.state
+            .borrow()
+            .press
+            .as_ref()
+            .unwrap()
+            .unpainted_move
+            .set(Some(Instant::now() - Duration::from_secs(1)));
+        let print = crate::pixels::Dib::new(128, 128)?;
+        check::send_owned(hwnd, WM_PRINTCLIENT, print.dc.0 as usize, 0);
+        assert!(pending());
+        let printed = app.state.borrow().canvas.layer_frame();
+        send(hwnd, WM_MOUSEMOVE, 1, at(-96));
+        app.check_error()?;
+        assert!(!pending() && since().is_none() && unsafe { GetCapture() } == hwnd);
+        {
+            let s = app.state.borrow();
+            assert!(!s.canvas.matches(printed) && s.canvas.layer_frame().dirty.is_none());
+            assert_eq!(center(s.desktop.board.frames()[0].grip).x, grip.x - 96);
+        }
+        send(hwnd, WM_MOUSEMOVE, 1, at(-24));
+        assert!(pending());
+        unsafe { UpdateWindow(hwnd) }.ok().map_err(error)?;
+        assert!(since().is_none());
+        let reverse = app.state.borrow().canvas.layer_frame();
+        check::send_owned(hwnd, WM_CANCELMODE, 0, 0);
+        assert!(unsafe { GetCapture() }.is_invalid());
+        let restored = center(app.state.borrow().desktop.board.frames()[0].grip);
+        assert_eq!(restored, grip);
+        assert!(!pending() && !app.state.borrow().canvas.matches(reverse));
+
+        send(hwnd, WM_LBUTTONDOWN, 1, at(0));
+        send(hwnd, WM_MOUSEMOVE, 1, at(-48));
+        send(hwnd, WM_RBUTTONUP, 1, at(24));
+        assert!(pending() && since().is_some() && unsafe { GetCapture() } == hwnd);
+        unsafe { UpdateWindow(hwnd) }.ok().map_err(error)?;
+        let last = app.state.borrow().canvas.layer_frame();
+        send(hwnd, WM_LBUTTONUP, 0, at(96));
+        assert!(!pending() && unsafe { GetCapture() }.is_invalid());
+        {
+            let s = app.state.borrow();
+            assert!(!s.canvas.matches(last) && s.canvas.layer_frame().dirty.is_none());
+            let landed = center(s.desktop.board.frames()[0].grip);
+            assert!(landed.x.abs_diff(grip.x + 96) <= 1);
+        }
+        // UP can cross the threshold even when the sole MOVE was jitter.
+        send(hwnd, WM_LBUTTONDOWN, 1, at(96));
+        unsafe { UpdateWindow(hwnd) }.ok().map_err(error)?;
+        let landed = app.state.borrow().canvas.layer_frame();
+        send(hwnd, WM_MOUSEMOVE, 1, at(97));
+        assert!(pending() && since().is_none());
+        send(hwnd, WM_LBUTTONUP, 0, at(0));
+        assert!(!pending() && unsafe { GetCapture() }.is_invalid());
+        {
+            let s = app.state.borrow();
+            assert!(!s.canvas.matches(landed) && s.canvas.layer_frame().dirty.is_none());
+            let back = center(s.desktop.board.frames()[0].grip);
+            assert!(back.x.abs_diff(grip.x) <= 1);
+        }
+        app.check_error()
+    })
 }
 
 // Enqueue Escape only on this non-input desktop's own HWND. A no-op click
@@ -286,6 +496,39 @@ fn cancel_menu(app: &Window, open: impl FnOnce()) -> AppResult<()> {
     );
     assert!(app.last_error.borrow().is_none());
     app.check_error()
+}
+
+#[test]
+fn frost_local_colors_initialized_only_on_creation() -> AppResult<()> {
+    check::menus::process::private_test(|| {
+        use ui_core::Design;
+        let root = fixture::fresh_dir("host-colors")?;
+        let app = Window::new(vec![item(&root)?], false)?;
+        let at = screen(app.hwnd, Point { x: 240, y: 96 })?;
+        let theme = Design::Frost.colors(false);
+        let verify = |ws: &Workspace| {
+            assert_eq!(ws.panels.len(), 2);
+            for panel in &ws.panels {
+                assert_eq!(panel.style.tint, theme.soft);
+                assert_eq!(panel.style.accent, theme.accent);
+            }
+        };
+        {
+            let mut s = app.state.borrow_mut();
+            s.desktop.board.set_design(Design::Frost);
+            verify(&placement::first_run(&s.desktop, &s.layout.monitors)?);
+            s.install_test_shelf(&root, Workspace::default(), false)?;
+        }
+        for layout in [Shape::Grid, Shape::Dock] {
+            app.run_shelf_command(app.shelf_context(), Command::Create(layout), &[], at)?;
+        }
+        let stored = Store::isolated(&root)?;
+        verify(stored.record().unwrap());
+        let mut s = app.state.borrow_mut();
+        s.desktop.board.set_design(Design::Island);
+        assert_eq!(s.desktop.board.workspace(), stored.record().unwrap());
+        Ok(())
+    })
 }
 
 #[test]

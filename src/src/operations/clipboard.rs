@@ -1,6 +1,6 @@
 use super::*;
 use crate::{ole, shell};
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 use windows::{
     Win32::{
         Foundation::*,
@@ -21,6 +21,27 @@ unsafe extern "system" {
 pub(super) struct Clipboard {
     owned: RefCell<Option<Offer>>,
     external: RefCell<Option<Offer>>,
+}
+
+// cut_items() validates that each source occurs once. Index by that exact
+// spelling and compare the full version, not just a file or hard-link ID.
+pub(crate) fn cut_ids(
+    staged: &[Bound],
+    items: &[crate::Item],
+    stamps: &[Option<snapshot::Stamp>],
+) -> Vec<usize> {
+    if staged.is_empty() {
+        return Vec::new();
+    }
+    let versions = staged
+        .iter()
+        .map(|b| (&b.source, b.version))
+        .collect::<HashMap<_, _>>();
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(id, item)| (versions.get(&item.source) == Some(&stamps[id])).then_some(id))
+        .collect()
 }
 
 #[derive(Clone)]

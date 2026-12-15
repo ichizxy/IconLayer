@@ -1,6 +1,10 @@
-//! All color is premultiplied sRGB. No sampling of the user's desktop:
-//! glass gets its light from the top rim, mist from diffuse tint.
-use super::*;
+//! Premultiplied sRGB. Sample only immutable sources behind the artwork;
+//! never feed the composite back into a subsequent frame.
+use super::super::Wallpaper;
+use super::{Canvas, Image, Paint, Rect, fade, intersection, over};
+use ui_core::material::{Draw, Renderer, Tint};
+
+mod optics;
 
 pub(super) fn dp(dpi: u32, n: i32) -> i32 {
     ((dpi as i64 * i64::from(n) + 48) / 96) as i32
@@ -26,137 +30,24 @@ pub(super) fn inset(r: Rect, d: i32) -> Rect {
     rect(r.left + d, r.top + d, w(r) - 2 * d, h(r) - 2 * d)
 }
 
-/// Blend pairs of channels without dropping a bit of coverage at the ends.
-pub(super) fn mix(a: u32, b: u32, t: u32) -> u32 {
-    let lerp = |x, y| {
-        (((x & 0xff00ffu32) * (256 - t) + (y & 0xff00ffu32) * t + 0x800080u32) >> 8) & 0xff00ffu32
-    };
-    lerp(a, b) | lerp(a >> 8, b >> 8) << 8
-}
+pub(in crate::render) use super::super::mix;
 
 pub(super) fn light(rgb: u32) -> bool {
     ((rgb >> 16) & 255) * 54 + ((rgb >> 8) & 255) * 183 + (rgb & 255) * 19 > 256 * 145
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Palette {
-    top: u32,
-    bottom: u32,
-    pub ink: u32,
-    pub secondary: u32,
-    pub accent: u32,
-    pub active_ink: u32,
-    pub alpha: u32,
-    pub dark: bool,
-    pub high: Option<Contrast>,
-}
-
-impl Palette {
-    pub fn new(style: Style, high: Option<Contrast>) -> Self {
-        let alpha = ((100 - style.transparency) as u32 * 255 + 50) / 100;
-        if let Some(c) = high {
-            return Self {
-                top: c.window,
-                bottom: c.window,
-                ink: c.text,
-                secondary: c.text,
-                active_ink: c.highlight,
-                dark: !light(c.window),
-                accent: c.highlight,
-                high,
-                alpha,
-            };
-        }
-        let tint = 0xff000000 | style.tint;
-        let accent = 0xff000000 | style.accent;
-        let (top, bottom) = match (style.material, style.dark) {
-            (Material::Glass, false) => {
-                let porcelain = if light(tint) {
-                    tint
-                } else {
-                    mix(tint, 0xffffffff, 195)
-                };
-                (
-                    mix(porcelain, 0xffffffff, 170),
-                    mix(porcelain, 0xffc8d9ef, 40),
-                )
-            }
-            (Material::Glass, true) => (mix(0xff282e3c, tint, 35), mix(0xff131823, tint, 6)),
-            (Material::Mist, false) => {
-                let fog = if light(tint) {
-                    tint
-                } else {
-                    mix(tint, 0xfff6f6f4, 183)
-                };
-                (mix(fog, 0xfff6f6f4, 139), mix(fog, 0xffd6dae3, 122))
-            }
-            (Material::Mist, true) => (mix(0xff262934, tint, 15), mix(0xff1e202a, tint, 12)),
-            (Material::Solid, false) => (tint, tint),
-            (Material::Solid, true) => {
-                let graphite = mix(0xff11131a, tint, 38);
-                (graphite, graphite)
-            }
-        };
-        let dark = !light(mix(top, bottom, 128));
-        let ink = if dark || alpha < 152 {
-            0xfffafdff
-        } else {
-            0xff182339
-        };
-        let secondary = if alpha < 152 {
-            ink
-        } else {
-            mix(ink, bottom, 68)
-        };
-        let active_ink = if light(accent) == light(top) || dark {
-            mix(accent, ink, 130)
-        } else {
-            mix(accent, ink, 44)
-        };
-        Self {
-            top,
-            bottom,
-            ink,
-            secondary,
-            accent,
-            active_ink,
-            alpha,
-            dark,
-            high,
-        }
+pub(super) fn tint_row(tint: Tint, bounds: Rect, y: i32) -> u32 {
+    let mut t = ((y - bounds.top) * 256 / h(bounds)) as u32;
+    if tint.ease_out {
+        t = 256 - (256 - t) * (256 - t) / 256;
     }
-
-    // At low opacity use the desktop glyph rim against unknown wallpaper.
-    pub fn text(self, color: u32) -> Option<u32> {
-        (self.alpha >= 152 || self.high.is_some()).then_some(color)
+    let mut fill = mix(tint.top, tint.bottom, t);
+    if let Some(wash) = tint.wash
+        && y < wash.bottom
+    {
+        fill = mix(fill, wash.color, wash.weight.into());
     }
-}
-
-pub(super) fn penumbra(f: &PanelFrame) -> i32 {
-    if f.style.transparency == 100 {
-        0
-    } else {
-        dp(f.dpi, 15)
-    }
-}
-
-pub(super) fn base(layer: &mut Paint<'_>, f: &PanelFrame, colors: Palette) {
-    let r = layer.area;
-    let classic = f.style.header == Header::Classic && !f.collapsed && colors.high.is_none();
-    for (i, row) in layer.data.chunks_exact_mut(w(r) as usize).enumerate() {
-        let y = r.top + i as i32;
-        let t = ((y - f.bounds.top) * 256 / h(f.bounds)) as u32;
-        let t = if f.style.material == Material::Glass {
-            256 - (256 - t) * (256 - t) / 256
-        } else {
-            t
-        };
-        let mut fill = mix(colors.top, colors.bottom, t);
-        if classic && y < f.grip.bottom {
-            fill = mix(fill, colors.accent, if f.style.dark { 58 } else { 27 });
-        }
-        row.fill(fade(fill, colors.alpha));
-    }
+    fade(fill, tint.opacity.into())
 }
 
 // Signed distance from a pixel centre to a rounded rectangle. The commonly
@@ -174,98 +65,206 @@ fn coverage(d: f32) -> u32 {
     ((0.5 - d).clamp(0., 1.) * 256.).round() as u32
 }
 
-pub(super) fn composite(
-    out: &mut Paint<'_>,
-    layer: &Paint<'_>,
-    area: Rect,
-    f: &PanelFrame,
-    c: Palette,
-) {
-    let r = f.bounds;
-    let radius = f.radius.min(w(r).min(h(r)) / 2);
-    let stroke = if c.alpha == 0 {
-        0
-    } else if c.high.is_some() {
-        dp(f.dpi, 2)
-    } else {
-        dp(f.dpi, f.style.border)
-    };
-    let blur = penumbra(f).max(1) as f32;
-    let shadow = if c.high.is_some() {
-        0
-    } else {
-        c.alpha * (if c.dark { 76 } else { 47 }) / 255
-    };
-    let stride = w(layer.area) as usize;
-    for y in area.top..area.bottom {
-        let dy = (radius - (y - r.top).min(r.bottom - 1 - y)) as f32 - 0.5;
-        let idx = ((y - out.area.top) * w(out.area) + area.left - out.area.left) as usize;
-        let dst = &mut out.data[idx..idx + w(area) as usize];
-        let row = if (r.top..r.bottom).contains(&y) {
-            let off = (y - layer.area.top) as usize * stride;
-            &layer.data[off..off + stride]
-        } else {
-            &[]
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+    Preview,
+    Live(&'a Wallpaper),
+}
+
+impl Renderer<Source<'_>> for Canvas {
+    fn draw_surface(&mut self, draw: Draw<'_, Source<'_>>) {
+        let Draw {
+            area,
+            contour,
+            shadow,
+            background,
+            tint,
+            edge,
+            foreground,
+        } = draw;
+        let backdrop = &self.backdrop;
+        let out = Paint {
+            area: self.bounds,
+            clip: area,
+            data: self.dib.pixels(),
         };
-        // Most samples lie on the interior scanline. Bypass edge math.
-        let skip = if row.is_empty() || (y - r.top).min(r.bottom - 1 - y) < stroke {
-            w(r)
-        } else if dy > 0. {
-            radius.max(stroke)
-        } else {
-            stroke
+        let (frame, fog, weight) = match background {
+            Some((Source::Live(frame), weight)) => (Some(frame), None, u32::from(weight)),
+            Some((Source::Preview, weight)) => {
+                let sky = self
+                    .preview
+                    .as_mut()
+                    .expect("preview source on a preview canvas");
+                (
+                    None,
+                    Some(sky.frost(backdrop, w(out.area) as usize)),
+                    u32::from(weight),
+                )
+            }
+            None => (None, None, 0),
         };
-        let left = (r.left + skip).clamp(area.left, area.right);
-        let right = (r.right - skip).clamp(left, area.right);
-        let rim = if let Some(high) = c.high {
-            high.text
-        } else {
-            let t = ((y - r.top) * 256 / h(r)).clamp(0, 256) as u32;
-            if f.style.material == Material::Glass {
-                // A narrow reflected highlight, strongest on the upper lip.
-                // Like the shadow it goes to zero with the material.
-                let sheen = c.alpha * (255 - c.alpha) / 255;
-                let rgb = if c.dark {
-                    mix(0xff8995ac, 0xff404555, t)
-                } else {
-                    mix(0xffffffff, 0xffc3d3ed, t)
-                };
-                fade(rgb, c.alpha + sheen * (256 - t) / 256)
+        let r = contour.bounds;
+        let radius = contour.radius;
+        let stroke = edge.width;
+        let blur = shadow.map_or(1, |s| s.spread.max(1)) as f32;
+        let lifted = shadow.is_some_and(|s| s.lifted);
+        let shadow = shadow.map_or(0, |s| s.opacity);
+        let stride = w(foreground.bounds) as usize;
+        let lens = optics::Bevel::new(contour, edge.bevel, out.area, backdrop);
+        let band = stroke.max(lens.width);
+        let rim = edge.color;
+        let scratch = &mut self.containers.light_row;
+        for y in area.top..area.bottom {
+            let depth = (y - r.top).min(r.bottom - 1 - y);
+            let dy = (radius - depth) as f32 - 0.5;
+            let v = ((y - r.top) as f32 / h(r) as f32).clamp(0., 1.);
+            let bias = if lifted {
+                1.72 - 0.85 * v
             } else {
-                fade(mix(c.bottom, c.ink, 47), c.alpha)
-            }
-        };
-        if left < right {
-            let offset = (left - layer.area.left) as usize;
-            let at = (left - area.left) as usize;
-            for (d, &p) in dst[at..at + (right - left) as usize]
-                .iter_mut()
-                .zip(&row[offset..])
-            {
-                *d = over(*d, p);
-            }
-        }
-        for x in (area.left..left).chain(right..area.right) {
-            let d = distance(x, r, radius, dy);
-            let inside = coverage(d);
-            let mut src = 0;
-            if inside != 256 && shadow > 0 {
-                let bias = 1.12 - 0.24 * ((y - r.top) as f32 / h(r) as f32).clamp(0., 1.);
+                1.12 - 0.24 * v
+            };
+            let cast = if lifted {
+                shadow as f32 * (0.51 + 0.55 * v)
+            } else {
+                shadow as f32
+            };
+            let shade = |d: f32| {
                 let t = (1. - bias * d.max(0.) / blur).max(0.);
-                src = ((shadow as f32 * t * t * t).round() as u32) << 24;
-            }
-            if inside > 0 {
-                let p = row[(x - layer.area.left) as usize];
-                let body = if stroke > 0 {
-                    mix(rim, p, coverage(d + stroke as f32))
+                ((cast * t * t * t).round() as u32) << 24
+            };
+            // Under resolved text and artwork, only replace the original
+            // wallpaper. A previous panel, icon or its shadow stays in place.
+            let live = frame
+                .filter(|_| depth >= 0)
+                .map(|frame| frame.row(y, area, scratch));
+            let illuminate = |x: i32, dst: u32| {
+                let blurred = if let Some(row) = &live {
+                    // Preserve the premultiplied foreground, including fractional
+                    // icon and shadow coverage. Blank pixels carry hit-test alpha.
+                    if dst == 0x01000000 {
+                        row.sample(x)
+                    } else if dst >> 24 == 255 {
+                        return dst;
+                    } else {
+                        over(row.sample(x), dst)
+                    }
+                } else if let Some(fog) = fog {
+                    let col = (x - out.area.left) as usize;
+                    let row = (y - out.area.top) as usize;
+                    if backdrop[row * w(out.area) as usize + col] != dst {
+                        return dst;
+                    }
+                    fog.sample(col, row)
                 } else {
-                    p
+                    return dst;
                 };
-                src = mix(src, body, inside);
+                if weight == 256 {
+                    blurred
+                } else {
+                    mix(dst, blurred, weight)
+                }
+            };
+            let idx = ((y - out.area.top) * w(out.area) + area.left - out.area.left) as usize;
+            let dst = &mut out.data[idx..idx + w(area) as usize];
+            let fill = if depth >= 0 { tint_row(tint, r, y) } else { 0 };
+            let row = if depth >= 0 && stride != 0 {
+                let off = (y - foreground.bounds.top) as usize * stride;
+                &foreground.pixels[off..off + stride]
+            } else {
+                &[]
+            };
+            // The straight shadow is constant across a scanline. The interior
+            // needs compositing only. Leave the bevel and corners to the SDF.
+            let skip = if depth < 0 {
+                radius
+            } else if depth < band {
+                w(r)
+            } else if dy > 0. {
+                radius.max(band)
+            } else {
+                band
+            };
+            let left = (r.left + skip).clamp(area.left, area.right);
+            let right = (r.right - skip).clamp(left, area.right);
+            if left < right {
+                let middle = &mut dst[(left - area.left) as usize..(right - area.left) as usize];
+                if depth < 0 {
+                    let color = shade(dy - radius as f32);
+                    if color != 0 {
+                        for d in middle {
+                            *d = over(*d, color);
+                        }
+                    }
+                } else {
+                    let offset = (left - foreground.bounds.left) as usize;
+                    if let Some(live) = &live
+                        && weight == 256
+                    {
+                        live.composite(left, middle, &row[offset..], fill);
+                    } else if weight != 0 {
+                        for (x, (d, &p)) in (left..right).zip(middle.iter_mut().zip(&row[offset..]))
+                        {
+                            *d = over(illuminate(x, *d), over(fill, p));
+                        }
+                    } else {
+                        for (d, &p) in middle.iter_mut().zip(&row[offset..]) {
+                            let p = over(fill, p);
+                            // On the input-only alpha of a blank desktop pixel,
+                            // the remainder rounds to zero at source alpha >= 128.
+                            *d = if *d == 0x01000000 && p >> 24 >= 128 {
+                                p
+                            } else {
+                                over(*d, p)
+                            };
+                        }
+                    }
+                }
             }
-            let dst = &mut dst[(x - area.left) as usize];
-            *dst = over(*dst, src);
+            for x in (area.left..left).chain(right..area.right) {
+                let dst = &mut dst[(x - area.left) as usize];
+                let d = distance(x, r, radius, dy);
+                if d >= 0.5 {
+                    if shadow > 0 {
+                        *dst = over(*dst, shade(d));
+                    }
+                    continue;
+                }
+                let inside = coverage(d);
+                let mut src = if inside < 256 { shade(d) } else { 0 };
+                if inside > 0 {
+                    let p = row[(x - foreground.bounds.left) as usize];
+                    if weight != 0 {
+                        let back = illuminate(x, *dst);
+                        *dst = if inside == 256 {
+                            back
+                        } else {
+                            mix(*dst, back, inside)
+                        };
+                    }
+                    let body = if lens.width > 0 && -d < lens.width as f32 {
+                        let (color, behind) = lens.shade((x, y), contour, d, stroke, fill, *dst);
+                        *dst = if inside == 256 {
+                            behind
+                        } else {
+                            mix(*dst, behind, inside)
+                        };
+                        color
+                    } else if stroke > 0 {
+                        mix(rim, fill, coverage(d + stroke as f32))
+                    } else {
+                        fill
+                    };
+                    let body = over(body, p);
+                    src = if inside == 256 {
+                        body
+                    } else {
+                        mix(src, body, inside)
+                    };
+                }
+                *dst = over(*dst, src);
+            }
         }
+        scratch.clear();
     }
 }
 
@@ -279,21 +278,35 @@ pub(super) fn ring(out: &mut Paint<'_>, r: Rect, radius: i32, fill: u32, edge: u
     };
     let radius = radius.min(w(r).min(h(r)) / 2).max(0);
     for y in clip.top..clip.bottom {
-        let dy = (radius - (y - r.top).min(r.bottom - 1 - y)) as f32 - 0.5;
-        let skip = if dy > 0. { radius.max(width) } else { width };
-        let left = (r.left + skip).clamp(clip.left, clip.right);
-        let right = (r.right - skip).clamp(left, clip.right);
+        let depth = (y - r.top).min(r.bottom - 1 - y);
+        let dy = (radius - depth) as f32 - 0.5;
+        let border = depth < width;
+        // Large transfers can be almost circular. Solve the two scanline
+        // intersections once; leave the fractional fringe to the exact SDF.
+        let (outside, skip) = if dy > 0. {
+            let span = |r: f32| (r * r - dy * dy).sqrt() as i32;
+            let inner = if border { radius } else { radius - width };
+            (
+                (radius - 1 - span(radius as f32 + 0.5)).max(0),
+                radius - span(inner as f32 - 0.5),
+            )
+        } else {
+            (0, width)
+        };
+        let start = clip.left.max(r.left + outside);
+        let end = clip.right.min(r.right - outside);
+        if start >= end {
+            continue;
+        }
+        let left = (r.left + skip).clamp(start, end);
+        let right = (r.right - skip).clamp(left, end);
         if left < right {
-            let color = if (y - r.top).min(r.bottom - 1 - y) < width {
-                edge
-            } else {
-                fill
-            };
+            let color = if border { edge } else { fill };
             if color != 0 {
                 out.fill(rect(left, y, right - left, 1), color);
             }
         }
-        for x in (clip.left..left).chain(right..clip.right) {
+        for x in (start..left).chain(right..end) {
             let d = distance(x, r, radius, dy);
             let p = if width > 0 {
                 mix(edge, fill, coverage(d + width as f32))
@@ -303,6 +316,50 @@ pub(super) fn ring(out: &mut Paint<'_>, r: Rect, radius: i32, fill: u32, edge: u
             out.dot(x, y, mix(0, p, coverage(d)));
         }
     }
+}
+
+#[test]
+fn clipped_transfer_spans_match_per_pixel_coverage() {
+    let (base, fill, edge) = (0x7f621806, 0x80316273, 0xc3305624);
+    for (w, h, radius, width) in [(448, 320, 157, 2), (81, 81, 40, 0), (24, 17, 2, 3)] {
+        let area = rect(-48, 27, w, h);
+        for clip in [area, rect(area.left + w / 5, area.top, 1, h)] {
+            let mut data = vec![base; (w * h) as usize];
+            let mut out = Paint {
+                area,
+                clip,
+                data: &mut data,
+            };
+            ring(&mut out, area, radius, fill, edge, width);
+            for y in 0..h {
+                let dy = (radius - y.min(h - 1 - y)) as f32 - 0.5;
+                for x in 0..w {
+                    let px = area.left + x;
+                    let expected = if (clip.left..clip.right).contains(&px) {
+                        let d = distance(px, area, radius, dy);
+                        let color = if width == 0 {
+                            fill
+                        } else {
+                            mix(edge, fill, coverage(d + width as f32))
+                        };
+                        over(base, mix(0, color, coverage(d)))
+                    } else {
+                        base
+                    };
+                    assert_eq!(data[(y * w + x) as usize], expected, "{radius}: {x}, {y}");
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn taps(position: i32, src: i32) -> (usize, usize, u32) {
+    let n = position.clamp(0, (src - 1) * 256);
+    (
+        (n >> 8) as usize,
+        ((n >> 8) + 1).min(src - 1) as usize,
+        (n & 255) as u32,
+    )
 }
 
 // The Shell key remains at the maximum optical size. Resample its premultiplied
@@ -328,14 +385,7 @@ pub(super) fn icon(out: &mut Paint<'_>, image: &Image, r: Rect, alpha: u32) {
     let Some(clip) = intersection(out.clip, dest) else {
         return;
     };
-    let axis = |p: i32, src: i32, dst: i32| {
-        let n: i32 = ((p * 2 + 1) * src * 128 / dst - 128).clamp(0, (src - 1) * 256);
-        (
-            (n >> 8) as usize,
-            ((n >> 8) + 1).min(src - 1) as usize,
-            (n & 255) as u32,
-        )
-    };
+    let axis = |p: i32, src: i32, dst: i32| taps((p * 2 + 1) * src * 128 / dst - 128, src);
     for y in clip.top..clip.bottom {
         let (a, b, t) = axis(y - dest.top, image.h, height);
         let upper = &image.data[a * image.w as usize..];

@@ -39,34 +39,86 @@ pub(crate) const DND: &str = "--check-dnd-trial-worker";
 pub(crate) const TRANSFER: &str = "--check-desktop-transfer-worker";
 pub(crate) const NO_OVERLAY: &str = "--check-visual-no-overlay-worker";
 
-pub(crate) fn worker(arg: &std::ffi::OsStr) -> Option<&'static str> {
+#[derive(Clone, Copy)]
+pub(crate) struct Worker {
+    pub flag: &'static str,
+    action: WorkerAction,
+}
+
+#[derive(Clone, Copy)]
+enum WorkerAction {
+    Run(fn(&str, &str) -> AppResult<()>),
+    Perf(&'static perf::Job),
+}
+
+fn worker(flag: &'static str, run: fn(&str, &str) -> AppResult<()>) -> Worker {
+    Worker {
+        flag,
+        action: WorkerAction::Run(run),
+    }
+}
+
+// A registered worker is both a standalone CLI entry and its child handler.
+// All handlers run only after startup_desktop, COM and isolation checks.
+pub(crate) fn workers() -> impl Iterator<Item = Worker> {
+    let visual = |_: &str, flag: &str| crate::check::visual::run(flag == NO_OVERLAY);
+    let input = |_: &str, flag: &str| crate::check::input::run(flag == SINGLE);
+    let reader = |name: &str, flag: &str| {
+        crate::check::accessibility::client(&folder(name)?, flag == LABEL_CLIENT)
+    };
+    let layout = |name: &str, flag: &str| crate::check::layout::run(&folder(name)?, flag);
     [
-        WORKER,
-        FILES,
-        WRITE,
-        RELOAD,
-        RECOVER,
-        DENSE,
-        PREVIEWS,
-        PEER,
-        INPUT,
-        SINGLE,
-        ACCESS,
-        CLIENT,
-        VISUAL,
-        NO_OVERLAY,
-        COMPARE,
-        RECOVERY,
-        TRIAL,
-        DND,
-        TRANSFER,
-        LABELS,
-        LABEL_CLIENT,
+        worker(FILES, |_, _| {
+            crate::operations::check().and_then(|()| crate::check::operations::run())
+        }),
+        worker(WORKER, |_, _| sync::run()),
+        worker(COMPARE, |_, _| crate::compare(false)),
+        worker(RECOVERY, |_, _| crate::live::check_recovery()),
+        worker(TRIAL, |_, _| crate::live::trial::check()),
+        worker(DND, |_, _| crate::ole::trial::check()),
+        worker(TRANSFER, |_, _| crate::ole::desktop_folder_round_trip()),
+        worker(VISUAL, visual),
+        worker(NO_OVERLAY, visual),
+        worker(INPUT, input),
+        worker(SINGLE, input),
+        worker(LABELS, |name, _| {
+            crate::check::input::dense::run(&folder(name)?, || {
+                launch(name, "labels_reader", LABEL_CLIENT)
+            })
+        }),
+        worker(ACCESS, |name, _| {
+            crate::check::accessibility::host(&folder(name)?, || {
+                launch(name, "accessibility", CLIENT)
+            })
+        }),
+        worker(CLIENT, reader),
+        worker(LABEL_CLIENT, reader),
+        worker(WRITE, layout),
+        worker(RELOAD, layout),
+        worker(RECOVER, layout),
+        worker(DENSE, layout),
+        worker(PREVIEWS, |name, _| {
+            crate::check::layout::previews::owners(&folder(name)?, || {
+                let peer = launch(name, "previews", PEER)?;
+                match wait(peer, "previews", 12_000)? {
+                    (0, false) => Ok(()),
+                    (code, _) => Err(format!("并行预览子进程退出码 {code}")),
+                }
+            })
+        }),
+        worker(PEER, |name, _| {
+            crate::check::layout::previews::peer(&folder(name)?)
+        }),
     ]
     .into_iter()
-    .chain(capacity::WORKERS)
-    .chain(perf::JOBS.iter().map(|job| job.worker))
-    .find(|s| arg == *s)
+    .chain(
+        capacity::WORKERS
+            .map(|flag| worker(flag, |name, flag| capacity::run(&folder(name)?, flag))),
+    )
+    .chain(perf::JOBS.iter().map(|job| Worker {
+        flag: job.worker,
+        action: WorkerAction::Perf(job),
+    }))
 }
 
 fn folder(name: &str) -> AppResult<std::path::PathBuf> {
@@ -133,7 +185,8 @@ fn startup_desktop() -> AppResult<Option<String>> {
     Ok(Some(name))
 }
 
-pub(crate) fn child(worker: &str) -> AppResult<()> {
+pub(crate) fn child(entry: Worker) -> AppResult<()> {
+    let worker = entry.flag;
     let name = startup_desktop()?.ok_or("缺少私有桌面")?;
     if matches!(worker, DND | TRANSFER) {
         folder(&name)?; // require the launcher's exact GUID form
@@ -141,8 +194,9 @@ pub(crate) fn child(worker: &str) -> AppResult<()> {
     let apartment = Apartment::enter()?;
     isolate();
     PRIVATE.set(true);
-    let job = perf::JOBS.iter().find(|j| j.worker == worker);
-    let class = if job.is_some() || matches!(worker, RECOVERY | TRIAL | DND) {
+    let class = if matches!(entry.action, WorkerAction::Perf(_))
+        || matches!(worker, RECOVERY | TRIAL | DND)
+    {
         "Surface"
     } else {
         "Preview"
@@ -150,37 +204,9 @@ pub(crate) fn child(worker: &str) -> AppResult<()> {
     println!(
         r#"{{"scope":"owned_non_input_desktop","window":"RustIconLayer.{class}","global_input":false}}"#
     );
-    let result = window::outcome(match worker {
-        FILES => crate::operations::check().and_then(|()| crate::check::operations::run()),
-        WORKER => sync::run(),
-        w if capacity::WORKERS.contains(&w) => capacity::run(&folder(&name)?, w),
-        COMPARE => crate::compare(false),
-        RECOVERY => crate::live::check_recovery(),
-        TRIAL => crate::live::trial::check(),
-        DND => crate::ole::trial::check(),
-        TRANSFER => crate::ole::desktop_folder_round_trip(),
-        VISUAL | NO_OVERLAY => crate::check::visual::run(worker == NO_OVERLAY),
-        INPUT | SINGLE => crate::check::input::run(worker == SINGLE),
-        LABELS => crate::check::input::dense::run(&folder(&name)?, || {
-            launch(&name, "labels_reader", LABEL_CLIENT)
-        }),
-        ACCESS => crate::check::accessibility::host(&folder(&name)?, || {
-            launch(&name, "accessibility", CLIENT)
-        }),
-        CLIENT | LABEL_CLIENT => {
-            crate::check::accessibility::client(&folder(&name)?, worker == LABEL_CLIENT)
-        }
-        WRITE | RELOAD | RECOVER | DENSE => crate::check::layout::run(&folder(&name)?, worker),
-        PREVIEWS => crate::check::layout::previews::owners(&folder(&name)?, || {
-            let peer = launch(&name, "previews", PEER)?;
-            match wait(peer, "previews", 12_000)? {
-                (0, false) => Ok(()),
-                (code, _) => Err(format!("并行预览子进程退出码 {code}")),
-            }
-        }),
-        PEER => crate::check::layout::previews::peer(&folder(&name)?),
-        _ if let Some(job) = job => perf::child(job, &perf_root(&name)?),
-        _ => Err("未知独立检查".into()),
+    let result = window::outcome(match entry.action {
+        WorkerAction::Run(run) => run(&name, worker),
+        WorkerAction::Perf(job) => perf::child(job, &perf_root(&name)?),
     });
     sync_stage("test_returned");
     drop(apartment);
@@ -294,64 +320,142 @@ fn wait(child: OwnedHandle, area: &str, timeout_ms: u32) -> AppResult<(u32, bool
     }
 }
 
-pub(crate) fn run(area: &str) -> AppResult<()> {
-    let name = format!("{PREFIX}{:?}", unsafe { CoCreateGuid() }.map_err(error)?);
-    let mut locks = Vec::new();
-    let mut timeout = 30_000;
-    let workers: &[&str] = match area {
-        "sync" => &[WORKER],
-        "dnd-trial" => &[DND],
-        "desktop-transfer" => &[TRANSFER],
-        "compare" => &[COMPARE],
-        "trial" => {
-            timeout = 90_000;
-            &[TRIAL]
-        }
-        "recovery" => {
-            timeout = 60_000;
-            &[RECOVERY]
-        }
-        "visual" | "visual-empty" => {
-            timeout = 120_000;
-            if area == "visual" {
-                &[VISUAL]
-            } else {
-                &[NO_OVERLAY]
-            }
-        }
-        _ if let Some(job) = perf::JOBS.iter().find(|j| j.check == area) => {
-            timeout = 240_000 + job.idle_secs() * 1000;
-            locks.extend(perf::prepare(job, &perf_root(&name)?)?);
-            std::slice::from_ref(&job.worker)
-        }
-        "operations" => &[FILES],
-        "input" => &[INPUT],
-        "input-single" => &[SINGLE],
-        "layout" | "previews" | "accessibility" | "capacity" | "labels" => {
+pub(crate) struct Suite {
+    pub flag: &'static str,
+    pub standalone: bool,
+    pub workers: &'static [&'static str],
+    area: &'static str,
+    timeout_ms: u32,
+    layout: bool,
+}
+
+const fn suite(flag: &'static str, area: &'static str, workers: &'static [&'static str]) -> Suite {
+    Suite {
+        flag,
+        standalone: true,
+        workers,
+        area,
+        timeout_ms: 30_000,
+        layout: false,
+    }
+}
+
+const fn layout_suite(
+    flag: &'static str,
+    area: &'static str,
+    workers: &'static [&'static str],
+) -> Suite {
+    Suite {
+        layout: true,
+        ..suite(flag, area, workers)
+    }
+}
+
+pub(crate) const RECOVERY_SUITE: Suite = Suite {
+    timeout_ms: 60_000,
+    ..suite("--check-recovery", "recovery", &[RECOVERY])
+};
+
+pub(crate) const SUITES: &[Suite] = &[
+    suite("--check-sync", "sync", &[WORKER]),
+    suite("--check-dnd-trial", "dnd-trial", &[DND]),
+    suite("--check-desktop-transfer", "desktop-transfer", &[TRANSFER]),
+    Suite {
+        standalone: false,
+        ..suite("--compare", "compare", &[COMPARE])
+    },
+    Suite {
+        timeout_ms: 90_000,
+        ..suite("--check-trial", "trial", &[TRIAL])
+    },
+    RECOVERY_SUITE,
+    Suite {
+        timeout_ms: 120_000,
+        ..suite("--check-visual", "visual", &[VISUAL])
+    },
+    Suite {
+        timeout_ms: 120_000,
+        ..suite("--check-visual-no-overlay", "visual-empty", &[NO_OVERLAY])
+    },
+    suite("--check-operations", "operations", &[FILES]),
+    suite("--check-input", "input", &[INPUT]),
+    suite("--check-input-single-screen", "input-single", &[SINGLE]),
+    layout_suite("--check-layout", "layout", &[WRITE, RELOAD, RECOVER, DENSE]),
+    layout_suite("--check-layout-previews", "previews", &[PREVIEWS]),
+    layout_suite("--check-accessibility", "accessibility", &[ACCESS]),
+    layout_suite("--check-capacity", "capacity", &capacity::WORKERS),
+    layout_suite("--check-dense-labels", "labels", &[LABELS]),
+];
+
+pub(crate) fn teardown_area(arg: &std::ffi::OsStr) -> Option<&'static str> {
+    SUITES
+        .iter()
+        .find(|s| {
+            matches!(s.area, "sync" | "operations" | "layout")
+                && (arg == s.flag || s.workers.iter().any(|&w| arg == w))
+        })
+        .map(|s| s.area)
+}
+
+fn desktop_name() -> AppResult<String> {
+    Ok(format!(
+        "{PREFIX}{:?}",
+        unsafe { CoCreateGuid() }.map_err(error)?
+    ))
+}
+
+impl Suite {
+    pub(crate) fn run(&self) -> AppResult<()> {
+        let name = desktop_name()?;
+        let mut locks = Vec::new();
+        if self.layout {
             let root = folder(&name)?;
             locks.push(
                 crate::snapshot::Bound::directory(&crate::fixture::target()?)?.lock_directory()?,
             );
             std::fs::create_dir(&root).map_err(|_| "无法创建独立布局夹具")?;
             locks.push(crate::snapshot::Bound::directory(&root)?.lock_directory()?);
-            if area == "capacity" {
-                &capacity::WORKERS
-            } else if area == "labels" {
-                &[LABELS]
-            } else if area == "layout" {
-                &[WRITE, RELOAD, RECOVER, DENSE]
-            } else if area == "accessibility" {
-                &[ACCESS]
-            } else {
-                &[PREVIEWS]
-            }
         }
-        _ => return Err("未知检查".into()),
-    };
-    run_workers(&name, area, workers, timeout)
+        run_workers(&name, self.area, self.workers, self.timeout_ms).map_err(WorkerFailure::message)
+    }
 }
 
-fn run_workers(name: &str, area: &str, workers: &[&str], timeout: u32) -> AppResult<()> {
+enum WorkerFailure {
+    Launch(String),
+    Timeout,
+    Exit(u32),
+    Internal(String),
+}
+
+impl WorkerFailure {
+    fn message(self) -> String {
+        match self {
+            Self::Launch(reason) | Self::Internal(reason) => reason,
+            Self::Timeout => "私有检查子进程退出码 124".into(),
+            Self::Exit(code) => format!("私有检查子进程退出码 {code}"),
+        }
+    }
+}
+
+pub(crate) fn run_perf(job: &perf::Job) -> Result<(), perf::Failure> {
+    let name = desktop_name().map_err(|_| perf::Failure::Launch)?;
+    let root = perf_root(&name).map_err(|_| perf::Failure::Launch)?;
+    let _locks = perf::prepare(job, &root).map_err(|_| perf::Failure::Launch)?;
+    let timeout = 240_000 + job.idle_secs() * 1000;
+    run_workers(&name, job.check, &[job.worker], timeout).map_err(|error| match error {
+        WorkerFailure::Launch(_) => perf::Failure::Launch,
+        WorkerFailure::Timeout => perf::Failure::Timeout,
+        WorkerFailure::Exit(1) => perf::Failure::from_report(&root),
+        WorkerFailure::Exit(_) | WorkerFailure::Internal(_) => perf::Failure::Internal,
+    })
+}
+
+fn run_workers(
+    name: &str,
+    area: &str,
+    workers: &[&str],
+    timeout: u32,
+) -> Result<(), WorkerFailure> {
     let access = DESKTOP_CREATEWINDOW.0
         | DESKTOP_CREATEMENU.0
         | DESKTOP_READOBJECTS.0
@@ -367,35 +471,43 @@ fn run_workers(name: &str, area: &str, workers: &[&str], timeout: u32) -> AppRes
             None,
         )
     }
-    .map_err(error)?;
+    .map_err(error)
+    .map_err(WorkerFailure::Launch)?;
     // Don't report a successful CloseDesktop if the OS did not signal
     // process termination. Always close after an ordinary launch failure.
     let mut result = Ok(());
     for &worker in workers {
         result = match launch(name, area, worker) {
-            Ok(process) => match wait(process, area, timeout)? {
+            Ok(process) => match wait(process, area, timeout).map_err(WorkerFailure::Internal)? {
+                (_, true) => Err(WorkerFailure::Timeout),
                 (0, false) => Ok(()),
                 (code, false)
                     if matches!(worker, INPUT | SINGLE | VISUAL | NO_OVERLAY | DND)
                         && code == u32::from(crate::check::input::BLOCKED_EXIT) =>
                 {
-                    Err(crate::check::input::NEEDS_SCREENS.into())
+                    Err(WorkerFailure::Internal(
+                        crate::check::input::NEEDS_SCREENS.into(),
+                    ))
                 }
                 (code, false)
                     if matches!(worker, VISUAL | NO_OVERLAY)
                         && code == u32::from(crate::check::visual::BLOCKED_EXIT) =>
                 {
-                    Err(crate::check::visual::NEEDS_OVERLAY.into())
+                    Err(WorkerFailure::Internal(
+                        crate::check::visual::NEEDS_OVERLAY.into(),
+                    ))
                 }
-                (code, _) => Err(format!("私有检查子进程退出码 {code}")),
+                (code, false) => Err(WorkerFailure::Exit(code)),
             },
-            Err(e) => Err(e),
+            Err(e) => Err(WorkerFailure::Launch(e)),
         };
         if result.is_err() {
             break;
         }
     }
-    unsafe { CloseDesktop(desktop) }.map_err(error)?;
+    unsafe { CloseDesktop(desktop) }
+        .map_err(error)
+        .map_err(WorkerFailure::Internal)?;
     if area == "desktop-transfer" {
         println!(r#"{{"desktop-transfer":"desktop_closed"}}"#);
     }
@@ -440,8 +552,8 @@ pub(crate) fn private_test(test: impl FnOnce() -> AppResult<()>) -> AppResult<()
         }
         owned
     };
-    let args = format!("--exact --nocapture --test-threads=1 {case}");
-    run_workers(&name, "unit", &[&args], 30_000)?;
+    let args = format!("--exact --include-ignored --nocapture --test-threads=1 {case}");
+    run_workers(&name, "unit", &[&args], 30_000).map_err(WorkerFailure::message)?;
     if unsafe { WaitForSingleObject(HANDLE(done.as_raw_handle()), 0) } != WAIT_OBJECT_0 {
         return Err(format!("未收到私有测试的完成信号：{case}"));
     }

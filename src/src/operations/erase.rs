@@ -263,7 +263,7 @@ pub(super) fn batch(
     check: Validate<'_>,
     mut one: impl FnMut(&Bound, Validate<'_>) -> AppResult<ResultItem>,
 ) -> Outcome {
-    let mut out = Outcome::default();
+    let mut out = Outcome::batch(items.len());
     for src in items {
         // Latch a denied lease even if a later check would succeed.
         let revoked = Cell::new(false);
@@ -286,7 +286,7 @@ pub(super) fn batch(
                 break;
             }
             Err(_) => {
-                out.failed += 1;
+                out.add(ResultItem::Failed);
                 break;
             }
         }
@@ -402,10 +402,7 @@ impl Operations {
                 .as_ref()
                 .map_or_else(|| self.prompt("永久删除", &text), |s| s.confirm)
             {
-                return Ok(Outcome {
-                    cancelled: true,
-                    ..Default::default()
-                });
+                return Ok(Outcome::cancelled(items.len()));
             }
         }
         check()?;

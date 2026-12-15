@@ -1,6 +1,7 @@
 //! Exercise *real* interactive entry points from a moved candidate, without
 //! opening the user's desktop or profile. Run from the repository root:
 //!   target\debug\examples\launch_preview.exe rc-preview
+//!   target\debug\examples\launch_preview.exe rc-preview --motion
 //! Input for this example: target\rc-preview\release\icon-layer.exe
 //! The only executable input is a frozen build ID, never a path or a command.
 use std::{
@@ -280,16 +281,12 @@ fn open_preview(
     log: &mut File,
 ) -> Test<(process::Child, HWND, String)> {
     let prefix = if shell { "preview-shell" } else { "preview" };
-    let mut child = process::Child::start(batch, desktop, case, shell)?;
-    let hwnd = child.preview()?;
-    child.identify(hwnd, log)?;
-    writeln!(
-        log,
-        r#"{{"case":"{case}","pid":{},"hwnd":{},"dpi":{},"class":"RustIconLayer.Preview"}}"#,
-        child.pid,
-        hwnd.0 as usize,
-        unsafe { GetDpiForWindow(hwnd) }
-    )?;
+    let entry = if shell {
+        process::Entry::Shell
+    } else {
+        process::Entry::Preview
+    };
+    let (child, hwnd) = process::Child::open(batch, desktop, case, entry, log)?;
     let target = batch.root.join("target");
     let prefix = format!("{prefix}-{}-", child.pid);
     let dirs: Vec<_> = names(&target)?
@@ -359,10 +356,43 @@ fn sessions(batch: &Batch, desktop: &str, log: &mut File) -> Test<()> {
     Ok(())
 }
 
-fn check() -> Test<()> {
-    let mut args = env::args().skip(1);
+fn motion_session(batch: &Batch, desktop: &str, log: &mut File) -> Test<()> {
+    let (child, hwnd) =
+        process::Child::open(batch, desktop, "motion", process::Entry::Motion, log)?;
+    let result = view::switch_designs(&child, hwnd, &batch.folder, log);
+    child.close(hwnd, log)?;
+    result?;
+    require!(
+        fs::read(batch.folder.join("motion.stdout"))?.is_empty()
+            && fs::read(batch.folder.join("motion.stderr"))?.is_empty(),
+        "unexpected motion output"
+    );
+    require!(
+        names(batch.exe.parent().unwrap())? == set(&["icon-layer.exe"])
+            && names(&batch.root)? == set(&["cwd"])
+            && names(&batch.root.join("cwd"))?.is_empty(),
+        "motion wrote to package, test root or cwd"
+    );
+    writeln!(
+        log,
+        r#"{{"case":"motion","status":"pass","root_unchanged":true,"cwd_empty":true,"package_unchanged":true}}"#
+    )?;
+    Ok(())
+}
+
+fn arguments(mut args: impl Iterator<Item = String>) -> Test<(String, bool)> {
     let id = args.next().ok_or("expected a build id")?;
+    let motion = match args.next().as_deref() {
+        None => false,
+        Some("--motion") => true,
+        _ => return Err("expected --motion or no option".into()),
+    };
     require!(args.next().is_none(), "too many arguments");
+    Ok((id, motion))
+}
+
+fn check() -> Test<()> {
+    let (id, motion) = arguments(env::args().skip(1))?;
     let batch = Batch::stage(&id)?;
     let mut log = File::create_new(batch.folder.join("evidence.jsonl"))?;
     writeln!(
@@ -370,8 +400,15 @@ fn check() -> Test<()> {
         r#"{{"build":"{id}","image":"搬迁 目录/icon-layer.exe","cwd":"测试 根/cwd","scope":"private_non_input","capture":"PrintWindow_client","external_input":false,"os":"{}"}}"#,
         env::consts::OS
     )?;
-    let result = process::private(|desktop| sessions(&batch, desktop, &mut log));
+    let result = process::private(|desktop| {
+        if motion {
+            motion_session(&batch, desktop, &mut log)
+        } else {
+            sessions(&batch, desktop, &mut log)
+        }
+    });
     match &result {
+        Ok(()) if motion => writeln!(log, r#"{{"status":"pass","sessions":1}}"#)?,
         Ok(()) => writeln!(log, r#"{{"status":"pass","sessions":4}}"#)?,
         Err(e) => writeln!(log, r#"{{"status":"fail","reason":{:?}}}"#, e.to_string())?,
     }
@@ -386,6 +423,16 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn motion_is_an_exclusive_opt_in() {
+    let parse = |args: &[&str]| arguments(args.iter().map(|arg| arg.to_string()));
+    assert!(!parse(&["rc-a"]).unwrap().1);
+    assert!(parse(&["rc-a", "--motion"]).unwrap().1);
+    assert!(parse(&["rc-a", "--preview-shell"]).is_err());
+    assert!(parse(&["rc-a", "rc-b"]).is_err());
+    assert!(parse(&["rc-a", "--motion", "--motion"]).is_err());
 }
 
 #[test]

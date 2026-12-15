@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>动效回放</title>
+<style>
+:root {
+    color-scheme: dark;
+    --ink: #f1f4f6;
+    --quiet: #aab4bf;
+    --accent: #86e3c8;
+    --track: #24292e;
+    font: 14px/1.35 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+    background: #111417;
+}
+* { box-sizing: border-box }
+body {
+    width: min(100%, 1160px);
+    height: 100vh;
+    height: 100svh;
+    min-height: 320px;
+    margin: auto;
+    padding: 0 clamp(16px, 4vw, 42px) clamp(12px, 3vh, 32px);
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+}
+header, .readings, .buttons, .segments, #peak {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+header {
+    padding-block: clamp(12px, 2.6vh, 28px);
+    color: var(--quiet);
+    font-size: 13px;
+}
+header.comparison { display: grid; grid-template-columns: 1fr 330px 1fr; gap: 12px }
+#sample { justify-self: end }
+h1 { margin: 0; font-size: 16px; font-weight: 600; color: var(--ink) }
+main { position: relative; display: grid; place-items: center; min-height: 0 }
+main img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: scale-down }
+#fault:not(:empty) { position: absolute; padding: 8px; color: #ffba93; background: #111417 }
+footer { padding-top: clamp(12px, 2.6vh, 28px) }
+.readings { font-size: 13px; color: var(--quiet); height: 30px }
+#frame { color: var(--ink); font: 600 15px Consolas, monospace; margin-right: 12px }
+#peak { gap: 6px; font-size: inherit; color: var(--quiet); padding-inline: 6px; margin-right: -6px }
+#peak[hidden] { display: none }
+#peak svg { width: 16px; color: var(--accent) }
+#peak:hover { color: var(--ink) }
+.timeline {
+    position: relative;
+    height: 46px;
+    margin: 4px 0 12px;
+    --position: 0%;
+}
+#graph { position: absolute; inset: 0; width: 100%; height: 36px; fill: #667a88 }
+#ticks { stroke: #a3afba; stroke-width: 1 }
+.rail {
+    position: absolute;
+    inset: auto 0 8px;
+    height: 3px;
+    background: #46515b;
+}
+.rail::before {
+    content: "";
+    display: block;
+    width: var(--position);
+    height: 100%;
+    background: var(--accent);
+}
+.needle {
+    position: absolute;
+    top: 0;
+    bottom: 7px;
+    left: var(--position);
+    width: 2px;
+    margin-left: -1px;
+    background: var(--accent);
+}
+.needle::after {
+    content: "";
+    position: absolute;
+    bottom: -3px;
+    left: -5px;
+    width: 12px;
+    height: 12px;
+    background: var(--accent);
+    border-radius: 50%;
+}
+.timeline:hover .needle::after, .timeline:focus-within .needle::after { transform: scale(1.25) }
+/* The native thumb's travel (input width minus 16px) matches the plot exactly. */
+#seek {
+    appearance: none;
+    position: absolute;
+    inset: 0 -8px;
+    margin: 0;
+    width: calc(100% + 16px);
+    height: 100%;
+    opacity: 0;
+    cursor: ew-resize;
+    touch-action: pan-y;
+}
+#seek::-webkit-slider-thumb { appearance: none; width: 16px; height: 44px }
+#seek::-moz-range-thumb { width: 16px; height: 44px; border: none }
+.timeline:focus-within, :focus-visible { outline: 2px solid var(--accent); outline-offset: 4px }
+.transport { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center }
+button, select {
+    font: inherit;
+    color: inherit;
+    border: 0;
+    background: none;
+    border-radius: 8px;
+    cursor: pointer;
+    min-height: 36px;
+}
+button { display: grid; place-items: center }
+button:disabled { opacity: .35; cursor: default }
+button:not(:disabled):hover, select:hover { background: #2a3036 }
+.chapter { position: relative; justify-self: start; margin-left: -10px }
+.chapter svg { position: absolute; top: 50%; right: 8px; translate: 0 -50%; pointer-events: none }
+select { appearance: none; padding: 0 32px 0 10px; font-weight: 600 }
+option { background: var(--track) }
+.buttons { gap: 6px }
+.buttons button { border-radius: 50%; width: 42px; height: 42px }
+#play { width: 48px; height: 48px; color: #132620; background: var(--accent) }
+#play:hover { background: #acf3de }
+#play[data-playing=false] .pause, #play[data-playing=true] .start { display: none }
+.segments {
+    position: relative;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--track);
+    isolation: isolate;
+}
+.segments::before {
+    content: "";
+    position: absolute;
+    width: calc((100% - 6px) / 3);
+    left: 3px;
+    inset-block: 3px;
+    border-radius: 7px;
+    background: #424a53;
+    transform: translateX(calc(var(--step) * 100%));
+    z-index: -1;
+}
+.segments button { flex: 1; font-size: 13px; color: var(--quiet); min-height: 32px }
+.segments button:hover, .segments button[aria-pressed=true] { color: var(--ink); background: none }
+.speed { justify-self: end; width: 168px }
+#designs[hidden] { display: none }
+#designs button {
+    display: flex;
+    justify-content: center;
+    gap: 8px;
+    min-height: 38px;
+    font-weight: 600;
+    font-size: 14px;
+}
+#designs kbd {
+    font: 12px/17px Consolas, monospace;
+    text-align: center;
+    width: 18px;
+    border-radius: 4px;
+    box-shadow: inset 0 0 0 1px #657078;
+}
+#designs::before { background: #264c44 }
+#designs [aria-pressed=true] { color: #c0fae9 }
+#designs [aria-pressed=true] kbd { color: #132620; background: var(--accent); box-shadow: none }
+@media (prefers-reduced-motion: no-preference) {
+    .buttons button, .needle::after { transition: transform .23s cubic-bezier(.2,1.6,.4,1) }
+    .buttons button:active { transform: scale(.89); transition-duration: .08s }
+    .segments::before { transition: transform .27s cubic-bezier(.22,1.18,.42,1) }
+}
+@media (forced-colors: active) {
+    .segments [aria-pressed=true] { border: 2px solid Highlight }
+    .timeline { --accent: Highlight }
+    .rail, .needle { forced-color-adjust: none }
+    .rail { background: GrayText }
+    .needle, .needle::after { outline: 1px solid Canvas }
+}
+@media (max-width: 840px) {
+    header.comparison { grid-template-columns: auto 1fr }
+    #designs { grid-column: 1/-1; grid-row: 2; width: min(100%, 360px); justify-self: center }
+}
+@media (max-width: 580px) {
+    header { font-size: 12px }
+    h1 { font-size: 14px }
+    .transport { grid-template-columns: 1fr auto; row-gap: 8px }
+    .buttons { grid-row: 2; grid-column: 1/-1; justify-content: center; gap: 18px }
+    .timeline { margin-bottom: 6px }
+    .speed { width: 150px }
+}
+@media (max-height: 520px) {
+    body { padding-bottom: 6px; min-height: 352px }
+    header { padding: 6px 0 }
+    header.comparison { gap: 5px }
+    footer { padding-top: 4px }
+    .timeline { margin-block: 0 5px }
+    .transport { row-gap: 3px }
+}
+</style>
+<header>
+    <h1></h1>
+    <div id="designs" class="segments" role="group" aria-label="设计" style="--step:0" hidden>
+        <button aria-label="浮岛" aria-keyshortcuts="1"><kbd aria-hidden="true">1</kbd>浮岛</button>
+        <button aria-label="调音台" aria-keyshortcuts="2"><kbd aria-hidden="true">2</kbd>调音台</button>
+        <button aria-label="索引" aria-keyshortcuts="3"><kbd aria-hidden="true">3</kbd>索引</button>
+    </div>
+    <span id="sample"></span>
+</header>
+<main><div id="picture"></div><span id="fault" role="alert"></span></main>
+<footer>
+    <div class="readings">
+        <div><span id="frame"></span><span id="time"></span></div>
+        <button id="peak" aria-describedby="cpu" hidden>
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path fill="none" stroke="currentColor" stroke-width="1.5" d="M0 12h3l2-4 2 3 3-9 3 10h3"/>
+            </svg>
+            <span id="cpu"></span>
+        </button>
+    </div>
+    <div class="timeline">
+        <svg id="graph" aria-hidden="true" preserveAspectRatio="none" viewBox="0 0 1000 36">
+            <path id="bars"/><path id="ticks" vector-effect="non-scaling-stroke"/>
+        </svg>
+        <div class="rail"></div><div class="needle"></div>
+        <input type="range" id="seek" min="0" value="0" step="1" aria-label="定位帧">
+    </div>
+    <div class="transport">
+        <div class="chapter">
+            <select id="scene" aria-label="跳至阶段"></select>
+            <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+                <path fill="none" stroke="currentColor" stroke-width="1.5" d="m4 6 4 4 4-4"/>
+            </svg>
+        </div>
+        <div class="buttons">
+            <button id="prev" title="上一帧 (←)" aria-label="上一帧">
+                <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+                    <path fill="currentColor" d="M4 4h2v12H4zM16 4 7 10l9 6Z"/>
+                </svg>
+            </button>
+            <button id="play" data-playing="false" aria-keyshortcuts="Space">
+                <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
+                    <path class="start" d="M7 5a1 1 0 0 1 1.5-.86l12 7a1 1 0 0 1 0 1.72l-12 7A1 1 0 0 1 7 19Z"/>
+                    <path class="pause" d="M6 5h4v14H6zM14 5h4v14h-4z"/>
+                </svg>
+            </button>
+            <button id="next" title="下一帧 (→)" aria-label="下一帧">
+                <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+                    <path fill="currentColor" d="M16 4h-2v12h2zM4 4l9 6-9 6Z"/>
+                </svg>
+            </button>
+        </div>
+        <div class="segments speed" role="group" aria-label="播放速度" style="--step:2">
+            <button data-rate=".25" aria-pressed="false">0.25×</button>
+            <button data-rate=".5" aria-pressed="false">0.5×</button>
+            <button data-rate="1" aria-pressed="true">1×</button>
+        </div>
+    </div>
+</footer>
+<script>
+"use strict";
+const { hz, dpi, palette, count, scenes, tracks } = /*MOTION_DATA*/;
+const $ = selector => document.querySelector(selector);
+const last = count - 1;
+const seek = $("#seek"), scene = $("#scene"), play = $("#play");
+const compare = tracks.length > 1;
+const designs = document.querySelectorAll("#designs button");
+const labels = {
+    ready: "起始", page: "切页", fold: "折叠", open: "展开", dock: "Dock 悬停",
+    peek: "折叠悬停", retract: "移出收回",
+    sweep: "横扫", reverse: palette ? "回拖至 50%" : "折返", leave: "移出", return: "返回", rest: "复位",
+    interrupt: "中断收起", close: "收起", reopen: "再次展开", style2: "切换松青",
+    slide: "拖至 96%", release: "松开", style3: "切换墨夜"
+};
+const digits = i => String(i).padStart(palette ? 3 : 4, "0");
+const filename = (track, i) => (compare ? track.id + "/" : "") +
+    (palette ? "palette-" : "frame-") + digits(i) + ".png";
+const x = i => i * 1000 / last;
+const names = { island: "浮岛", deck: "调音台", index: "索引", frost: "霜璃", liquid: "液态" };
+const title = (compare ? "" : names[tracks[0].id] + " · ") + (palette ? "快速样式" : "收纳盒与 Dock");
+document.title = $("h1").textContent = title;
+if (compare) {
+    $("#designs").hidden = false;
+    $("header").classList.add("comparison");
+}
+$("#sample").textContent = `离线 ${hz} Hz · ${dpi} DPI · ${count} 帧`;
+seek.max = last;
+for (const [start, id] of scenes) scene.add(new Option(labels[id], start));
+$("#ticks").setAttribute("d", scenes.map(([i]) => `M${x(i)} 36v-${palette ? 22 : 10}`).join(""));
+if (palette) {
+    // A time ruler, not synthetic timing data. One small tick per 50 ms.
+    let ruler = "";
+    for (let i = 0; i <= last; i += hz / 20) ruler += `M${x(i)} 36v-8h1.5v8Z`;
+    $("#bars").setAttribute("d", ruler);
+}
+// Same vertical scale, but a separate peak and jump target for each design.
+const ceiling = palette ? 0 : Math.max(1, ...tracks.flatMap(track => track.cpu));
+function plot(cpu) {
+    const peak = Math.max(...cpu);
+    const index = cpu.indexOf(peak);
+    const width = 800 / last;
+    $("#bars").setAttribute("d", cpu.map((cost, i) => {
+        const height = 36 * cost / ceiling;
+        return `M${x(i) - width/2} 36v-${height}h${width}v${height}Z`;
+    }).join(""));
+    const jump = $("#peak");
+    jump.hidden = false;
+    jump.title = `更新与绘制 · 跳至峰值 #${digits(index)}（${peak.toFixed(1)} μs）`;
+    jump.setAttribute("aria-label", jump.title);
+    jump.onclick = () => go(index);
+}
+
+let shown = -1, target = 0, busy = false, playing = false;
+let origin, start, animation, saveTimer, rate = 1;
+let selected, visible, request = 0;
+const cache = new Map();
+function load(track, i) {
+    const path = filename(track, i);
+    if (!cache.has(path)) {
+        const img = new Image();
+        const name = compare ? designs[tracks.indexOf(track)].getAttribute("aria-label") : "";
+        img.alt = `${title} ${name} #${digits(i)}`;
+        img.src = path;
+        cache.set(path, { track, i, img, ready: img.decode().then(() => img, () => null) });
+    }
+    return cache.get(path).ready;
+}
+function point(i) {
+    seek.value = i;
+    seek.setAttribute("aria-valuetext", `第 ${i} 帧`);
+    $(".timeline").style.setProperty("--position", (100 * i / last) + "%");
+}
+function bookmark() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+        if (playing || busy || shown < 0) return;
+        const hash = "#frame=" + shown + (visible === tracks[0] ? "" : "&design=" + visible.id);
+        if (location.hash !== hash) history.replaceState(null, "", hash);
+    }, 100);
+}
+async function display(i) {
+    const ticket = ++request, track = selected;
+    target = i;
+    busy = true;
+    if (!playing) point(i);
+    // While playing, decode only this track. At rest, warm the other designs
+    // at the same frame, after the requested image has actually arrived.
+    const end = Math.min(last, i + (playing ? 6 : 0));
+    for (const [key, item] of cache) {
+        if (item.i >= i && item.i <= end && (!playing || item.track === track)) continue;
+        if (!item.img.isConnected) item.img.removeAttribute("src");
+        cache.delete(key);
+    }
+    const pending = load(track, i);
+    for (let j = i + 1; j <= end; j++) load(track, j);
+    const img = await pending;
+    if (ticket !== request) return;
+    busy = false;
+    const stage = $("#picture");
+    if (!img) {
+        stopClock();
+        cache.delete(filename(track, i));
+        stage.replaceChildren();
+        $("#fault").textContent = "无法读取 " + filename(track, i);
+    } else {
+        $("#fault").textContent = "";
+        if (stage.firstChild !== img) stage.replaceChildren(img);
+    }
+    if (track !== visible && track.cpu) plot(track.cpu);
+    visible = track;
+    shown = i;
+    point(i);
+    $("#frame").textContent = "#" + digits(i);
+    $("#time").textContent = (i / hz).toFixed(3) + " s";
+    if (track.cpu) $("#cpu").textContent = `CPU ${track.cpu[i].toFixed(1)} μs`;
+    scene.value = scenes.filter(([n]) => n <= i).pop()[0];
+    $("#prev").disabled = i === 0;
+    $("#next").disabled = i === last;
+    if (playing && i === last) stopClock();
+    if (!playing) {
+        if (img) for (const other of tracks) load(other, i);
+        bookmark();
+    }
+}
+function setPlaying(active) {
+    playing = active;
+    play.dataset.playing = String(playing);
+    play.title = (playing ? "暂停" : "播放") + " (空格)";
+    play.setAttribute("aria-label", playing ? "暂停" : "播放");
+}
+function stopClock() {
+    setPlaying(false);
+    cancelAnimationFrame(animation);
+}
+function pause() {
+    stopClock();
+    display(shown < 0 ? target : shown);
+}
+function go(i) {
+    if (playing) stopClock();
+    display(Math.max(0, Math.min(last, i)));
+}
+function select(track) {
+    selected = track;
+    $("#designs").style.setProperty("--step", tracks.indexOf(track));
+    designs.forEach((button, i) => button.setAttribute("aria-pressed", tracks[i] === track));
+}
+function switchTrack(index) {
+    if (selected === tracks[index]) return;
+    select(tracks[index]);
+    // Never reset origin/start or pause the single shared playback clock.
+    display(target);
+}
+function tick(now) {
+    if (!playing) return;
+    const i = Math.min(last, origin + Math.floor(Math.max(0, now - start) * hz * rate / 1000));
+    if (!busy && i !== shown) display(i);
+    animation = requestAnimationFrame(tick);
+}
+function resetClock() {
+    origin = target;
+    start = performance.now();
+}
+function toggle() {
+    if (playing) return pause();
+    setPlaying(true);
+    display(target === last ? 0 : target);
+    resetClock();
+    animation = requestAnimationFrame(tick);
+}
+function fromHash() {
+    const match = /^#frame=(\d+)(?:&design=(island|deck|index|frost|liquid))?$/.exec(location.hash);
+    select(tracks.find(track => track.id === match?.[2]) || tracks[0]);
+    go(match ? Number(match[1]) : 0);
+}
+if (compare) designs.forEach((button, i) => button.onclick = () => switchTrack(i));
+seek.oninput = () => go(seek.valueAsNumber);
+seek.onpointerdown = scene.onpointerdown = () => { if (playing) pause(); };
+scene.onchange = () => go(Number(scene.value));
+$("#prev").onclick = () => go(target - 1);
+$("#next").onclick = () => go(target + 1);
+play.onclick = toggle;
+const speeds = document.querySelectorAll(".speed button");
+speeds.forEach((button, index) => button.onclick = () => {
+    rate = Number(button.dataset.rate);
+    if (playing) resetClock();
+    $(".speed").style.setProperty("--step", index);
+    speeds.forEach(item => item.setAttribute("aria-pressed", item === button));
+});
+document.addEventListener("keydown", event => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+    if (compare && /^[123]$/.test(event.key)) {
+        switchTrack(Number(event.key) - 1);
+        event.preventDefault();
+        return;
+    }
+    if (event.target === scene) return;
+    const steps = { ArrowLeft: target - 1, ArrowRight: target + 1, Home: 0, End: last };
+    if (Object.hasOwn(steps, event.key)) go(steps[event.key]);
+    else if (event.code === "Space" && !event.target.closest("button")) {
+        if (!event.repeat) toggle();
+    } else return;
+    event.preventDefault();
+});
+document.addEventListener("visibilitychange", () => { if (document.hidden && playing) pause(); });
+window.addEventListener("hashchange", fromHash);
+setPlaying(false);
+fromHash();
+</script>
+</html>

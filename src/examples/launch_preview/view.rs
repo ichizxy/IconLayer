@@ -117,7 +117,7 @@ pub(super) fn read(
     }
 }
 
-fn capture(child: &Child, hwnd: HWND, path: &Path, view: &View) -> Test<Vec<u32>> {
+fn capture(child: &Child, hwnd: HWND, path: &Path, boxes: &[[i32; 4]]) -> Test<Vec<u32>> {
     child.verify(hwnd)?;
     let mut rect = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rect)? }
@@ -132,7 +132,7 @@ fn capture(child: &Child, hwnd: HWND, path: &Path, view: &View) -> Test<Vec<u32>
         let image = dib.image();
         if start.elapsed() > Duration::from_millis(450) && image.data == previous {
             image.write(File::create_new(path)?)?;
-            for &[x, y, w, h] in &view.boxes {
+            for &[x, y, w, h] in boxes {
                 let lit = (y..y + h).any(|row| {
                     let offset = (row * image.w + x) as usize;
                     image.data[offset..offset + w as usize]
@@ -151,6 +151,25 @@ fn capture(child: &Child, hwnd: HWND, path: &Path, view: &View) -> Test<Vec<u32>
     }
 }
 
+pub(super) fn switch_designs(child: &Child, hwnd: HWND, batch: &Path, log: &mut File) -> Test<()> {
+    // Leave the initial Island design, cycle through both alternatives and back.
+    let mut frames = Vec::new();
+    for key in [2, 3, 1] {
+        let code = b'0' as usize + key;
+        child.send(hwnd, WM_KEYDOWN, code)?;
+        child.send(hwnd, WM_KEYUP, code)?;
+        let picture = format!("motion-{key}.png");
+        let frame = capture(child, hwnd, &batch.join(&picture), &[])?;
+        writeln!(
+            log,
+            r#"{{"case":"motion","key":{key},"client":"{picture}"}}"#
+        )?;
+        require!(!frames.contains(&frame), "motion designs look identical");
+        frames.push(frame);
+    }
+    Ok(())
+}
+
 pub(super) fn exercise(
     child: &Child,
     hwnd: HWND,
@@ -162,7 +181,7 @@ pub(super) fn exercise(
 ) -> Test<View> {
     let first = read(child, hwnd, mode, None, log)?;
     let picture = format!("{case}.png");
-    let before = capture(child, hwnd, &batch.join(&picture), &first)?;
+    let before = capture(child, hwnd, &batch.join(&picture), &first.boxes)?;
     writeln!(log, r#"{{"case":"{case}","client":"{picture}"}}"#)?;
     if let Some(previous) = saved {
         require!(
@@ -194,7 +213,7 @@ pub(super) fn exercise(
         "wheel did not change item height"
     );
     let picture = format!("{case}-selected.png");
-    let after = capture(child, hwnd, &batch.join(&picture), &changed)?;
+    let after = capture(child, hwnd, &batch.join(&picture), &changed.boxes)?;
     require!(before != after, "selection and zoom not rendered");
     writeln!(
         log,

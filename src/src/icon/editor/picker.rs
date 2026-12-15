@@ -5,6 +5,10 @@ use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
     path::{Component, Path, PathBuf, Prefix},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
 };
 use windows::Win32::{
     Storage::FileSystem::GetDriveTypeW,
@@ -46,7 +50,119 @@ pub(super) fn read(path: &Path) -> AppResult<Image> {
     codec::open(&path)
 }
 
+// One decode or undelivered image across all editor lifetimes. A replacement
+// keeps only its path while the previous decoder finishes, even after Close.
+static BUSY: AtomicBool = AtomicBool::new(false);
+pub(super) struct Slot;
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+pub(super) enum Import {
+    Waiting(PathBuf),
+    Reading(Receiver<(AppResult<Image>, Slot)>),
+}
+
+impl Import {
+    // Each selection owns a fresh receiver. Dropping it discards even an
+    // already delivered result; no worker holds a dialog pointer or HWND.
+    pub fn poll(&mut self) -> Option<AppResult<Image>> {
+        match self {
+            Self::Waiting(path) => {
+                if BUSY
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_err()
+                {
+                    return None;
+                }
+                let slot = Slot;
+                let path = std::mem::take(path);
+                let (tx, rx) = mpsc::channel();
+                if let Err(e) = std::thread::Builder::new()
+                    .name("icon-import".into())
+                    .spawn(move || {
+                        let _ = tx.send((read(&path), slot));
+                    })
+                {
+                    return Some(Err(format!("无法启动图片读取：{e}")));
+                }
+                *self = Self::Reading(rx);
+                None
+            }
+            Self::Reading(rx) => match rx.try_recv() {
+                Ok((result, _)) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("图片读取中断".into())),
+            },
+        }
+    }
+}
+
 impl Dialog<'_> {
+    fn start_import(&self, path: PathBuf) -> AppResult<()> {
+        if unsafe { SetTimer(Some(self.hwnd), IMPORT_TIMER, 25, None) } == 0 {
+            return Err("无法启动图片读取".into());
+        }
+        self.import.replace(Some(Import::Waiting(path)));
+        self.status(Status::Reading);
+        unsafe { SetWindowTextW(self.child(SAVE), w!("读取中…")) }.map_err(error)?;
+        invalidate(self.child(SELECT));
+        self.reflect(self.crop.get());
+        self.poll_import()
+    }
+
+    pub fn poll_import(&self) -> AppResult<()> {
+        // Show pumps owner messages too. Wait for the user's new selection
+        // (or cancellation) before applying the previous one.
+        if self.done() || self.picker.borrow().is_some() {
+            return Ok(());
+        }
+        let result = self.import.borrow_mut().as_mut().and_then(Import::poll);
+        let Some(result) = result else { return Ok(()) };
+        self.import.take();
+        invalidate(self.child(SELECT));
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), IMPORT_TIMER);
+            SetWindowTextW(self.child(SAVE), w!("保存")).map_err(error)?;
+        }
+        match result {
+            Ok(image) => {
+                self.image.replace(image);
+                self.look.borrow().forget_samples();
+                self.picked.set(true);
+                self.reset();
+                self.status(Status::Ready);
+                unsafe {
+                    let _ = SetFocus(Some(self.child(STAGE)));
+                }
+            }
+            Err(e) => {
+                self.reflect(self.crop.get());
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn import_error(&self, e: String) {
+        if !self.done() {
+            if self.import.borrow().is_none() && self.show_error(&e) {
+                return;
+            }
+            unsafe {
+                MessageBoxW(
+                    Some(self.hwnd),
+                    &HSTRING::from(e),
+                    w!("无法使用这张图片"),
+                    MB_ICONWARNING | MB_OK,
+                );
+            }
+        }
+    }
+
     fn browse(&self) -> windows::core::Result<Option<PathBuf>> {
         unsafe {
             let dialog: IFileOpenDialog =
@@ -84,7 +200,7 @@ impl Dialog<'_> {
         }
     }
 
-    pub fn choose(&self) -> AppResult<Option<Image>> {
+    pub fn choose(&self) -> AppResult<()> {
         let path = if crate::check::isolated() {
             // Isolated HWND probes must never enumerate real shell items.
             #[cfg(test)]
@@ -100,9 +216,13 @@ impl Dialog<'_> {
         } else {
             self.browse().map_err(|e| format!("无法选择图片：{e}"))?
         };
-        if self.done() {
-            return Ok(None);
+        if !self.done() {
+            if let Some(path) = path {
+                self.start_import(path)?;
+            } else if self.import.borrow().is_none() {
+                self.status(Status::Idle);
+            }
         }
-        path.as_deref().map(read).transpose()
+        Ok(())
     }
 }

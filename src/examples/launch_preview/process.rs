@@ -165,8 +165,15 @@ fn log_file(path: &Path) -> Test<OwnedHandle> {
     }
 }
 
+pub(super) enum Entry {
+    Preview,
+    Shell,
+    Motion,
+}
+
 pub(super) struct Child {
     pub pid: u32,
+    class: &'static str,
     process: OwnedHandle,
     job: OwnedHandle,
     console: Option<(u32, OwnedHandle)>,
@@ -179,11 +186,36 @@ impl Child {
         HANDLE(self.process.as_raw_handle())
     }
 
-    pub fn start(batch: &Batch, desk: &str, case: &str, shell: bool) -> Test<Self> {
+    pub fn open(
+        batch: &Batch,
+        desk: &str,
+        case: &str,
+        entry: Entry,
+        log: &mut File,
+    ) -> Test<(Self, HWND)> {
+        let mut child = Self::start(batch, desk, case, entry)?;
+        let hwnd = child.preview()?;
+        child.identify(hwnd, log)?;
+        writeln!(
+            log,
+            r#"{{"case":"{case}","pid":{},"hwnd":{},"dpi":{},"class":"{}"}}"#,
+            child.pid,
+            hwnd.0 as usize,
+            unsafe { GetDpiForWindow(hwnd) },
+            child.class
+        )?;
+        Ok((child, hwnd))
+    }
+
+    fn start(batch: &Batch, desk: &str, case: &str, entry: Entry) -> Test<Self> {
         let out = log_file(&batch.folder.join(format!("{case}.stdout")))?;
         let err = log_file(&batch.folder.join(format!("{case}.stderr")))?;
         let streams = [HANDLE(out.as_raw_handle()), HANDLE(err.as_raw_handle())];
-        let flag = if shell { " --preview-shell" } else { "" };
+        let (flag, class) = match entry {
+            Entry::Preview => ("", "RustIconLayer.Preview"),
+            Entry::Shell => (" --preview-shell", "RustIconLayer.Preview"),
+            Entry::Motion => (" --preview-motion", "RustIconLayer.MotionPreview"),
+        };
         let mut cmd: Vec<_> = format!("\"{}\"{flag}\0", batch.exe.display())
             .encode_utf16()
             .collect();
@@ -250,6 +282,7 @@ impl Child {
             launched?;
             let mut child = Self {
                 pid: pi.dwProcessId,
+                class,
                 process: OwnedHandle::from_raw_handle(pi.hProcess.0),
                 job,
                 console: None,
@@ -276,7 +309,7 @@ impl Child {
 
     // A console image started with CREATE_NO_WINDOW can have a headless
     // system console host. Never allow a second app or an unverified helper.
-    pub fn identify(&mut self, hwnd: HWND, log: &mut File) -> Test<()> {
+    fn identify(&mut self, hwnd: HWND, log: &mut File) -> Test<()> {
         let mut list = Members::default();
         let job = HANDLE(self.job.as_raw_handle());
         unsafe {
@@ -334,6 +367,7 @@ impl Child {
     fn windows(&self) -> Test<Vec<HWND>> {
         struct Query {
             pid: u32,
+            class: &'static str,
             helper: Option<u32>,
             visited: bool,
             visible: Vec<HWND>,
@@ -357,7 +391,7 @@ impl Child {
                     if class == "RustIconLayer.Surface" {
                         query.unexpected = Some("unexpected desktop surface".into());
                     } else if IsWindowVisible(window).as_bool() {
-                        if class == "RustIconLayer.Preview" {
+                        if class == query.class {
                             query.visible.push(window)
                         } else if query.unexpected.is_none() {
                             // Only a bounded class identifier, never window text.
@@ -381,6 +415,7 @@ impl Child {
         }
         let mut query = Query {
             pid: self.pid,
+            class: self.class,
             helper: self.console.as_ref().map(|(id, _)| *id),
             visited: false,
             visible: vec![],
@@ -407,7 +442,7 @@ impl Child {
         Ok(query.visible)
     }
 
-    pub fn preview(&self) -> Test<HWND> {
+    fn preview(&self) -> Test<HWND> {
         let deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < deadline {
             require!(

@@ -1,30 +1,16 @@
-//! A single-shot alarm. Only the HWND thread samples the board and rearms;
-//! a late paint or a nested pump never creates a backlog of animation work.
+//! Shelf deadlines stay on the HWND thread. A late paint or a nested
+//! pump never creates a backlog of animation work.
 use super::{FRAME_TIMER, SHELF_WAKE};
-use std::{
-    cell::{Cell, OnceCell},
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering::SeqCst},
-    },
-    time::Duration,
+use crate::animation::clock::Timer;
+use std::{cell::Cell, time::Duration};
+use windows::Win32::{
+    Foundation::HWND, Graphics::Gdi::GetUpdateRect, UI::WindowsAndMessaging::USER_TIMER_MINIMUM,
 };
-use windows::{
-    Win32::{
-        Foundation::{HANDLE, HWND, LPARAM, WPARAM},
-        System::Threading::*,
-        UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer, USER_TIMER_MINIMUM},
-    },
-    core::Owned,
-};
-
-// Leave headroom for draw/submission jitter within a 60 Hz frame.
-const FRAME: Duration = Duration::from_micros(12_500);
 
 pub(in crate::window) struct Pulse {
     hwnd: HWND,
-    timer: OnceCell<Option<Alarm>>,
-    fallback: Cell<bool>,
+    timer: Timer,
+    paint_pending: Cell<bool>,
     pub(super) delay: Cell<Duration>,
 }
 
@@ -32,162 +18,59 @@ impl Pulse {
     pub(in crate::window) fn new(hwnd: HWND) -> Self {
         Self {
             hwnd,
-            timer: OnceCell::new(),
-            fallback: Cell::new(false),
+            timer: Timer::new(hwnd, SHELF_WAKE, FRAME_TIMER),
+            paint_pending: Cell::new(false),
             delay: Cell::new(Duration::ZERO),
         }
     }
 
-    fn alarm(&self) -> Option<&Alarm> {
-        self.timer.get()?.as_ref()
-    }
-
     pub(in crate::window) fn take(&self) -> bool {
-        self.alarm()
-            .is_some_and(|a| a.signal.slot.swap(EMPTY, SeqCst) == READY)
+        if !self.timer.posted() {
+            return false;
+        }
+        // A posted wake can overtake WM_PAINT after retargeting, advancing
+        // the new motion before its takeover frame. Yield once, but do not
+        // starve the clock under continuous invalidation or restart elapsed time.
+        let pending =
+            self.timer.on_cadence() && unsafe { GetUpdateRect(self.hwnd, None, false) }.as_bool();
+        let was_pending = self.paint_pending.replace(pending);
+        !(pending && !was_pending && self.retry())
     }
 
     // The existing housekeeping timer can recover from a full message
     // queue. It does not drive the animation or synthesize a missed tick.
     pub(in crate::window) fn missed(&self) -> bool {
-        self.alarm()
-            .is_some_and(|a| a.signal.slot.load(SeqCst) == FAILED)
+        self.timer.missed()
+    }
+
+    pub(in crate::window) fn on_cadence(&self) -> bool {
+        self.timer.on_cadence() && !self.missed()
     }
 
     pub(super) fn arm(&self, delay: Duration) -> bool {
         self.delay.set(delay);
-        self.arm_timer(delay)
+        self.timer.arm(delay)
     }
 
     pub(super) fn retry(&self) -> bool {
-        self.arm_timer(Duration::ZERO)
-    }
-
-    fn arm_timer(&self, delay: Duration) -> bool {
-        let overdue = self.missed();
-        if !self.fallback.get() {
-            if let Some(alarm) = self.timer.get_or_init(|| Alarm::new(self.hwnd).ok()) {
-                let delay = if delay.is_zero() { FRAME } else { delay };
-                if !overdue && alarm.arm(delay).is_ok() {
-                    return true;
-                }
-                alarm.cancel();
-            }
-            // Includes systems without CREATE_WAITABLE_TIMER_HIGH_RESOLUTION.
-            self.fallback.set(true);
-        }
-        let ms = if overdue {
-            USER_TIMER_MINIMUM
+        if self.delay.get().is_zero() {
+            self.timer.arm(Duration::ZERO)
         } else {
-            (delay.as_millis() as u32).max(USER_TIMER_MINIMUM)
-        };
-        unsafe { SetTimer(Some(self.hwnd), FRAME_TIMER, ms, None) != 0 }
+            // Keep a pending fold independent of the display clock.
+            self.timer
+                .arm(Duration::from_millis(USER_TIMER_MINIMUM.into()))
+        }
     }
 
     pub(super) fn stop(&self) {
         self.delay.set(Duration::ZERO);
-        if self.fallback.get() {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), FRAME_TIMER);
-            }
-        } else if let Some(alarm) = self.alarm() {
-            alarm.cancel();
-        }
+        self.paint_pending.set(false);
+        self.timer.stop();
     }
 }
 
-// A posted message cannot be recalled on cancellation. Leave its slot
-// occupied but stale: dispatch will ignore it unless a new deadline has
-// actually elapsed, in which case it delivers the new wake instead.
-const EMPTY: u8 = 0;
-const READY: u8 = 1;
-const STALE: u8 = 2;
-const FAILED: u8 = 3;
-
-struct Signal {
-    window: usize,
-    slot: AtomicU8,
-}
-
-unsafe extern "system" fn notify(
-    _: PTP_CALLBACK_INSTANCE,
-    context: *mut core::ffi::c_void,
-    _: PTP_WAIT,
-    _: u32,
-) {
-    // Alarm owns this allocation until all callbacks have returned. No
-    // Surface pointer crosses threads, and PostMessage never waits on it.
-    let signal = unsafe { &*context.cast::<Signal>() };
-    if signal.slot.swap(READY, SeqCst) == EMPTY {
-        let hwnd = HWND(signal.window as _);
-        if unsafe { PostMessageW(Some(hwnd), SHELF_WAKE, WPARAM(FRAME_TIMER), LPARAM(0)) }.is_err()
-        {
-            signal.slot.store(FAILED, SeqCst);
-        }
-    }
-}
-
-struct Alarm {
-    wait: Owned<PTP_WAIT>,
-    timer: Owned<HANDLE>,
-    signal: Arc<Signal>,
-}
-
-impl Alarm {
-    fn new(hwnd: HWND) -> windows::core::Result<Self> {
-        let signal = Arc::new(Signal {
-            window: hwnd.0 as _,
-            slot: AtomicU8::new(EMPTY),
-        });
-        unsafe {
-            let timer = Owned::new(CreateWaitableTimerExW(
-                None,
-                None,
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                (TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE).0,
-            )?);
-            let context = Arc::as_ptr(&signal).cast_mut().cast();
-            let wait = Owned::new(CreateThreadpoolWait(Some(notify), Some(context), None)?);
-            Ok(Self {
-                wait,
-                timer,
-                signal,
-            })
-        }
-    }
-
-    fn arm(&self, delay: Duration) -> windows::core::Result<()> {
-        // Negative 100 ns units are relative (unaffected by wall clock changes).
-        let due = -(delay.as_nanos().div_ceil(100) as i64);
-        unsafe {
-            SetWaitableTimer(*self.timer, &due, 0, None, None, false)?;
-            SetThreadpoolWait(*self.wait, Some(*self.timer), None);
-        }
-        Ok(())
-    }
-
-    fn cancel(&self) {
-        unsafe {
-            SetThreadpoolWait(*self.wait, None, None);
-            let _ = CancelWaitableTimer(*self.timer);
-            WaitForThreadpoolWaitCallbacks(*self.wait, true);
-        }
-        let slot = &self.signal.slot;
-        slot.store(
-            match slot.load(SeqCst) {
-                READY | STALE => STALE,
-                _ => EMPTY,
-            },
-            SeqCst,
-        );
-    }
-}
-
-impl Drop for Alarm {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
+#[cfg(test)]
+mod cadence_tests;
 
 #[cfg(test)]
 fn sample_window(dir: &std::path::Path) -> crate::AppResult<crate::window::Window> {
@@ -221,7 +104,7 @@ fn cancelled_wake_and_legacy_fold_are_isolated() -> crate::AppResult<()> {
         // Stall this private HWND past its first wake, then cancel without
         // consuming it. The queued wake must not advance the next countdown.
         assert!(pulse.arm(Duration::ZERO));
-        if !pulse.fallback.get() {
+        if !pulse.timer.fallback().get() {
             let end = until();
             while !unsafe {
                 PeekMessageW(&mut msg, Some(hwnd), SHELF_WAKE, SHELF_WAKE, PM_NOREMOVE)
@@ -246,7 +129,7 @@ fn cancelled_wake_and_legacy_fold_are_isolated() -> crate::AppResult<()> {
         pulse.stop();
 
         // Exercise actual WM_TIMER delivery, not a direct call to tick().
-        pulse.fallback.set(true);
+        pulse.timer.fallback().set(true);
         let mut ws = Workspace::default();
         let mut s = app.state.borrow_mut();
         let id = ws.create(
@@ -309,7 +192,7 @@ fn fold_retry_survives_reentrant_wake_then_paint() -> crate::AppResult<()> {
                 }
             }
             let pulse = &app.shelf_pulse;
-            pulse.fallback.set(legacy);
+            pulse.timer.fallback().set(legacy);
             let mut ws = Workspace::default();
             let mut state = app.state.borrow_mut();
             let panel = ws.create(
@@ -332,7 +215,7 @@ fn fold_retry_survives_reentrant_wake_then_paint() -> crate::AppResult<()> {
             let start = app.shelf_frame.get().unwrap();
             let delay = Duration::from_millis(ms as u64);
             let next_wake = || {
-                let kind = if pulse.fallback.get() {
+                let kind = if pulse.timer.fallback().get() {
                     WM_TIMER
                 } else {
                     SHELF_WAKE

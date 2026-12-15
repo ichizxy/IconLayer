@@ -9,6 +9,7 @@ pub(super) struct Press {
     pub part: Part,
     origin: Point,
     pub dragging: bool,
+    velocity: liquid::Velocity,
 }
 
 enum Landing {
@@ -69,25 +70,10 @@ impl Press {
         }
         // Preserve the exact physical grip while the cursor crosses a DPI
         // boundary. Rescale into the destination work area only on release.
-        let move_by = |r| shift(r, p.x - self.origin.x, p.y - self.origin.y);
         let mut f = self.start.clone();
         f.hot = None;
-        f.bounds = move_by(f.bounds);
-        f.content = move_by(f.content);
-        f.grip = move_by(f.grip);
-        f.fold = f.fold.map(move_by);
-        f.more = f.more.map(move_by);
-        f.title = f.title.map(move_by);
-        f.scroll = f.scroll.map(move_by);
-        f.indicator = f.indicator.map(move_by);
-        for tab in &mut f.tabs {
-            tab.bounds = move_by(tab.bounds);
-        }
-        for slot in &mut f.slots {
-            slot.icon = move_by(slot.icon);
-            slot.bounds = move_by(slot.bounds);
-            slot.label = slot.label.map(move_by);
-        }
+        f.paint.transfer = None;
+        f.translate(p.x - self.origin.x, p.y - self.origin.y);
         f
     }
 
@@ -156,6 +142,9 @@ impl Press {
         };
         let grip = if let Some((_, r)) = self.ghost(self.origin) {
             r
+        } else if self.start.collapsed && self.start.paint.closed == 255 {
+            // An upward island preview is not part of the saved placement.
+            self.start.grip
         } else {
             self.start.bounds
         };
@@ -235,6 +224,32 @@ impl Board {
         self.press.is_some()
     }
 
+    pub(crate) fn dragging(&self) -> bool {
+        self.press.as_ref().is_some_and(|press| press.dragging)
+    }
+
+    // Button-up may be the first sample across the drag threshold. Decide
+    // without moving the live board before the host accepts the operation.
+    pub(crate) fn starts_drag(&self, p: Point) -> bool {
+        let Some(press) = &self.press else {
+            return false;
+        };
+        if press.dragging || !self.enabled || self.pointer == Some(p) {
+            return false;
+        }
+        let draggable = match press.part {
+            Part::Grip | Part::Body | Part::Resize { .. } => !press.start.locked,
+            Part::Tab(_) => true,
+            _ => false,
+        };
+        let delta = press
+            .origin
+            .x
+            .abs_diff(p.x)
+            .max(press.origin.y.abs_diff(p.y));
+        draggable && delta >= px(press.start.dpi, 4).max(2) as u32
+    }
+
     pub(crate) fn down(&mut self, p: Point) -> bool {
         let Some(hit) = self.hit(p) else {
             return false;
@@ -250,6 +265,7 @@ impl Board {
             origin: p,
             part: hit.part,
             dragging: false,
+            velocity: liquid::Velocity::new(),
         });
         self.pointer = Some(p);
         self.dropping = false;
@@ -261,19 +277,13 @@ impl Board {
         if !self.enabled || self.pointer == Some(p) {
             return;
         }
+        let starts_drag = self.starts_drag(p);
         let previous = self.pointer.replace(p);
         if let Some(press) = &mut self.press {
-            let delta = press
-                .origin
-                .x
-                .abs_diff(p.x)
-                .max(press.origin.y.abs_diff(p.y));
-            let draggable = match press.part {
-                Part::Grip | Part::Body | Part::Resize { .. } => !press.start.locked,
-                Part::Tab(_) => true,
-                _ => false,
-            };
-            press.dragging |= draggable && delta >= px(press.start.dpi, 4).max(2) as u32;
+            if let Some(old) = previous {
+                press.velocity.track(old, p);
+            }
+            press.dragging |= starts_drag;
         } else if !self.dropping
             && !self.frames.iter().any(|f| {
                 f.bounds.contains(p)
@@ -299,8 +309,23 @@ impl Board {
         self.pointer = Some(p);
         let mut workspace = self.workspace.clone();
         let id = press.start.id;
+        let mut release = None;
         if press.dragging {
-            if let Err(e) = press.commit(&mut workspace, press.landing(p, self)) {
+            let landing = press.landing(p, self);
+            if self.animate && press.start.style.duration_ms != 0 {
+                release = match landing {
+                    Landing::Join { target, .. } => {
+                        let mover = self.frames.iter().find(|f| f.id == id).unwrap();
+                        Some(Release::Join(target, Transfer::new(mover, press.ghost(p))))
+                    }
+                    Landing::Detach { .. } => press.ghost(p).map(|(tab, r)| Release::Split(tab, r)),
+                    Landing::Place(..) if matches!(press.part, Part::Grip | Part::Body) => {
+                        press.velocity.release(id, press.start.dpi)
+                    }
+                    _ => None,
+                };
+            }
+            if let Err(e) = press.commit(&mut workspace, landing) {
                 self.refresh(true);
                 return Err(e);
             }
@@ -330,7 +355,7 @@ impl Board {
             }
             workspace.raise(id)?;
         }
-        self.publish(workspace);
+        self.publish(workspace, release);
         Ok(None)
     }
 
@@ -412,6 +437,11 @@ impl PanelFrame {
         if let Some(t) = self.tabs.iter().find(|t| t.bounds.contains(p)) {
             to.tab = t.id;
             return (to, Some(t.bounds));
+        }
+        if self.collapsed && !self.paint.peek.is_empty() && h(self.content) >= px(self.dpi, 12) {
+            // A closed page still appends. Highlight the page as a whole,
+            // never imply an insertion between the non-actionable miniatures.
+            return (to, None);
         }
         if self.grip.contains(p) || self.collapsed {
             return (to, Some(self.grip));

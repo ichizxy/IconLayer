@@ -111,7 +111,7 @@ impl Widget {
         Ok(())
     }
 
-    pub fn press(self, w: &mut Workspace, panel: PanelId) -> AppResult<()> {
+    pub fn press(self, w: &mut Workspace, panel: PanelId, design: Design) -> AppResult<()> {
         let p = w.panel_mut(panel).ok_or("找不到收纳盒")?;
         let s = &mut p.style;
         let id = self.id;
@@ -122,6 +122,9 @@ impl Widget {
                     edge: s.edge,
                     ..Style::new(s.layout)
                 };
+                if let Some(colors) = design.initial_panel_colors() {
+                    (s.tint, s.accent) = colors;
+                }
             }
             MODE..=LAST_MODE => return w.convert(panel, MODES[(id - MODE) as usize].0),
             LOCK => p.locked = !p.locked,

@@ -1,9 +1,12 @@
 //! One source of truth for tab order, native controls and DPI layout.
 use super::*;
+use frame::{EXTRA, STYLE};
+use ui_core::Family;
 
 pub(super) const SAVE: i32 = IDOK.0;
 pub(super) const CANCEL: i32 = IDCANCEL.0;
 pub(super) const RESET: i32 = 3;
+pub(super) const QUICK: i32 = 4;
 pub(super) const PAGE: i32 = 10;
 pub(super) const NAME: i32 = 20;
 pub(super) const MODE: i32 = 30;
@@ -122,9 +125,16 @@ impl Widget {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Metrics {
+    pub design: Design,
     pub dpi: i32,
     pub w: i32,
     pub h: i32,
+}
+
+struct Slot {
+    title: RECT,
+    control: RECT,
+    readout: RECT,
 }
 
 pub(super) fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
@@ -137,12 +147,19 @@ pub(super) fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
 }
 
 impl Metrics {
-    pub fn fit(dpi: i32, width: i32, height: i32) -> Self {
-        let dpi = dpi.min(width * 96 / 390).min(height * 96 / 348).max(1);
+    pub fn fit(design: Design, dpi: i32, width: i32, height: i32) -> Self {
+        let dpi = dpi.min(width * 96 / 390).min(height * 96 / 390).max(1);
+        let (max_w, max_h) = match design.family() {
+            _ if theme::frosted(design) => (672, 516),
+            Family::Island => (544, 530),
+            Family::Deck => (632, 516),
+            Family::Index => (636, 442),
+        };
         Self {
+            design,
             dpi,
-            w: (width * 96 / dpi).min(512),
-            h: (height * 96 / dpi).min(486),
+            w: (width * 96 / dpi).min(max_w),
+            h: (height * 96 / dpi).min(max_h),
         }
     }
     pub fn px(self, n: i32) -> i32 {
@@ -157,19 +174,154 @@ impl Metrics {
         )
     }
     pub fn tabs(self) -> i32 {
-        (self.h / 9).clamp(40, 54)
+        frame::HEADER
+            + if self.side() {
+                0
+            } else {
+                (self.h / 9).clamp(40, 48)
+            }
     }
     pub fn footer(self) -> i32 {
-        self.h - (self.h / 8).clamp(48, 66)
+        self.h - (self.h / 8).clamp(48, 64)
     }
     pub fn margin(self) -> i32 {
-        if self.w < 455 { 14 } else { 24 }
+        match self.design.family() {
+            _ if self.side() => 14,
+            Family::Island if self.w >= 455 => 24,
+            Family::Deck if self.w >= 455 => 18,
+            _ => 14,
+        }
+    }
+
+    pub fn action_width(self) -> i32 {
+        if self.w < 455 { 74 } else { 94 }
+    }
+
+    pub fn field_padding(self) -> i32 {
+        if self.h < 468 || self.channels() {
+            4
+        } else {
+            6
+        }
+    }
+
+    pub fn side(self) -> bool {
+        (theme::frosted(self.design) || self.design.family() == Family::Index) && self.w >= 560
+    }
+
+    pub fn rail(self) -> i32 {
+        if self.side() { 152 } else { 0 }
+    }
+
+    pub fn channels(self) -> bool {
+        self.design.family() == Family::Deck && self.w >= 600 && self.h >= 484
+    }
+
+    fn tab(self, n: i32) -> RECT {
+        let m = self.margin();
+        if self.side() {
+            let y = frame::HEADER + 6 + 42 * n;
+            rect(10, y, self.rail() - 10, y + 42)
+        } else {
+            let x = |i| m + (self.w - 2 * m) * i / 4;
+            rect(x(n), frame::HEADER, x(n + 1), self.tabs())
+        }
+    }
+
+    // The channel strip sits above its TRACKBAR. The edit and the fader
+    // below it never span a neighbour's lane. Tab order is unchanged.
+    pub fn channel(self, id: i32) -> RECT {
+        let (row, rows, column, columns) = match id {
+            NAME | MODE => (0, 4, i32::from(id == MODE), 2),
+            LOCK | SCREEN => (1, 4, i32::from(id == SCREEN), 2),
+            EDGE => (2, 4, 0, 1),
+            WIDTH..=Y => (3, 4, id - WIDTH, 4),
+            THEME | MATERIAL => (0, 4, i32::from(id == MATERIAL), 2),
+            ALPHA => (1, 4, 0, 1),
+            TINT | ACCENT => (2, 4, i32::from(id == ACCENT), 2),
+            RADIUS | BORDER => (3, 4, id - RADIUS, 2),
+            HEADER | HEAD_SIZE => (0, 3, i32::from(id == HEAD_SIZE), 2),
+            ICON | GAP => (1, 3, id - ICON, 2),
+            LABELS | FONT => (2, 3, id - LABELS, 2),
+            ZOOM | DURATION => (0, 3, id - ZOOM, 2),
+            COLLAPSED | AUTO => (1, 3, id - COLLAPSED, 2),
+            DELAY => (2, 3, 0, 1),
+            _ => unreachable!("not a channel"),
+        };
+        let x = |i| 6 + (self.w - 12) * i / columns;
+        let y = |i| self.tabs() + (self.footer() - self.tabs()) * i / rows;
+        rect(x(column), y(row), x(column + 1), y(row + 1))
+    }
+
+    // The bands used to draw each section also position its native children.
+    // Split after layout type, color, title and hover animation respectively.
+    pub fn sections(self, page: i32) -> [(RECT, i32); 2] {
+        let (rows, split) = [(7, 2), (7, 5), (6, 2), (5, 2)][(page - PAGE) as usize];
+        let gap = if self.h < 468 { 6 } else { 10 };
+        let m = self.margin();
+        let top = self.tabs() + gap;
+        let end = self.footer() - gap;
+        let mid = top + (end - top - gap) * split / rows;
+        [
+            (rect(self.rail() + m, top, self.w - m, mid), split),
+            (
+                rect(self.rail() + m, mid + gap, self.w - m, end),
+                rows - split,
+            ),
+        ]
+    }
+
+    fn slot(self, page: i32, i: i32, id: i32, kind: Kind) -> Slot {
+        let fader = matches!(kind, Kind::Number(..)) && !matches!(id, WIDTH..=Y);
+        if self.channels() {
+            let cell = self.channel(id);
+            let (l, r) = (cell.left + 12, cell.right - 12);
+            let cy = (cell.top + cell.bottom) / 2;
+            return Slot {
+                title: rect(l, cy - 31, if fader { r - 76 } else { r }, cy - 3),
+                control: if kind == Kind::Switch {
+                    rect(l - 8, cy - 20, r + 8, cy + 20)
+                } else {
+                    rect(l, cy, r, cy + 34)
+                },
+                readout: rect(r - 68, cy - 31, r, cy - 3),
+            };
+        }
+        let [first, second] = self.sections(page);
+        let ((section, count), i) = if i < first.1 {
+            (first, i)
+        } else {
+            (second, i - first.1)
+        };
+        let pad = if self.h < 468 { 2 } else { 6 };
+        let top = section.top + pad;
+        let height = section.bottom - top - pad;
+        let y = top + height * (2 * i + 1) / (2 * count);
+        let half = (height / count / 2 - 2).clamp(13, 16);
+        let band = |x, r| rect(x, y - half, r, y + half);
+        let compact = self.w - self.rail() < 455;
+        let inset = if compact { 8 } else { 14 };
+        let m = section.left + inset;
+        let end = section.right - inset;
+        let input = m + if compact { 88 } else { 110 };
+        let mid = (input + end) / 2;
+        let (left, input, end) = match id {
+            WIDTH | X => (m, input, mid - 34),
+            HEIGHT | Y => (mid - 12, mid + 50, end),
+            _ => (m, input, end),
+        };
+        Slot {
+            title: band(left, input - 4),
+            control: match kind {
+                Kind::Switch => band(left - 8, end + 8),
+                _ if fader => band(input, end - 82),
+                _ => band(input, end),
+            },
+            readout: band(end - 68, end),
+        }
     }
 
     pub fn widgets(self) -> Vec<Widget> {
-        let m = self.margin();
-        let end = self.w - m;
-        let input = m + if self.w < 450 { 92 } else { 110 };
         let mut widgets = vec![];
         let mut add = |page, id, label, kind, area| {
             widgets.push(Widget {
@@ -181,15 +333,8 @@ impl Metrics {
             })
         };
         for (i, label) in PAGES.iter().enumerate() {
-            let x = |n: i32| m + (end - m) * n / 4;
             let n = i as i32;
-            add(
-                0,
-                PAGE + n,
-                *label,
-                Kind::Tab,
-                rect(x(n), 0, x(n + 1), self.tabs()),
-            );
+            add(0, PAGE + n, *label, Kind::Tab, self.tab(n));
         }
         let mut row = |page: i32,
                        i: i32,
@@ -198,29 +343,25 @@ impl Metrics {
                        kind: Kind,
                        options: &[&'static str]| {
             let page = page + PAGE;
-            let top = self.tabs() + 6;
-            let height = self.footer() - top - 6;
-            let count = [7, 7, 6, 5][(page - PAGE) as usize];
-            let y = top + height * (2 * i + 1) / (2 * count);
-            let half = (height / count / 2 - 3).clamp(13, 17);
-            let band = |x, r| rect(x, y - half, r, y + half);
+            let Slot {
+                title,
+                control,
+                readout,
+            } = self.slot(page, i, id, kind);
             if kind == Kind::Switch {
-                add(page, id, label, kind, band(m, end));
+                add(page, id, label, kind, control);
                 return;
             }
-            let pair = matches!(id, WIDTH..=Y);
-            let mid = (input + end) / 2;
-            let (left, start, right) = match id {
-                WIDTH | X => (m, input, mid - 34),
-                HEIGHT | Y => (mid - 12, mid + 50, end),
-                _ => (m, input, end),
+            add(page, id + LABEL, label, Kind::Text, title);
+            let (start, right) = (control.left, control.right);
+            let edit = |r: RECT| {
+                let cy = (r.top + r.bottom) / 2;
+                rect(r.left + 8, cy - 10, r.right - 8, cy + 10)
             };
-            add(page, id + LABEL, label, Kind::Text, band(left, start - 4));
-            let edit = |x| rect(x + 6, y - 10, right - 6, y + 10);
             let segments = |index: i32, count: i32, until: i32| {
-                let gap = 4;
+                let gap = if kind == Kind::Radio { 0 } else { 4 };
                 let x = |n: i32| start + (until - start + gap) * n / count;
-                band(x(index), x(index + 1) - gap)
+                rect(x(index), control.top, x(index + 1) - gap, control.bottom)
             };
             match kind {
                 Kind::Radio => {
@@ -249,20 +390,23 @@ impl Metrics {
                             segments(n as i32, 6, right - 106),
                         );
                     }
-                    add(page, id, label, kind, edit(right - 96));
-                }
-                Kind::Number(lo, hi) if !pair => {
                     add(
                         page,
-                        id + TRACK,
+                        id,
                         label,
-                        Kind::Track(lo, hi),
-                        band(start, right - 82),
+                        kind,
+                        edit(RECT {
+                            left: right - 96,
+                            ..control
+                        }),
                     );
-                    add(page, id, label, kind, edit(right - 68));
                 }
-                Kind::Screen => add(page, id, label, kind, band(start, right)),
-                _ => add(page, id, label, kind, edit(start)),
+                Kind::Number(lo, hi) if !matches!(id, WIDTH..=Y) => {
+                    add(page, id + TRACK, label, Kind::Track(lo, hi), control);
+                    add(page, id, label, kind, edit(readout));
+                }
+                Kind::Screen => add(page, id, label, kind, control),
+                _ => add(page, id, label, kind, edit(control)),
             }
         };
         use Kind::*;
@@ -278,7 +422,7 @@ impl Metrics {
             row(0, 6, id, label, Number(-1_000_000, 1_000_000), &[]);
         }
 
-        row(1, 0, THEME, "主题", Radio, &["浅色", "深色"]);
+        row(1, 0, THEME, "颜色模式", Radio, &["浅色", "深色"]);
         row(
             1,
             1,
@@ -312,11 +456,16 @@ impl Metrics {
         row(3, 2, COLLAPSED, "折叠", Switch, &[]);
         row(3, 3, AUTO, "自动收起", Switch, &[]);
         row(3, 4, DELAY, "延迟 (毫秒)", Number(0, 5000), &[]);
+        let margin = if self.side() { 26 } else { self.margin() };
         let y = (self.footer() + self.h) / 2;
+        let end = self.w - margin;
+        let width = self.action_width();
+        let save = end - width * 2 - 10;
         for (id, label, x, r) in [
-            (RESET, "恢复默认样式", m - 4, m + 100),
-            (CANCEL, "取消", end - 180, end - 96),
-            (SAVE, "确定", end - 84, end),
+            (RESET, "恢复默认样式", margin, margin + 100),
+            (QUICK, "快速样式", save - 48, save - 14),
+            (SAVE, "确定", save, end - width - 10),
+            (CANCEL, "取消", end - width, end),
         ] {
             add(0, id, label, Action, rect(x, y - 17, r, y + 17));
         }
@@ -324,16 +473,13 @@ impl Metrics {
     }
 }
 
-const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
-const EXTRA: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_DLGMODALFRAME.0);
-
 pub(super) struct Position {
     pub scale: Metrics,
     pub window: RECT,
 }
 
 impl Position {
-    pub fn monitor(at: POINT, suggested: Option<(u32, RECT)>) -> AppResult<Self> {
+    pub fn monitor(design: Design, at: POINT, suggested: Option<(u32, RECT)>) -> AppResult<Self> {
         unsafe {
             let (dpi, monitor) = match suggested {
                 Some((dpi, r)) => (dpi, MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)),
@@ -349,18 +495,22 @@ impl Position {
                 ..Default::default()
             };
             GetMonitorInfoW(monitor, &mut info).ok().map_err(error)?;
-            Self::on(dpi, info.rcWork, at, suggested.map(|(_, r)| r))
+            Self::on(design, dpi, info.rcWork, at, suggested.map(|(_, r)| r))
         }
     }
 
-    pub fn on(dpi: u32, work: RECT, at: POINT, suggested: Option<RECT>) -> AppResult<Self> {
-        let mut frame = RECT::default();
-        unsafe { AdjustWindowRectExForDpi(&mut frame, STYLE, false, EXTRA, dpi) }.map_err(error)?;
-        let width = work.right - work.left - (frame.right - frame.left);
-        let height = work.bottom - work.top - (frame.bottom - frame.top);
-        let scale = Metrics::fit(dpi as i32, width, height);
-        let w = scale.px(scale.w) + frame.right - frame.left;
-        let h = scale.px(scale.h) + frame.bottom - frame.top;
+    pub fn on(
+        design: Design,
+        dpi: u32,
+        work: RECT,
+        at: POINT,
+        suggested: Option<RECT>,
+    ) -> AppResult<Self> {
+        let width = work.right - work.left;
+        let height = work.bottom - work.top;
+        let scale = Metrics::fit(design, dpi as i32, width, height);
+        let w = scale.px(scale.w);
+        let h = scale.px(scale.h);
         // Prefer a side clear of the point that opened the panel for live previews.
         let gap = scale.px(24);
         let (x, y) = suggested.map(|r| (r.left, r.top)).unwrap_or_else(|| {

@@ -405,14 +405,31 @@ impl Desktop {
                 cells[id] = Some(free);
             }
         }
+        // Canonical slots never overlap one another. Check them against
+        // existing and exact placements once, only if a fallback is needed.
+        let mut vacancies = None;
         for &(id, at) in created {
             if cells[id].is_some() {
                 continue;
             }
+            let available = vacancies.get_or_insert_with(|| {
+                slots(&self.grids)
+                    .filter(|&c| fits(&cells, c))
+                    .map(|c| (c, self.center(c)))
+                    .collect::<Vec<_>>()
+            });
             let preferred = self.nearest_grid(at);
-            cells[id] = slots(&self.grids)
-                .filter(|&c| fits(&cells, c))
-                .min_by_key(|&c| (preferred != Some(c.screen), distance(self.center(c), at)));
+            let Some((index, _)) = available
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, (c, center))| {
+                    (preferred != Some(c.screen), distance(*center, at))
+                })
+            else {
+                break;
+            };
+            // Preserve slot order for equal distances.
+            cells[id] = Some(available.remove(index).0);
         }
         // An imported free layout can be denser than its grid. If exact
         // placements exhausted all slots, keep the original valid batch.

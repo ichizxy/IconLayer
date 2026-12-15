@@ -254,7 +254,7 @@ fn exercise(p: Probe, session: crate::live::Session, worker: &str, n: usize) -> 
     let expected = shortage(available, required);
     let suffix = match worker {
         CREATE => "，请先核对文件变动",
-        PARTIAL => "；已完成 1 项，失败 1 项，结果未确认 0 项",
+        PARTIAL => "；已完成 1 项，已跳过 1 项",
         _ => "",
     };
     let fatal = result == Err(format!("{expected}{suffix}；原图标层已恢复"));
@@ -263,7 +263,9 @@ fn exercise(p: Probe, session: crate::live::Session, worker: &str, n: usize) -> 
     let unchanged = before == slots(p.dir)?;
     let disk = inventory(&dir, required)?.len();
     if worker == PARTIAL {
-        println!(r#"{{"capacity":"partial","expected":"1/1/0","summary_preserved":{fatal}}}"#);
+        println!(
+            r#"{{"capacity":"partial","expected":{{"completed":1,"skipped":1}},"summary_preserved":{fatal}}}"#
+        );
     }
     println!(
         r#"{{"capacity":"{worker}","expected":"fatal_capacity","available":{available},"required":{required},"disk":{disk},"old_model":{},"fatal":{fatal},"uia_retired":{retired},"capture_released":{released},"slots_unchanged":{unchanged}}}"#,

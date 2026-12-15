@@ -110,11 +110,16 @@ impl Surface {
 
     fn press(&self, point: Point, msg: u32, flags: usize) {
         self.typing.take();
+        let right = matches!(msg, WM_RBUTTONDOWN | WM_RBUTTONDBLCLK);
+        let double = matches!(msg, WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK);
+        // CS_DBLCLKS pairs presses on the HWND, not the item. Remember
+        // each button's panel DOWN across release/cancellation, but only
+        // until its next press. A fresh DOWN always starts a new gesture.
+        let from_panel = std::mem::take(&mut self.state.borrow_mut().panel_down[right as usize]);
         if self.state.borrow().press.is_some() {
             self.cancel();
             return;
         }
-        let right = matches!(msg, WM_RBUTTONDOWN | WM_RBUTTONDBLCLK);
         unsafe {
             let _ = SetFocus(Some(self.hwnd));
             SetCapture(self.hwnd);
@@ -122,6 +127,7 @@ impl Surface {
         let mut s = self.state.borrow_mut();
         s.focused = unsafe { GetFocus() } == self.hwnd;
         if let Some(panel) = s.panel_at(point) {
+            s.panel_down[right as usize] = !double;
             if unsafe { GetCapture() } == self.hwnd {
                 if !right {
                     s.desktop.board.down(point);
@@ -131,8 +137,16 @@ impl Surface {
                     right,
                     click: None,
                     panel: Some(panel),
+                    unpainted_move: Cell::default(),
                 });
             }
+            return;
+        }
+        if double && from_panel {
+            // Expansion exposed a different target. Even down() alone
+            // could select it, start a drag or collapse a selection.
+            drop(s);
+            self.release();
             return;
         }
         let keys = Mods {
@@ -176,6 +190,7 @@ impl Surface {
             right,
             click,
             panel: None,
+            unpainted_move: Cell::default(),
         });
     }
 
@@ -273,7 +288,7 @@ impl Surface {
         if self.trial.is_some() {
             return false;
         }
-        let command = match (key, keys.ctrl, keys.shift, alt) {
+        match (key, keys.ctrl, keys.shift, alt) {
             (VK_ESCAPE, false, false, false) if !self.state.borrow().canvas.cut.is_empty() => {
                 self.perform(Mode::File, || {
                     let result = self.files.cancel_cut();
@@ -282,15 +297,6 @@ impl Surface {
                 });
                 return true;
             }
-            (VK_F2, false, false, false) => Rename,
-            (VK_C, true, false, false) => Copy,
-            (VK_X, true, false, false) => Cut,
-            (VK_V, true, false, false) => Paste,
-            (VK_V, true, false, true) => PasteLink,
-            (VK_DELETE, false, false, false) => Recycle,
-            (VK_DELETE, false, true, false) => Permanent,
-            (VK_Z, true, false, false) => Undo,
-            (VK_Y, true, false, false) => Redo,
             (VK_N, true, true, false) | (VK_RETURN, false, false, true) => {
                 if !repeated {
                     let (items, dir, revision) = {
@@ -314,7 +320,10 @@ impl Surface {
                 }
                 return true;
             }
-            _ => return false,
+            _ => {}
+        }
+        let Some(command) = menu::shortcuts::file(key, keys, alt) else {
+            return false;
         };
         if !repeated {
             let (mut items, dir, revision) = {
@@ -460,7 +469,13 @@ impl Surface {
             x: l.0 as i16 as i32,
             y: (l.0 >> 16) as i16 as i32,
         };
-        let point = self.state.borrow().point(client);
+        let (point, dragging) = {
+            let s = self.state.borrow();
+            let point = s.point(client);
+            let board = &s.desktop.board;
+            let dragging = board.dragging() || msg == WM_LBUTTONUP && board.starts_drag(point);
+            (point, dragging)
+        };
         unsafe {
             match msg {
                 // The mounted surface, rather than Explorer's hidden list,
@@ -539,11 +554,18 @@ impl Surface {
                         let mut s = self.state.borrow_mut();
                         s.desktop.board.move_to(point);
                         s.desktop.sync_board();
+                        let overdue = s.desktop.board.dragging()
+                            && s.press.as_ref().is_some_and(|press| {
+                                crate::animation::drag_paint_due(&press.unpainted_move)
+                            });
                         drop(s);
                         self.redraw();
+                        if overdue {
+                            let _ = UpdateWindow(self.hwnd);
+                        }
                         return Ok(Some(LRESULT(0)));
                     }
-                    self.state.borrow_mut().desktop.move_to(point);
+                    let redraw = self.state.borrow_mut().desktop.move_to(point);
                     match self.controls {
                         Controls::Interactive => {
                             self.start_drag(client, None);
@@ -553,6 +575,10 @@ impl Surface {
                         }
                         // The model already owns the in-memory preview.
                         _ => {}
+                    }
+                    if !redraw {
+                        self.schedule_shelf();
+                        return Ok(Some(LRESULT(0)));
                     }
                 }
                 WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
@@ -564,9 +590,7 @@ impl Surface {
                 WM_CONTEXTMENU => {
                     if self.state.borrow().press.is_some() {
                         self.cancel();
-                        return Ok(Some(LRESULT(0)));
-                    }
-                    if l.0 == -1 {
+                    } else if l.0 == -1 {
                         self.popup(None, mods(), false);
                     } else {
                         let screen = POINT {
@@ -608,6 +632,13 @@ impl Surface {
             }
         }
         self.redraw();
+        // Hover input can starve the last frame too. Only the dispatch that
+        // ended the drag owns it, not ReleaseCapture's nested notification.
+        if dragging && self.state.borrow().press.is_none() {
+            unsafe {
+                let _ = UpdateWindow(self.hwnd);
+            }
+        }
         Ok(Some(LRESULT(0)))
     }
 }
@@ -706,6 +737,20 @@ fn review_layout_drag_in_private_window() -> AppResult<()> {
         let initial = app.state.borrow().desktop.icon_frame(0).icon;
         let first = center(initial);
         let left = Point { x: -345, y: 165 };
+        // Hover entry and exit must each invalidate; crossing blank cells
+        // afterwards should not schedule another paint.
+        for (at, repaint) in [
+            (first, true),
+            (left, true),
+            (Point { x: -330, ..left }, false),
+        ] {
+            unsafe { UpdateWindow(hwnd) }.ok().map_err(error)?;
+            send(WM_MOUSEMOVE, 0, at);
+            assert_eq!(
+                unsafe { GetUpdateRect(hwnd, None, false) }.as_bool(),
+                repaint
+            );
+        }
         // Generated trials must reject both normal and coalesced drags.
         for moved in [true, false] {
             send(WM_LBUTTONDOWN, 1, first);

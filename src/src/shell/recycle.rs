@@ -202,7 +202,7 @@ impl Images {
             watch.occupied = full;
             for (&(id, _), entry) in &mut self.ready {
                 if Some(id) == watch.row {
-                    entry.reload = true;
+                    entry.reload = Reload::Now;
                     changed = true;
                 }
             }

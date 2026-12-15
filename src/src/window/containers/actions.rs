@@ -45,6 +45,9 @@ impl State {
                     });
                 let id = next.create(shape, if dock { "Dock" } else { "收纳盒" }, place)?;
                 let new = panel(&mut next, id)?;
+                if let Some(colors) = self.desktop.board.design().initial_panel_colors() {
+                    (new.style.tint, new.style.accent) = colors;
+                }
                 if free {
                     new.style.edge = Edge::Free;
                 }
@@ -67,8 +70,16 @@ impl State {
                 next.move_items(items, ids, None, 0)?;
             }
             NewTab(id) => {
-                let count = panel(&mut next, id)?.tabs.len();
-                next.add_tab(id, &format!("标签页 {}", count + 1))?;
+                let names: std::collections::HashSet<_> = panel(&mut next, id)?
+                    .tabs
+                    .iter()
+                    .map(|t| t.name.as_str())
+                    .collect();
+                let name = (1..)
+                    .map(|i| format!("标签页 {i}"))
+                    .find(|name| !names.contains(name.as_str()))
+                    .expect("finite tab list");
+                next.add_tab(id, &name)?;
                 show = Some(id);
             }
             Activate(tab) => {
@@ -121,7 +132,7 @@ impl State {
                     session.redo.last()
                 }
                 .ok_or("没有对应的收纳记录")?
-                .clone();
+                .restore(next);
                 // History holds identities, never mutable Desktop indices.
                 next.refresh(items);
             }
@@ -272,7 +283,7 @@ impl Surface {
         Ok(())
     }
 
-    pub(super) fn run_shelf_command(
+    pub(in crate::window) fn run_shelf_command(
         &self,
         ctx: Context,
         command: Command,
@@ -302,6 +313,7 @@ impl Surface {
             at,
             before,
             panel,
+            original.board.design(),
             &mut |candidate| {
                 let mut s = self.state.borrow_mut();
                 if self.closed.get()

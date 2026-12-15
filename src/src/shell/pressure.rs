@@ -1,4 +1,6 @@
 //! In-memory images only. No Shell provider, input desktop or user files.
+mod retry;
+
 use super::*;
 use crate::{
     model::{Desktop, LayoutAction, Mods, Point, Rect, Screen},
@@ -30,7 +32,8 @@ fn cache(n: usize) -> (Images, Requests, Replies) {
         bytes: 0,
         serial: 0,
         visible: HashSet::new(),
-        retry: false,
+        queue_full: false,
+        next_retry: None,
         tx: Some(tx),
         rx,
         generation: Arc::new(AtomicU64::new(0)),
@@ -135,6 +138,7 @@ fn bin_transition() -> AppResult<()> {
     assert!(state(None));
     assert_eq!(pixel(1, 48), 2);
     assert!(!load(1, 48, Some(true), None));
+    assert!(window.state.borrow().images.next_retry.is_none());
     assert_eq!(pixel(1, 48), 2);
     std::fs::write(root.join("added"), b"fixture").map_err(|e| e.to_string())?;
     f5();
@@ -194,6 +198,7 @@ fn refresh_retries_failures_and_preserves_good_pixels_until_the_latest_reply() {
     assert!(images.poll());
     assert_eq!(pixels(&mut images, 0), 1);
     assert_eq!(pixels(&mut images, 1), 3);
+    assert!(images.next_retry.is_none());
     assert!(requests.try_recv().is_err());
     assert_eq!(images.bytes, 8);
 }
@@ -438,7 +443,7 @@ fn saturated_queue_recovers_after_replacement_without_using_old_size_or_pixels()
     assert_eq!(images.pending.len(), MAX_JOBS);
     images.replace(vec![Bound::item("replacement".into(), None)], &[None]);
     images.get(0, 48);
-    assert!(images.retry && images.pending.is_empty());
+    assert!(images.queue_full && images.pending.is_empty());
     for (epoch, request) in requests.try_iter() {
         let Request::Image(key, _) = request else {
             panic!()

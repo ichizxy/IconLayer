@@ -297,7 +297,14 @@ pub(super) fn encode(prefs: &Preferences) -> AppResult<String> {
         MenuMaterial::Acrylic => text.push_str("material acrylic\n"),
         MenuMaterial::Glass => text.push_str("material glass\n"),
     }
-    // Omit defaults so existing v1 files stay byte-for-byte compatible.
+    // v1 used absence for Island. Keep its encoding and capacity unchanged.
+    if prefs.design != Design::Island {
+        text.push_str(&format!("design {}\n", prefs.design.id()));
+    }
+    // Keep the opt-in even when another design temporarily hides its switch.
+    if prefs.wallpaper_blur {
+        text.push_str("wallpaper-blur\n");
+    }
     // Visibility never erases a user's font, size or label style.
     if !prefs.show_labels {
         text.push_str("labels-hidden\n");
@@ -364,6 +371,11 @@ pub(super) fn decode(text: &str) -> AppResult<Preferences> {
         Some("material glass") => MenuMaterial::Glass,
         _ => return Err(INVALID.into()),
     };
+    let design = match lines.next_if(|s| s.starts_with("design ")) {
+        None => Design::Island,
+        Some(line) => Design::from_id(&line["design ".len()..]).ok_or(INVALID)?,
+    };
+    let wallpaper_blur = lines.next_if_eq(&"wallpaper-blur").is_some();
     let show_labels = lines.next_if_eq(&"labels-hidden").is_none();
     let family = lines
         .next_if(|s| s.starts_with("font "))
@@ -393,6 +405,8 @@ pub(super) fn decode(text: &str) -> AppResult<Preferences> {
     let prefs = Preferences {
         mode,
         material,
+        design,
+        wallpaper_blur,
         size,
         label_style,
         label_font: LabelFont { family, points },

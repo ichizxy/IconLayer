@@ -39,6 +39,7 @@ pub(crate) mod accessibility;
 pub mod actions;
 pub(crate) mod capacity;
 pub mod cross;
+pub(crate) mod entry;
 pub(crate) mod input;
 pub(crate) mod layout;
 pub mod menu_integration;
@@ -58,27 +59,22 @@ thread_local! {
 }
 
 pub(crate) fn sync_stage(stage: &str) {
-    if let Some(arg) = std::env::args_os().nth(1) {
-        let key = if arg == "--check-sync" || arg == menus::process::WORKER {
-            "sync"
-        } else if arg == "--check-operations" || arg == menus::process::FILES {
-            "operations"
-        } else if arg == "--check-layout"
-            || [
-                menus::process::WRITE,
-                menus::process::RELOAD,
-                menus::process::RECOVER,
-                menus::process::DENSE,
-            ]
-            .iter()
-            .any(|s| arg == *s)
-        {
-            "layout"
-        } else {
-            return;
-        };
+    if let Some(arg) = std::env::args_os().nth(1)
+        && let Some(key) = menus::process::teardown_area(&arg)
+    {
         println!(r#"{{"{key}":"teardown","stage":"{stage}"}}"#);
         let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+}
+
+/// Keep legacy measurements reproducible even when the first-run design changes.
+#[cfg(test)]
+pub(crate) fn motion_design() -> AppResult<ui_core::Design> {
+    use ui_core::Design;
+    match std::env::var("ICON_LAYER_MOTION_DESIGN") {
+        Err(std::env::VarError::NotPresent) => Ok(Design::Island),
+        Ok(id) if let Some(design) = Design::from_id(&id) => Ok(design),
+        _ => Err("Invalid ICON_LAYER_MOTION_DESIGN".into()),
     }
 }
 

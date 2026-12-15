@@ -1,5 +1,6 @@
 //! DIP placement is durable. Viewport limits, monitor fallback and hover are not.
 use super::*;
+use ui_core::corner_inset;
 
 pub(super) fn px(dpi: u32, dip: i32) -> i32 {
     (f64::from(dip) * f64::from(dpi.max(1)) / 96.).round() as i32
@@ -26,10 +27,7 @@ pub(super) fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
 }
 
 pub(super) fn center(r: Rect) -> Point {
-    Point {
-        x: r.left + w(r) / 2,
-        y: r.top + h(r) / 2,
-    }
+    r.middle()
 }
 
 pub(super) fn shift(r: Rect, x: i32, y: i32) -> Rect {
@@ -83,6 +81,10 @@ struct BoxCell {
 }
 
 impl BoxCell {
+    fn columns(&self, width: i32, gap: i32) -> usize {
+        ((width + gap) / (self.width + gap).max(1)).max(1) as usize
+    }
+
     fn new(s: Style, dpi: u32) -> Self {
         let dp = |v| px(dpi, v);
         let nominal = dp(s.icon_size);
@@ -122,16 +124,6 @@ impl BoxCell {
             height,
             padding: (side, bottom),
         }
-    }
-}
-
-fn corner_inset(radius: i32, distance: i32) -> i32 {
-    let d = radius - distance;
-    if d <= 0 {
-        0
-    } else {
-        let chord = (f64::from(radius).powi(2) - (f64::from(d) - 0.5).powi(2)).sqrt();
-        radius - chord.round() as i32
     }
 }
 
@@ -190,14 +182,8 @@ pub(super) fn bounds(panel: &Panel, p: &Placement, m: &Monitor, folded: bool) ->
 }
 
 impl PanelFrame {
-    /// Horizontal span of pixel centres inside this rounded rectangle.
     fn span(&self, y: i32) -> (i32, i32) {
-        let r = self.bounds;
-        if !(r.top..r.bottom).contains(&y) {
-            return (0, 0);
-        }
-        let inset = corner_inset(self.radius, (y - r.top).min(r.bottom - 1 - y));
-        (r.left + inset, r.right - inset)
+        self.bounds.span(self.radius, y)
     }
 
     pub(crate) fn hit(&self, p: Point) -> Option<Hit> {
@@ -251,7 +237,7 @@ impl PanelFrame {
         if let Some(tab) = self.tabs.iter().find(|t| t.bounds.contains(p)) {
             return Part::Tab(tab.id);
         }
-        if self.grip.contains(p) {
+        if self.grip.contains(p) || self.collapsed && !self.paint.peek.is_empty() {
             return Part::Grip;
         }
         if !self.collapsed
@@ -410,6 +396,7 @@ pub(super) fn project(
     );
     let mut frame = PanelFrame {
         id: panel.id,
+        design: Design::default(),
         active: panel.active,
         name: panel.active_tab().name.clone(),
         dpi,
@@ -430,6 +417,15 @@ pub(super) fn project(
         total: items.len(),
         hot: None,
         heat: if pointer.is_some() { 255 } else { 0 },
+        paint: TransitionPaint {
+            closed: if collapsed { 255 } else { 0 },
+            empty: if !collapsed && items.is_empty() {
+                255
+            } else {
+                0
+            },
+            ..TransitionPaint::default()
+        },
     };
     if !collapsed && w(content) > 0 && h(content) > 0 && !items.is_empty() {
         if let Some(cell) = cell {
@@ -452,6 +448,52 @@ pub(super) fn project(
 }
 
 impl PanelFrame {
+    /// Grow away from the rail. The hand, title and controls stay put, even
+    /// on a bottom Dock. Use the current page and viewport without scrolling
+    /// it or changing the Shell request size. A very small screen keeps the
+    /// compact form rather than painting a partial icon over the controls.
+    pub(super) fn peek(&mut self, m: &Monitor, panel: &Panel, items: &[usize], first: usize) {
+        let dp = |n| px(self.dpi, n);
+        let rail = self.grip;
+        let below = m.work.bottom - rail.bottom;
+        let above = rail.top - m.work.top;
+        let padding = dp(9);
+        let size = dp(32)
+            .min(below.max(above) - padding)
+            .min(w(rail) - 2 * padding);
+        if size < dp(16).max(1) || items.is_empty() {
+            return;
+        }
+        let depth = size + padding;
+        let y = if below >= depth {
+            self.bounds.bottom += depth;
+            rail.bottom
+        } else {
+            self.bounds.top -= depth;
+            rail.top - size
+        };
+        self.radius = self.radius.min(dp(14));
+        self.content = rect(rail.left + padding, y, w(rail) - 2 * padding, size);
+        let gap = dp(10);
+        let stride = size + gap;
+        let count = ((w(self.content) + gap) / stride) as usize;
+        let first = first.min(items.len() - 1);
+        let mut count = count.min(items.len() - first);
+        if self.style.layout == Layout::Grid {
+            // Share the first row only: a fifth thumbnail travelling to the
+            // next row's first column would cross its neighbours on open.
+            let cell = BoxCell::new(self.style, self.dpi);
+            let width = w(bounds(panel, &panel.placement, m, false)) - 2 * cell.padding.0;
+            count = count.min(cell.columns(width, dp(self.style.gap)));
+        }
+        let x = self.content.left + (w(self.content) + gap - count as i32 * stride) / 2;
+        for (i, &id) in items[first..first + count].iter().enumerate() {
+            let icon = rect(x + i as i32 * stride, y, size, size);
+            self.add(id, first + i, icon, icon, None);
+        }
+        self.paint.peek = std::mem::take(&mut self.slots);
+    }
+
     fn add(&mut self, id: usize, index: usize, cell: Rect, icon: Rect, label: Option<Rect>) {
         self.slots.push(Slot {
             id,
@@ -482,11 +524,7 @@ impl PanelFrame {
         let list = s.layout == Layout::List;
         let r = self.content;
         let gap = px(self.dpi, s.gap);
-        let columns = if list {
-            1
-        } else {
-            ((w(r) + gap) / (metrics.width + gap).max(1)).max(1) as usize
-        };
+        let columns = if list { 1 } else { metrics.columns(w(r), gap) };
         let rows = ((h(r) + gap) / (metrics.height + gap).max(1)).max(1) as usize;
         let row = (first / columns).min(items.len().div_ceil(columns).saturating_sub(rows));
         let first = row * columns;
@@ -531,6 +569,50 @@ impl PanelFrame {
             };
             self.add(id, first + local, cell, icon, label);
         }
+    }
+
+    pub(crate) fn lens_footprint(&self, s: &Slot) -> Rect {
+        let pad = px(self.dpi, self.style.gap.min(10)) / 2;
+        let inner = px(self.dpi, 1).max(1);
+        let cross = if self.horizontal() {
+            h(self.content)
+        } else {
+            w(self.content)
+        };
+        let pad = pad.min((cross - w(s.icon)) / 2 - inner).max(0);
+        inset(s.icon, -pad, -pad)
+    }
+
+    /// Track the same projected items as hit testing. A small attraction
+    /// inside each cell keeps focus centred; gaps blend between neighbours.
+    pub(super) fn lens(&self, pointer: Point) -> Option<Rect> {
+        let horizontal = self.horizontal();
+        let axis = |p: Point| if horizontal { p.x } else { p.y };
+        let pick = |s: &Slot| self.lens_footprint(s);
+        let point = axis(pointer);
+        let mut it = self.slots.iter();
+        let mut last = it.next()?;
+        // Dock cells span the cross axis. Include internal gaps, not the
+        // empty margins before the first or after the last visible cell.
+        let end = self.slots.last()?.bounds;
+        let strip = Rect {
+            right: end.right,
+            bottom: end.bottom,
+            ..last.bounds
+        };
+        if !strip.contains(pointer) {
+            return None;
+        }
+        for slot in it {
+            let a = axis(center(last.icon));
+            let b = axis(center(slot.icon));
+            if point <= b {
+                let t = (f64::from(point - a) / f64::from((b - a).max(1))).clamp(0., 1.);
+                return Some(pick(last).interpolate(pick(slot), t * t * (3. - 2. * t)));
+            }
+            last = slot;
+        }
+        Some(pick(last))
     }
 
     fn dock_items(&mut self, items: &[usize], first: usize, pointer: Option<Point>, work: Rect) {

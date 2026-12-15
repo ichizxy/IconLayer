@@ -2,7 +2,12 @@
 //! The native picker is replaced by a generated PNG. Only stock resources
 //! are used for the original folder; no Shell extensions or global input.
 use super::*;
-use crate::{model::Rect, pixels::Image, screens::Monitor};
+use crate::{
+    model::Rect,
+    pixels::Image,
+    screens::Monitor,
+    settings::{Design, theme},
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -11,10 +16,11 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 
 enum Step {
     Apply(PathBuf),
-    Cancel,
+    Cancel(Design),
     Restore,
     Clean(bool),
     Full(PathBuf, bool),
+    Save(Option<bool>),
     Answer(bool),
 }
 
@@ -40,7 +46,7 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
             return;
         }
         let Some(step) = PLAN.take() else { return };
-        let retry = matches!(step, Step::Full(..));
+        let mut retry = false;
         let result = (|| -> AppResult<()> {
             let click = |id| -> AppResult<()> {
                 let button = GetDlgItem(Some(dialog), id).map_err(error)?;
@@ -48,6 +54,13 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
                     return Err(format!("图标编辑器按钮 {id} 不可用"));
                 }
                 SendMessageW(button, BM_CLICK, None, None);
+                Ok(())
+            };
+            let mut select = |path, confirm| {
+                crate::icon::editor::choose_fixture(dialog, path)?;
+                click(10)?;
+                PLAN.set(Some(Step::Save(confirm)));
+                retry = true;
                 Ok(())
             };
             match step {
@@ -60,11 +73,20 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
                         click(IDCANCEL.0)
                     }
                 }
-                Step::Full(path, confirm) => {
-                    crate::icon::editor::choose_fixture(dialog, path)?;
-                    click(10)?;
+                Step::Full(path, confirm) => select(path, Some(confirm)),
+                Step::Apply(path) => select(path, None),
+                Step::Save(confirm) => {
+                    let save = GetDlgItem(Some(dialog), IDOK.0).map_err(error)?;
+                    if !IsWindowEnabled(save).as_bool() {
+                        PLAN.set(Some(Step::Save(confirm)));
+                        retry = true;
+                        return Ok(());
+                    }
                     SendMessageW(dialog, WM_MOUSEWHEEL, Some(WPARAM(120 << 16)), None);
-                    PLAN.set(Some(Step::Answer(confirm)));
+                    if let Some(confirm) = confirm {
+                        PLAN.set(Some(Step::Answer(confirm)));
+                        retry = true;
+                    }
                     click(IDOK.0)
                 }
                 Step::Answer(confirm) => {
@@ -85,12 +107,15 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
                         click(IDCANCEL.0)
                     }
                 }
-                Step::Cancel => click(IDCANCEL.0),
-                Step::Apply(path) => {
-                    crate::icon::editor::choose_fixture(dialog, path)?;
-                    click(10)?;
-                    SendMessageW(dialog, WM_MOUSEWHEEL, Some(WPARAM(120 << 16)), None);
-                    click(IDOK.0)
+                Step::Cancel(design) => {
+                    let mut image = crate::pixels::Dib::new(4, 4)?;
+                    SendMessageW(dialog, WM_PRINTCLIENT, Some(WPARAM(image.dc.0 as _)), None);
+                    let contrast = theme::high_contrast() || GetSysColor(COLOR_WINDOW) != 0xffffff;
+                    let expected = theme::Palette::styled(design, false, contrast);
+                    if image.pixels()[0] & 0xffffff != expected.paper {
+                        return Err(format!("图标编辑器未采用 {design:?}"));
+                    }
+                    click(IDCANCEL.0)
                 }
                 Step::Restore => {
                     click(14)?;
@@ -268,7 +293,17 @@ fn custom_icon_editor_surface_roundtrip_at_144dpi() -> AppResult<()> {
         art(&source)?;
         let app = open(&root, &folder)?;
         let original = capture(&app, &root, "before")?;
-        invoke(&app, Step::Cancel)?;
+        for design in Design::ALL {
+            let before = app.settings.current();
+            app.apply_settings(
+                &before,
+                Appearance {
+                    design,
+                    ..before.clone()
+                },
+            )?;
+            invoke(&app, Step::Cancel(design))?;
+        }
         assert!(!root.join("IconLayer/icons.bin").exists());
         invoke(&app, Step::Apply(source.clone()))?;
         let custom = capture(&app, &root, "applied")?;

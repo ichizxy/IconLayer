@@ -156,7 +156,7 @@ fn startup(p: &Probe, report: &mut Report, birth: Instant, trend: &mut Trend) ->
     let first_us = us(first.at - birth);
     let interactive = us(home.frame.at - birth);
     let pixels = inspect(p, home.frame, &[p.frame(selected[0]).bounds])?;
-    report.record(
+    report.record_metrics(
         "first_frame",
         format!(r#"{{"max_ms":{}}}"#, t.frame_ms),
         format!(
@@ -165,16 +165,18 @@ fn startup(p: &Probe, report: &mut Report, birth: Instant, trend: &mut Trend) ->
             us(first.at - first.submit),
             first.id
         ),
-        first_us <= t.frame_ms * 1000 && first.id == 1,
+        first.id == 1,
+        &[super::Limit::AtMost(t.frame_ms * 1000).check("us", first_us)],
     );
-    report.record(
+    report.record_metrics(
         "interactive",
         format!(r#"{{"max_ms":{},"selected":1}}"#, t.interactive_ms),
         format!(
             r#"{{"us":{interactive},"home_to_ulw_us":{},"selected_id":{},"frame":{},"checked_pixels":{pixels}}}"#,
             home.us[0], selected[0], home.frame.id
         ),
-        interactive <= t.interactive_ms * 1000,
+        true,
+        &[super::Limit::AtMost(t.interactive_ms * 1000).check("us", interactive)],
     );
     trend.checkpoint("interactive")?;
 
@@ -218,7 +220,7 @@ fn startup(p: &Probe, report: &mut Report, birth: Instant, trend: &mut Trend) ->
     let (all, [icons, thumbnails, fallback]) = images(p)?;
     let complete = us(all - birth);
     let png = t.count.div_ceil(16);
-    report.record(
+    report.record_metrics(
         "images",
         format!(
             r#"{{"max_s":{},"resolved":{},"icons":{},"thumbnails":{png},"fallback":0}}"#,
@@ -229,8 +231,8 @@ fn startup(p: &Probe, report: &mut Report, birth: Instant, trend: &mut Trend) ->
         format!(
             r#"{{"us":{complete},"icons":{icons},"thumbnails":{thumbnails},"fallback":{fallback}}}"#
         ),
-        complete <= t.images_s * 1_000_000
-            && [icons, thumbnails, fallback] == [t.count - png, png, 0],
+        [icons, thumbnails, fallback] == [t.count - png, png, 0],
+        &[super::Limit::AtMost(t.images_s * 1_000_000).check("us", complete)],
     );
     trend.checkpoint("images")?;
     layout(p, report, &screens, true)?;
@@ -364,7 +366,7 @@ fn burst(p: &Probe, report: &mut Report, trend: &mut Trend) -> AppResult<()> {
     let settled = inspect(p, frame()?, &added)?;
     let count = t.count + BURST;
     let png = count.div_ceil(16);
-    report.record(
+    report.record_metrics(
         "burst",
         format!(r#"{{"max_ms":{},"add_per_root":16,"icons":{},"thumbnails":{png},"fallback":0}}"#, t.burst_ms,count-png),
         format!(
@@ -374,7 +376,8 @@ fn burst(p: &Probe, report: &mut Report, trend: &mut Trend) -> AppResult<()> {
             after.generation,
             count, us(ready-started)
         ),
-        elapsed <= t.burst_ms * 1000 && [icons,thumbnails,fallback] == [count-png,png,0],
+        [icons,thumbnails,fallback] == [count-png,png,0],
+        &[super::Limit::AtMost(t.burst_ms * 1000).check("us", elapsed)],
     );
     trend.checkpoint("burst")?;
     verify!(p.selected() == [0] && p.window.state.borrow().desktop.focus() == Some(0));

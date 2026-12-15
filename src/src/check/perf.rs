@@ -4,20 +4,58 @@
 #[cfg(test)]
 mod containers;
 mod measure;
+#[cfg(test)]
+pub(crate) mod motion;
 mod workload;
 
 use super::{Probe, menus::process};
 use crate::{AppResult, fixture, snapshot::Bound};
 pub(crate) use measure::{scanned, submitted};
 use std::{
-    ffi::OsStr,
     fs::{self, File},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
 #[derive(Clone, Copy)]
+enum Limit<T> {
+    AtMost(T),
+    Below(T),
+    AtLeast(T),
+}
+
+impl<T: Copy + PartialOrd + std::fmt::Display> Limit<T> {
+    fn threshold(self) -> T {
+        match self {
+            Self::AtMost(n) | Self::Below(n) | Self::AtLeast(n) => n,
+        }
+    }
+
+    fn op(self) -> &'static str {
+        match self {
+            Self::AtMost(_) => "<=",
+            Self::Below(_) => "<",
+            Self::AtLeast(_) => ">=",
+        }
+    }
+
+    fn accepts(self, value: T) -> bool {
+        match self {
+            Self::AtMost(n) => value <= n,
+            Self::Below(n) => value < n,
+            Self::AtLeast(n) => value >= n,
+        }
+    }
+
+    fn check(self, metric: &str, observed: T) -> Option<String> {
+        (!self.accepts(observed))
+            .then(|| format!("{metric} {observed} {} {}", self.op(), self.threshold()))
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Tier {
+    idle_cpu: Limit<f64>,
     name: &'static str,
     count: usize,
     frame_ms: u64,
@@ -29,6 +67,7 @@ struct Tier {
 }
 
 const DAILY: Tier = Tier {
+    idle_cpu: Limit::AtMost(1.0),
     name: "daily",
     count: 96,
     frame_ms: 500,
@@ -39,6 +78,7 @@ const DAILY: Tier = Tier {
     memory_mib: 320,
 };
 const THOUSAND: Tier = Tier {
+    idle_cpu: Limit::AtMost(1.0),
     name: "thousand",
     count: 1000,
     frame_ms: 1200,
@@ -49,6 +89,7 @@ const THOUSAND: Tier = Tier {
     memory_mib: 384,
 };
 const OVERFLOW: Tier = Tier {
+    idle_cpu: Limit::Below(1.5),
     name: "overflow",
     count: 2048,
     frame_ms: 2000,
@@ -92,15 +133,92 @@ pub(crate) static JOBS: [Job; 6] = [
     job!(OVERFLOW, "idle-overflow", true),
 ];
 
-pub(crate) fn flags() -> impl Iterator<Item = &'static str> {
-    JOBS.iter().flat_map(|j| [j.check, j.worker])
+// The worker keeps exit 1 for all failed checks. Only a complete failed
+// trial may publish a receipt, in its own locked directory after measurement.
+// Never infer a budget failure from an exit code or parse the stdout stream.
+const RECEIPT: &str = "perf-failure.txt";
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Failure {
+    Launch,
+    Timeout,
+    Internal,
+    Invariant,
+    Budget(Vec<String>),
 }
 
-pub(crate) fn option(arg: &OsStr) -> bool {
-    arg == "--check-perf" || JOBS.iter().any(|j| arg == j.check)
+impl Failure {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Launch => "launch_failed",
+            Self::Timeout => "timeout",
+            Self::Internal => "internal_error",
+            Self::Invariant => "invariant_failed",
+            Self::Budget(_) => "budget_exceeded",
+        }
+    }
+
+    pub(crate) fn from_report(root: &Path) -> Self {
+        let Ok(file) = fixture::fixed::read_lease(&root.join(RECEIPT)) else {
+            return Self::Internal;
+        };
+        let mut text = String::new();
+        if file.take(4097).read_to_string(&mut text).is_err() || text.len() > 4096 {
+            return Self::Internal;
+        }
+        Self::parse(&text).unwrap_or(Self::Internal)
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        if text == "invariant\n" {
+            return Some(Self::Invariant);
+        }
+        let mut violations = Vec::new();
+        for line in text.strip_suffix('\n')?.split('\n') {
+            let [scenario, metric, observed, op, threshold]: [&str; 5] =
+                line.split(' ').collect::<Vec<_>>().try_into().ok()?;
+            let observed = observed.parse::<f64>().ok()?;
+            let threshold = threshold.parse::<f64>().ok()?;
+            let limit = match op {
+                "<=" => Limit::AtMost(threshold),
+                "<" => Limit::Below(threshold),
+                ">=" => Limit::AtLeast(threshold),
+                _ => return None,
+            };
+            if !REQUIRED.contains(&scenario)
+                || metric.is_empty()
+                || !metric
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                || !observed.is_finite()
+                || !threshold.is_finite()
+                || limit.accepts(observed)
+            {
+                return None;
+            }
+            violations.push(format!(
+                r#"{{"scenario":"{scenario}","metric":"{metric}","observed":{observed},"op":"{op}","threshold":{threshold}}}"#
+            ));
+        }
+        Some(Self::Budget(violations))
+    }
 }
 
-pub(crate) fn run(arg: &OsStr) -> AppResult<()> {
+fn summary(tier: &str, round: u32, failure: Option<&Failure>) -> String {
+    let (status, reason) = match failure {
+        Some(error) => ("fail", error.reason()),
+        None => ("pass", ""),
+    };
+    let metrics = match failure {
+        Some(Failure::Budget(violations)) => violations.join(","),
+        _ => String::new(),
+    };
+    format!(
+        r#"{{"scenario":"round","tier":"{tier}","round":{round},"expected":"all scenarios and clean exit","actual":"{status}","status":"{status}","reason":"{reason}","evidence":"stdout","violations":[{metrics}]}}"#
+    )
+}
+
+pub(crate) fn run(selected: Option<&Job>) -> AppResult<()> {
     if cfg!(debug_assertions) {
         println!(
             r#"{{"scenario":"profile","expected":"release","actual":"debug","status":"blocked","reason":"release_required","evidence":"stdout"}}"#
@@ -108,10 +226,8 @@ pub(crate) fn run(arg: &OsStr) -> AppResult<()> {
         return Err("压力检查必须使用 release".into());
     }
     let mut failures = 0;
-    for job in JOBS
-        .iter()
-        .filter(|j| arg == j.check || (arg == "--check-perf" && !j.long))
-    {
+    let jobs = selected.map_or(JOBS.as_slice(), std::slice::from_ref);
+    for job in jobs.iter().filter(|j| selected.is_some() || !j.long) {
         let rounds = if job.long { 1 } else { 3 };
         for round in 1..=rounds {
             let tier = job.tier.name;
@@ -120,16 +236,9 @@ pub(crate) fn run(arg: &OsStr) -> AppResult<()> {
                 job.tier.count,
                 job.idle_secs()
             );
-            let result = process::run(job.check);
-            let (status, reason) = if result.is_ok() {
-                ("pass", "")
-            } else {
-                failures += 1;
-                ("fail", "worker_failed_or_missing")
-            };
-            println!(
-                r#"{{"scenario":"round","tier":"{tier}","round":{round},"expected":"all scenarios and clean exit","actual":"{status}","status":"{status}","reason":"{reason}","evidence":"stdout"}}"#
-            );
+            let error = process::run_perf(job).err();
+            failures += u32::from(error.is_some());
+            println!("{}", summary(tier, round, error.as_ref()));
         }
     }
     if failures > 0 {
@@ -194,26 +303,62 @@ struct Report<'a> {
     job: &'a Job,
     path: String,
     missing: Vec<&'static str>,
-    failed: bool,
+    invariant_failed: bool,
+    violations: String,
 }
 
 impl Report<'_> {
     fn record(&mut self, scenario: &str, expected: String, actual: String, passed: bool) {
+        self.record_metrics(scenario, expected, actual, passed, &[]);
+    }
+
+    fn record_metrics(
+        &mut self,
+        scenario: &str,
+        expected: String,
+        actual: String,
+        invariant: bool,
+        limits: &[Option<String>],
+    ) {
         let Some(index) = self.missing.iter().position(|&s| s == scenario) else {
-            self.failed = true;
+            self.invariant_failed = true;
             return;
         };
         self.missing.remove(index);
-        self.failed |= !passed;
-        let (status, reason) = if passed {
-            ("pass", "")
+        let before = self.violations.len();
+        for exceeded in limits.iter().flatten() {
+            self.violations
+                .push_str(&format!("{scenario} {exceeded}\n"));
+        }
+        let (status, reason) = if self.violations.len() != before {
+            ("fail", "budget_exceeded")
+        } else if !invariant {
+            ("fail", "invariant_failed")
         } else {
-            ("fail", "budget_or_invariant")
+            ("pass", "")
         };
+        self.invariant_failed |= !invariant;
         println!(
             r#"{{"scenario":"{scenario}","tier":"{}","expected":{expected},"actual":{actual},"status":"{status}","reason":"{reason}","evidence":"{}"}}"#,
             self.job.tier.name, self.path
         );
+    }
+
+    fn finish(&self, root: &Path) -> AppResult<()> {
+        if !self.missing.is_empty() {
+            return Err("压力检查场景不完整".into());
+        }
+        let receipt = if !self.violations.is_empty() {
+            &self.violations
+        } else if self.invariant_failed {
+            "invariant\n"
+        } else {
+            return Ok(());
+        };
+        File::create_new(root.join(RECEIPT))
+            .and_then(|mut f| f.write_all(receipt.as_bytes()))
+            .map_err(|_| "无法写入压力检查失败记录")?;
+        Err("压力检查未达到预算或场景不完整".into())
     }
 }
 
@@ -225,7 +370,8 @@ pub(crate) fn child(job: &Job, root: &Path) -> AppResult<()> {
             root.file_name().ok_or("夹具目录名无效")?.to_string_lossy()
         ),
         missing: REQUIRED.to_vec(),
-        failed: false,
+        invariant_failed: false,
+        violations: String::new(),
     };
     let result = workload::exercise(&mut report, root);
     for scenario in &report.missing {
@@ -235,9 +381,99 @@ pub(crate) fn child(job: &Job, root: &Path) -> AppResult<()> {
         );
     }
     result?;
-    if report.failed || !report.missing.is_empty() {
-        Err("压力检查未达到预算或场景不完整".into())
-    } else {
+    report.finish(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_cpu_is_strict_only_for_overflow() {
+        for job in &JOBS {
+            let cpu = job.tier.idle_cpu;
+            if job.tier.count == 2048 {
+                assert_eq!((cpu.op(), cpu.threshold()), ("<", 1.5));
+                assert!(cpu.accepts(1.499));
+                assert!(!cpu.accepts(1.5));
+            } else {
+                assert_eq!((cpu.op(), cpu.threshold()), ("<=", 1.0));
+                assert!(cpu.accepts(1.0));
+                assert!(!cpu.accepts(1.001));
+            }
+        }
+    }
+
+    #[test]
+    fn round_reports_the_metrics_that_exceeded_their_limits() -> AppResult<()> {
+        let root = fixture::fresh_dir("perf-receipt")?;
+        let _pin = Bound::directory(&root)?.lock_directory()?;
+        let mut report = Report {
+            job: &JOBS[2],
+            path: "target/isolated".into(),
+            missing: vec!["idle", "drag"],
+            invariant_failed: false,
+            violations: String::new(),
+        };
+        report.record_metrics(
+            "idle",
+            "{}".into(),
+            "{}".into(),
+            true,
+            &[
+                OVERFLOW.idle_cpu.check("one_core_pct", 1.5),
+                Limit::AtMost(3).check("gdi_growth", 3),
+            ],
+        );
+        assert!(report.finish(&root).is_err());
+        assert_eq!(Failure::from_report(&root), Failure::Internal);
+        report.record_metrics(
+            "drag",
+            "{}".into(),
+            "{}".into(),
+            true,
+            &[
+                Limit::AtMost(16700).check("p50_us", 16800),
+                Limit::AtMost(33400).check("p95_us", 34100),
+            ],
+        );
+        assert!(report.finish(&root).is_err());
+        let failed = Failure::from_report(&root);
+        let json = summary("overflow", 3, Some(&failed));
+        assert!(json.contains(r#""round":3"#));
+        assert!(json.contains(r#""reason":"budget_exceeded""#));
+        assert!(json.contains(
+            r#"{"scenario":"idle","metric":"one_core_pct","observed":1.5,"op":"<","threshold":1.5}"#
+        ));
+        assert!(json.contains(
+            r#"{"scenario":"drag","metric":"p50_us","observed":16800,"op":"<=","threshold":16700}"#
+        ));
+        assert!(json.contains(r#""metric":"p95_us""#));
+        assert!(!json.contains("gdi_growth"));
         Ok(())
+    }
+
+    #[test]
+    fn non_budget_outcomes_are_distinct_and_malformed_receipts_are_rejected() {
+        assert!(summary("daily", 1, None).contains(r#""status":"pass","reason":"""#));
+        for (error, reason) in [
+            (Failure::Launch, "launch_failed"),
+            (Failure::Timeout, "timeout"),
+            (Failure::Internal, "internal_error"),
+            (Failure::parse("invariant\n").unwrap(), "invariant_failed"),
+        ] {
+            let json = summary("daily", 1, Some(&error));
+            assert!(json.contains(&format!(r#""status":"fail","reason":"{reason}""#)));
+            assert!(json.contains(r#""violations":[]"#));
+        }
+        for invalid in [
+            "",
+            "idle cpu NaN <= 1\n",
+            "idle cpu 1 <= 1\n",
+            "idle cpu 2 <= 1",
+            "idle bad\"id 2 <= 1\n",
+        ] {
+            assert!(Failure::parse(invalid).is_none());
+        }
     }
 }

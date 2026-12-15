@@ -3,24 +3,24 @@
 use super::*;
 use crate::{
     menu::presenter::{self, Style},
-    pixels::Dib,
+    settings::theme::{self, Button, Palette, State, mix, rgb, system},
     text::{Font, LabelFont},
 };
 use layout::rect;
-use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use ui_core::Family;
+mod chrome;
 
-const PAPER: u32 = 0xffffff;
-const BG: u32 = 0xf5f6f8;
-const INK: u32 = 0x1b2532;
-const MUTED: u32 = 0x546274;
-const BORDER: u32 = 0xdce1e7;
-const HOVER: u32 = 0xeff4fc;
-const BLUE: u32 = 0x1763ba;
+// The embedded desktop sample reflects the chosen label style, not the
+// appearance of the settings window that surrounds it.
+const PAPER: u32 = Palette::LIGHT.colors.paper;
+const INK: u32 = Palette::LIGHT.colors.ink;
 
 pub(super) struct Look {
     pub layout: Layout,
     pub body: Font,
+    buffer: theme::Buffer,
     heading: Font,
+    title: Font,
     icon: Font,
     sample: Font,
     sample_icon: Font,
@@ -28,16 +28,8 @@ pub(super) struct Look {
     pub contrast: bool,
 }
 
-fn rgb(color: u32) -> COLORREF {
-    COLORREF(color.swap_bytes() >> 8)
-}
-
 fn inset(r: RECT, x: i32, y: i32) -> RECT {
     rect(r.left + x, r.top + y, r.right - x, r.bottom - y)
-}
-
-fn system(index: SYS_COLOR_INDEX) -> u32 {
-    unsafe { GetSysColor(index).swap_bytes() >> 8 }
 }
 
 impl Look {
@@ -59,7 +51,7 @@ impl Look {
                     if self.contrast {
                         GetTextColor(dc)
                     } else {
-                        rgb(BLUE)
+                        rgb(self.palette().blue)
                     },
                 );
                 FrameRect(dc, &area, brush);
@@ -95,20 +87,19 @@ impl Look {
         }
     }
 
-    pub fn note_color(&self) -> COLORREF {
-        if self.contrast {
-            COLORREF(unsafe { GetSysColor(COLOR_WINDOWTEXT) })
-        } else {
-            rgb(MUTED)
-        }
+    pub fn palette(&self) -> Palette {
+        Palette::styled(self.layout.design, false, self.contrast)
     }
 
-    pub fn ink(&self) -> COLORREF {
-        rgb(if self.contrast {
-            system(COLOR_WINDOWTEXT)
-        } else {
-            INK
-        })
+    fn header(&self) -> Palette {
+        let mut a = self.palette();
+        if self.layout.design.family() == Family::Deck {
+            a = Palette::styled(self.layout.design, true, self.contrast);
+        }
+        if !self.layout.frosted() && self.layout.design.family() != Family::Index {
+            a.paper = a.soft;
+        }
+        a
     }
 
     pub fn set_label_font(&mut self, spec: &LabelFont) -> AppResult<()> {
@@ -117,50 +108,16 @@ impl Look {
     }
 
     pub fn new(layout: Layout, spec: &LabelFont) -> AppResult<Self> {
-        let font = |px, weight, face: PCWSTR| -> AppResult<Font> {
-            let h = unsafe {
-                CreateFontW(
-                    -layout.px(px),
-                    0,
-                    0,
-                    0,
-                    weight,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    ANTIALIASED_QUALITY,
-                    0,
-                    face,
-                )
-            };
-            if h.is_invalid() {
-                return Err("无法创建设置字体".into());
-            }
-            Ok(Font(h))
-        };
-        let mut hc = HIGHCONTRASTW {
-            cbSize: size_of::<HIGHCONTRASTW>() as u32,
-            ..Default::default()
-        };
-        let contrast = unsafe {
-            SystemParametersInfoW(
-                SPI_GETHIGHCONTRAST,
-                hc.cbSize,
-                Some((&raw mut hc).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-        }
-        .is_ok()
-            && hc.dwFlags.contains(HCF_HIGHCONTRASTON);
+        let font = |px, weight, face| theme::font(layout.px(px), weight, face);
+        let contrast = theme::high_contrast();
         let face = w!("Microsoft YaHei UI");
         let icons = w!("Segoe MDL2 Assets");
         Ok(Self {
             layout,
+            buffer: theme::Buffer::default(),
             body: font(14, 400, face)?,
             heading: font(15, 600, face)?,
+            title: font(19, 600, face)?,
             icon: font(16, 400, icons)?,
             sample: font(11, 400, face)?,
             sample_icon: font(11, 400, icons)?,
@@ -169,119 +126,82 @@ impl Look {
         })
     }
 
+    pub fn combo(&self, h: HWND, print: HDC, hot: bool) -> bool {
+        let id = unsafe { GetDlgCtrlID(h) };
+        if self.contrast {
+            // In a compact row the native closed face clips the bottom of
+            // Han characters. Centre the same text using system colours;
+            // the native combo still owns selection, focus and the list.
+            let r = self.layout.at(id);
+            if r.bottom - r.top >= 26 {
+                return false;
+            }
+        }
+        let a = self.palette();
+        theme::Combo {
+            buffer: &self.buffer,
+            dpi: self.layout.dpi,
+            palette: a,
+            body: &self.body,
+            icon: &self.sample_icon,
+            backdrop: if id == SCOPE && a.design.family() != Family::Index && !self.layout.sidebar()
+            {
+                a.soft
+            } else {
+                a.paper
+            },
+        }
+        .paint(h, print, hot)
+    }
+
     fn surface(&self, dc: HDC, r: RECT, draw: impl FnOnce(&mut Canvas)) -> AppResult<()> {
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let image = Dib::new(w, h)?;
-        unsafe {
-            SelectObject(image.dc, GetStockObject(NULL_PEN));
-            SelectObject(image.dc, GetStockObject(DC_BRUSH));
-            SetBkMode(image.dc, TRANSPARENT);
-        }
-        let mut canvas = Canvas { look: self, image };
-        draw(&mut canvas);
-        unsafe {
-            BitBlt(
-                dc,
-                r.left,
-                r.top,
-                w,
-                h,
-                Some(canvas.image.dc),
-                0,
-                0,
-                SRCCOPY,
-            )
-        }
-        .map_err(error)
+        self.buffer.paint(dc, r, |image| {
+            let layer = theme::Canvas {
+                image,
+                dpi: self.layout.dpi,
+                colors: self.palette(),
+            };
+            draw(&mut Canvas { look: self, layer });
+        })
     }
 
     pub fn background(&self, dc: HDC, dialog: &Dialog) -> AppResult<()> {
         let layout = self.layout;
-        let bounds = rect(0, 0, layout.w, layout.h);
-        let m = layout.margin();
-        let card = layout.options();
+        let mut bounds = RECT::default();
+        unsafe { GetClientRect(dialog.hwnd, &mut bounds) }.map_err(error)?;
+        if bounds.right == 0 || bounds.bottom == 0 {
+            return Ok(());
+        }
         let field = layout.search();
         let list = layout.list();
-        let (bg, paper, ink, border) = if self.contrast {
-            (
-                system(COLOR_WINDOW),
-                system(COLOR_WINDOW),
-                system(COLOR_WINDOWTEXT),
-                system(COLOR_WINDOWTEXT),
-            )
-        } else {
-            (BG, PAPER, INK, BORDER)
-        };
-        self.surface(dc, layout.scale(bounds), |c| {
-            c.fill(bounds, bg, 0);
-            c.fill(rect(0, 0, layout.w, layout.tabs()), paper, 0);
-            c.line(0, layout.w, layout.tabs(), border);
-            c.fill(rect(0, layout.footer(), layout.w, layout.h), paper, 0);
-            c.line(0, layout.w, layout.footer(), border);
+        let a = self.palette();
+        self.surface(dc, bounds, |c| {
+            c.frame(bounds);
             if !dialog.menus.get() {
-                let titles = [
-                    (layout.tabs(), "菜单风格"),
-                    (card.top - layout.heading(), "桌面图标"),
-                ];
-                for (y, title) in titles {
-                    if layout.heading() < 20 {
-                        break;
-                    }
-                    c.text(
-                        rect(m, y, layout.w - m, y + layout.heading()),
-                        title,
-                        &self.heading,
-                        ink,
-                        DT_LEFT,
-                    );
-                }
-                let bg = layout.at(DEFAULT_BG);
-                c.text(
-                    rect(m, bg.top, bg.left, bg.bottom),
-                    "背景",
-                    &self.body,
-                    ink,
-                    DT_LEFT,
-                );
-                c.panel(card, paper, border, 8);
-                let y = card.top + layout.row();
-                c.title(card.top, y, "\u{e80a}", "图标大小", ink);
-                c.line(m + 14, layout.w - m - 14, y, border);
-                c.fill(
-                    rect(layout.w / 2, y + 6, layout.w / 2 + 1, card.bottom - 6),
-                    border,
-                    0,
-                );
-                c.panel(layout.lettering(), paper, border, 8);
-                let draft = dialog.draft.borrow();
-                c.label_preview(layout.preview(), &draft);
+                c.properties();
+                c.label_preview(layout.preview(), &dialog.draft.borrow());
             } else {
-                c.panel(field, paper, border, 5);
+                c.layer.field(
+                    layout.scale(field),
+                    true,
+                    unsafe { GetFocus() } == child(dialog.hwnd, SEARCH),
+                    false,
+                );
                 c.text(
                     rect(field.left, field.top, field.left + 32, field.bottom),
                     "\u{e721}",
                     &self.icon,
-                    ink,
+                    a.ink,
                     DT_CENTER,
                 );
-                if unsafe { GetFocus() } == child(dialog.hwnd, SEARCH) {
-                    c.fill(
-                        rect(
-                            field.left + 2,
-                            field.bottom - 2,
-                            field.right - 2,
-                            field.bottom,
-                        ),
-                        BLUE,
-                        1,
-                    );
+                if a.design.family() != Family::Index && !layout.sidebar() {
+                    c.panel(list, a.paper, a.line, c.radius());
                 }
-                c.panel(list, paper, border, 8);
                 c.line(
                     list.left + 1,
                     list.right - 1,
                     layout.toolbar_bottom(),
-                    border,
+                    a.line,
                 );
             }
         })
@@ -289,42 +209,81 @@ impl Look {
 
     pub fn button(&self, draw: &NMCUSTOMDRAW, dialog: &Dialog) -> bool {
         let id = draw.hdr.idFrom as i32;
+        if id == frame::CLOSE {
+            return frame::paint(
+                draw,
+                &self.buffer,
+                &dialog.motion,
+                self.layout.dpi,
+                self.header(),
+            );
+        }
         if self.contrast || label(id).is_empty() {
             return false;
         }
         let ctrl = draw.hdr.hwndFrom;
         let active = send(ctrl, BM_GETCHECK, 0, 0) == BST_CHECKED.0 as isize;
-        let pressed = draw.uItemState.contains(CDIS_SELECTED);
-        let hot = pressed || draw.uItemState.contains(CDIS_HOT);
-        let enabled = unsafe { IsWindowEnabled(ctrl) }.as_bool();
-        let focused = unsafe { GetFocus() } == ctrl
-            && send(ctrl, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0;
+        let state = dialog.motion.button(draw, active);
+        let State { hot, enabled, .. } = state;
         let base = self.layout.at(id);
         let w = base.right - base.left;
         let h = base.bottom - base.top;
         let r = rect(0, 0, w, h);
         let text = label(id);
+        let impulse = (state.rate.abs() / 27.).min(1.);
+        let squeeze = (state.press * 2.).round() as i32;
+        let indicator = || dialog.motion.indicator(id, self.layout.scale(base));
         self.surface(draw.hdc, draw.rc, |c| {
-            let mut area = draw.rc;
-            unsafe {
-                SetDCBrushColor(
-                    c.image.dc,
-                    rgb(if matches!(id, DAY..=NATIVE | DEFAULT_BG..=GLASS) {
-                        BG
-                    } else {
-                        PAPER
-                    }),
-                );
-                area.right += 1;
-                area.bottom += 1;
-                FillRect(c.image.dc, &area, HBRUSH(GetStockObject(DC_BRUSH).0));
+            let design = self.layout.design;
+            let deck = design.family() == Family::Deck;
+            if deck && matches!(id, APPEAR | MENUS | FIRST_DESIGN..=LAST_DESIGN) {
+                c.layer.colors = Palette::styled(design, true, false);
             }
+            let a = c.layer.colors;
+            let base = match id {
+                APPEAR | MENUS if self.layout.sidebar() => a.soft,
+                APPEAR | MENUS | FIRST_DESIGN..=LAST_DESIGN if self.layout.frosted() => a.paper,
+                DAY..=NATIVE | DEFAULT_BG..=GLASS if self.layout.sidebar() => a.paper,
+                APPEAR | MENUS | FIRST_DESIGN..=LAST_DESIGN | DAY..=NATIVE | DEFAULT_BG..=GLASS
+                    if design.family() != Family::Index =>
+                {
+                    a.soft
+                }
+                _ => a.paper,
+            };
+            c.layer.fill(draw.rc, base, 0);
             match id {
-                NEW_FOLDER..=MORE => {
-                    if hot && enabled {
-                        c.fill(r, HOVER, 5);
+                APPEAR | MENUS => c.nav(draw.rc, state, id, dialog),
+                FIRST_DESIGN..=LAST_DESIGN => c.picker(draw.rc, state, id, dialog),
+                NEW_FOLDER..=MORE if deck => {
+                    c.layer.button(
+                        draw.rc,
+                        state,
+                        Button::Secondary,
+                        text,
+                        &self.body,
+                        &self.icon,
+                    );
+                    if matches!(id, MOVE | MORE) {
+                        let y = state.press.round() as i32;
+                        c.text(
+                            rect(w - 18, y, w - 6, h + y),
+                            "\u{e70d}",
+                            &self.sample_icon,
+                            if enabled { a.accent } else { a.disabled },
+                            DT_CENTER,
+                        );
                     }
-                    let color = if enabled { INK } else { 0x929ba6 };
+                }
+                NEW_FOLDER..=MORE => {
+                    if state.heat > 0. && enabled {
+                        c.fill(
+                            inset(r, squeeze, squeeze),
+                            mix(a.paper, a.hover, (255. * state.heat) as u32),
+                            c.radius() + squeeze,
+                        );
+                    }
+                    let color = if enabled { a.ink } else { a.disabled };
                     if matches!(id, MOVE | MORE) {
                         c.text(rect(0, 0, w - 14, h), text, &self.body, color, DT_CENTER);
                         c.text(
@@ -334,93 +293,126 @@ impl Look {
                             color,
                             DT_CENTER,
                         );
-                    } else if self.layout.w >= 460 {
+                    } else if self.layout.toolbar_icons() {
                         let glyph = if id == NEW_FOLDER {
                             "\u{e710}"
                         } else {
                             "\u{e7b8}"
                         };
-                        c.text(rect(6, 0, 34, h), glyph, &self.icon, BLUE, DT_CENTER);
+                        c.text(
+                            rect(6, 0, 34, h),
+                            glyph,
+                            &self.icon,
+                            if enabled { a.accent } else { color },
+                            DT_CENTER,
+                        );
                         c.text(rect(36, 0, w, h), text, &self.body, color, DT_LEFT);
                     } else {
                         c.text(r, text, &self.body, color, DT_CENTER);
                     }
                 }
-                APPEAR | MENUS => {
-                    if hot {
-                        c.fill(inset(r, 0, 6), HOVER, 6);
-                    }
-                    let color = if active { BLUE } else { MUTED };
-                    let glyph = if id == APPEAR { "\u{e790}" } else { "\u{e8fd}" };
-                    c.text(rect(10, 0, 32, h), glyph, &self.icon, color, DT_CENTER);
-                    c.text(rect(38, 0, w - 4, h), text, &self.heading, color, DT_LEFT);
-                    if active {
-                        c.fill(rect(9, h - 3, w - 9, h), BLUE, 2);
-                    }
+                DAY..=NATIVE if self.layout.frosted() => c.mode(draw.rc, state, id, dialog),
+                DEFAULT_BG..=GLASS if self.layout.frosted() && self.layout.sidebar() => {
+                    c.layer.button(
+                        draw.rc,
+                        state,
+                        Button::Option(indicator()),
+                        text,
+                        &self.body,
+                        &self.icon,
+                    );
                 }
                 DAY..=NATIVE => {
                     let edge = if active {
-                        BLUE
+                        a.blue
                     } else if hot {
-                        0x8aaccf
+                        a.accent
                     } else {
-                        BORDER
+                        a.line
                     };
-                    c.panel(r, PAPER, edge, 9);
+                    let radius = self.layout.px(c.radius() + squeeze);
+                    let mut face = theme::inset(draw.rc, self.layout.px(squeeze));
+                    let mut offset = 0;
+                    if deck {
+                        // A latched key sits lower than its neighbors. Changing
+                        // a menu setting moves its entire preview with the cap.
+                        let depth = dialog.motion.toggle(id, active, true).value();
+                        let travel = (state.press * 3.).max(2. * depth).round() as i32;
+                        c.layer.fill(draw.rc, a.muted, radius);
+                        offset = travel - 2;
+                        face = RECT {
+                            top: self.layout.px(travel),
+                            bottom: draw.rc.bottom - self.layout.px(3 - travel),
+                            ..draw.rc
+                        };
+                    }
                     if active {
-                        c.panel(inset(r, 1, 1), PAPER, edge, 8);
+                        c.layer.fill(face, edge, radius);
+                        c.layer.fill(
+                            theme::inset(face, self.layout.px(2)),
+                            a.paper,
+                            radius - self.layout.px(2),
+                        );
+                    } else {
+                        c.layer.panel(face, a.paper, edge, radius);
                     }
                     let y = if h >= 58 {
                         c.preview(
-                            rect(6, 6, w - 6, h - 32),
+                            inset(
+                                rect(6, 6 + offset, w - 6, h - 32 + offset),
+                                squeeze,
+                                squeeze,
+                            ),
                             id,
                             dialog.draft.borrow().material,
                         );
                         h - 16
                     } else {
                         h / 2
-                    };
-                    let x = w / 2 - 32;
+                    } + offset;
+                    let x = w / 2 - 31;
+                    let radius = if deck { 2 } else { 8 };
                     c.panel(
                         rect(x - 8, y - 8, x + 8, y + 8),
-                        if active { BLUE } else { PAPER },
-                        if active { BLUE } else { MUTED },
-                        8,
+                        if active { a.blue } else { a.paper },
+                        if active { a.blue } else { a.muted },
+                        radius,
                     );
                     if active {
-                        c.fill(rect(x - 3, y - 3, x + 3, y + 3), PAPER, 3);
+                        c.fill(rect(x - 3, y - 3, x + 3, y + 3), a.on_blue, radius.min(3));
                     }
                     c.text(
                         rect(x + 14, y - 14, w - 6, y + 14),
                         text,
                         &self.body,
-                        INK,
+                        a.ink,
                         DT_LEFT,
                     );
                 }
                 DEFAULT_BG..=GLASS => {
                     let edge = match (enabled, active, hot) {
-                        (true, true, _) => BLUE,
-                        (true, false, true) => 0x8aaccf,
-                        (false, true, _) => 0xb0bac6,
-                        _ => BORDER,
+                        (true, true, _) => a.blue,
+                        (true, false, true) => a.accent,
+                        (false, true, _) => a.disabled,
+                        _ => a.border,
                     };
                     let thickness = if active { 2 } else { 1 };
-                    let inside = inset(r, thickness, thickness);
-                    c.fill(r, edge, 7);
+                    let body = inset(r, squeeze, squeeze);
+                    let inside = inset(body, thickness, thickness);
+                    let radius = c.radius().min(7) + squeeze + (impulse * 2.).round() as i32;
+                    c.fill(body, edge, radius);
+                    let inner = radius - thickness;
                     let ink = match dialog.draft.borrow().mode {
                         Mode::Native => {
-                            c.fill(inside, BG, 7 - thickness);
-                            MUTED
+                            c.fill(inside, a.soft, inner);
+                            a.muted
                         }
                         mode => {
                             let dark = mode == Mode::Custom;
                             let style = if dark { Style::Custom } else { Style::Builtin };
                             let material = MATERIALS[(id - DEFAULT_BG) as usize].0;
-                            if !c.material(inside, 7 - thickness, style, material) {
-                                c.fill(inside, if dark { 0x24272e } else { PAPER }, 7 - thickness);
-                            }
-                            if dark { PAPER } else { INK }
+                            c.material(inside, inner, style, material);
+                            style.face(self.layout.design, material).colors.ink
                         }
                     };
                     let offset = if active { 18 } else { 0 };
@@ -436,83 +428,27 @@ impl Look {
                     }
                     c.text(rect(offset, 0, w, h), text, &self.body, ink, DT_CENTER);
                 }
-                SYSTEM..=LARGE | PLAIN..=DARK => {
-                    let (bg, edge, ink) = if !enabled {
-                        (BG, if active { 0xb0bac6 } else { BORDER }, 0x929ba6)
-                    } else if active {
-                        (0xe7f1ff, BLUE, 0x1256a1)
-                    } else if hot {
-                        (HOVER, BORDER, INK)
-                    } else {
-                        (BG, BORDER, INK)
-                    };
-                    c.panel(r, bg, edge, 5);
-                    c.text(r, text, &self.body, ink, DT_CENTER);
-                }
-                BADGES | CHECKS | SHOW_LABELS => {
-                    if hot {
-                        c.fill(inset(r, 1, 0), HOVER, 5);
-                    }
-                    let glyph = if id == BADGES { "\u{e8a7}" } else { "\u{e73a}" };
-                    let y = h / 2;
-                    let x = w - 29;
-                    let start = if id == SHOW_LABELS || self.layout.w < 460 {
-                        6
-                    } else {
-                        c.text(rect(7, 0, 30, h), glyph, &self.icon, MUTED, DT_CENTER);
-                        40
-                    };
-                    c.text(rect(start, 0, w - 54, h), text, &self.body, INK, DT_LEFT);
-                    let track = rect(x - 20, y - 10, x + 20, y + 10);
-                    let knob = if active { x + 10 } else { x - 10 };
-                    if active {
-                        c.fill(track, if hot { 0x0d529f } else { BLUE }, 10);
-                    } else {
-                        c.panel(track, BG, MUTED, 10);
-                    }
-                    let radius = if hot { 7 } else { 6 };
-                    c.fill(
-                        rect(knob - radius, y - radius, knob + radius, y + radius),
-                        if active { PAPER } else { MUTED },
-                        radius,
-                    );
-                }
                 _ => {
-                    let ink = if id == SAVE {
-                        PAPER
-                    } else if !enabled {
-                        0x929ba6
-                    } else {
-                        INK
+                    let kind = match id {
+                        SYSTEM..=LARGE | PLAIN..=DARK => Button::Option(indicator()),
+                        BADGES | CHECKS | SHOW_LABELS | WALLPAPER_BLUR => {
+                            Button::Switch(dialog.motion.toggle(id, active, enabled))
+                        }
+                        SAVE => Button::Primary,
+                        RESET => Button::Link,
+                        _ => Button::Secondary,
                     };
-                    if id == SAVE {
-                        c.fill(
-                            r,
-                            if pressed {
-                                0x084c93
-                            } else if hot {
-                                0x1258a9
-                            } else {
-                                BLUE
-                            },
-                            5,
-                        );
-                    } else {
-                        c.panel(
-                            r,
-                            if hot { HOVER } else { PAPER },
-                            if hot { 0xa9b9ca } else { BORDER },
-                            5,
-                        );
-                    }
-                    c.text(r, text, &self.body, ink, DT_CENTER);
+                    c.layer
+                        .button(draw.rc, state, kind, text, &self.body, &self.icon);
                 }
             }
-            if focused {
-                let focus = self.layout.scale(inset(r, 4, 4));
-                unsafe {
-                    let _ = DrawFocusRect(c.image.dc, &focus);
-                }
+            if state.focused {
+                let inverse = id == SAVE
+                    || (!(self.layout.frosted() && self.layout.sidebar())
+                        && matches!(id, DEFAULT_BG..=GLASS)
+                        && dialog.draft.borrow().mode == Mode::Custom);
+                c.layer
+                    .focus(theme::inset(draw.rc, self.layout.px(squeeze)), inverse);
             }
         })
         .is_ok()
@@ -521,99 +457,50 @@ impl Look {
 
 struct Canvas<'a> {
     look: &'a Look,
-    image: Dib,
+    layer: theme::Canvas<'a>,
 }
 
 impl Canvas<'_> {
     fn fill(&mut self, r: RECT, color: u32, radius: i32) {
         let r = self.look.layout.scale(r);
-        let (w, h) = (self.image.w, self.image.h);
-        let radius = self
-            .look
-            .layout
-            .px(radius)
-            .min((r.right - r.left) / 2)
-            .min((r.bottom - r.top) / 2);
-        let (start, end) = (r.left.clamp(0, w), r.right.clamp(0, w));
-        if end <= start {
-            return;
-        }
-        let pixels = self.image.pixels();
-        for y in r.top.max(0)..r.bottom.min(h) {
-            let row = &mut pixels[(y * w + start) as usize..(y * w + end) as usize];
-            let dy = radius - (y - r.top).min(r.bottom - y - 1);
-            if dy <= 0 {
-                row.fill(color);
-            } else {
-                // Only the corners need pixel coverage. GDI RoundRect leaves
-                // hard steps on small radio buttons and toggle tracks.
-                let rad = radius as f32;
-                let y = dy as f32 - 0.5;
-                let edge = rad - (rad * rad - y * y).sqrt();
-                let x = edge.floor() as usize;
-                let n = row.len();
-                if n <= 2 * x + 1 {
-                    continue;
-                }
-                let alpha = ((1.0 - edge.fract()) * 255.0) as u32;
-                row[x] = mix(row[x], color, alpha);
-                row[n - x - 1] = mix(row[n - x - 1], color, alpha);
-                row[x + 1..n - x - 1].fill(color);
-            }
-        }
+        self.layer.fill(r, color, self.look.layout.px(radius));
     }
 
-    fn line(&self, left: i32, right: i32, y: i32, color: u32) {
+    fn line(&mut self, left: i32, right: i32, y: i32, color: u32) {
         let mut r = self.look.layout.scale(rect(left, y, right, y + 1));
         r.bottom = r.top + 1;
-        unsafe {
-            SetDCBrushColor(self.image.dc, rgb(color));
-            FillRect(self.image.dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
-        }
+        self.layer.fill(r, color, 0);
     }
 
     fn panel(&mut self, r: RECT, fill: u32, edge: u32, radius: i32) {
-        self.fill(r, edge, radius);
-        self.fill(inset(r, 1, 1), fill, radius - 1);
+        self.layer.panel(
+            self.look.layout.scale(r),
+            fill,
+            edge,
+            self.look.layout.px(radius),
+        );
     }
 
     fn text(&self, r: RECT, text: &str, font: &Font, color: u32, align: DRAW_TEXT_FORMAT) {
-        let mut r = self.look.layout.scale(r);
-        let dc = self.image.dc;
-        unsafe {
-            SelectObject(dc, font.0.into());
-            SetTextColor(dc, rgb(color));
-            DrawTextW(
-                dc,
-                &mut text.encode_utf16().collect::<Vec<_>>(),
-                &mut r,
-                DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER | DT_NOPREFIX | align,
-            );
+        self.layer
+            .text(self.look.layout.scale(r), text, font, color, align);
+    }
+
+    fn material(&mut self, area: RECT, radius: i32, style: Style, material: MenuMaterial) {
+        if self.texture(area, radius, style, material) {
+            return;
         }
+        let face = style.face(self.look.layout.design, material);
+        self.fill(area, face.colors.paper, radius);
     }
 
-    fn title(&self, top: i32, bottom: i32, glyph: &str, text: &str, color: u32) {
-        let m = self.look.layout.margin() + 2;
-        self.text(
-            rect(m + 11, top, m + 34, bottom),
-            glyph,
-            &self.look.icon,
-            if self.look.contrast { color } else { MUTED },
-            DT_CENTER,
-        );
-        self.text(
-            rect(m + 44, top, m + 142, bottom),
-            text,
-            &self.look.body,
-            color,
-            DT_LEFT,
-        );
-    }
-
-    fn material(&self, area: RECT, radius: i32, style: Style, material: MenuMaterial) -> bool {
+    fn texture(&self, area: RECT, radius: i32, style: Style, material: MenuMaterial) -> bool {
+        if material == MenuMaterial::Default {
+            return false;
+        }
         let r = self.look.layout.scale(area);
         let d = self.look.layout.px(radius * 2);
-        let dc = self.image.dc;
+        let dc = self.layer.image.dc;
         // Each button has its own unclipped DIB. Only clip the menu surface,
         // never the caption or focus rectangle.
         unsafe {
@@ -634,11 +521,28 @@ impl Canvas<'_> {
         let layout = self.look.layout;
         let dip = |px| (px * 96 + layout.dpi - 1) / layout.dpi;
         let mut size = SIZE::default();
-        let text = "项目 A";
+        let text = "项目";
+        let mut r = r;
+        if self.look.contrast {
+            self.fill(r, system(COLOR_WINDOW), 5);
+        } else if layout.sidebar() && layout.frosted() {
+            let id = DAY
+                + MODES
+                    .iter()
+                    .position(|(mode, _)| *mode == draft.mode)
+                    .unwrap_or_default() as i32;
+            self.landscape(r, id);
+            let height = ((r.bottom - r.top) / 3).min(62);
+            let menu = rect(r.left + 4, r.bottom - height - 8, r.right - 4, r.bottom - 8);
+            self.menu_sample(menu, id, draft.material);
+            r.bottom = menu.top;
+        } else {
+            self.landscape(r, DAY);
+        }
         unsafe {
-            SelectObject(self.image.dc, font.0.into());
+            SelectObject(self.layer.image.dc, font.0.into());
             let _ = GetTextExtentPoint32W(
-                self.image.dc,
+                self.layer.image.dc,
                 &text.encode_utf16().collect::<Vec<_>>(),
                 &mut size,
             );
@@ -651,20 +555,37 @@ impl Canvas<'_> {
         } else {
             0
         };
-        let unit = (w / 19).min((h - 45) / 6).clamp(4, 7);
+        let preferred = match draft.size {
+            Some(IconSize::Small) => 4,
+            Some(IconSize::Large) => 8,
+            _ => 6,
+        };
+        let unit = (w / 14).min((h - name - 12) / 6).clamp(3, preferred);
         let y = (r.top + r.bottom - name) / 2;
-        if self.look.contrast {
-            self.fill(r, system(COLOR_WINDOW), 5);
-        } else {
-            self.landscape(r, DAY);
-        }
         // Same self-contained sample at every DPI, never a user's icon.
         let folder =
             |l, t, right, b| rect(x + l * unit, y + t * unit, x + right * unit, y + b * unit);
-        self.fill(folder(-4, -3, 0, -1), 0xffca58, 3);
-        self.fill(folder(-4, -2, 4, 3), 0xe69614, 3);
+        self.fill(folder(-4, -3, 0, -1), 0xffb432, 3);
+        self.fill(folder(-4, -2, 4, 3), 0xdc8916, 3);
         self.fill(inset(folder(-4, -2, 4, 2), 3, 2), PAPER, 2);
-        self.fill(folder(-4, -1, 4, 3), 0xffce51, 3);
+        let face = folder(-4, -1, 4, 3);
+        self.fill(face, 0xffb936, 3);
+        self.fill(
+            RECT {
+                bottom: face.bottom - 2,
+                ..face
+            },
+            0xffcf53,
+            3,
+        );
+        self.fill(
+            RECT {
+                bottom: face.top + 2,
+                ..face
+            },
+            0xffe18a,
+            2,
+        );
         if !draft.show_labels {
             return;
         }
@@ -699,37 +620,44 @@ impl Canvas<'_> {
     }
 
     fn preview(&mut self, r: RECT, id: i32, material: MenuMaterial) {
-        let native = id == NATIVE;
-        let (paper, hot, ink, accent) = match id {
-            DAY => (0xf9fafc, 0xe6effb, 0x182335, 0x2266b0),
-            NATIVE => (
-                system(COLOR_MENU),
-                system(COLOR_HIGHLIGHT),
-                system(COLOR_MENUTEXT),
-                system(COLOR_MENUTEXT),
-            ),
-            _ => (0x24272e, 0x343f50, 0xf4f6fa, 0x8cc4ff),
-        };
         self.landscape(r, id);
+        self.menu_sample(r, id, material);
+    }
+
+    fn menu_sample(&mut self, r: RECT, id: i32, material: MenuMaterial) {
+        let native = id == NATIVE;
         let width = (r.right - r.left - 14).min(96);
         let space = r.bottom - r.top;
         let height = (space - if space >= 40 { 10 } else { 4 }).min(60);
         let y = (r.top + r.bottom) / 2;
-        let x = r.right - width - ((r.right - r.left - width) / 4);
+        let x = if self.look.layout.frosted() {
+            (r.left + r.right - width) / 2
+        } else {
+            r.right - width - ((r.right - r.left - width) / 4)
+        };
         let menu = rect(x, y - height / 2, x + width, y + height / 2);
         let style = if id == DAY {
             Style::Builtin
         } else {
             Style::Custom
         };
-        if native || !self.material(menu, 5, style, material) {
-            self.fill(menu, paper, if native { 0 } else { 5 });
-        }
+        let face = style.face(self.look.layout.design, material);
+        let ink = if native {
+            self.fill(menu, system(COLOR_MENU), 0);
+            system(COLOR_MENUTEXT)
+        } else {
+            self.material(menu, (face.radius + 1) / 2, style, material);
+            face.colors.ink
+        };
         // A compact work area can fit just the submenu row.
         let split = if height >= 30 { y } else { menu.top };
         let selected = rect(x + 3, menu.top + 3, x + width - 3, split);
         if split == y {
-            self.fill(selected, hot, if native { 0 } else { 3 });
+            if native {
+                self.fill(selected, system(COLOR_HIGHLIGHT), 0);
+            } else {
+                face.highlight(&mut self.layer, self.look.layout.scale(selected));
+            }
         }
         let normal = rect(x + 3, split, x + width - 3, menu.bottom - 3);
         for (band, text, icon) in [(selected, "刷新", "\u{e72c}"), (normal, "新建", "\u{e710}")]
@@ -739,17 +667,21 @@ impl Canvas<'_> {
             }
             if !native {
                 self.text(
-                    rect(x + 5, band.top, x + 25, band.bottom),
+                    rect(x + 7, band.top, x + 27, band.bottom),
                     icon,
                     &self.look.sample_icon,
-                    accent,
+                    if band == selected {
+                        face.colors.accent
+                    } else {
+                        face.icon
+                    },
                     DT_CENTER,
                 );
             }
-            let color = if native && band == selected {
-                system(COLOR_HIGHLIGHTTEXT)
-            } else {
-                ink
+            let color = match (band == selected, native) {
+                (true, true) => system(COLOR_HIGHLIGHTTEXT),
+                (true, false) => face.active,
+                _ => ink,
             };
             self.text(
                 rect(x + 27, band.top, menu.right, band.bottom),
@@ -770,45 +702,96 @@ impl Canvas<'_> {
 
     fn landscape(&mut self, r: RECT, id: i32) {
         let r = self.look.layout.scale(r);
-        let radius = self.look.layout.px(5);
-        let stride = self.image.w;
-        let pixels = self.image.pixels();
+        let radius = self
+            .look
+            .layout
+            .px(if self.look.layout.frosted() { 11 } else { 5 });
+        let stride = self.layer.image.w;
+        let pixels = self.layer.image.pixels();
         let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let [sky, haze, far, near, sun] = match id {
-            DAY => [0x86c9f5, 0xffe4c4, 0x6cadda, 0x307aba, 0xfffae5],
-            NATIVE => [0xbadfff, 0x66b3ff, 0x1a84ec, 0x0653b6, 0xe1f2ff],
-            _ => [0x15284d, 0x8e8bdd, 0x4b5fa3, 0x263e76, 0xeef6ff],
+        let [sky, haze, far, middle, near] = if self.layer.colors.frosted() {
+            match id {
+                DAY => [0x9fd9dd, 0x135069, 0x568b99, 0x35647e, 0x254c67],
+                NATIVE => [0xa4d9fc, 0x15497b, 0x6289ad, 0x335e89, 0x243f6a],
+                _ => [0x162943, 0x66789d, 0x516d94, 0x304d72, 0x1a3556],
+            }
+        } else {
+            match id {
+                DAY => [0x80c5fa, 0xffe6c8, 0x91bfdb, 0x589acb, 0x276db0],
+                NATIVE => [0xc9ebff, 0x68bdff, 0x3e9ef3, 0x1d79dc, 0x0753b2],
+                _ => [0x16294d, 0xb29aeb, 0x716fbb, 0x435698, 0x223d73],
+            }
         };
-        for y in 0..h {
-            let band = mix(sky, haze, (y * 312 / h).min(255) as u32);
-            for x in 0..w {
-                let dx = x - x.clamp(radius, w - radius);
-                let dy = y - y.clamp(radius, h - radius);
-                if dx * dx + dy * dy > radius * radius {
-                    continue;
+        // Each ridge is shared by every scanline. Evaluate the curves once per
+        // column, not for every pixel during keyboard and hover repaints.
+        let frost = self.look.layout.frosted();
+        let ridges: Vec<_> = (0..w)
+            .map(|x| {
+                let u = x as f32 / w as f32;
+                let height = |v| v * h as f32;
+                if frost {
+                    return [
+                        height(0.65 + 0.06 * (5.3 * u + 0.7).sin()),
+                        height(0.73 - 0.05 * (5.1 * u + 1.4).sin()),
+                        height(0.83 - 0.04 * (5.8 * u - 2.).sin()),
+                    ];
                 }
-                let u = x * 1000 / w;
-                let v = y * 1000 / h;
-                let disc = |a: i32, b: i32| {
-                    let (dx, dy) = (x - w * a / 1000, y - h * b / 1000);
-                    dx * dx + dy * dy < (h / 10).min(w / 16).pow(2)
-                };
-                let pixel = if v > 820 - (((u + 100) as f32 * 0.006).sin() * 94.0) as i32 {
-                    near
-                } else if v > 580 - (((u + 260) as f32 * 0.008).sin() * 110.0) as i32 {
-                    far
-                } else if id != NATIVE && disc(180, 315) && (id == DAY || !disc(204, 273)) {
-                    sun
+                [
+                    height(0.55 + 0.09 * (7.0 * u + 0.7).sin()),
+                    height(0.70 - 0.11 * (6.0 * u + 1.5).sin()),
+                    height(0.87 - 0.08 * (6.8 * u - 2.0).sin()),
+                ]
+            })
+            .collect();
+        let disc = if frost {
+            0.
+        } else {
+            (h as f32 * 0.11).min(w as f32 * 0.06)
+        };
+        let cx = w as f32 * 0.17;
+        let cy = h as f32 * 0.30;
+        let coverage = |amount: f32| ((amount + 0.5).clamp(0., 1.) * 255.) as u32;
+        for y in 0..h {
+            let band = mix(
+                sky,
+                haze,
+                (y * if frost { 515 } else { 335 } / h).min(255) as u32,
+            );
+            let dy = radius - y.min(h - y - 1);
+            let (cut, alpha) = if dy > 0 {
+                theme::corner(radius, dy)
+            } else {
+                (0, 255)
+            };
+            let start = ((r.top + y) * stride + r.left) as usize;
+            let row = &mut pixels[start..start + w as usize];
+            for x in cut..w as usize - cut {
+                let [back, mid, front] = ridges[x];
+                let v = y as f32;
+                let mut color = if v > front - 0.5 {
+                    mix(middle, near, coverage(v - front))
+                } else if v > mid - 0.5 {
+                    mix(far, middle, coverage(v - mid))
+                } else if v > back - 0.5 {
+                    mix(band, far, coverage(v - back))
                 } else {
                     band
                 };
-                pixels[((r.top + y) * stride + r.left + x) as usize] = pixel;
+                let (dx, dy) = (x as f32 - cx, v - cy);
+                if disc > 0. && id != NATIVE && dx.abs() <= disc + 1.0 && dy.abs() <= disc + 1.0 {
+                    let radius = |x: f32, y: f32| (x * x + y * y).sqrt();
+                    let mut amount = coverage(disc - radius(dx, dy));
+                    if id != DAY {
+                        amount =
+                            amount.min(coverage(radius(dx - disc * 0.55, dy + disc * 0.36) - disc));
+                    }
+                    color = mix(color, if id == DAY { 0xfffae5 } else { 0xeef6ff }, amount);
+                }
+                if x == cut || x == w as usize - cut - 1 {
+                    color = mix(row[x], color, alpha);
+                }
+                row[x] = color;
             }
         }
     }
-}
-
-fn mix(a: u32, b: u32, t: u32) -> u32 {
-    let channel = |n: u32| ((((a >> n) & 255) * (255 - t) + ((b >> n) & 255) * t) / 255) << n;
-    channel(0) | channel(8) | channel(16)
 }

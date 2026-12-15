@@ -15,7 +15,7 @@ fn time(value: i64) -> FILETIME {
 // record. It returns NumberOfLinks and the live metadata in one call.
 // Win32's FileStatBasicByNameInfo is newer than our supported Windows.
 // Unavailable APIs or ambiguous IDs always take the real handle path.
-pub(super) fn single_unchanged(dir: &fs::File, leaf: &OsStr, old: &Stamp) -> bool {
+pub(super) fn single_unchanged(dir: &fs::File, leaf: &[u16], old: &Stamp) -> bool {
     use std::sync::OnceLock;
     use windows::{
         Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
@@ -70,7 +70,6 @@ pub(super) fn single_unchanged(dir: &fs::File, leaf: &OsStr, old: &Stamp) -> boo
     if id[8..] != [0; 8] {
         return false;
     }
-    let leaf = HSTRING::from(leaf);
     let Ok(length) = u16::try_from(leaf.len() * 2) else {
         return false;
     };
@@ -110,6 +109,23 @@ pub(super) fn single_unchanged(dir: &fs::File, leaf: &OsStr, old: &Stamp) -> boo
 }
 
 pub(super) fn read(root: &Bound) -> Option<HashMap<OsString, Stamp>> {
+    read_keys(root, 0, |wide| OsString::from_wide(&wide))
+}
+
+// A sweep needs the exact UTF-16 leaf for both the lookup and the live
+// by-name query. Keep the directory's spelling without a round trip.
+pub(super) fn children_wide(root: &Bound, estimate: usize) -> Option<HashMap<Vec<u16>, Stamp>> {
+    let mut files = read_keys(root, estimate + 2, std::convert::identity)?;
+    files.remove(&[u16::from(b'.')][..]);
+    files.remove(&[u16::from(b'.'); 2][..]);
+    Some(files)
+}
+
+fn read_keys<K: Eq + std::hash::Hash>(
+    root: &Bound,
+    capacity: usize,
+    make_key: impl Fn(Vec<u16>) -> K,
+) -> Option<HashMap<K, Stamp>> {
     let Identity::File(volume, _) = root.version?.id else {
         return None;
     };
@@ -122,7 +138,7 @@ pub(super) fn read(root: &Bound) -> Option<HashMap<OsString, Stamp>> {
         )
         .open(&root.source)
         .ok()?;
-    let mut result = HashMap::new();
+    let mut result = HashMap::with_capacity(capacity);
     let mut words = vec![0u64; 8192];
     loop {
         let status = unsafe {
@@ -162,7 +178,6 @@ pub(super) fn read(root: &Bound) -> Option<HashMap<OsString, Stamp>> {
                 .chunks_exact(2)
                 .map(|p| u16::from_le_bytes([p[0], p[1]]))
                 .collect();
-            let key = OsString::from_wide(&wide);
             let stamp = Stamp {
                 id: Identity::File(volume, row.FileId.Identifier),
                 created: time(row.CreationTime),
@@ -170,7 +185,7 @@ pub(super) fn read(root: &Bound) -> Option<HashMap<OsString, Stamp>> {
                 size: row.EndOfFile.try_into().ok()?,
                 attributes: row.FileAttributes,
             };
-            if result.insert(key, stamp).is_some() {
+            if result.insert(make_key(wide), stamp).is_some() {
                 return None;
             }
             if next == 0 {

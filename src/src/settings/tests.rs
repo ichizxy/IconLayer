@@ -6,6 +6,27 @@ mod grouping;
 const KEY: &str = "k0123456789abcdef";
 
 #[test]
+fn stable_theme_ids_and_first_run_are_independent_of_legacy_defaults() {
+    assert_eq!(Design::LEGACY.map(Design::id), ["island", "deck", "index"]);
+    assert_eq!(
+        Design::ALL.map(Design::id),
+        ["island", "deck", "index", "frost", "liquid"]
+    );
+    for design in Design::ALL {
+        assert_eq!(Design::from_id(design.id()), Some(design));
+        assert_eq!(
+            design.capabilities().wallpaper_blur,
+            design == Design::Frost
+        );
+    }
+    assert_eq!(Design::Frost.label(), "霜璃");
+    assert_eq!(Design::Liquid.label(), "液态");
+    assert_eq!(Design::Liquid.family(), ui_core::Family::Island);
+    assert_eq!(Design::default(), Design::Island);
+    assert_eq!(Session::new(false, true).current().design, Design::Frost);
+}
+
+#[test]
 fn popup_context_is_scoped_to_its_owner_and_latest_query() {
     let a = Session::new(false, true);
     let b = Session::new(false, true);
@@ -59,6 +80,8 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
             let prefs = Preferences {
                 mode,
                 material: MenuMaterial::Default,
+                design: Design::default(),
+                wallpaper_blur: size.is_some(),
                 size,
                 label_style: LabelStyle::Native,
                 label_font: LabelFont::default(),
@@ -75,12 +98,15 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
                     MenuMaterial::Acrylic,
                     MenuMaterial::Glass,
                 ] {
-                    let prefs = Preferences {
-                        label_style,
-                        material,
-                        ..prefs.clone()
-                    };
-                    assert_eq!(store::decode(&store::encode(&prefs)?)?, prefs);
+                    for design in Design::ALL {
+                        let prefs = Preferences {
+                            label_style,
+                            material,
+                            design,
+                            ..prefs.clone()
+                        };
+                        assert_eq!(store::decode(&store::encode(&prefs)?)?, prefs);
+                    }
                 }
             }
         }
@@ -100,6 +126,9 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
         format!("{valid}labels light\nlabels dark\n"),
         format!("{valid}material unknown\n"),
         format!("{valid}material cloud\nmaterial glass\n"),
+        format!("{valid}wallpaper-blur true\n"),
+        format!("{valid}wallpaper-blur\nwallpaper-blur\n"),
+        format!("{valid}labels-hidden\nwallpaper-blur\n"),
         format!("{valid}labels-hidden\nlabels-hidden\n"),
         format!("{valid}font @宋体\n"),
         format!("{valid}font \n"),
@@ -124,6 +153,8 @@ fn v1_label_overrides_are_independent_and_preserve_menu_rules() -> AppResult<()>
         "IconLayer 1\nmode night\nsize large\nbadges false\ncheckboxes true\nlabels dark\nmaterial glass\nhide file {KEY}\nmenu file\n{KEY}\nend\n"
     );
     let old = store::decode(&v1)?;
+    assert_eq!(old.design, Design::Island);
+    assert!(!old.wallpaper_blur);
     assert!(old.show_labels);
     assert_eq!(old.label_font, LabelFont::default());
     for show_labels in [true, false] {
@@ -138,6 +169,11 @@ fn v1_label_overrides_are_independent_and_preserve_menu_rules() -> AppResult<()>
                     ..old.clone()
                 };
                 assert_eq!(store::decode(&store::encode(&p)?)?, p);
+                p.wallpaper_blur = true;
+                let enabled = store::encode(&p)?;
+                assert!(enabled.contains("\nwallpaper-blur\n"));
+                assert_eq!(store::decode(&enabled)?, p);
+                p.wallpaper_blur = false;
                 p.show_labels = true;
                 p.label_font = LabelFont::default();
                 assert_eq!(store::encode(&p)?, v1);
@@ -147,6 +183,55 @@ fn v1_label_overrides_are_independent_and_preserve_menu_rules() -> AppResult<()>
     let mut invalid = old;
     invalid.label_font.family = Some("x\nhide file k0102030405060708".into());
     assert!(store::encode(&invalid).is_err());
+    Ok(())
+}
+
+#[test]
+fn design_is_scoped_and_unknown_or_duplicate_designs_are_not_replaced() -> AppResult<()> {
+    crate::check::isolate();
+    let root = crate::fixture::fresh_dir("settings-design")?;
+    let open = || Session::fixture(root.clone());
+    let deck = open();
+    let index = Session::new(false, true);
+    deck.commit(Preferences {
+        design: Design::Deck,
+        material: MenuMaterial::Glass,
+        mode: menu::Mode::Custom,
+        ..deck.current()
+    })?;
+    index.commit(Preferences {
+        design: Design::Index,
+        ..index.current()
+    })?;
+    assert_eq!(open().current(), deck.current());
+    deck.in_menu(|| {
+        assert_eq!(menu_design(), Design::Deck);
+        assert_eq!(menu_material(), MenuMaterial::Glass);
+        index.in_menu(|| {
+            assert_eq!(menu_design(), Design::Index);
+            assert_eq!(menu_material(), MenuMaterial::Default);
+        });
+        assert_eq!(menu_design(), Design::Deck);
+    });
+    assert_eq!(menu_design(), Design::Island);
+
+    let path = root.join("IconLayer/settings.txt");
+    let valid = fs::read_to_string(&path).unwrap();
+    assert!(valid.ends_with("design deck\n"));
+    for invalid in [
+        "design future",
+        "design deck\ndesign index",
+        "design deck\ndesign deck",
+    ] {
+        let corrupt = valid.replace("design deck", invalid);
+        fs::write(&path, &corrupt).unwrap();
+        for session in [&deck, &open()] {
+            let before = session.current();
+            assert!(session.commit(index.current()).is_err());
+            assert_eq!(session.current(), before);
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
+    }
     Ok(())
 }
 
@@ -176,6 +261,7 @@ fn settings_are_lazy_private_atomic_and_reopened_without_paths() -> AppResult<()
     let first = open();
     let stale = open();
     assert_eq!(first.current().mode, menu::Mode::Builtin);
+    assert_eq!(first.current().design, Design::Frost);
     assert!(!first.current().checkboxes && first.current().badges);
     assert!(!path.parent().unwrap().exists());
     let item = MenuEntry {
@@ -198,6 +284,7 @@ fn settings_are_lazy_private_atomic_and_reopened_without_paths() -> AppResult<()
     first.commit(prefs.clone())?;
     let disk = fs::read_to_string(&path).unwrap();
     assert!(!disk.contains("private") && !disk.contains("Sensitive"));
+    assert!(disk.lines().any(|line| line == "design frost"));
     assert!(stale.commit(Preferences::default()).is_err());
     assert_eq!(open().current(), prefs);
     first.in_menu(|| {

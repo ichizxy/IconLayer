@@ -2,7 +2,7 @@
 //! desktop model is staged before saving: a capacity or storage error cannot
 //! leave a partly applied theme, new undo step or stale image cache.
 use super::*;
-use crate::settings::{Preferences as Appearance, Session};
+use crate::settings::{Design, Preferences as Appearance, Session};
 
 #[cfg(test)]
 mod icon_tests;
@@ -28,6 +28,8 @@ impl State {
         let settings = Session::new(daily, self.checkboxes);
         if !daily {
             settings.start_view(menu::Mode::Native, self.desktop.icon_size());
+            // Keep the supplied layout, but render the same theme as the editor.
+            self.set_design(settings.current().design);
             return Ok(settings);
         }
         if !cfg!(test)
@@ -49,15 +51,23 @@ impl State {
             &prefs.label_font,
             prefs.show_labels,
         )?;
-        self.set_icon_appearance(&prefs);
+        self.set_appearance(&prefs);
         Ok(())
     }
 
-    fn set_icon_appearance(&mut self, prefs: &Appearance) {
+    fn set_appearance(&mut self, prefs: &Appearance) {
         self.canvas.label_style = prefs.label_style;
         self.images.set_badges(prefs.badges);
         self.checkboxes = prefs.checkboxes;
         self.desktop.set_checkboxes(prefs.checkboxes);
+        self.set_design(prefs.design);
+    }
+
+    fn set_design(&mut self, design: Design) {
+        if self.desktop.board.design() != design {
+            self.desktop.board.set_design(design);
+            self.desktop.sync_board();
+        }
     }
 }
 
@@ -65,7 +75,7 @@ impl Surface {
     pub(super) fn customize_icon(&self, revision: u64) -> AppResult<()> {
         use crate::icon::editor;
         self.check_operation(revision)?;
-        let (id, target, title, mut anchor, dpi, full, current, custom) = {
+        let (id, target, title, mut anchor, dpi, full, current, custom, design) = {
             let s = self.state.borrow();
             let mut selection = s.desktop.selection();
             let id = selection
@@ -94,6 +104,7 @@ impl Surface {
                 full,
                 current,
                 custom,
+                s.desktop.board.design(),
             )
         };
         target.validate()?;
@@ -116,6 +127,7 @@ impl Surface {
             &title,
             &current,
             editor::Options {
+                design,
                 custom,
                 count: cleanup.as_ref().map_or(0, |(plan, _)| plan.count()),
                 prepare: &|change| {
@@ -244,7 +256,7 @@ impl Surface {
                     self.files.clear_history();
                 }
             }
-            state.set_icon_appearance(&next);
+            state.set_appearance(&next);
         }
         self.redraw();
         self.sync_access();

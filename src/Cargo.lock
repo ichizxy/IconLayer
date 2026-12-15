@@ -113,6 +113,7 @@ dependencies = [
  "crc32fast",
  "image",
  "png",
+ "ui-core",
  "unicode-segmentation",
  "windows",
  "windows-core",
@@ -236,6 +237,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
+name = "springs"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c2f0099b088365364789b43caa18be01d1e8e86330b9613d7d416ab1ce10eb0"
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -258,6 +265,13 @@ dependencies = [
  "quick-error",
  "weezl",
  "zune-jpeg",
+]
+
+[[package]]
+name = "ui-core"
+version = "0.1.0"
+dependencies = [
+ "springs",
 ]
 
 [[package]]

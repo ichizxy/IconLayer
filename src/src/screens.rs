@@ -10,7 +10,9 @@ use windows::Win32::{
     Graphics::Gdi::*,
     UI::{
         HiDpi::*,
-        WindowsAndMessaging::{EDD_GET_DEVICE_INTERFACE_NAME, GetClientRect, MONITORINFOF_PRIMARY},
+        WindowsAndMessaging::{
+            EDD_GET_DEVICE_INTERFACE_NAME, GetClientRect, GetWindowRect, MONITORINFOF_PRIMARY,
+        },
     },
 };
 use windows::core::{BOOL, PCWSTR};
@@ -34,6 +36,64 @@ fn rect(r: RECT) -> Rect {
         top: r.top,
         right: r.right,
         bottom: r.bottom,
+    }
+}
+
+fn monitor_info(h: HMONITOR) -> Option<MONITORINFOEXW> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    unsafe { GetMonitorInfoW(h, &mut info.monitorInfo) }
+        .as_bool()
+        .then_some(info)
+}
+
+// One layered bitmap spans the desktop. Follow its fastest output rather
+// than the primary; a preview only pays for displays it actually touches.
+// Refresh is not part of Layout identity: a mode change needn't reflow icons.
+pub(crate) fn animation_hz(hwnd: HWND) -> u32 {
+    unsafe extern "system" fn visit(h: HMONITOR, _: HDC, _: *mut RECT, param: LPARAM) -> BOOL {
+        let Some(info) = monitor_info(h) else {
+            return true.into();
+        };
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        // Zero and one mean the driver's default, not a measured rate.
+        if unsafe {
+            EnumDisplaySettingsW(
+                PCWSTR(info.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut mode,
+            )
+        }
+        .as_bool()
+            && mode.dmFields.contains(DM_DISPLAYFREQUENCY)
+            && mode.dmDisplayFrequency > 1
+        {
+            let fastest = unsafe { &mut *(param.0 as *mut u32) };
+            *fastest = (*fastest).max(mode.dmDisplayFrequency);
+        }
+        true.into()
+    }
+
+    let mut bounds = RECT::default();
+    let mut fastest = 0u32;
+    unsafe {
+        if GetWindowRect(hwnd, &mut bounds).is_ok() {
+            let _ = EnumDisplayMonitors(
+                None,
+                Some(&bounds),
+                Some(visit),
+                LPARAM((&raw mut fastest) as isize),
+            );
+        }
+    }
+    // Bound the work a driver can request, even on virtual displays.
+    if fastest == 0 {
+        60
+    } else {
+        fastest.clamp(24, 480)
     }
 }
 
@@ -126,12 +186,11 @@ impl Layout {
     pub fn physical() -> AppResult<Self> {
         unsafe extern "system" fn visit(h: HMONITOR, _: HDC, _: *mut RECT, param: LPARAM) -> BOOL {
             let layout = unsafe { &mut *(param.0 as *mut Layout) };
-            let mut info = MONITORINFOEXW::default();
-            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            let Some(info) = monitor_info(h) else {
+                return false.into();
+            };
             let (mut dx, mut dy) = (0, 0);
-            if !unsafe { GetMonitorInfoW(h, &mut info.monitorInfo) }.as_bool()
-                || unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_err()
-            {
+            if unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_err() {
                 return false.into();
             }
             let end = info

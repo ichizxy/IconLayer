@@ -5,15 +5,6 @@ pub(super) const STYLE: WINDOW_STYLE =
 pub(super) const EXTRA: WINDOW_EX_STYLE =
     WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_DLGMODALFRAME.0);
 
-pub(super) fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
-    RECT {
-        left,
-        top,
-        right,
-        bottom,
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     pub area: RECT,
@@ -69,19 +60,18 @@ impl Layout {
 
     // A second click at Save / Clean must never confirm removal.
     pub(super) fn control(self, id: i32, prompt: Option<Prompt>, customized: bool) -> RECT {
-        if let Some(prompt) = prompt {
+        if prompt.is_some() {
             let x = self.w / 2;
             let y = self.h / 2;
-            let offset = if matches!(prompt, Prompt::Manual) {
-                24
-            } else {
-                0
-            };
-            let inset = ((self.w - 342) / 2).max(12);
+            let edge = ((self.w - 356) / 2).max(10);
+            let inset = edge + 18;
+            let end = self.w - inset;
             let (l, t, r, b) = match id {
-                NOTICE => (inset, y - 94 + offset, self.w - inset, y + 40 - offset),
-                CONFIRM => (x - 119, y + 46 - offset, x - 5, y + 80 - offset),
-                CANCEL => (x + 5, y + 46 - offset, x + 119, y + 80 - offset),
+                SHEET => (edge, y - 86, self.w - edge, y + 86),
+                NOTICE => (inset, y - 68, end, y - 40),
+                DETAIL => (inset, y - 34, end, y + 22),
+                CONFIRM => (inset, y + 34, x - 5, y + 68),
+                CANCEL => (x + 5, y + 34, end, y + 68),
                 _ => return self.at(id),
             };
             return rect(self.px(l), self.px(t), self.px(r), self.px(b));
@@ -115,7 +105,7 @@ impl Layout {
             PREVIEW => (start, margin, end, first - 12),
             SELECT => (start, first, end, first + 34),
             PERCENT => (start, bottom - 96, end, bottom - 72),
-            ZOOM => (start, bottom - 72, end, bottom - 44),
+            ZOOM => (start, bottom - 72, end, bottom - 38),
             RESET => (start, bottom - 34, end, bottom),
             RESTORE => (margin, mid, margin + restore, mid + 34),
             CLEAN => (
@@ -124,7 +114,8 @@ impl Layout {
                 margin + restore + 6 + clean,
                 mid + 34,
             ),
-            NOTICE | CONFIRM => (0, 0, 0, 0),
+            NOTICE | DETAIL | CONFIRM => (0, 0, 0, 0),
+            ALERT => (margin + 18, bottom - 80, start - margin - 18, bottom - 16),
             SAVE => (end - 2 * button - 10, mid, end - button - 10, mid + 34),
             CANCEL => (end - button, mid, end, mid + 34),
             FOOTER => (0, footer, self.w, self.h),

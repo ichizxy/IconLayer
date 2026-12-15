@@ -3,6 +3,7 @@
 //! or restores the original after cancellation, owner loss or a failed preview.
 use crate::{
     AppResult,
+    settings::{Design, frame, theme},
     shelf::{Edge, Header, Layout, Material, Panel, PanelId, Style, Workspace},
     shell::error,
     text::Font,
@@ -24,6 +25,7 @@ use windows::{
 
 mod form;
 mod paint;
+mod palette;
 #[cfg(test)]
 mod tests;
 mod values;
@@ -57,6 +59,7 @@ pub(crate) fn edit(
     at: POINT,
     workspace: &Workspace,
     panel: PanelId,
+    design: Design,
     preview: &mut dyn FnMut(&Workspace) -> AppResult<()>,
 ) -> AppResult<Option<Workspace>> {
     let mut screens = vec![];
@@ -80,7 +83,7 @@ pub(crate) fn edit(
     }
     Dialog::open(
         owner,
-        Position::monitor(at, None)?,
+        Position::monitor(design, at, None)?,
         workspace,
         panel,
         screens,
@@ -88,13 +91,38 @@ pub(crate) fn edit(
     .run(owner, preview)
 }
 
+/// The motion preview has a single virtual screen, not the physical
+/// monitor list. Reuse the real editing and validation session.
+pub(crate) fn edit_preview(
+    owner: HWND,
+    at: POINT,
+    workspace: &Workspace,
+    panel: PanelId,
+    design: Design,
+    preview: &mut dyn FnMut(&Workspace) -> AppResult<()>,
+) -> AppResult<Option<Workspace>> {
+    Dialog::open(
+        owner,
+        Position::monitor(design, at, None)?,
+        workspace,
+        panel,
+        vec![("stage".into(), "预览窗口".into())],
+    )?
+    .run(owner, preview)
+}
+
 struct Dialog {
     hwnd: HWND,
+    inactive: HWND,
+    caption: frame::CaptionDrag,
     panel: PanelId,
     screens: Vec<(String, String)>,
     draft: RefCell<Rc<Workspace>>,
     page: Cell<i32>,
     look: RefCell<Look>,
+    motion: theme::Controls,
+    zero_duration: Cell<bool>,
+    palette: palette::Quick,
     syncing: Cell<bool>,
     issues: RefCell<BTreeMap<i32, String>>,
     dirty: Cell<bool>,
@@ -104,6 +132,8 @@ struct Dialog {
 
 impl Drop for Dialog {
     fn drop(&mut self) {
+        self.caption.stop(self.hwnd);
+        self.motion.stop();
         unsafe {
             if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) == (self as *const Self) as isize {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -132,12 +162,42 @@ impl Dialog {
         }
         let look = Look::new(pos.scale)?;
         let hwnd = pos.create(owner)?;
+        // SW_HIDE alone leaves every page in the moving HWND tree. At high
+        // refresh rates those position updates can queue seconds of DWM work.
+        // An owned (not child) window keeps inactive controls and their native
+        // state alive, but never moves with the dialog. DestroyWindow(hwnd)
+        // also destroys this popup and every control still parked in it.
+        let inactive = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WC_STATIC,
+                None,
+                WS_POPUP,
+                pos.window.left,
+                pos.window.top,
+                1,
+                1,
+                Some(hwnd),
+                None,
+                None,
+                None,
+            )
+            .inspect_err(|_| {
+                let _ = DestroyWindow(hwnd);
+            })
+            .map_err(error)?
+        };
         let d = Box::new(Self {
             hwnd,
+            inactive,
+            caption: frame::CaptionDrag::default(),
             panel,
             screens,
             draft: RefCell::new(Rc::new(workspace.clone())),
             page: Cell::new(PAGE),
+            motion: theme::Controls::new(hwnd, look.contrast),
+            zero_duration: Cell::default(),
+            palette: palette::Quick::new(pos.scale.design),
             look: RefCell::new(look),
             syncing: Cell::new(false),
             issues: RefCell::default(),
@@ -169,7 +229,8 @@ impl Dialog {
     }
 
     fn child(&self, id: i32) -> HWND {
-        unsafe { GetDlgItem(Some(self.hwnd), id) }.unwrap_or_default()
+        unsafe { GetDlgItem(Some(self.hwnd), id).or_else(|_| GetDlgItem(Some(self.inactive), id)) }
+            .unwrap_or_default()
     }
 
     fn widget(&self, id: i32) -> Option<Widget> {
@@ -186,6 +247,9 @@ impl Dialog {
     }
 
     fn add(&self, c: Widget) -> AppResult<()> {
+        if c.id == QUICK {
+            return self.install_palette(c.label);
+        }
         let stop = WS_GROUP | WS_TABSTOP;
         let id = c.id;
         let (class, style) = match c.kind {
@@ -233,7 +297,7 @@ impl Dialog {
                 WINDOW_EX_STYLE(0),
                 class,
                 &HSTRING::from(title),
-                WS_CHILD | style,
+                WS_CHILD | WS_CLIPSIBLINGS | style,
                 0,
                 0,
                 0,
@@ -255,6 +319,7 @@ impl Dialog {
                 send(h, TBM_SETPAGESIZE, 0, ((hi - lo) / 10).max(1) as _);
             }
             Kind::Screen => {
+                theme::style_combo(h);
                 for (_, label) in &self.screens {
                     let title = HSTRING::from(label);
                     if send(h, CB_ADDSTRING, 0, title.as_ptr() as isize) < 0 {
@@ -264,16 +329,38 @@ impl Dialog {
             }
             _ => {}
         }
+        // EDIT and TRACKBAR can cache their notification target at creation.
+        // Always create on the dialog, then park the initially inactive pages.
+        if !c.visible(self.page.get()) {
+            unsafe { SetParent(h, Some(self.inactive)) }.map_err(error)?;
+        }
         Ok(())
     }
 
     fn arrange(&self, dpi: i32) -> AppResult<()> {
-        // The actual nonclient frame can differ from the requested metrics
-        // (notably across monitor transitions). Fit to the real client.
+        // Keep parked controls at the same native DPI, without tracking moves
+        // within a display. All pages share this layout and these fonts.
+        unsafe {
+            if GetDpiForWindow(self.inactive) != GetDpiForWindow(self.hwnd) {
+                let mut r = RECT::default();
+                GetWindowRect(self.hwnd, &mut r).map_err(error)?;
+                SetWindowPos(
+                    self.inactive,
+                    None,
+                    r.left + (r.right - r.left) / 2,
+                    r.top + (r.bottom - r.top) / 2,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+                .map_err(error)?;
+            }
+        }
         let mut client = RECT::default();
         unsafe { GetClientRect(self.hwnd, &mut client) }.map_err(error)?;
-        let next = Metrics::fit(dpi, client.right, client.bottom);
         let current = self.look.borrow().scale;
+        let next = Metrics::fit(current.design, dpi, client.right, client.bottom);
+        self.motion.set_design(next.design);
         let _previous = if current != next {
             Some(self.look.replace(Look::new(next)?))
         } else {
@@ -281,12 +368,15 @@ impl Dialog {
         };
         let look = self.look.borrow();
         for c in &look.widgets {
+            if c.id == QUICK {
+                self.collapse_palette()?;
+                continue;
+            }
             let h = self.child(c.id);
             let r = c.area;
             let mut height = r.bottom - r.top;
             send(h, WM_SETFONT, look.font.0.0 as _, 0);
             if c.kind == Kind::Screen {
-                send(h, CB_SETITEMHEIGHT, usize::MAX, (height - 6) as _);
                 height = look.scale.px(240);
             }
             if matches!(c.kind, Kind::Track(..)) {
@@ -304,6 +394,12 @@ impl Dialog {
                 )
                 .map_err(error)?;
                 if c.kind == Kind::Screen {
+                    send(
+                        h,
+                        CB_SETITEMHEIGHT,
+                        usize::MAX,
+                        (r.bottom - r.top - 6).max(1) as _,
+                    );
                     let mut actual = RECT::default();
                     GetWindowRect(h, &mut actual).map_err(error)?;
                     let top = (r.top + r.bottom - (actual.bottom - actual.top)) / 2;
@@ -320,24 +416,125 @@ impl Dialog {
                 }
             }
         }
+        frame::arrange(self.hwnd, next.dpi)?;
+        self.select();
         invalidate(self.hwnd);
         Ok(())
     }
 
+    fn select(&self) {
+        let ws = self.current();
+        let Some(p) = ws.panel(self.panel) else {
+            return;
+        };
+        let page = self.page.get();
+        let look = self.look.borrow();
+        for &c in &look.widgets {
+            if !c.visible(page) {
+                continue;
+            }
+            if c.kind == Kind::Switch {
+                self.motion.toggle(c.id, c.checked(page, p), true);
+            } else if matches!(c.kind, Kind::Tab | Kind::Radio) && c.checked(page, p) {
+                let ids = match c.id {
+                    PAGE..=LAST_PAGE => PAGE..=LAST_PAGE,
+                    MODE..=LAST_MODE => MODE..=LAST_MODE,
+                    EDGE..=LAST_EDGE => EDGE..=LAST_EDGE,
+                    THEME..=DARK => THEME..=DARK,
+                    MATERIAL..=LAST_MATERIAL => MATERIAL..=LAST_MATERIAL,
+                    HEADER..=LAST_HEADER => HEADER..=LAST_HEADER,
+                    _ => continue,
+                };
+                let enabled = unsafe { IsWindowEnabled(self.child(c.id)) }.as_bool();
+                if c.kind == Kind::Tab && look.scale.side() {
+                    self.motion.select_side(ids, c.area, enabled);
+                } else {
+                    self.motion.select(ids, c.area, enabled);
+                }
+            }
+        }
+    }
+
+    fn duration(&self, ms: i32) {
+        let zero = ms == 0;
+        if self.zero_duration.replace(zero) != zero {
+            self.motion.preferences(zero || self.look.borrow().contrast);
+        }
+    }
+
+    fn mount_page(&self, page: i32) -> AppResult<()> {
+        let old = self.page.get();
+        if old == page {
+            return Ok(());
+        }
+        let look = self.look.borrow();
+        unsafe {
+            let focus = GetFocus();
+            for c in look.widgets.iter().filter(|c| c.page == old) {
+                let h = self.child(c.id);
+                if h == focus {
+                    let _ = SetFocus(Some(self.child(page)));
+                }
+                let _ = ShowWindow(h, SW_HIDE);
+                SetParent(h, Some(self.inactive)).map_err(error)?;
+            }
+            // SetParent puts controls at the front. Restore form order between
+            // the page tabs and footer for Tab, radio groups and accessibility.
+            let mut after = self.child(LAST_PAGE);
+            for c in look.widgets.iter().filter(|c| c.page == page) {
+                let h = self.child(c.id);
+                SetParent(h, Some(self.hwnd)).map_err(error)?;
+                SetWindowPos(
+                    h,
+                    Some(after),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+                .map_err(error)?;
+                after = h;
+            }
+        }
+        self.page.set(page);
+        Ok(())
+    }
+
     fn sync(&self) -> AppResult<()> {
+        self.sync_page(self.page.get())
+    }
+
+    fn sync_page(&self, page: i32) -> AppResult<()> {
         self.syncing.set(true);
+        self.mount_page(page)?;
         let ws = self.current();
         let p = ws.panel(self.panel).ok_or("找不到收纳盒")?;
-        let page = self.page.get();
+        let title = if p.style.layout == Layout::Dock {
+            "Dock 设置"
+        } else {
+            "收纳盒设置"
+        };
+        if read(self.hwnd) != title {
+            write(self.hwnd, title)?;
+        }
+        invalidate(self.child(frame::CLOSE));
+        self.duration(p.style.duration_ms);
         let valid = self.issues.borrow().is_empty();
         let screen = self
             .screens
             .iter()
             .position(|(id, _)| id == &p.placement.screen);
         let screen_count = self.screens.len() + usize::from(screen.is_none());
-        for &c in &self.look.borrow().widgets {
+        for &c in self
+            .look
+            .borrow()
+            .widgets
+            .iter()
+            .filter(|c| c.visible(page))
+        {
             let h = self.child(c.id);
-            let visible = c.visible(page) && (c.id != RESET || valid);
+            let visible = !matches!(c.id, RESET | QUICK) || valid;
             if visible {
                 let enabled = c.enabled(p, screen_count) && (c.id != SAVE || valid);
                 unsafe {
@@ -377,6 +574,7 @@ impl Dialog {
                 let _ = ShowWindow(h, if visible { SW_SHOWNA } else { SW_HIDE });
             }
         }
+        self.select();
         self.syncing.set(false);
         invalidate(self.hwnd);
         Ok(())
@@ -408,7 +606,13 @@ impl Dialog {
                 self.issues.borrow_mut().remove(&c.id);
                 let ws = self.current();
                 let p = ws.panel(self.panel).ok_or("找不到收纳盒")?;
+                if c.id == DURATION {
+                    self.duration(p.style.duration_ms);
+                }
                 if matches!(c.kind, Kind::Number(..)) && !matches!(c.id, WIDTH..=Y) {
+                    if c.id == ALPHA && self.palette.lifted() {
+                        invalidate(self.child(QUICK));
+                    }
                     let h = self.child(c.id + TRACK);
                     let v = c.number(p);
                     if send(h, GET_POS, 0, 0) != v as isize {
@@ -427,12 +631,18 @@ impl Dialog {
         }
         if valid != self.issues.borrow().is_empty() {
             unsafe {
-                let _ = ShowWindow(self.child(RESET), if valid { SW_HIDE } else { SW_SHOWNA });
+                for id in [RESET, QUICK] {
+                    let _ = ShowWindow(self.child(id), if valid { SW_HIDE } else { SW_SHOWNA });
+                }
                 let _ = EnableWindow(self.child(SAVE), !valid);
             }
             invalidate(self.child(SAVE));
         }
-        invalidate(self.hwnd);
+        // While scrubbing a slider, the edit and trackbar already repaint
+        // themselves. Only validation changes the surrounding chrome.
+        if !valid || !self.issues.borrow().is_empty() {
+            invalidate(self.hwnd);
+        }
         Ok(())
     }
 
@@ -465,6 +675,9 @@ impl Dialog {
             self.finish(false);
             return Ok(());
         }
+        if id == QUICK {
+            return self.toggle_palette();
+        }
         if let Kind::Color(target, color) = c.kind {
             return write(self.child(target), &format!("#{color:06X}"));
         }
@@ -483,8 +696,7 @@ impl Dialog {
             return Ok(());
         }
         if c.kind == Kind::Tab {
-            self.page.set(id);
-            return self.sync();
+            return self.sync_page(id);
         }
         if c.kind == Kind::Screen {
             let i = send(self.child(id), CB_GETCURSEL, 0, 0) as usize;
@@ -503,10 +715,25 @@ impl Dialog {
             place.screen.clone_from(screen);
             Rc::make_mut(&mut ws).place(self.panel, place)?;
         } else {
-            c.press(Rc::make_mut(&mut self.draft.borrow_mut()), self.panel)?;
+            c.press(
+                Rc::make_mut(&mut self.draft.borrow_mut()),
+                self.panel,
+                self.look.borrow().scale.design,
+            )?;
         }
         self.sync()?;
         self.changed();
+        Ok(())
+    }
+
+    fn focus_page(&self, page: i32) -> AppResult<()> {
+        self.command(page, BN_CLICKED)?;
+        // Invalid fields reclaim focus and veto the navigation.
+        if self.page.get() == page && self.issues.borrow().is_empty() {
+            unsafe {
+                let _ = SetFocus(Some(self.child(page)));
+            }
+        }
         Ok(())
     }
 
@@ -516,9 +743,13 @@ impl Dialog {
             return Ok(false);
         }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        if self.palette_key(msg.hwnd, key, ctrl)? {
+            return Ok(true);
+        }
         let id = unsafe { GetDlgCtrlID(msg.hwnd) };
         let kind = self.widget(id).map(|c| c.kind);
         match key {
+            VK_RETURN if id == frame::CLOSE => self.finish(false),
             VK_ESCAPE => self.finish(false),
             VK_RETURN
                 if matches!(
@@ -533,22 +764,33 @@ impl Dialog {
                 let page = PAGE
                     + (self.page.get() - PAGE + if reverse { -1 } else { 1 })
                         .rem_euclid(PAGES.len() as i32);
-                self.command(page, BN_CLICKED)?;
-                if self.page.get() == page {
-                    unsafe {
-                        let _ = SetFocus(Some(self.child(page)));
-                    }
-                }
+                self.focus_page(page)?;
+            }
+            VK_UP | VK_DOWN | VK_HOME | VK_END
+                if kind == Some(Kind::Tab) && self.look.borrow().scale.side() =>
+            {
+                self.focus_page(match key {
+                    VK_HOME => PAGE,
+                    VK_END => LAST_PAGE,
+                    VK_UP if id == PAGE => LAST_PAGE,
+                    VK_UP => id - 1,
+                    VK_DOWN if id == LAST_PAGE => PAGE,
+                    _ => id + 1,
+                })?;
             }
             VK_A if ctrl && matches!(kind, Some(Kind::Edit | Kind::Number(..))) => {
                 send(msg.hwnd, EM_SETSEL, 0, -1);
             }
             VK_UP | VK_DOWN if let Some(Kind::Number(lo, hi)) = kind => {
                 if let Ok(v) = read(msg.hwnd).trim().parse::<i32>() {
-                    let v = v
+                    let next = v
                         .saturating_add(if key == VK_UP { 1 } else { -1 })
                         .clamp(lo, hi);
-                    write(msg.hwnd, &v.to_string())?;
+                    write(msg.hwnd, &next.to_string())?;
+                    if let Some(c) = self.widget(id) {
+                        let r = self.look.borrow().field(c);
+                        self.motion.step(id, r, v, next);
+                    }
                     send(msg.hwnd, EM_SETSEL, 0, -1);
                 }
             }
@@ -560,6 +802,7 @@ impl Dialog {
     fn finish(&self, save: bool) {
         if self.answer.get().is_none() {
             self.answer.set(Some(save));
+            self.caption.stop(self.hwnd);
             self.wake();
         }
     }
@@ -602,7 +845,8 @@ impl Dialog {
                     _ => {}
                 }
                 if (msg.hwnd == self.hwnd || IsChild(self.hwnd, msg.hwnd).as_bool())
-                    && ((msg.message == WM_KEYDOWN && self.key(&msg)?)
+                    && (self.caption.filter(self.hwnd, &msg)
+                        || (msg.message == WM_KEYDOWN && self.key(&msg)?)
                         || IsDialogMessageW(self.hwnd, &msg).as_bool())
                 {
                     continue;
@@ -614,8 +858,11 @@ impl Dialog {
     }
 
     fn dpi_changed(&self, dpi: u32, r: RECT) -> AppResult<()> {
-        let pos = Position::monitor(POINT::default(), Some((dpi, r)))?;
-        let r = pos.window;
+        let design = self.look.borrow().scale.design;
+        let pos = Position::monitor(design, POINT::default(), Some((dpi, r)))?;
+        let Some(r) = self.caption.resized(pos.window, pos.scale.dpi) else {
+            return Ok(());
+        };
         unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -636,7 +883,38 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Dialog;
         if let Some(d) = ptr.as_ref() {
+            if d.motion.message(msg, w) {
+                d.caption.frame(hwnd, &d.motion);
+                if let Err(e) = d.palette_frame(std::time::Instant::now()) {
+                    d.failed(e);
+                }
+                return LRESULT(0);
+            }
+            if let Err(e) = d.palette_host(msg, w, l) {
+                d.failed(e);
+            }
+            if d.caption
+                .message(hwnd, msg, w, l, &d.motion, || d.look.borrow().scale.dpi)
+            {
+                return LRESULT(0);
+            }
             match msg {
+                WM_SETTINGCHANGE => {
+                    let contrast = theme::high_contrast();
+                    d.motion.preferences(contrast || d.zero_duration.get());
+                    d.caption.request_frame(hwnd, &d.motion);
+                    d.look.borrow_mut().contrast = contrast;
+                    invalidate(d.child(frame::CLOSE));
+                    invalidate(hwnd);
+                    for c in &d.look.borrow().widgets {
+                        invalidate(d.child(c.id));
+                    }
+                }
+                WM_NCHITTEST => return frame::hit(hwnd, l, d.look.borrow().scale.dpi),
+                WM_COMMAND if w.0 == frame::CLOSE as usize => {
+                    d.finish(false);
+                    return LRESULT(0);
+                }
                 WM_CLOSE => {
                     d.finish(false);
                     return LRESULT(0);
@@ -655,6 +933,11 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     let h = HWND(l.0 as _);
                     let id = GetDlgCtrlID(h);
                     if matches!(d.widget(id).map(|c| c.kind), Some(Kind::Track(..))) {
+                        if w.0 & 0xffff == TB_ENDTRACK as usize {
+                            // Capture is released after the notification on
+                            // some versions of comctl32. Sample it on paint.
+                            invalidate(h);
+                        }
                         let edit = d.child(id - TRACK);
                         let n = send(h, GET_POS, 0, 0).to_string();
                         if read(edit) != n
@@ -669,7 +952,15 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     if let Err(e) = d.dpi_changed((w.0 & 0xffff) as u32, *(l.0 as *const RECT)) {
                         d.failed(e);
                     }
+                    d.caption.request_frame(hwnd, &d.motion);
                     return LRESULT(0);
+                }
+                WM_WINDOWPOSCHANGED if let Some((dpi, area)) = d.caption.retry_size(hwnd) => {
+                    let result = DefWindowProcW(hwnd, msg, w, l);
+                    if let Err(e) = d.dpi_changed(dpi, area) {
+                        d.failed(e);
+                    }
+                    return result;
                 }
                 WM_NOTIFY if l.0 != 0 && (*(l.0 as *const NMHDR)).code == NM_CUSTOMDRAW => {
                     let draw = &*(l.0 as *const NMCUSTOMDRAW);
@@ -683,6 +974,18 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     }
                 }
                 WM_ERASEBKGND => return LRESULT(1),
+                // WM_PRINT visits children in tab/Z order without applying
+                // WS_CLIPSIBLINGS. Composite the raised control last.
+                WM_PRINT if d.palette.lifted() && l.0 & PRF_CHILDREN as isize != 0 => {
+                    let result = DefWindowProcW(hwnd, msg, w, l);
+                    d.print_palette(HDC(w.0 as _), l.0 & PRF_NONCLIENT as isize != 0);
+                    return result;
+                }
+                theme::COMBO | theme::COMBO_HOT if HWND(w.0 as _) == d.child(SCREEN) => {
+                    return LRESULT(
+                        d.combo(HWND(w.0 as _), HDC(l.0 as _), msg == theme::COMBO_HOT) as isize,
+                    );
+                }
                 WM_PAINT | WM_PRINTCLIENT => {
                     let mut ps = PAINTSTRUCT::default();
                     let dc = if msg == WM_PAINT {
@@ -690,7 +993,9 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     } else {
                         HDC(w.0 as _)
                     };
-                    d.background(dc);
+                    if let Err(e) = d.background(dc) {
+                        d.failed(e);
+                    }
                     if msg == WM_PAINT {
                         let _ = EndPaint(hwnd, &ps);
                     }

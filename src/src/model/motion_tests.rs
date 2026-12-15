@@ -12,6 +12,46 @@ fn mid(r: Rect) -> Point {
 }
 
 #[test]
+fn batch_conflicts_prefer_the_target_screen_then_distance_and_slot_order() {
+    let mut d = import(
+        native(vec![None; 225], true, false),
+        vec![
+            screen("main", 0, 0, 1150, 2250, 144, 225),
+            screen("left", -575, 0, 575, 2250, 96, 225),
+        ],
+    );
+    let at = d.center(d.cells[0]);
+    let mut expected = d.grid_centers().collect::<Vec<_>>();
+    expected.sort_by_key(|p| (p.x < 0, (p.x - at.x).pow(2) + (p.y - at.y).pow(2)));
+    let created = (1..225).map(|id| (id, at)).collect::<Vec<_>>();
+    let start = std::time::Instant::now();
+    d.place_created(&created);
+    println!("224 conflicts: {:?}", start.elapsed());
+    let landed = d.cells.iter().map(|&c| d.center(c)).collect::<Vec<_>>();
+    assert_eq!(landed, expected);
+}
+
+#[test]
+fn batch_free_hit_blocks_two_slots_or_rolls_back_the_whole_batch() {
+    for columns in [4, 5] {
+        let mut d = import(
+            native(vec![None; 4], false, false),
+            vec![screen("main", 0, 0, columns * 115, 150, 144, 4)],
+        );
+        let before = d.cells.clone();
+        let slots = d.grid_centers().collect::<Vec<_>>();
+        let between = point((slots[1].x + slots[2].x) / 2, slots[1].y);
+        d.place_created(&[(1, slots[0]), (2, slots[0]), (3, between)]);
+        if columns == 4 {
+            assert_eq!(d.cells, before);
+        } else {
+            let landed = d.cells.iter().map(|&c| d.center(c)).collect::<Vec<_>>();
+            assert_eq!(landed, [slots[0], slots[3], slots[4], between]);
+        }
+    }
+}
+
+#[test]
 fn seam_round_trip_keeps_grip_and_group_for_each_pixel() {
     for grid in [true, false] {
         for count in [1, 2] {

@@ -18,15 +18,6 @@ pub(super) struct Arrival {
     anchor: Option<usize>,
 }
 
-impl Rect {
-    pub(super) fn middle(self) -> Point {
-        Point {
-            x: self.left + (self.right - self.left) / 2,
-            y: self.top + (self.bottom - self.top) / 2,
-        }
-    }
-}
-
 impl Desktop {
     pub(crate) fn layout_items(&self) -> &[LayoutItem] {
         &self.items
@@ -52,7 +43,11 @@ impl Desktop {
     ) {
         self.arriving = None;
         self.cancel();
+        // Design belongs to this desktop's settings, not the workspace.
+        // Startup restores it before installing the first shelf.
+        let design = self.board.design();
         self.board = board::Board::new(workspace, &self.items, monitors, animate);
+        self.board.set_design(design);
         self.compact_titles.take();
         self.sync_board();
     }

@@ -3,6 +3,7 @@
 use super::*;
 use crate::settings::MenuOrigin;
 use std::collections::BTreeMap;
+use ui_core::Family;
 use windows::core::PWSTR;
 
 const VISIBLE: u32 = 2 << 12;
@@ -555,7 +556,12 @@ impl Dialog {
             // or a smaller work area leaves room for a fractional row.
             let rect = layout.scale(tree);
             let available = rect.bottom - rect.top;
-            let ideal = layout.px(34).max(1);
+            let target = match layout.design.family() {
+                Family::Island => 34,
+                Family::Deck => 36,
+                Family::Index => 28,
+            };
+            let ideal = layout.px(target).max(1);
             let rows = ((available + ideal - 1) / ideal).max(1);
             let height = (available / rows).max(layout.px(25));
             send(

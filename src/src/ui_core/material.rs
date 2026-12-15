@@ -1,0 +1,219 @@
+//! One physical, rounded surface. The host resolves local style and supplies
+//! an optional, already filtered background. The renderer never captures one.
+use crate::Rect;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Contour {
+    pub bounds: Rect,
+    pub radius: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Shadow {
+    pub spread: i32,
+    pub opacity: u8,
+    /// A lifted surface casts a darker shadow below the contour.
+    pub lifted: bool,
+}
+
+/// Opaque sRGB stops, with the user's opacity applied after interpolation.
+#[derive(Clone, Copy, Debug)]
+pub struct Tint {
+    pub top: u32,
+    pub bottom: u32,
+    pub opacity: u8,
+    pub ease_out: bool,
+    /// Optional colour wash above a physical y coordinate.
+    pub wash: Option<Wash>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Wash {
+    pub bottom: i32,
+    pub color: u32,
+    pub weight: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Blur {
+    /// Contribution of the filtered background, in 256ths.
+    pub weight: u16,
+    /// Tint opacity only when a background is actually bound.
+    pub tint_opacity: u8,
+}
+
+/// Premultiplied ARGB. The bevel affects the tint, never the artwork.
+#[derive(Clone, Copy, Debug)]
+pub struct Edge {
+    pub width: i32,
+    pub color: u32,
+    pub bevel: Option<Bevel>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Bevel {
+    pub width: i32,
+    pub key: u32,
+    pub shade: u32,
+    pub dark: bool,
+    pub diffuse: bool,
+    /// Intensity of the narrow return highlight inside a polished edge.
+    pub caustic: u8,
+    pub transmission: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Surface {
+    pub contour: Contour,
+    pub shadow: Option<Shadow>,
+    pub blur: Option<Blur>,
+    pub tint: Tint,
+    pub edge: Edge,
+}
+
+impl Surface {
+    /// Same envelope for drawing, erasing a previous pose and restacking.
+    pub fn footprint(&self) -> Rect {
+        let r = self.contour.bounds;
+        let pad = self.shadow.map_or(0, |s| s.spread);
+        Rect {
+            left: r.left - pad,
+            top: r.top - pad,
+            right: r.right + pad,
+            bottom: r.bottom + pad,
+        }
+    }
+
+    /// Changes in the *filtered* source affect the face, not its shadow.
+    pub fn filter_bounds(&self) -> Option<Rect> {
+        self.blur.map(|_| self.contour.bounds)
+    }
+
+    pub fn clip(&self, damage: Rect) -> Option<Patch<'_>> {
+        let r = self.contour.bounds;
+        if r.left >= r.right || r.top >= r.bottom {
+            return None;
+        }
+        let area = damage.intersection(self.footprint())?;
+        Some(Patch {
+            surface: self,
+            area,
+            face: area.intersection(r),
+        })
+    }
+}
+
+pub struct Patch<'s> {
+    surface: &'s Surface,
+    area: Rect,
+    /// None for shadow-only damage. No foreground or filter work is needed.
+    pub face: Option<Rect>,
+}
+
+/// A sharp, tightly packed premultiplied ARGB plane, in canvas coordinates.
+/// Can be just the visible patch or an unchanged full-size cached layer.
+pub struct Foreground<'a> {
+    pub bounds: Rect,
+    pub pixels: &'a [u32],
+}
+
+/// Draw shadow outside the contour. Inside, combine the optional background,
+/// tint and edge, then place the unfiltered foreground. Clip the result once.
+pub struct Draw<'a, B> {
+    pub area: Rect,
+    pub contour: Contour,
+    pub shadow: Option<Shadow>,
+    pub background: Option<(B, u16)>,
+    pub tint: Tint,
+    pub edge: Edge,
+    pub foreground: Foreground<'a>,
+}
+
+pub trait Renderer<B> {
+    fn draw_surface(&mut self, draw: Draw<'_, B>);
+}
+
+impl Patch<'_> {
+    pub fn draw<B>(
+        self,
+        renderer: &mut impl Renderer<B>,
+        source: Option<B>,
+        foreground: Foreground<'_>,
+    ) {
+        let Surface {
+            mut contour,
+            shadow,
+            blur,
+            mut tint,
+            edge,
+        } = *self.surface;
+        let r = contour.bounds;
+        contour.radius = contour
+            .radius
+            .clamp(0, (r.right - r.left).min(r.bottom - r.top) / 2);
+        if let Some(face) = self.face {
+            debug_assert_eq!(foreground.bounds.intersection(face), Some(face));
+        }
+        let background = self.face.and(blur).zip(source).map(|(filter, source)| {
+            tint.opacity = filter.tint_opacity;
+            (source, filter.weight)
+        });
+        renderer.draw_surface(Draw {
+            area: self.area,
+            contour,
+            shadow,
+            background,
+            tint,
+            edge,
+            foreground,
+        });
+    }
+}
+
+#[test]
+fn damage_can_cross_the_face_without_expanding_the_filtered_region() {
+    let rect = |left, right| Rect {
+        left,
+        right,
+        top: -4,
+        bottom: 12,
+    };
+    let bounds = rect(-36, -10);
+    let s = Surface {
+        contour: Contour { bounds, radius: 6 },
+        shadow: Some(Shadow {
+            spread: 7,
+            opacity: 50,
+            lifted: true,
+        }),
+        blur: Some(Blur {
+            weight: 256,
+            tint_opacity: 160,
+        }),
+        tint: Tint {
+            top: 0xffffffff,
+            bottom: 0xffeeeeee,
+            opacity: 190,
+            ease_out: false,
+            wash: None,
+        },
+        edge: Edge {
+            width: 0,
+            color: 0,
+            bevel: None,
+        },
+    };
+    assert_eq!(s.filter_bounds(), Some(bounds));
+    let leading = s.clip(rect(-55, -28)).unwrap();
+    assert_eq!(leading.area, rect(-43, -28));
+    assert_eq!(leading.face, Some(rect(-36, -28)));
+    assert_eq!(s.clip(rect(-10, 0)).unwrap().face, None);
+    assert!(s.clip(rect(-3, 0)).is_none());
+    let bare = Surface {
+        shadow: None,
+        blur: None,
+        ..s
+    };
+    assert_eq!(bare.footprint(), bounds);
+    assert!(bare.filter_bounds().is_none() && bare.clip(rect(-10, 0)).is_none());
+}

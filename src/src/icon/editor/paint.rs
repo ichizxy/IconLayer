@@ -1,7 +1,52 @@
 //! Paint only the on-screen samples while dragging. The checkerboard and
 //! desktop swatch are composited here; neither enters the saved icon.
 use super::*;
-use crate::pixels::{Dib, over};
+use crate::{
+    pixels::{Dib, over},
+    text::Font,
+};
+use theme::{Button, Canvas};
+use ui_core::Family;
+
+#[derive(Default)]
+struct Sample {
+    raster: Option<(Dib, Crop, bool)>,
+    xs: Vec<(usize, usize, u32)>,
+}
+
+pub(super) struct Look {
+    body: Font,
+    heading: Font,
+    pub buffer: theme::Buffer,
+    stage: RefCell<Sample>,
+    preview: RefCell<Sample>,
+}
+
+impl Look {
+    pub fn new(layout: Layout) -> AppResult<Self> {
+        let face = w!("Microsoft YaHei UI");
+        Ok(Self {
+            body: theme::font(layout.px(14), 400, face)?,
+            heading: theme::font(layout.px(16), 600, face)?,
+            buffer: theme::Buffer::default(),
+            stage: RefCell::default(),
+            preview: RefCell::default(),
+        })
+    }
+
+    pub fn font(&self, id: i32) -> HFONT {
+        if id == NOTICE {
+            self.heading.0
+        } else {
+            self.body.0
+        }
+    }
+
+    pub fn forget_samples(&self) {
+        self.stage.borrow_mut().raster = None;
+        self.preview.borrow_mut().raster = None;
+    }
+}
 
 fn mix(a: u32, b: u32, t: u32) -> u32 {
     let pair = |a: u32, b: u32| -> u32 {
@@ -10,7 +55,15 @@ fn mix(a: u32, b: u32, t: u32) -> u32 {
     pair(a, b) | pair(a >> 8, b >> 8) << 8
 }
 
-fn sample(src: &Image, crop: Crop, dst: &mut Dib, frame: RECT, tile: i32, mask: bool) {
+fn sample(
+    src: &Image,
+    crop: Crop,
+    dst: &mut Dib,
+    frame: RECT,
+    tile: i32,
+    mask: bool,
+    xs: &mut Vec<(usize, usize, u32)>,
+) {
     let side = (frame.right - frame.left) as i64;
     // Map pixel centers. Interpolate premultiplied channels so transparent
     // edges never pick up an opaque black fringe.
@@ -26,13 +79,15 @@ fn sample(src: &Image, crop: Crop, dst: &mut Dib, frame: RECT, tile: i32, mask: 
             .clamp(low as i64 * 256, high as i64 * 256) as usize;
         (p >> 8, ((p >> 8) + 1).min(high as usize), (p & 255) as u32)
     };
-    let xs: Vec<_> = (0..dst.w)
-        .map(|x| axis(x - frame.left, crop.left, src.w))
-        .collect();
+    xs.clear();
+    xs.extend((0..dst.w).map(|x| axis(x - frame.left, crop.left, src.w)));
     let stride = dst.w as usize;
     let edge = |d: i32, margin: i32| (d as i64 * crop.side as i64) < -(margin as i64 * side);
     for (y, row) in dst.pixels().chunks_exact_mut(stride).enumerate() {
         let y = y as i32;
+        if tile == 0 && !(frame.top..frame.bottom).contains(&y) {
+            continue;
+        }
         let (y0, y1, ty) = axis(y - frame.top, crop.top, src.h);
         let beyond_y = edge(y - frame.top, crop.top)
             || edge(frame.bottom - 1 - y, src.h - crop.top - crop.side);
@@ -68,217 +123,433 @@ fn sample(src: &Image, crop: Crop, dst: &mut Dib, frame: RECT, tile: i32, mask: 
     }
 }
 
-fn fill(dc: HDC, r: RECT, color: u32) {
-    unsafe {
-        SetDCBrushColor(dc, COLORREF(color.swap_bytes() >> 8));
-        FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
+// Only resample after a source, crop, size or mask change. Drag guides,
+// focus, progress and button feedback never touch the source pixels.
+impl Sample {
+    fn raster(&mut self, d: &Dialog<'_>, stage: bool) -> AppResult<&Dib> {
+        let layout = d.layout.get();
+        let r = layout.at(if stage { STAGE } else { PREVIEW });
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let crop = d.crop.get();
+        let mask = stage && d.cropping();
+        if !self
+            .raster
+            .as_ref()
+            .is_some_and(|(dib, c, m)| *c == crop && *m == mask && (dib.w, dib.h) == (w, h))
+        {
+            let mut dib = match self.raster.take() {
+                Some((dib, _, _)) if (dib.w, dib.h) == (w, h) => dib,
+                _ => Dib::new(w, h)?,
+            };
+            let a = d.colors.get();
+            let (area, tile) = if stage {
+                (layout.frame(), layout.px(10).max(1))
+            } else {
+                // A quiet, opaque swatch so alpha edges remain visible at
+                // desktop size. Never tint the source or its crop.
+                let ground = match a.design.family() {
+                    _ if a.contrast => a.paper,
+                    Family::Island => 0x526d91,
+                    Family::Deck => 0x373631,
+                    Family::Index => 0x536e70,
+                };
+                dib.pixels().fill(ground);
+                let side = layout.px(56).min(w.min(h) * 3 / 4);
+                let (x, y) = ((w - side) / 2, (h - side) / 2);
+                (rect(x, y, x + side, y + side), 0)
+            };
+            sample(
+                &d.image.borrow(),
+                crop,
+                &mut dib,
+                area,
+                tile,
+                mask,
+                &mut self.xs,
+            );
+            let corner = match a.design.family() {
+                _ if a.contrast => 0,
+                Family::Island => 12,
+                Family::Deck => 5,
+                Family::Index => 2,
+            };
+            let radius = layout.px(corner).min(w.min(h) / 2);
+            let paper = a.paper;
+            let data = dib.pixels();
+            for y in 0..radius {
+                for x in 0..radius {
+                    let dx = (radius - x) as f32 - 0.5;
+                    let dy = (radius - y) as f32 - 0.5;
+                    let coverage = (dx.hypot(dy) - radius as f32 + 0.5).clamp(0., 1.);
+                    if coverage == 0. {
+                        break;
+                    }
+                    for i in [x, w - x - 1] {
+                        for j in [y, h - y - 1] {
+                            let p = &mut data[(j * w + i) as usize];
+                            *p = mix(*p, paper, (256. * coverage) as u32);
+                        }
+                    }
+                }
+            }
+            self.raster = Some((dib, crop, mask));
+        }
+        Ok(&self.raster.as_ref().unwrap().0)
     }
 }
 
-fn frame(dib: &mut Dib, r: RECT, layout: Layout, dragging: bool, focused: bool) {
-    let width = dib.w as usize;
-    let data = dib.pixels();
-    let edge = layout.px(3).max(2);
-    let corner = layout.px(16);
-    let side = r.right - r.left;
-    for y in 0..side {
-        for x in 0..side {
-            let a = x.min(side - 1 - x);
-            let b = y.min(side - 1 - y);
-            let p = &mut data[(y + r.top) as usize * width + (x + r.left) as usize];
-            if a.min(b) == 0 || a.min(b) < edge && a.max(b) < corner {
-                *p = 0xffffffff;
-            } else if a.min(b) == 1 {
-                *p = mix(*p, 0xff000000, 75);
-            } else if dragging && (a == side / 3 || b == side / 3) {
-                *p = mix(*p, 0xffffffff, 130);
+// The handles compress towards the corners on zoom and reach into the
+// exposed grid while dragging. The exact one-pixel crop boundary stays put.
+fn guides(c: &mut Canvas, d: &Dialog<'_>, focused: bool) {
+    let layout = d.layout.get();
+    let area = layout.frame();
+    let grab = d.motion.contact.get().value().clamp(0., 1.1);
+    let zoom = d.motion.zoom.get();
+    let pulse = ((zoom.target() - zoom.value()) / 25.).tanh();
+    let unit = layout.dpi as f64 / 96.;
+    let (length, weight) = match c.colors.design.family() {
+        Family::Island => (15., 2.6),
+        Family::Deck => (10., 3.5),
+        Family::Index => (20., 2.),
+    };
+    let corner = ((length + 8. * grab - 5. * pulse) * unit).round() as i32;
+    let width = ((weight + grab + pulse.abs()) * unit).round().max(2.) as i32;
+    let side = area.right - area.left;
+    let stride = c.image.w as usize;
+    let data = c.image.pixels();
+    let mut blend = |x: i32, y: i32, color, amount| {
+        let p = &mut data[(y + area.top) as usize * stride + (x + area.left) as usize];
+        *p = mix(*p, color, amount);
+    };
+    for n in 0..side {
+        let h = n.min(side - 1 - n);
+        for j in 0..width.min(side) {
+            let (color, alpha) = if j == 0 || h < corner {
+                (0xffffff, 256)
+            } else if j == 1 {
+                (0x000000, 78)
+            } else {
+                continue;
+            };
+            for v in [j, side - 1 - j] {
+                blend(n, v, color, alpha);
+                blend(v, n, color, alpha);
+            }
+        }
+        if grab > 0. && h >= width {
+            for v in [side / 3, side - 1 - side / 3] {
+                let alpha = (grab * 145.) as u32;
+                blend(n, v, 0xffffff, alpha);
+                blend(v, n, 0xffffff, alpha);
             }
         }
     }
-    if focused && !dragging {
-        let focus = rect(3, 3, dib.w - 3, dib.h - 3);
-        unsafe {
-            let _ = DrawFocusRect(dib.dc, &focus);
+    if focused && d.drag.get().is_none() {
+        let r = layout.at(STAGE);
+        let bounds = rect(0, 0, r.right - r.left, r.bottom - r.top);
+        if c.colors.contrast {
+            unsafe {
+                let _ = DrawFocusRect(c.image.dc, &theme::inset(bounds, 3));
+            }
+        } else {
+            c.focus(bounds, true);
         }
     }
 }
 
-fn text(dc: HDC, mut r: RECT, value: &str, font: HFONT, color: COLORREF, align: DRAW_TEXT_FORMAT) {
-    unsafe {
-        let saved = SaveDC(dc);
-        SelectObject(dc, font.into());
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, color);
-        DrawTextW(
-            dc,
-            &mut value.encode_utf16().collect::<Vec<_>>(),
-            &mut r,
-            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | align,
+// Three orbiting dots become the two segments of the check or exclamation.
+// No fake progress: rotation is driven solely by the live import.
+fn badge(c: &mut Canvas, d: &Dialog<'_>, r: RECT) {
+    let m = &d.motion;
+    let size = m.badge.get().value().max(0.);
+    let mark = m.mark.get().value().clamp(-1., 1.);
+    let abs = mark.abs();
+    let unit = c.dpi as f64 / 96.;
+    let radius = 11. * unit * size;
+    if radius < 0.75 {
+        return;
+    }
+    let x = r.right as f64 - 17. * unit;
+    let y = r.bottom as f64 - 17. * unit;
+    let a = c.colors;
+    let error = (-mark * 255.) as u32;
+    let color = theme::mix(a.blue, a.error, error);
+    let ink = theme::mix(a.on_blue, a.paper, error);
+    let disk = |v: f64| {
+        rect(
+            (x - v).round() as i32,
+            (y - v).round() as i32,
+            (x + v).round() as i32,
+            (y + v).round() as i32,
+        )
+    };
+    let corner = match a.design.family() {
+        Family::Island => 1.,
+        Family::Deck => 0.38,
+        Family::Index => 0.18,
+    };
+    let edge = (radius * corner).round() as i32;
+    c.fill(disk(radius + unit), a.paper, edge + unit.round() as i32);
+    c.fill(disk(radius), color, edge);
+    let points = if mark >= 0. {
+        [(-0.49, 0.), (-0.14, 0.34), (0.51, -0.39)]
+    } else {
+        [(0., -0.50), (0., 0.04), (0., 0.46)]
+    };
+    let mut dots = [(0., 0.); 3];
+    for (i, (a, b)) in points.into_iter().enumerate() {
+        let (dy, dx) = ((m.phase.get() + i as f64 / 3.) * std::f64::consts::TAU).sin_cos();
+        dots[i] = (
+            x + radius * (dx * 0.5 * (1. - abs) + a * abs),
+            y + radius * (dy * 0.5 * (1. - abs) + b * abs),
         );
-        let _ = RestoreDC(dc, saved);
+    }
+    let w = c.image.w;
+    let pixels = c.image.pixels();
+    let edges = disk(radius);
+    for j in edges.top.max(0)..edges.bottom.min(r.bottom) {
+        for i in edges.left.max(0)..edges.right.min(r.right) {
+            let mut distance = f64::MAX;
+            for n in 0..3 {
+                let (a, b) = dots[n];
+                let (u, v) = dots[(n + 1) % 3];
+                let (dx, dy) = (u - a, v - b);
+                let (xx, yy) = (i as f64 + 0.5 - a, j as f64 + 0.5 - b);
+                let end = if n == 0 || (n == 1 && mark > 0.) {
+                    abs
+                } else {
+                    0.
+                };
+                let t = ((xx * dx + yy * dy) / (dx * dx + dy * dy).max(0.01)).clamp(0., end);
+                distance = distance.min((xx - t * dx).hypot(yy - t * dy));
+            }
+            let alpha = ((radius * 0.12 + 0.5 - distance).clamp(0., 1.) * 256.) as u32;
+            let p = &mut pixels[(j * w + i) as usize];
+            *p = mix(*p, ink, alpha);
+        }
     }
 }
 
 impl Dialog<'_> {
-    // Keep actual Button HWNDs, including their hit testing and names. Use
-    // the same primary action and outline style as the settings editor.
     pub fn button(&self, draw: &NMCUSTOMDRAW) -> bool {
-        use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
         let id = draw.hdr.idFrom as i32;
         if draw.dwDrawStage != CDDS_PREPAINT
+            || self.colors.get().contrast
             || !matches!(
                 id,
-                SELECT | RESET | RESTORE | CLEAN | CONFIRM | SAVE | CANCEL
+                SELECT | RESET | RESTORE | CLEAN | CONFIRM | SAVE | CANCEL | ZOOM
             )
         {
             return false;
         }
-        let mut hc = HIGHCONTRASTW {
-            cbSize: size_of::<HIGHCONTRASTW>() as u32,
-            ..Default::default()
-        };
+        let mut r = RECT::default();
+        let h = draw.hdr.hwndFrom;
+        if unsafe { GetClientRect(h, &mut r) }.is_err() || r.right <= 0 || r.bottom <= 0 {
+            return false;
+        }
+        let look = self.look.borrow();
+        look.buffer
+            .paint(draw.hdc, r, |image| {
+                let mut a = self.colors.get();
+                let primary = id == SAVE
+                    || id == SELECT && !self.cropping() && !self.restore.get()
+                    || id == CANCEL && self.prompt.get().is_some();
+                let kind = match id {
+                    CONFIRM => {
+                        a.ink = a.error;
+                        a.accent = a.error;
+                        a.border = theme::mix(a.paper, a.error, 116);
+                        a.hover = theme::mix(a.paper, a.error, 16);
+                        a.active = theme::mix(a.paper, a.error, 31);
+                        Button::Secondary
+                    }
+                    CLEAN | RESTORE | RESET => {
+                        if id != RESET {
+                            a.accent = a.muted;
+                        }
+                        Button::Link
+                    }
+                    _ if primary => Button::Primary,
+                    _ => Button::Secondary,
+                };
+                let mut c = Canvas {
+                    image,
+                    dpi: self.layout.get().dpi,
+                    colors: a,
+                };
+                c.fill(r, a.paper, 0);
+                let state = if id == ZOOM {
+                    c.slider(r, draw, &self.controls)
+                } else {
+                    let state = self.controls.button(draw, false);
+                    let mut buf = [0; 32];
+                    let n = unsafe { GetWindowTextW(h, &mut buf) } as usize;
+                    let label = String::from_utf16_lossy(&buf[..n]);
+                    c.button(r, state, kind, &label, &look.body, &look.body);
+                    state
+                };
+                if state.focused {
+                    c.focus(r, primary && state.enabled);
+                }
+            })
+            .is_ok()
+    }
+
+    // Ordinary decode failures are inline and announced, so a replacement
+    // choice needs no extra click. Never truncate an unusual system error.
+    pub fn show_error(&self, e: &str) -> bool {
+        use windows::Win32::UI::Accessibility::NotifyWinEvent;
+        let alert = self.child(ALERT);
+        let r = self.layout.get().at(ALERT);
+        self.status(Status::Error);
         unsafe {
-            if SystemParametersInfoW(
-                SPI_GETHIGHCONTRAST,
-                hc.cbSize,
-                Some((&raw mut hc).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-            .is_err()
-                || hc.dwFlags.contains(HCF_HIGHCONTRASTON)
-                || GetSysColor(COLOR_WINDOW) != 0xffffff
+            let dc = GetDC(Some(alert));
+            if dc.is_invalid() {
+                return false;
+            }
+            let mut size = r;
+            let old = SelectObject(dc, self.look.borrow().body.0.into());
+            let height = DrawTextW(
+                dc,
+                &mut e.encode_utf16().collect::<Vec<_>>(),
+                &mut size,
+                DT_NOPREFIX | DT_WORDBREAK | DT_CALCRECT,
+            );
+            SelectObject(dc, old);
+            ReleaseDC(Some(alert), dc);
+            if height <= 0
+                || height > r.bottom - r.top
+                || size.right > r.right
+                || SetWindowTextW(alert, &HSTRING::from(e)).is_err()
             {
                 return false;
             }
-            let button = draw.hdr.hwndFrom;
-            let dc = draw.hdc;
-            let hot = draw.uItemState.contains(CDIS_HOT);
-            let down = draw.uItemState.contains(CDIS_SELECTED);
-            let primary = matches!(id, SAVE | CONFIRM) || id == SELECT && !self.editable();
-            let (bg, border, ink) = if !IsWindowEnabled(button).as_bool() {
-                (0xf4f6f8, 0xe3e7ed, 0x8a95a2)
-            } else if primary {
-                let blue = if down {
-                    0x124b8a
-                } else if hot {
-                    0x216fc9
-                } else {
-                    0x1763ba
-                };
-                (blue, blue, 0xffffff)
-            } else if hot || down {
-                (if down { 0xdbeafa } else { 0xeff5fe }, 0x70a2da, 0x154e92)
-            } else {
-                (0xffffff, 0xc8d1db, 0x1b2532)
-            };
-            let rgb = |c: u32| COLORREF(c.swap_bytes() >> 8);
-            let saved = SaveDC(dc);
-            let r = draw.rc;
-            fill(dc, r, 0xffffff);
-            SelectObject(dc, GetStockObject(DC_PEN));
-            SelectObject(dc, GetStockObject(DC_BRUSH));
-            SetDCPenColor(dc, rgb(border));
-            SetDCBrushColor(dc, rgb(bg));
-            let radius = self.layout.get().px(10);
-            let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
-            let mut label = [0u16; 32];
-            let len = GetWindowTextW(button, &mut label) as usize;
-            text(
-                dc,
-                r,
-                &String::from_utf16_lossy(&label[..len]),
-                self.font.borrow().0,
-                rgb(ink),
-                DT_CENTER,
-            );
-            if GetFocus() == button
-                && send(button, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0
+            let top = r.bottom - height;
+            if SetWindowPos(
+                alert,
+                Some(HWND_TOP),
+                r.left,
+                top,
+                r.right - r.left,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .is_err()
             {
-                let _ = DrawFocusRect(dc, &rect(r.left + 4, r.top + 4, r.right - 4, r.bottom - 4));
+                return false;
             }
-            let _ = RestoreDC(dc, saved);
-            true
+            let _ = SetFocus(Some(self.child(SELECT)));
+            invalidate(self.child(STAGE));
+            NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, alert, OBJID_CLIENT.0, 0);
+            NotifyWinEvent(EVENT_SYSTEM_ALERT, alert, OBJID_CLIENT.0, 0);
         }
+        true
     }
 
-    fn draw(&self, hwnd: HWND, dc: HDC) -> AppResult<()> {
+    fn draw(&self, hwnd: HWND, dc: HDC, dirty: Option<RECT>) -> AppResult<()> {
         let layout = self.layout.get();
-        let image = self.image.borrow();
-        let crop = self.crop.get();
-        if hwnd != self.hwnd {
-            let r = layout.at(STAGE);
-            let mut dib = Dib::new(r.right - r.left, r.bottom - r.top)?;
-            let area = layout.frame();
-            let editing = self.editable();
-            sample(&image, crop, &mut dib, area, layout.px(10).max(1), editing);
-            if editing {
-                frame(
-                    &mut dib,
-                    area,
-                    layout,
-                    self.drag.get().is_some(),
-                    unsafe { GetFocus() } == hwnd,
+        let look = self.look.borrow();
+        let a = self.colors.get();
+        let stage = hwnd == self.child(STAGE);
+        let projection = hwnd == self.child(LAYER);
+        let prompt = projection || self.prompt.get().is_some();
+        let mut bounds = layout.at(if stage { STAGE } else { 0 });
+        if stage {
+            bounds = rect(0, 0, bounds.right - bounds.left, bounds.bottom - bounds.top);
+        }
+        let mut result = Ok(());
+        look.buffer.paint(dc, bounds, |image| {
+            let mut c = Canvas {
+                image,
+                dpi: layout.dpi,
+                colors: a,
+            };
+            if prompt && !stage {
+                self.draw_sheet(&mut c, projection, dirty.is_some());
+                return;
+            }
+            let preview = layout.at(PREVIEW);
+            let copy = |dst: &mut Canvas, sample: &RefCell<Sample>, r: RECT| -> AppResult<()> {
+                let mut cached = sample.borrow_mut();
+                let src = cached.raster(self, stage)?;
+                unsafe {
+                    BitBlt(
+                        dst.image.dc,
+                        r.left,
+                        r.top,
+                        src.w,
+                        src.h,
+                        Some(src.dc),
+                        0,
+                        0,
+                        SRCCOPY,
+                    )
+                }
+                .map_err(error)
+            };
+            if stage {
+                result = copy(&mut c, &look.stage, bounds);
+                if result.is_ok() && self.cropping() {
+                    guides(&mut c, self, unsafe { GetFocus() } == hwnd);
+                }
+                if self.motion.status.get() == Status::Error {
+                    let alert = self.child(ALERT);
+                    let mut r = RECT::default();
+                    if unsafe {
+                        IsWindowVisible(alert).as_bool() && GetWindowRect(alert, &mut r).is_ok()
+                    } {
+                        let area = layout.at(ALERT);
+                        let stage = layout.at(STAGE);
+                        let bottom = area.bottom - stage.top;
+                        let msg = rect(
+                            area.left - stage.left,
+                            bottom - (r.bottom - r.top),
+                            area.right - stage.left,
+                            bottom,
+                        );
+                        c.panel(
+                            theme::inset(msg, -layout.px(7)),
+                            a.paper,
+                            a.border,
+                            layout.px(6),
+                        );
+                    }
+                }
+                return;
+            }
+            // Status changes only touch the preview. Keep text and footer
+            // work out of the high-frequency path.
+            if dirty == Some(preview) {
+                result = copy(&mut c, &look.preview, preview);
+                badge(&mut c, self, preview);
+                return;
+            }
+            c.fill(dirty.unwrap_or(bounds), a.paper, 0);
+            let footer = layout.at(FOOTER);
+            c.fill(rect(0, footer.top, footer.right, footer.top + 1), a.line, 0);
+            if self.restore.get() {
+                c.text(
+                    RECT {
+                        right: layout.at(SAVE).left,
+                        ..layout.at(RESTORE)
+                    },
+                    "恢复原图标？",
+                    &look.body,
+                    a.ink,
+                    DT_LEFT,
                 );
             }
-            return unsafe { BitBlt(dc, 0, 0, dib.w, dib.h, Some(dib.dc), 0, 0, SRCCOPY) }
-                .map_err(error);
-        }
-
-        let font = self.font.borrow().0;
-        let paper = unsafe { GetSysColor(COLOR_WINDOW) }.swap_bytes() >> 8;
-        let ink = COLORREF(unsafe { GetSysColor(COLOR_WINDOWTEXT) });
-        fill(dc, layout.at(0), paper);
-        if self.prompt.get().is_some() {
-            return Ok(());
-        }
-        let footer = layout.at(FOOTER);
-        fill(
-            dc,
-            rect(0, footer.top, footer.right, footer.top + 1),
-            unsafe { GetSysColor(COLOR_3DFACE) }.swap_bytes() >> 8,
-        );
-        if self.restore.get() {
-            text(dc, layout.at(RESTORE), "恢复原图标？", font, ink, DT_LEFT);
-        }
-        let r = layout.at(PREVIEW);
-        let mut dib = Dib::new(r.right - r.left, r.bottom - r.top)?;
-        let (w, h) = (dib.w, dib.h);
-        let radius = layout.px(8);
-        for (i, p) in dib.pixels().iter_mut().enumerate() {
-            let (x, y) = (i as i32 % w, i as i32 / w);
-            let a = (radius - x.min(w - 1 - x)).max(0);
-            let b = (radius - y.min(h - 1 - y)).max(0);
-            *p = if a * a + b * b > radius * radius {
-                paper
-            } else {
-                mix(
-                    0xff213058,
-                    0xff6395af,
-                    (256 * (x + 2 * y) / (w + 2 * h)) as u32,
-                )
-            };
-        }
-        let side = layout.px(56).min(w.min(h) * 3 / 4);
-        let (x, y) = ((w - side) / 2, (h - side) / 2);
-        sample(
-            &image,
-            crop,
-            &mut dib,
-            rect(x, y, x + side, y + side),
-            0,
-            false,
-        );
-        unsafe { BitBlt(dc, r.left, r.top, w, h, Some(dib.dc), 0, 0, SRCCOPY) }.map_err(error)?;
-        let r = layout.at(PERCENT);
-        let color = if self.editable() {
-            ink
-        } else {
-            COLORREF(unsafe { GetSysColor(COLOR_GRAYTEXT) })
-        };
-        text(dc, r, "缩放", font, color, DT_LEFT);
-        let percent = ((image.w.min(image.h) as f64 / crop.side as f64) * 100.).round() as i32;
-        text(dc, r, &format!("{percent}%"), font, color, DT_RIGHT);
-        Ok(())
+            result = copy(&mut c, &look.preview, preview);
+            badge(&mut c, self, preview);
+            let r = layout.at(PERCENT);
+            let color = if self.editable() { a.muted } else { a.disabled };
+            c.text(r, "缩放", &look.body, color, DT_LEFT);
+            let src = self.image.borrow();
+            let percent =
+                ((src.w.min(src.h) as f64 / self.crop.get().side as f64) * 100.).round() as i32;
+            c.text(r, &format!("{percent}%"), &look.body, color, DT_RIGHT);
+        })?;
+        result
     }
 
     pub fn paint(&self, hwnd: HWND, msg: u32, w: WPARAM) -> LRESULT {
@@ -289,7 +560,7 @@ impl Dialog<'_> {
             } else {
                 HDC(w.0 as _)
             };
-            let result = self.draw(hwnd, dc);
+            let result = self.draw(hwnd, dc, (msg == WM_PAINT).then_some(ps.rcPaint));
             if msg == WM_PAINT {
                 let _ = EndPaint(hwnd, &ps);
             }
@@ -321,6 +592,7 @@ fn preview_does_not_sample_outside_a_one_pixel_crop() -> AppResult<()> {
         rect(0, 0, 16, 16),
         0,
         false,
+        &mut Vec::new(),
     );
     assert!(dib.pixels().iter().all(|&p| p == src.data[4]));
     Ok(())

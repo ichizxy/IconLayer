@@ -4,7 +4,10 @@ use crate::{
     AppResult,
     pixels::{Image, fade},
 };
-use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader, Limits, Rgba, imageops};
+use image::{
+    ColorType, DynamicImage, GenericImageView, ImageDecoder, ImageReader, Limits, Rgba, imageops,
+    metadata::Orientation,
+};
 use std::{
     fs::File,
     io::{Cursor, Read},
@@ -66,6 +69,14 @@ fn decode(bytes: Vec<u8>) -> AppResult<Image> {
         return Err(TOO_LARGE.into());
     }
     let orientation = decoder.orientation().map_err(invalid)?;
+    if orientation == Orientation::NoTransforms
+        && matches!(
+            decoder.color_type(),
+            ColorType::Rgb8 | ColorType::Rgba8 | ColorType::L8 | ColorType::La8
+        )
+    {
+        return Ok(unpack(decoder).map_err(invalid)?);
+    }
     let mut image = DynamicImage::from_decoder(decoder).map_err(invalid)?;
     image.apply_orientation(orientation);
     let rgba = image.into_rgba8();
@@ -76,6 +87,38 @@ fn decode(bytes: Vec<u8>) -> AppResult<Image> {
             .pixels()
             .map(|&Rgba([r, g, b, a])| fade(u32::from_be_bytes([255, r, g, b]), a.into()))
             .collect(),
+    })
+}
+
+// Read common 8-bit pictures straight into the final allocation. Expand
+// backwards so the output can never overwrite an unread source pixel.
+fn unpack(decoder: impl ImageDecoder) -> image::ImageResult<Image> {
+    let (w, h) = decoder.dimensions();
+    let stride = decoder.color_type().bytes_per_pixel() as usize;
+    let count = (w * h) as usize;
+    let mut data = vec![0u32; count];
+    // SAFETY: u32 has no padding or invalid bit patterns. This exclusive
+    // byte view borrows exactly the initialized words, never reallocates
+    // them, and ends before data is accessed as words again.
+    let bytes =
+        unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), count * 4) };
+    decoder.read_image(&mut bytes[..count * stride])?;
+    for i in (0..count).rev() {
+        let (rgb, alpha) = match bytes[i * stride..(i + 1) * stride] {
+            [y] => ([y, y, y], 255),
+            [y, a] => ([y, y, y], a),
+            [r, g, b] => ([r, g, b], 255),
+            [r, g, b, a] => ([r, g, b], a),
+            _ => unreachable!(),
+        };
+        let [r, g, b] = rgb;
+        let px = fade(u32::from_be_bytes([255, r, g, b]), alpha.into());
+        bytes[i * 4..][..4].copy_from_slice(&px.to_ne_bytes());
+    }
+    Ok(Image {
+        w: w as i32,
+        h: h as i32,
+        data,
     })
 }
 

@@ -1,13 +1,25 @@
 //! Modal icon cropper on the surface STA. The tray owner stays enabled and
 //! the full thread queue is pumped throughout; only explicit actions commit.
 use super::{Change, Pending, SIDE, codec};
-use crate::{AppResult, pixels::Image, shell::error, text::Font};
+use crate::{
+    AppResult,
+    pixels::Image,
+    settings::{
+        Design,
+        theme::{self, rect},
+    },
+    shell::error,
+};
 use std::cell::{Cell, RefCell};
+use ui_core::Family;
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::LibraryLoader::GetModuleHandleW,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            SystemServices::{SS_CENTER, SS_NOPREFIX, SS_NOTIFY},
+        },
         UI::{
             Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::IFileOpenDialog,
             WindowsAndMessaging::*,
@@ -18,16 +30,20 @@ use windows::{
 
 mod crop;
 mod layout;
+mod motion;
 mod paint;
 mod picker;
+mod sheet;
 #[cfg(test)]
 mod tests;
 
 use crop::{Crop, Drag};
-use layout::{Layout, rect};
+use layout::Layout;
+use motion::{Motion, Status};
 
 const CLASS: PCWSTR = w!("RustIconLayer.IconEditor");
 const CANVAS: PCWSTR = w!("RustIconLayer.IconEditor.Crop");
+const OVERLAY: PCWSTR = w!("RustIconLayer.IconEditor.Transition");
 const SAVE: i32 = IDOK.0;
 const CANCEL: i32 = IDCANCEL.0;
 const SELECT: i32 = 10;
@@ -38,12 +54,17 @@ const RESTORE: i32 = 14;
 const CLEAN: i32 = 15;
 const CONFIRM: i32 = 16;
 const NOTICE: i32 = 17;
-const CONTROLS: [i32; 10] = [
-    SELECT, STAGE, ZOOM, RESET, RESTORE, CLEAN, NOTICE, CONFIRM, SAVE, CANCEL,
+const DETAIL: i32 = 18;
+const ALERT: i32 = 19;
+const CONTROLS: [i32; 12] = [
+    SELECT, ALERT, STAGE, ZOOM, RESET, RESTORE, CLEAN, NOTICE, DETAIL, CONFIRM, SAVE, CANCEL,
 ];
 const PREVIEW: i32 = 20;
 const PERCENT: i32 = 21;
 const FOOTER: i32 = 22;
+const SHEET: i32 = 23;
+const LAYER: i32 = 24;
+const IMPORT_TIMER: usize = 2;
 // commctrl.h defines TBM_GETPOS as plain WM_USER (not emitted in windows-rs).
 const TBM_GETPOS: u32 = WM_USER;
 
@@ -59,11 +80,23 @@ fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(LPARAM(l))).0 }
 }
 
+fn point(l: LPARAM) -> POINT {
+    POINT {
+        x: l.0 as i16 as i32,
+        y: (l.0 >> 16) as i16 as i32,
+    }
+}
+
 struct Dialog<'a> {
     hwnd: HWND,
     check: &'a dyn Fn() -> AppResult<()>,
     layout: Cell<Layout>,
-    font: RefCell<Font>,
+    look: RefCell<paint::Look>,
+    colors: Cell<theme::Palette>,
+    controls: theme::Controls,
+    motion: Motion,
+    sheet: RefCell<Option<sheet::Sheet>>,
+    sheet_input: sheet::Input,
     customized: bool,
     count: usize,
     prompt: Cell<Option<Prompt>>,
@@ -74,16 +107,18 @@ struct Dialog<'a> {
     drag: Cell<Option<Drag>>,
     wheel: Cell<i32>,
     picker: RefCell<Option<IFileOpenDialog>>,
+    import: RefCell<Option<picker::Import>>,
     result: RefCell<Option<AppResult<Option<Change>>>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Prompt {
     Manual,
     Full,
 }
 
 pub(crate) struct Options<'a> {
+    pub design: Design,
     pub custom: bool,
     pub count: usize,
     pub prepare: &'a dyn Fn(Change) -> AppResult<Pending>,
@@ -114,15 +149,7 @@ pub(crate) fn edit(
 ) -> AppResult<Option<(Pending, bool)>> {
     check()?;
     let layout = Layout::monitor(dpi, anchor, None)?;
-    let dialog = Dialog::open(
-        owner,
-        layout,
-        title,
-        current,
-        options.custom,
-        options.count,
-        check,
-    )?;
+    let dialog = Dialog::open(owner, layout, title, current, &options, check)?;
     // Retain the exact crop while offering cleanup. Neither the edit nor
     // the removal reaches the store until both can be committed together.
     let mut retry = None;
@@ -145,29 +172,8 @@ pub(crate) fn edit(
     Ok(None)
 }
 
-fn font(layout: Layout) -> AppResult<Font> {
-    let font = unsafe {
-        CreateFontW(
-            -layout.px(14),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY,
-            0,
-            w!("Microsoft YaHei UI"),
-        )
-    };
-    if font.is_invalid() {
-        return Err("无法创建图标编辑器字体".into());
-    }
-    Ok(Font(font))
+fn contrast() -> bool {
+    theme::high_contrast() || unsafe { GetSysColor(COLOR_WINDOW) } != 0xffffff
 }
 
 impl<'a> Dialog<'a> {
@@ -176,8 +182,7 @@ impl<'a> Dialog<'a> {
         layout: Layout,
         title: &str,
         current: &Image,
-        customized: bool,
-        count: usize,
+        options: &Options<'_>,
         check: &'a dyn Fn() -> AppResult<()>,
     ) -> AppResult<Box<Self>> {
         if current.w.min(current.h) <= 0
@@ -185,7 +190,8 @@ impl<'a> Dialog<'a> {
         {
             return Err("图标预览不可用".into());
         }
-        let font = font(layout)?;
+        let look = paint::Look::new(layout)?;
+        let contrast = contrast();
         let r = layout.area;
         unsafe {
             InitCommonControlsEx(&INITCOMMONCONTROLSEX {
@@ -197,17 +203,17 @@ impl<'a> Dialog<'a> {
             let instance = GetModuleHandleW(None).map_err(error)?.into();
             let mut class = WNDCLASSW {
                 hInstance: instance,
-                lpszClassName: CLASS,
-                hCursor: LoadCursorW(None, IDC_ARROW).map_err(error)?,
-                lpfnWndProc: Some(dialog_proc),
                 ..Default::default()
             };
-            for stage in [false, true] {
-                if stage {
-                    class.lpszClassName = CANVAS;
-                    class.lpfnWndProc = Some(crop::stage_proc);
-                    class.hCursor = LoadCursorW(None, IDC_SIZEALL).map_err(error)?;
-                }
+            let classes: [(_, WNDPROC, _); 3] = [
+                (CLASS, Some(dialog_proc), IDC_ARROW),
+                (CANVAS, Some(crop::stage_proc), IDC_SIZEALL),
+                (OVERLAY, Some(sheet::overlay_proc), IDC_ARROW),
+            ];
+            for (name, proc, cursor) in classes {
+                class.lpszClassName = name;
+                class.lpfnWndProc = proc;
+                class.hCursor = LoadCursorW(None, cursor).map_err(error)?;
                 if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                     return Err(error(windows::core::Error::from_thread()));
                 }
@@ -227,14 +233,22 @@ impl<'a> Dialog<'a> {
                 None,
             )
             .map_err(error)?;
+            let design = options.design;
+            let controls = theme::Controls::new(hwnd, contrast);
+            controls.set_design(design);
             let dialog = Box::new(Self {
                 hwnd,
                 check,
-                customized,
-                count,
+                customized: options.custom,
+                count: options.count,
                 prompt: Cell::default(),
                 layout: Cell::new(layout),
-                font: RefCell::new(font),
+                look: RefCell::new(look),
+                colors: Cell::new(theme::Palette::styled(design, false, contrast)),
+                controls,
+                motion: Motion::new(contrast, design),
+                sheet: RefCell::default(),
+                sheet_input: sheet::Input::default(),
                 image: RefCell::new(current.clone()),
                 crop: Cell::new(Crop::centered(current)),
                 picked: Cell::default(),
@@ -242,8 +256,10 @@ impl<'a> Dialog<'a> {
                 drag: Cell::default(),
                 wheel: Cell::default(),
                 picker: RefCell::default(),
+                import: RefCell::default(),
                 result: RefCell::default(),
             });
+            dialog.update_caption();
             // Stable until Drop detaches the pointer, including nested Show.
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*dialog as *const Self) as isize);
             for id in CONTROLS {
@@ -259,7 +275,15 @@ impl<'a> Dialog<'a> {
                     RESTORE => (WC_BUTTON, w!("恢复原图"), 0),
                     CLEAN => (WC_BUTTON, w!("清理旧图标"), 0),
                     CONFIRM => (WC_BUTTON, w!("清理"), 0),
-                    NOTICE => (WC_STATIC, w!(""), 0),
+                    NOTICE => (WC_STATIC, w!(""), SS_NOPREFIX.0),
+                    DETAIL => (
+                        WC_STATIC,
+                        w!(
+                            "仅清理已移出桌面的自定义图标。\r\n不删除文件。移回桌面后将使用默认图标。"
+                        ),
+                        SS_NOPREFIX.0,
+                    ),
+                    ALERT => (WC_STATIC, w!(""), SS_NOPREFIX.0 | SS_NOTIFY.0 | SS_CENTER.0),
                     SAVE => (WC_BUTTON, w!("保存"), BS_DEFPUSHBUTTON as u32),
                     _ => (WC_BUTTON, w!("取消"), 0),
                 };
@@ -268,8 +292,9 @@ impl<'a> Dialog<'a> {
                     class,
                     text,
                     WS_CHILD
+                        | WS_CLIPSIBLINGS
                         | WS_VISIBLE
-                        | if id == NOTICE {
+                        | if matches!(id, NOTICE | DETAIL | ALERT) {
                             WINDOW_STYLE(0)
                         } else {
                             WS_TABSTOP
@@ -286,6 +311,23 @@ impl<'a> Dialog<'a> {
                 )
                 .map_err(error)?;
             }
+            // During motion this layer owns hit testing, never keyboard
+            // focus. The native children retain their accessible actions.
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                OVERLAY,
+                None,
+                WS_CHILD,
+                0,
+                0,
+                0,
+                0,
+                Some(hwnd),
+                Some(HMENU(LAYER as _)),
+                Some(instance),
+                None,
+            )
+            .map_err(error)?;
             send(dialog.child(ZOOM), TBM_SETRANGEMAX, 1, 1000);
             send(dialog.child(ZOOM), TBM_SETPAGESIZE, 0, 30);
             dialog.show_prompt(None)?;
@@ -309,12 +351,49 @@ impl<'a> Dialog<'a> {
         unsafe { GetDlgItem(Some(self.hwnd), id) }.unwrap_or_default()
     }
 
+    fn update_caption(&self) {
+        let a = self.colors.get();
+        theme::Palette::styled(a.design, a.design.family() == Family::Deck, a.contrast)
+            .caption(self.hwnd);
+    }
+
+    fn preferences(&self, contrast: bool) {
+        let a = self.colors.get();
+        if contrast || a.contrast {
+            self.colors
+                .set(theme::Palette::styled(a.design, false, contrast));
+            self.look.borrow().forget_samples();
+            // Neither the frozen editor nor its reverse transition should
+            // reintroduce a previous system palette.
+            self.end_transition();
+            self.sheet.take();
+            if contrast != a.contrast {
+                self.update_caption();
+            }
+        }
+        self.controls.preferences(contrast);
+        self.motion.preferences(contrast);
+        if !self.motion.enabled() {
+            self.settle();
+        } else {
+            self.request_animation();
+        }
+        unsafe {
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+
     fn arrange(&self) -> AppResult<()> {
         let layout = self.layout.get();
-        let font = self.font.borrow().0;
         for id in CONTROLS {
             let r = layout.control(id, self.prompt.get(), self.customized);
             let hwnd = self.child(id);
+            let font = self.look.borrow().font(id);
             send(hwnd, WM_SETFONT, font.0 as usize, 0);
             unsafe {
                 SetWindowPos(
@@ -336,8 +415,10 @@ impl<'a> Dialog<'a> {
 
     fn dpi_changed(&self, dpi: u32, suggested: RECT) -> AppResult<()> {
         self.end_drag();
+        self.end_transition();
+        self.sheet.take();
         let layout = Layout::monitor(dpi, POINT::default(), Some(suggested))?;
-        let old = self.font.replace(font(layout)?);
+        let old = self.look.replace(paint::Look::new(layout)?);
         self.layout.set(layout);
         let r = layout.area;
         unsafe {
@@ -360,7 +441,12 @@ impl<'a> Dialog<'a> {
     // A system preview may already include a shortcut badge. Never bake it
     // into a new custom image. A previously saved crop is a clean source.
     fn editable(&self) -> bool {
-        self.prompt.get().is_none() && !self.restore.get() && (self.customized || self.picked.get())
+        self.prompt.get().is_none() && self.cropping() && self.import.borrow().is_none()
+    }
+
+    // Freeze, rather than remove, the current crop during a replacement read.
+    fn cropping(&self) -> bool {
+        !self.restore.get() && (self.customized || self.picked.get())
     }
 
     fn update(&self, crop: Crop) {
@@ -372,22 +458,27 @@ impl<'a> Dialog<'a> {
     // Leave the trackbar thumb alone during its own scroll notifications.
     // Several ticks share one source pixel at high zoom or for small icons.
     fn reflect(&self, crop: Crop) {
-        self.crop.set(crop);
+        let prior = self.crop.replace(crop);
+        if prior.side != crop.side {
+            self.zoom_feedback();
+        }
         let dirty = crop != Crop::centered(&self.image.borrow());
         let editing = self.editable();
+        let loading = self.import.borrow().is_some();
         let save = self.restore.get() || editing && (self.picked.get() || dirty);
         unsafe {
             let _ = EnableWindow(self.child(STAGE), editing);
             let _ = EnableWindow(self.child(ZOOM), editing);
             let _ = EnableWindow(self.child(RESET), editing && dirty);
             let _ = EnableWindow(self.child(SAVE), save);
-            let _ = EnableWindow(self.child(CLEAN), !save);
+            let _ = EnableWindow(self.child(CLEAN), !loading && !save);
+            let _ = EnableWindow(self.child(RESTORE), !loading);
         }
-        invalidate(self.child(STAGE));
-        invalidate(self.hwnd);
+        self.invalidate_samples();
     }
 
     fn reset(&self) {
+        self.status(Status::Idle);
         self.end_drag();
         self.wheel.set(0);
         let next = Crop::centered(&self.image.borrow());
@@ -396,6 +487,7 @@ impl<'a> Dialog<'a> {
 
     fn restore_mode(&self, restore: bool) -> AppResult<()> {
         self.end_drag();
+        self.status(Status::Idle);
         self.restore.set(restore);
         unsafe {
             let _ = ShowWindow(
@@ -426,6 +518,7 @@ impl<'a> Dialog<'a> {
             )
             .map_err(error)?;
             self.update(self.crop.get());
+            invalidate(self.hwnd);
             if IsWindowVisible(self.hwnd).as_bool() {
                 let _ = SetFocus(Some(self.child(if restore { CANCEL } else { RESTORE })));
             }
@@ -435,26 +528,26 @@ impl<'a> Dialog<'a> {
 
     fn show_prompt(&self, prompt: Option<Prompt>) -> AppResult<()> {
         self.end_drag();
+        if self.prompt.get().is_some() || prompt.is_some() {
+            self.begin_transition(prompt);
+        }
         self.prompt.set(prompt);
         self.arrange()?;
         unsafe {
             for id in CONTROLS {
                 let visible = if prompt.is_some() {
-                    matches!(id, NOTICE | CONFIRM | CANCEL)
+                    matches!(id, NOTICE | DETAIL | CONFIRM | CANCEL)
                 } else {
-                    !matches!(id, NOTICE | CONFIRM)
+                    !matches!(id, NOTICE | DETAIL | CONFIRM | ALERT)
                 };
                 let _ = ShowWindow(self.child(id), if visible { SW_SHOWNA } else { SW_HIDE });
             }
             if let Some(reason) = prompt {
                 let (prefix, action) = match reason {
                     Prompt::Manual => ("", w!("清理")),
-                    Prompt::Full => ("自定义图标空间已满。\r\n\r\n", w!("清理并保存")),
+                    Prompt::Full => ("空间已满，", w!("清理并保存")),
                 };
-                let notice = format!(
-                    "{prefix}清理已移出桌面的 {} 个自定义图标？\r\n\r\n不删除文件。移回桌面后将使用默认图标。",
-                    self.count
-                );
+                let notice = format!("{prefix}清理 {} 个旧图标？", self.count);
                 SetWindowTextW(self.child(NOTICE), &HSTRING::from(notice)).map_err(error)?;
                 SetWindowTextW(self.child(CONFIRM), action).map_err(error)?;
                 SetWindowTextW(self.child(CANCEL), w!("返回")).map_err(error)?;
@@ -471,11 +564,15 @@ impl<'a> Dialog<'a> {
             }
         }
         invalidate(self.hwnd);
+        self.animate_transition();
         Ok(())
     }
 
     fn command(&self, id: i32) -> AppResult<()> {
-        if self.done() || self.picker.borrow().is_some() {
+        if self.done()
+            || self.picker.borrow().is_some()
+            || self.import.borrow().is_some() && !matches!(id, SELECT | CANCEL)
+        {
             return Ok(());
         }
         if self.prompt.get().is_some() {
@@ -487,6 +584,7 @@ impl<'a> Dialog<'a> {
             return Ok(());
         }
         match id {
+            ALERT => self.status(Status::Idle),
             CLEAN
                 if self.count > 0
                     && !self.restore.get()
@@ -505,25 +603,8 @@ impl<'a> Dialog<'a> {
             }
             SELECT if !self.restore.get() => {
                 self.end_drag();
-                match self.choose() {
-                    Ok(Some(image)) => {
-                        self.image.replace(image);
-                        self.picked.set(true);
-                        invalidate(self.child(SELECT));
-                        self.reset();
-                        unsafe {
-                            let _ = SetFocus(Some(self.child(STAGE)));
-                        }
-                    }
-                    Err(e) if !self.done() => unsafe {
-                        MessageBoxW(
-                            Some(self.hwnd),
-                            &HSTRING::from(e),
-                            w!("无法使用这张图片"),
-                            MB_ICONWARNING | MB_OK,
-                        );
-                    },
-                    _ => {}
+                if let Err(e) = self.choose() {
+                    self.import_error(e);
                 }
             }
             RESET if self.editable() => {
@@ -546,6 +627,7 @@ impl<'a> Dialog<'a> {
             return;
         }
         self.result.replace(Some(result));
+        self.import.take();
         unsafe {
             if let Some(picker) = self.picker.take() {
                 let _ = picker.Close(ERROR_CANCELLED.to_hresult());
@@ -553,6 +635,37 @@ impl<'a> Dialog<'a> {
             // A synchronous close can arrive inside GetMessageW.
             let _ = PostMessageW(None, WM_NULL, WPARAM(0), LPARAM(0));
         }
+    }
+
+    fn dispatch(&self, msg: &MSG) -> AppResult<()> {
+        unsafe {
+            if msg.hwnd == self.hwnd || IsChild(self.hwnd, msg.hwnd).as_bool() {
+                if self.sheet_input.repeated_press(msg) {
+                    return Ok(());
+                }
+                if self.motion.sheet.get().active()
+                    && msg.message == WM_KEYDOWN
+                    && msg.wParam.0 == VK_TAB.0 as usize
+                {
+                    self.end_transition();
+                }
+                if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
+                    return self.command(CANCEL);
+                }
+                if msg.message == WM_KEYDOWN
+                    && msg.wParam.0 == VK_RETURN.0 as usize
+                    && (msg.hwnd == self.child(STAGE) || msg.hwnd == self.child(ZOOM))
+                {
+                    return self.command(SAVE);
+                }
+                if IsDialogMessageW(self.hwnd, msg).as_bool() {
+                    return Ok(());
+                }
+            }
+            let _ = TranslateMessage(msg);
+            DispatchMessageW(msg);
+        }
+        Ok(())
     }
 
     fn run(&self, owner: HWND) -> AppResult<Option<Change>> {
@@ -567,24 +680,7 @@ impl<'a> Dialog<'a> {
                     }
                     _ => {}
                 }
-                if msg.hwnd == self.hwnd || IsChild(self.hwnd, msg.hwnd).as_bool() {
-                    if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
-                        self.command(CANCEL)?;
-                        continue;
-                    }
-                    if msg.message == WM_KEYDOWN
-                        && msg.wParam.0 == VK_RETURN.0 as usize
-                        && (msg.hwnd == self.child(STAGE) || msg.hwnd == self.child(ZOOM))
-                    {
-                        self.command(SAVE)?;
-                        continue;
-                    }
-                    if IsDialogMessageW(self.hwnd, &msg).as_bool() {
-                        continue;
-                    }
-                }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                self.dispatch(&msg)?;
             }
             if !IsWindow(Some(owner)).as_bool() {
                 return Ok(None);
@@ -600,6 +696,7 @@ impl<'a> Dialog<'a> {
 
 impl Drop for Dialog<'_> {
     fn drop(&mut self) {
+        self.controls.stop();
         unsafe {
             if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) == (self as *const Self) as isize {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -617,7 +714,27 @@ unsafe fn dialog<'a>(hwnd: HWND) -> Option<&'a Dialog<'a>> {
 unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if let Some(d) = dialog(hwnd) {
+            if d.controls.message(msg, w) {
+                d.animate();
+                return LRESULT(0);
+            }
             let action = match msg {
+                WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                    d.preferences(contrast());
+                    return DefWindowProcW(hwnd, msg, w, l);
+                }
+                WM_SIZE if w.0 == SIZE_MINIMIZED as usize => {
+                    d.settle();
+                    return DefWindowProcW(hwnd, msg, w, l);
+                }
+                WM_SHOWWINDOW if w.0 == 0 => {
+                    d.settle();
+                    return DefWindowProcW(hwnd, msg, w, l);
+                }
+                WM_SHOWWINDOW | WM_SIZE => {
+                    d.request_animation();
+                    return DefWindowProcW(hwnd, msg, w, l);
+                }
                 WM_CLOSE => {
                     d.finish(Ok(None));
                     Ok(())
@@ -628,6 +745,12 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     return DefWindowProcW(hwnd, msg, w, l);
                 }
                 WM_TIMER if w.0 == 1 => (d.check)(),
+                WM_TIMER if w.0 == IMPORT_TIMER => {
+                    if let Err(e) = d.poll_import() {
+                        d.import_error(e);
+                    }
+                    Ok(())
+                }
                 WM_DPICHANGED if l.0 != 0 => {
                     d.dpi_changed((w.0 & 0xffff) as u32, *(l.0 as *const RECT))
                 }
@@ -644,6 +767,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     Ok(())
                 }
                 WM_HSCROLL if HWND(l.0 as _) == d.child(ZOOM) && d.editable() => {
+                    d.status(Status::Idle);
                     d.end_drag();
                     let tick = send(d.child(ZOOM), TBM_GETPOS, 0, 0) as i32;
                     let next = d.crop.get().at_slider(&d.image.borrow(), tick);
@@ -651,10 +775,29 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     Ok(())
                 }
                 WM_ERASEBKGND => return LRESULT(1),
-                WM_CTLCOLORSTATIC if HWND(l.0 as _) == d.child(NOTICE) => {
-                    SetBkColor(HDC(w.0 as _), COLORREF(GetSysColor(COLOR_WINDOW)));
-                    SetTextColor(HDC(w.0 as _), COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-                    return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+                WM_CTLCOLORSTATIC => {
+                    let id = GetDlgCtrlID(HWND(l.0 as _));
+                    if !matches!(id, NOTICE | DETAIL | ALERT) {
+                        return DefWindowProcW(hwnd, msg, w, l);
+                    }
+                    let a = d.colors.get();
+                    let ink = match id {
+                        DETAIL => a.muted,
+                        ALERT => a.error,
+                        _ => a.ink,
+                    };
+                    let dc = HDC(w.0 as _);
+                    SetBkColor(dc, theme::rgb(a.paper));
+                    SetTextColor(dc, theme::rgb(ink));
+                    SetDCBrushColor(dc, theme::rgb(a.paper));
+                    return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+                }
+                WM_PRINT if l.0 & PRF_CHILDREN as isize != 0 && w.0 != 0 => {
+                    // DefWindowProc prints overlapping children front-to-back
+                    // without WS_CLIPSIBLINGS. Restore the real front layer.
+                    let result = DefWindowProcW(hwnd, msg, w, l);
+                    d.print_front(HDC(w.0 as _), l.0 & PRF_NONCLIENT as isize != 0);
+                    return result;
                 }
                 WM_PAINT | WM_PRINTCLIENT => return d.paint(hwnd, msg, w),
                 _ => return DefWindowProcW(hwnd, msg, w, l),

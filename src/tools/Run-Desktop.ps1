@@ -53,11 +53,17 @@ try {
         Pin-Directory $root
         [void][IO.Directory]::CreateDirectory($target)
         Pin-Directory $target
-        [void][IO.Directory]::CreateDirectory("$target\debug")
-        Pin-Directory "$target\debug"
-        $source = "$target\debug\icon-layer.exe"
+        $buildDir = "$target\debug"
+        $buildFlags = @()
+        if ($Daily) {
+            $buildDir = "$target\release"
+            $buildFlags = @('--release')
+        }
+        [void][IO.Directory]::CreateDirectory($buildDir)
+        Pin-Directory $buildDir
+        $source = "$buildDir\icon-layer.exe"
         if (Test-Path -LiteralPath $source) { Assert-Plain $source }
-        & cargo build --locked --manifest-path src/Cargo.toml --target-dir target --bin icon-layer
+        & cargo build @buildFlags --locked --manifest-path src/Cargo.toml --target-dir target --bin icon-layer
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         Assert-Plain $source
         [void][IO.Directory]::CreateDirectory($stage)
@@ -68,7 +74,7 @@ try {
         throw "Expected an independent file: $exe"
     }
     if (!$Restore) {
-        # Cargo hard-links the debug binary. Publish only a complete, fresh copy.
+        # Cargo hard-links the binary. Publish only a complete, fresh copy.
         $tmp = "$stage\$([IO.Path]::GetRandomFileName())"
         [IO.File]::Copy($source, $tmp, $false)
         try {

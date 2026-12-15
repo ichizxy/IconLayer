@@ -435,9 +435,9 @@ fn fill_gaps(
     grids: &[Grid],
     cells: &mut [Cell],
     taken: &mut Occupancy,
-    gaps: Vec<(usize, Point, Option<usize>)>,
+    gaps: &[(usize, Point, Option<usize>)],
 ) {
-    for (id, p, preferred) in gaps {
+    for &(id, p, preferred) in gaps {
         let cell = slots(grids)
             .filter(|cell| taken.vacant(grids, cell))
             .min_by_key(|&cell| {
@@ -490,7 +490,7 @@ impl Desktop {
         }
         self.cancel();
         self.pack(order);
-        self.remember_visible();
+        self.remember_arrangement(order);
         self.sync_board();
         Ok(())
     }
@@ -585,6 +585,11 @@ impl Desktop {
         let mut seen = BTreeSet::new();
         if next.native.is_none() {
             next.homes.fill(None);
+            // Measurement used listing order, before surviving homes were
+            // available. Validate a one-shot sort on the final projection.
+            if !self.view.auto && !next.view.auto {
+                next.view.sort = next.view.sort.or(self.view.sort);
+            }
         }
         let retry_spills = !self.created_spills.is_empty() && next.auto_packs();
         for (id, old) in previous.iter().copied().enumerate() {
@@ -935,7 +940,12 @@ impl Desktop {
                 .unwrap_or_else(|| (center(&self.grids, cells[id]), None));
             gaps.push((id, point, preferred));
         }
-        fill_gaps(&self.grids, &mut cells, &mut taken, gaps);
+        fill_gaps(&self.grids, &mut cells, &mut taken, &gaps);
+        let replay = !gaps.is_empty()
+            && self.native.is_none()
+            && !self.view.auto
+            && self.view.sort.is_some()
+            && self.homes.iter().all(Option::is_some);
         {
             let mut available = slots(&self.grids);
             for (id, home) in self.homes.iter_mut().enumerate() {
@@ -950,6 +960,20 @@ impl Desktop {
             }
         }
         self.replace_cells(cells);
+        // A different row count or a missing screen can force a fallback
+        // through an otherwise sorted column. Replay only the confirmed
+        // order, never a fresh sort after a rename or an addition.
+        if replay {
+            let mut order = self.sorted();
+            if order == self.priority {
+                let mut affected = vec![false; self.grids.len()];
+                for (id, ..) in gaps {
+                    affected[self.cells[id].screen] = true;
+                }
+                order.retain(|&id| affected[self.cells[id].screen]);
+                self.pack(&order);
+            }
+        }
         self.update_order();
     }
 
@@ -1395,7 +1419,7 @@ impl Desktop {
                 gaps.push((i, self.center(cell), Some(cell.screen)));
             }
         }
-        fill_gaps(&self.grids, &mut cells, &mut taken, gaps);
+        fill_gaps(&self.grids, &mut cells, &mut taken, &gaps);
         cells
     }
 }

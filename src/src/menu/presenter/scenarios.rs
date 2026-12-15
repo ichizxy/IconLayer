@@ -751,7 +751,7 @@ pub(super) fn run(owner: HWND, dir: &Path) -> AppResult<()> {
 #[test]
 #[ignore = "captures generated menus and checks process handle counts; run alone"]
 fn private_materials() -> AppResult<()> {
-    use crate::settings::{self, MenuMaterial, Preferences};
+    use crate::settings::{self, Design, MenuMaterial, Preferences};
     crate::fixture::project_target()?;
     settings::private_session(|owner| {
         let dir = crate::fixture::fresh_dir("menu-materials")?;
@@ -776,34 +776,51 @@ fn private_materials() -> AppResult<()> {
         };
         let rows = sample();
         let prefs = settings::Session::fixture(dir.clone());
-        for material in [
-            MenuMaterial::Default,
-            MenuMaterial::Cloud,
-            MenuMaterial::Acrylic,
-            MenuMaterial::Glass,
-        ] {
-            prefs.commit(Preferences {
-                material,
-                ..Default::default()
-            })?;
-            let reopened = settings::Session::fixture(dir.clone());
-            reopened.in_menu(|| -> AppResult<()> {
-                for (style, name) in [(Style::Builtin, "day"), (Style::Custom, "night")] {
-                    let mut menu = Session::open(owner, at, &rows, style)?;
-                    ensure!(menu.skin.material == material);
-                    for key in [VK_HOME, VK_DOWN, VK_DOWN] {
-                        ensure!(menu.press_key(&|| true, key)? == Continue(()));
+        for design in Design::ALL {
+            let output = if design == Design::Island {
+                dir.clone()
+            } else {
+                let path = dir.join(format!("{design:?}"));
+                std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+                path
+            };
+            for material in [
+                MenuMaterial::Default,
+                MenuMaterial::Cloud,
+                MenuMaterial::Acrylic,
+                MenuMaterial::Glass,
+            ] {
+                prefs.commit(Preferences {
+                    design,
+                    material,
+                    ..Default::default()
+                })?;
+                let reopened = settings::Session::fixture(dir.clone());
+                reopened.in_menu(|| -> AppResult<()> {
+                    for (style, name) in [(Style::Builtin, "day"), (Style::Custom, "night")] {
+                        let mut menu = Session::open(owner, at, &rows, style)?;
+                        ensure!(menu.skin.material == material);
+                        let face = style.face(design, material);
+                        ensure!(menu.skin.radius == menu.skin.scale.px(face.radius));
+                        for key in [VK_HOME, VK_DOWN, VK_DOWN] {
+                            ensure!(menu.press_key(&|| true, key)? == Continue(()));
+                        }
+                        ensure!(menu.stack[0].panel.selected == Some(4));
+                        capture(&menu, &output.join(format!("{name}-{material:?}.png")))?;
+                        ensure!(menu.press_key(&|| true, VK_RIGHT)? == Continue(()));
+                        inspect(&menu.stack[0], true)?;
+                        capture(
+                            &menu,
+                            &output.join(format!("{name}-{material:?}-child.png")),
+                        )?;
+                        ensure!(menu.press_key(&|| true, VK_RETURN)? == Break(Some(3)));
                     }
-                    ensure!(menu.stack[0].panel.selected == Some(4));
-                    capture(&menu, &dir.join(format!("{name}-{material:?}.png")))?;
-                    ensure!(menu.press_key(&|| true, VK_RIGHT)? == Continue(()));
-                    inspect(&menu.stack[0], true)?;
-                    capture(&menu, &dir.join(format!("{name}-{material:?}-child.png")))?;
-                    ensure!(menu.press_key(&|| true, VK_RETURN)? == Break(Some(3)));
-                }
-                Ok(())
-            })?;
-            ensure!(settings::menu_material() == MenuMaterial::Default);
+                    Ok(())
+                })?;
+                ensure!(settings::menu_material() == MenuMaterial::Default);
+                ensure!(settings::menu_design() == Design::Island);
+            }
+            println!("materials={design:?}, day/night, keyboard -- selection, submenu, MSAA");
         }
         prefs.in_menu(|| {
             for (high, name) in [(true, "contrast"), (false, "no-dwm")] {

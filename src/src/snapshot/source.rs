@@ -296,6 +296,55 @@ impl Source {
         self.read_from(|root, settings, hints| enumerate(root, settings, hints, Some(previous)))
     }
 
+    // A plain filesystem catalog has no independent Shell labels or virtual
+    // members to discover. Compare it without allocating a second listing.
+    // Unknown, hidden, redirected or ambiguous entries take the normal path.
+    pub(crate) fn unchanged(&self, rows: &[Entry], recent_hint: bool) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+
+        if self.layer || !self.supplied.is_empty() || self.incomplete() {
+            return false;
+        }
+        let estimate = rows.len().div_ceil(self.roots().count());
+        let mut wide = Vec::new();
+        let mut seen = 0;
+        for root in self.roots() {
+            let Ok(lease) = root.lock_directory() else {
+                return false;
+            };
+            let Some(mut files) = inventory::children_wide(root, estimate) else {
+                return false;
+            };
+            for row in rows {
+                let path = Path::new(&row.item.source);
+                if path.parent().map(Path::as_os_str) != Some(root.source.as_os_str()) {
+                    continue;
+                }
+                let (Some(leaf), Some(version)) = (path.file_name(), row.version) else {
+                    return false;
+                };
+                wide.clear();
+                wide.extend(leaf.encode_wide());
+                if !version.local()
+                    || version.is_directory()
+                    || files.remove(&wide) != Some(version)
+                    || row.parsing != row.item.source
+                    || leaf.to_string_lossy() != row.item.name
+                    // Only a duplicate Shell hint can use the recent sweep.
+                    // It never postpones the next by-name hard-link check.
+                    || (!recent_hint && !inventory::single_unchanged(&lease, &wide, &version))
+                {
+                    return false;
+                }
+                seen += 1;
+            }
+            if !files.is_empty() || !root.valid() {
+                return false;
+            }
+        }
+        seen == rows.len()
+    }
+
     fn read_from(
         &mut self,
         enumerate: impl Fn(&Bound, Visibility, &HashMap<OsString, Entry>) -> AppResult<Vec<Entry>>,
@@ -521,7 +570,7 @@ fn resolve(
                 && v.attributes == attributes
                 && Some(*v) == batch
                 && hint.and_then(|row| row.version).is_none_or(|s| s == *v)
-                && inventory::single_unchanged(lease, leaf, v)
+                && inventory::single_unchanged(lease, &HSTRING::from(leaf), v)
         })
         .or_else(|| stamp(&source));
     let attributes = version.map_or(attributes, |v| v.attributes);
@@ -573,6 +622,52 @@ mod tests {
         assert_eq!(v.label(raw, Some("季度"), false), "季度.txt");
         assert_eq!(v.label(OsStr::new("程序.lnk"), Some("程序"), false), "程序");
         assert_eq!(v.label(OsStr::new("Folder"), Some("目录"), true), "目录");
+    }
+
+    #[test]
+    fn sweeps_keep_exact_leaf_names_across_buffers_and_origins() -> AppResult<()> {
+        crate::check::isolate();
+        let dir = fixture::fresh_dir("sync")?;
+        let primary = dir.join("primary");
+        let public = dir.join("public");
+        fs::create_dir(&primary).unwrap();
+        fs::create_dir(&public).unwrap();
+        for path in [
+            primary.join("图片🎨-e\u{301}.txt"),
+            primary.join("图片🎨-é.txt"),
+            primary.join("x"),
+            public.join("x"),
+        ] {
+            fs::write(path, b"same").unwrap();
+        }
+        let mut source = Source::isolated(&primary, &public, vec![])?;
+        let mut rows = source.read();
+        assert_eq!(rows.len(), 4);
+        rows.sort_by_key(|r| std::cmp::Reverse(r.item.name.len()));
+        let mut by_name = true;
+        for root in source.roots() {
+            let Some(files) = inventory::read(root) else {
+                assert!(!source.unchanged(&rows, true));
+                return Ok(());
+            };
+            let lease = root.lock_directory()?;
+            for (name, stamp) in files {
+                if !stamp.is_directory() {
+                    by_name &= inventory::single_unchanged(&lease, &HSTRING::from(&name), &stamp);
+                }
+            }
+        }
+        assert!(source.unchanged(&rows, true));
+        assert_eq!(source.unchanged(&rows, false), by_name);
+        let mut duplicate = rows.clone();
+        duplicate[1] = duplicate[0].clone();
+        assert!(!source.unchanged(&duplicate, true));
+        let path = primary.join("x");
+        fs::rename(&path, dir.join("previous")).unwrap();
+        fs::write(&path, b"same").unwrap();
+        assert!(!source.unchanged(&rows, true));
+        assert!(!source.unchanged(&rows, false));
+        Ok(())
     }
 
     #[test]

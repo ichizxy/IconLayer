@@ -1,31 +1,56 @@
 //! The board owns placement, animation and interaction; this is a projection
 //! of those exact physical pixels, not a second layout or another window.
 use super::{
-    AppResult, Contrast, Frame, HashMap, Image, Images, Layer, Paint, Rect, Scene, fade,
+    AppResult, Canvas, Contrast, Frame, HashMap, Image, Images, Layer, Paint, Rect, Scene, fade,
     intersection, over, text,
 };
 use crate::{
     model::{
         Desktop,
-        board::{Hint, HintKind, PanelFrame, Part, Slot},
+        board::{Contact, Hint, HintKind, PanelFrame, Part, Slot, Transfer},
     },
     shelf::{Header, Layout, Material, Style},
 };
-use std::ops::Range;
+use std::{cell::Cell, ops::Range};
+#[cfg(test)]
+use ui_core::Design;
+use ui_core::material::{Foreground, Surface};
 
 mod chrome;
+mod design;
+mod frost;
+mod liquid;
+mod palette;
 mod surface;
 #[cfg(test)]
 mod tests;
 mod typography;
 
-use surface::{Palette, dp, h, inset, rect, round, w};
+use palette::Palette;
+use surface::{dp, h, inset, rect, round, w};
 use typography::Type;
 
 struct Panel {
     frame: PanelFrame,
+    colors: Palette,
+    surface: Surface,
     items: Range<usize>,
+    // None: changing or uncached. Empty: admit on the next whole-pane paint.
+    // Retain only the foreground; even on a hit, reapply light and contours.
+    foreground: Cell<Option<Vec<u32>>>,
 }
+
+impl Panel {
+    fn extent(&self) -> Rect {
+        let body = self.surface.footprint();
+        self.frame
+            .paint
+            .transfer
+            .map_or(body, |s| super::enclosing(body, s.bounds))
+    }
+}
+
+const FOREGROUND_PIXELS: usize = 2 << 20; // 8 MiB per live canvas.
 
 #[derive(Default)]
 pub(super) struct Projection {
@@ -34,9 +59,17 @@ pub(super) struct Projection {
     pub(super) start: usize,
     layers: Vec<Panel>,
     hint: Option<Hint>,
+    contact: Option<Contact>,
+    pressed: Option<usize>,
 }
 
 impl Projection {
+    pub(super) fn glass(&self, bounds: Rect) -> impl Iterator<Item = Rect> + '_ {
+        self.layers
+            .iter()
+            .filter_map(move |p| p.surface.filter_bounds()?.intersection(bounds))
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.layers.is_empty()
     }
@@ -45,6 +78,7 @@ impl Projection {
         desktop: &Desktop,
         frames: &mut Vec<Frame>,
         editing: Option<usize>,
+        contrast: Option<Contrast>,
     ) -> Self {
         let board = &desktop.board;
         if !board.enabled() || !desktop.view().visible {
@@ -61,7 +95,7 @@ impl Projection {
         let mut layers = Vec::with_capacity(board.frames().len());
         for panel in board.frames() {
             let from = frames.len();
-            for s in &panel.slots {
+            for s in panel.artwork() {
                 let f = items.remove(&s.id).unwrap_or_else(|| Frame {
                     id: s.id,
                     dpi: s.dpi,
@@ -85,21 +119,30 @@ impl Projection {
                 });
                 frames.push(f);
             }
+            let colors = Palette::for_panel(panel, contrast);
             layers.push(Panel {
                 frame: panel.clone(),
+                colors,
+                surface: colors.surface(panel),
                 items: from..frames.len(),
+                foreground: Cell::default(),
             });
         }
         Self {
             start,
             layers,
             hint: board.hint().copied(),
+            contact: board.contact(),
+            pressed: desktop.pressed().filter(|_| {
+                !desktop.dragging()
+                    && board
+                        .design()
+                        .resolve(ui_core::Role::Panel, Default::default())
+                        .material
+                        .is_glass()
+            }),
         }
     }
-}
-
-fn extent(f: &PanelFrame) -> Rect {
-    inset(f.bounds, -surface::penumbra(f))
 }
 
 // Only a changed stack needs identity matching (at most 128 panels). Repainting
@@ -113,7 +156,7 @@ fn restack(
 ) {
     let mut kept = Vec::new();
     for x in before {
-        let footprint = extent(&x.frame);
+        let footprint = x.extent();
         let Some((index, y)) = after
             .iter()
             .enumerate()
@@ -124,7 +167,7 @@ fn restack(
         };
         if !unchanged(x, y) {
             include(footprint);
-            include(extent(&y.frame));
+            include(y.extent());
             continue;
         }
         for &(previous, area) in &kept {
@@ -138,20 +181,43 @@ fn restack(
     }
     for y in after {
         if !before.iter().any(|x| x.frame.id == y.frame.id) {
-            include(extent(&y.frame));
+            include(y.extent());
         }
     }
 }
 
 pub(super) fn damage(old: &Scene, new: &Scene, include: &mut impl FnMut(Rect)) {
     let (a, b) = (&old.panels, &new.panels);
+    if a.contact != b.contact {
+        for c in [a.contact, b.contact].into_iter().flatten() {
+            include(liquid::area(c));
+        }
+    }
     let mut hint_changed = a.hint != b.hint;
+    // Scene::damage has already checked global inputs (font, cut, contrast).
+    // Move the pixels only across the exact same match that skips UI damage.
+    let budget = Cell::new(FOREGROUND_PIXELS);
     let unchanged = |x: &Panel, y: &Panel| {
-        x.frame == y.frame
+        let same = x.frame == y.frame
+            && (a.pressed == b.pressed
+                || !x
+                    .frame
+                    .artwork()
+                    .any(|s| Some(s.id) == a.pressed || Some(s.id) == b.pressed))
             && old.frames[x.items.clone()] == new.frames[y.items.clone()]
             && old.textures[x.items.clone()] == new.textures[y.items.clone()]
             && (old.focused == new.focused
-                || !old.frames[x.items.clone()].iter().any(|f| f.focused))
+                || !old.frames[x.items.clone()].iter().any(|f| f.focused));
+        if same && new.wallpaper.is_some() {
+            let f = &y.frame;
+            let pixels = (w(f.bounds) as usize).saturating_mul(h(f.bounds) as usize);
+            if pixels <= budget.get() && y.surface.filter_bounds().is_some() {
+                budget.set(budget.get() - pixels);
+                y.foreground
+                    .set(Some(x.foreground.take().unwrap_or_default()));
+            }
+        }
+        same
     };
     // Keep ordinary animation and pointer motion allocation-free. The common
     // prefix stays below every panel in the suffix, even across a raise.
@@ -166,8 +232,8 @@ pub(super) fn damage(old: &Scene, new: &Scene, include: &mut impl FnMut(Rect)) {
         if let (Some(x), Some(y)) = pair
             && x.frame.id == y.frame.id
         {
-            include(extent(&x.frame));
-            include(extent(&y.frame));
+            include(x.extent());
+            include(y.extent());
         } else {
             restack(&a.layers[i..], &b.layers[i..], unchanged, include);
             break;
@@ -192,73 +258,140 @@ pub(super) struct Cache {
     // Reused, patch-sized foreground. Applying the contour *after* painting
     // clips labels, selection and entering content to the same rounded shape.
     scratch: Vec<u32>,
+    // Vertical mix of the filtered texels for one live scanline.
+    light_row: Vec<u64>,
 }
 
-impl Cache {
-    pub(super) fn paint(
+impl Canvas {
+    pub(super) fn paint_panels(
         &mut self,
-        out: &mut Paint<'_>,
         scene: &Scene,
         images: &Images,
+        clip: Rect,
     ) -> AppResult<()> {
         if scene.panels.is_empty() {
             return Ok(());
         }
-        self.text.select(&scene.font);
+        self.containers.text.select(&scene.font);
+        let source = if self.preview.is_some() {
+            Some(surface::Source::Preview)
+        } else {
+            scene.wallpaper.as_deref().map(surface::Source::Live)
+        };
+        let mut scratch = std::mem::take(&mut self.containers.scratch);
         for panel in &scene.panels.layers {
             let f = &panel.frame;
-            let Some(area) = intersection(extent(f), out.clip) else {
-                continue;
-            };
-            let colors = Palette::new(f.style, scene.contrast);
-            let inside = intersection(f.bounds, area).unwrap_or_default();
-            self.scratch
-                .resize(w(inside) as usize * h(inside) as usize, 0);
-            let mut layer = Paint {
-                data: &mut self.scratch,
-                clip: inside,
-                area: inside,
-            };
-            if inside != Rect::default() {
-                surface::base(&mut layer, f, colors);
-                chrome::header(&mut layer, &mut self.text, f, colors)?;
-                if let Some(content) = intersection(f.content, inside) {
-                    layer.clip = content;
-                    if f.total == 0 && !f.collapsed {
-                        chrome::empty(&mut layer, &mut self.text, f, colors)?;
+            if let Some(patch) = panel.surface.clip(clip) {
+                let inside = patch.face.unwrap_or_default();
+                let mut retained = panel.foreground.take();
+                let (data, bounds, reuse) = match retained.as_mut() {
+                    Some(data) if !data.is_empty() => (data, f.bounds, true),
+                    Some(data) if inside == f.bounds => (data, inside, false),
+                    _ => (&mut scratch, inside, false),
+                };
+                if !reuse {
+                    data.clear();
+                    data.resize(w(inside) as usize * h(inside) as usize, 0);
+                    if patch.face.is_some() {
+                        let mut layer = Paint {
+                            data,
+                            clip: inside,
+                            area: bounds,
+                        };
+                        self.containers
+                            .foreground(&mut layer, panel, scene, images)?;
                     }
-                    let content_layer = Content {
-                        panel: f,
-                        colors,
-                        scene,
-                        images,
-                    };
-                    for (slot, frame) in f.slots.iter().zip(&scene.frames[panel.items.clone()]) {
-                        if slot.alpha != 0
-                            && (intersection(slot.bounds, content).is_some()
-                                || intersection(slot.icon, content).is_some()
-                                || slot
-                                    .label
-                                    .is_some_and(|r| intersection(r, content).is_some()))
-                        {
-                            content_layer.item(&mut layer, &mut self.text, slot, frame)?;
-                        }
-                    }
-                    layer.clip = inside;
                 }
-                if let Some(r) = f.scroll {
-                    round(
-                        &mut layer,
-                        r,
-                        h(r).min(w(r)) / 2,
-                        fade(colors.ink, 95 + u32::from(f.heat) / 3),
-                    );
+                patch.draw(
+                    self,
+                    source,
+                    Foreground {
+                        bounds,
+                        pixels: data,
+                    },
+                );
+                panel.foreground.set(retained);
+            }
+            if let Some(t) = f.paint.transfer.filter(|_| scene.contrast.is_none()) {
+                let mut out = Paint {
+                    data: self.dib.pixels(),
+                    area: self.bounds,
+                    clip,
+                };
+                liquid::transfer(&mut out, &mut self.containers.text, f, t)?;
+            }
+        }
+        self.containers.scratch = scratch;
+        let mut out = Paint {
+            data: self.dib.pixels(),
+            area: self.bounds,
+            clip,
+        };
+        if let Some(hint) = scene.panels.hint {
+            chrome::hint(&mut out, &mut self.containers.text, scene, hint)?;
+        }
+        if let Some(c) = scene.panels.contact
+            && scene.contrast.is_none()
+            && scene.panels.hint.is_none_or(|h| h.ghost.is_none())
+        {
+            liquid::neck(&mut out, c, None);
+        }
+        Ok(())
+    }
+}
+
+impl Cache {
+    fn foreground(
+        &mut self,
+        layer: &mut Paint<'_>,
+        panel: &Panel,
+        scene: &Scene,
+        images: &Images,
+    ) -> AppResult<()> {
+        let inside = layer.clip;
+        let f = &panel.frame;
+        let colors = panel.colors;
+        chrome::header(layer, &mut self.text, f, colors)?;
+        if let Some(content) = intersection(f.content, inside) {
+            layer.clip = content;
+            design::grid(layer, f, colors);
+            if colors.glass.is_some() {
+                frost::lens(layer, f, colors);
+            }
+            if f.paint.empty != 0 {
+                chrome::empty(layer, &mut self.text, f, colors, f.paint.empty.into())?;
+            }
+            let content_layer = Content {
+                panel: f,
+                colors,
+                scene,
+                images,
+            };
+            let slots = f.artwork();
+            for (index, (slot, frame)) in slots.zip(&scene.frames[panel.items.clone()]).enumerate()
+            {
+                if slot.alpha != 0
+                    && (intersection(
+                        if colors.glass.is_some() {
+                            frost::footprint(f, slot)
+                        } else {
+                            slot.bounds
+                        },
+                        content,
+                    )
+                    .is_some()
+                        || intersection(slot.icon, content).is_some()
+                        || slot
+                            .label
+                            .is_some_and(|r| intersection(r, content).is_some()))
+                {
+                    content_layer.item(layer, &mut self.text, slot, frame, index)?;
                 }
             }
-            surface::composite(out, &layer, area, f, colors);
+            layer.clip = inside;
         }
-        if let Some(hint) = scene.panels.hint {
-            chrome::hint(out, &mut self.text, scene, hint)?;
+        if let Some(r) = f.scroll {
+            design::thumb(layer, f, colors, r);
         }
         Ok(())
     }
@@ -278,6 +411,7 @@ impl Content<'_> {
         text: &mut typography::Cache,
         slot: &Slot,
         f: &Frame,
+        index: usize,
     ) -> AppResult<()> {
         let Self {
             panel,
@@ -285,11 +419,24 @@ impl Content<'_> {
             scene,
             images,
         } = *self;
-        let alpha = u32::from(slot.alpha);
+        // In high contrast switch the artwork atomically at the same
+        // threshold as hit testing; don't dilute the user's contrast pair.
+        let alpha = if colors.high.is_some() {
+            if slot.alpha < 128 {
+                return Ok(());
+            }
+            255
+        } else {
+            u32::from(slot.alpha)
+        };
         let focus = f.focused && scene.focused;
         let mark = f.selected || f.hot || focus;
-        if mark {
-            let radius = dp(slot.dpi, 10);
+        let (icon, label) = design::cell(out, panel, colors, slot, alpha, mark);
+        if colors.glass.is_some() && (mark || scene.panels.pressed == Some(slot.id)) {
+            let pressed = scene.panels.pressed == Some(slot.id);
+            frost::mark(out, panel, colors, slot, f.selected, focus, pressed);
+        } else if mark {
+            let radius = design::radius(panel);
             let r = slot.bounds;
             let fill = if let Some(c) = scene.contrast {
                 if f.selected { c.highlight } else { c.window }
@@ -327,13 +474,15 @@ impl Content<'_> {
             );
         }
         let image = images.peek(slot.id, slot.image_size);
-        let opacity = if scene.cut.contains(&slot.id) {
-            alpha * 107 / 255
+        let opacity = if scene.is_cut(slot.id) { 107 } else { 255 };
+        if colors.glass.is_some()
+            && let Some(face) = frost::turn(panel, index)
+        {
+            face.draw(out, image, opacity);
         } else {
-            alpha
-        };
-        surface::icon(out, image, slot.icon, opacity);
-        if let Some(r) = slot.label
+            surface::icon(out, image, icon, alpha * opacity / 255);
+        }
+        if let Some(r) = label
             && let Some(name) = f.lines.first()
         {
             let list = panel.style.layout == Layout::List;
@@ -342,12 +491,21 @@ impl Content<'_> {
                 _ => colors.text(colors.ink),
             };
             let ty = Type::new(dp(slot.dpi, panel.style.font_size), ink);
+            // Keep captions on their baselines and never superimpose two names.
+            let alpha = if panel.paint.closed != 0 || !panel.paint.slots.is_empty() {
+                (alpha * 2).saturating_sub(255)
+            } else {
+                alpha
+            };
+            if alpha == 0 {
+                return Ok(());
+            }
             text.draw(
                 out,
                 r,
                 name,
                 Type {
-                    left: list,
+                    center: if list { 0 } else { 255 },
                     alpha,
                     ..ty
                 },

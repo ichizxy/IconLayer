@@ -14,7 +14,7 @@ use crate::{
     snapshot::{self, Bound},
 };
 pub use checks::check;
-pub(crate) use clipboard::acknowledge_recycle;
+pub(crate) use clipboard::{acknowledge_recycle, cut_ids};
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
@@ -44,6 +44,11 @@ pub struct Outcome {
     // Failed moves with a verified copy are still disk mutations.
     pub copied_only: usize,
     pub uncertain: usize,
+    pub skipped: usize,
+    pub unattempted: usize,
+    // A provider cancelled an attempted item without a side effect.
+    // The batch can also be cancelled before dispatch or after a mutation.
+    pub interrupted: usize,
     pub cancelled: bool,
 }
 
@@ -57,11 +62,33 @@ enum ResultItem {
     Cancelled,
     Failed,
     Uncertain,
+    Skipped,
+    Unattempted,
 }
 
 impl Outcome {
     pub(crate) fn changed(&self) -> bool {
         self.completed + self.uncertain + self.copied_only > 0
+    }
+
+    pub(crate) fn needs_report(&self) -> bool {
+        self.failed + self.uncertain + self.skipped > 0 || (self.cancelled && self.completed > 0)
+    }
+
+    // Start with an untouched batch. A stopped loop need not reconstruct
+    // the suffix, which is distinct from the subset safe to retry.
+    fn batch(count: usize) -> Self {
+        Self {
+            unattempted: count,
+            ..Self::default()
+        }
+    }
+
+    fn cancelled(count: usize) -> Self {
+        Self {
+            cancelled: true,
+            ..Self::batch(count)
+        }
     }
 
     fn done(n: usize) -> Self {
@@ -72,12 +99,17 @@ impl Outcome {
     }
     fn add(&mut self, result: ResultItem) {
         match result {
+            ResultItem::Unattempted => return,
+            ResultItem::Skipped => self.skipped += 1,
             ResultItem::Complete => self.completed += 1,
             ResultItem::Renamed => {
                 self.completed += 1;
                 self.renamed += 1;
             }
-            ResultItem::Cancelled => self.cancelled = true,
+            ResultItem::Cancelled => {
+                self.cancelled = true;
+                self.interrupted += 1;
+            }
             ResultItem::Aborted => {
                 // Cancel can arrive after some descendants were created.
                 self.cancelled = true;
@@ -86,6 +118,7 @@ impl Outcome {
             ResultItem::Failed => self.failed += 1,
             ResultItem::Uncertain => self.uncertain += 1,
         }
+        self.unattempted -= 1;
     }
 }
 
