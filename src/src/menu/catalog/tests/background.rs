@@ -227,7 +227,7 @@ fn legacy_background_binding_cannot_be_reassigned_or_bypass_policy() -> AppResul
             ..request(&dir)
         };
         let policy = policy(&req)?;
-        for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+        for mode in Mode::ALL {
             req.mode = mode;
             let (shell, verbs) = background(&req, &policy)?;
             let list = Catalog::new(&req, &shell, &policy)?;
@@ -299,7 +299,7 @@ fn old_ansi_placements_upgrade_only_for_unambiguous_rows() -> AppResult<()> {
         let key = before[0].as_ref().unwrap().key.clone();
         assert_eq!(key, visibility::standard(scope, "leaf:搜索工具", "").key);
         let current = visibility::standard(scope, "vendor.search-2", "").key;
-        for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+        for mode in Mode::ALL {
             req.mode = mode;
             for case in ["hidden", "group", "ambiguous"] {
                 let root = crate::fixture::fresh_dir("ansi-v1")?;
@@ -374,7 +374,7 @@ fn file_placement_and_management_visibility_survive_either_history_order() -> Ap
         let scope = MenuScope::Desktop;
         let [(old, file_key, layout_key), _] = crate::menu::history_keys();
         let roots = std::slice::from_ref(&old);
-        for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+        for mode in Mode::ALL {
             req.mode = mode;
             for hidden in [None, Some(&file_key), Some(&layout_key)] {
                 let session = Session::new(false, false);
@@ -438,7 +438,7 @@ fn layout_and_file_history_have_distinct_owners_and_keep_visibility_keys() -> Ap
             }
             session.commit(prefs)?;
             session.in_menu(|| -> AppResult<()> {
-                for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+                for mode in Mode::ALL {
                     req.mode = mode;
                     let (shell, verbs) = background(&req, &policy)?;
                     let list = Catalog::new(&req, &shell, &policy)?;
@@ -554,7 +554,7 @@ fn private_background_menus() -> AppResult<()> {
             prefs.move_node(scope, &roots, key, Some(&folder), None)?;
         }
         session.commit(prefs)?;
-        for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+        for mode in Mode::ALL {
             req.mode = mode;
             let (shell, verbs) = background(&req, &policy)?;
             let list = session.in_menu(|| Catalog::new(&req, &shell, &policy))?;
@@ -581,7 +581,7 @@ fn private_background_menus() -> AppResult<()> {
             let path = [list.rows.len() - 1, undo];
             let png = out.join(mode.name());
             let load = |_| Err("不应加载扩展子菜单".into());
-            let id = if mode == Mode::Native {
+            let id = if crate::menu::presenter::Style::for_mode(mode).is_none() {
                 probe::grouped::drive(req.owner, &path, &png, || {
                     mirror::show(req.owner, req.at, &list.rows, &load)
                 })?

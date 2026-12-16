@@ -122,7 +122,12 @@ fn target(root: &Path, name: &str, class: &str, owner: Option<&Target>) -> AppRe
                 && actual == pid
         );
         let n = GetClassNameW(hwnd, &mut buf);
-        verify!(String::from_utf16_lossy(&buf[..n as usize]).eq_ignore_ascii_case(class));
+        let found = String::from_utf16_lossy(&buf[..n as usize]);
+        verify!(
+            found.eq_ignore_ascii_case(class)
+                || (class == "RustIconLayer.Menu"
+                    && found.eq_ignore_ascii_case("RustIconLayer.Menu.Flat"))
+        );
         if let Some(host) = owner {
             verify!(pid == host.pid);
             if class == "RustIconLayer.Preview" {

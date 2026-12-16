@@ -141,7 +141,7 @@ fn private_shelf_popup_choices() -> AppResult<()> {
                 policy.live = true;
                 policy.view = Arrangement::read(&crate::model::Desktop::default());
                 let want = Some(Choice::Application(Action::Shelf(action)));
-                for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+                for mode in Mode::ALL {
                     req.mode = mode;
                     let (shell, counts) = fixture(&req, &policy)?;
                     let list = Catalog::new(&req, &shell, &policy)?;
@@ -162,17 +162,13 @@ fn private_shelf_popup_choices() -> AppResult<()> {
                     let path = [list.rows.len() - 1, child, index];
                     let png = out.join(format!("{mode:?}-{action:?}"));
                     let load = |_| Err("不应打开扩展子菜单".into());
-                    let selected = if mode == Mode::Native {
+                    let selected = if crate::menu::presenter::Style::for_mode(mode).is_none() {
                         probe::grouped::drive(owner, &path, &png, || {
                             mirror::show(owner, req.at, &list.rows, &load)
                         })?
                     } else {
                         if count == 0 {
-                            let style = if mode == Mode::Builtin {
-                                presenter::Style::Builtin
-                            } else {
-                                presenter::Style::Custom
-                            };
+                            let style = presenter::Style::for_mode(mode).unwrap();
                             presenter::management::keyboard(owner, req.at, &list, style)?;
                         }
                         presenter::management::grouped(&req, &list.rows, &path, &png, &load)?

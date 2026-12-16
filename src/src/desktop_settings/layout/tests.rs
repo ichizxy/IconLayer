@@ -60,12 +60,44 @@ fn all_pages_have_disjoint_targets_after_dpi_rounding() {
                 disjoint(l, &targets);
             }
         }
-        for id in DAY..NATIVE {
-            assert!(l.bounds(id).right < l.bounds(id + 1).left);
+        for id in FIRST_THEME..LAST_THEME {
+            let a = l.bounds(id);
+            let b = l.bounds(id + 1);
+            assert!(a.right < b.left || a.bottom < b.top);
         }
         for id in [FAMILY, POINTS, SCOPE] {
             let closed = l.bounds(id);
             assert!(l.dropdown_height(id).unwrap() > closed.bottom - closed.top);
+        }
+    }
+}
+
+#[test]
+fn registered_cards_fit_every_supported_picker_size() {
+    for count in 2..=9 {
+        for (dpi, w, h) in [
+            (96, 380, 312),
+            (96, 532, 312),
+            (120, 666, 750),
+            (144, 1920, 1080),
+        ] {
+            let l = Layout::for_work_area(dpi, w, h, HEADER);
+            let mut targets = vec![];
+            for i in 0..count {
+                let id = FIRST_THEME + i;
+                let r = l.theme_option(id, count);
+                assert!(
+                    r.right - r.left >= 80 && r.bottom - r.top >= 44,
+                    "{count}: {r:?}"
+                );
+                targets.push((id, l.scale(r)));
+            }
+            for id in [DAY, NIGHT, WALLPAPER_BLUR] {
+                let r = l.theme_option(id, count);
+                assert!(r.right - r.left >= if id == WALLPAPER_BLUR { 152 } else { 64 });
+                targets.push((id, l.scale(r)));
+            }
+            disjoint(l, &targets);
         }
     }
 }

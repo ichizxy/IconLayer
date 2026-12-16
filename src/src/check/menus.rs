@@ -209,11 +209,12 @@ impl Probe<'_> {
                     self.right(ids.first().copied(), shift)
                 }
             };
-            probe::cancelled(mode, &expected, shift, || match mode {
-                Mode::Native => {
+            probe::cancelled(mode, &expected, shift, || {
+                if menu::presenter::Style::for_mode(mode).is_none() {
                     probe::exercise(window, self.dir, &name, probe::Action::Cancel, trigger)
+                } else {
+                    probe::drive(self.dir, &name, None, None, trigger)
                 }
-                Mode::Builtin | Mode::Custom => probe::drive(self.dir, &name, None, None, trigger),
             })?;
             verify!(
                 self.dir.join(format!("{name}.png")).is_file()
@@ -334,10 +335,14 @@ pub fn modes() -> AppResult<()> {
         || p.right(None, false),
     )?;
     verify!(p.window.theme() == Mode::Native);
-    for (name, mode) in [("builtin", Mode::Builtin), ("custom", Mode::Custom)] {
+    for mode in Mode::ALL.into_iter().filter(|mode| *mode != Mode::Native) {
+        let name = mode.name();
         p.window.start_theme(mode);
         verify!(p.window.state.borrow().desktop.board.design() == mode.design());
         p.contexts(mode, name)?;
+        if menu::presenter::Style::for_mode(mode).is_none() {
+            continue;
+        }
         probe::exercise(
             owner,
             p.dir,

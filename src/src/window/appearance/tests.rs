@@ -1,6 +1,7 @@
 use super::*;
 use crate::render::LabelStyle;
 use crate::settings::{EditorCase, inspect_editor};
+use desktop_settings::layout::controls::{DAY, DEFAULT_THEME, NIGHT, THEME};
 use std::cell::RefCell;
 use windows::Win32::{System::Threading::GetCurrentThreadId, UI::Controls::BST_CHECKED};
 
@@ -84,7 +85,7 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
                 STEP.set(3);
                 // Re-selecting Settings must not create a second editor.
                 SendMessageW(TARGET.get(), tray::OPEN_SETTINGS, None, None);
-                for id in [11, 21, 10, 33, 37, 40, 41, 12] {
+                for id in [THEME, NIGHT, 10, 33, 37, 40, 41, 12] {
                     click(id)
                 }
                 if let Ok(tree) = GetDlgItem(Some(hwnd), 53) {
@@ -111,9 +112,15 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
                 }
                 click(IDOK.0);
             }
-            4 if checked(21) && checked(33) && checked(37) && !checked(40) && !checked(41) => {
+            4 if checked(DEFAULT_THEME)
+                && checked(NIGHT)
+                && checked(33)
+                && checked(37)
+                && !checked(40)
+                && !checked(41) =>
+            {
                 STEP.set(5);
-                for id in [11, 20, 10, 31, 36, 40, 41] {
+                for id in [THEME, DAY, 10, 31, 36, 40, 41] {
                     click(id)
                 }
                 let _ = PostMessageW(

@@ -147,7 +147,7 @@ fn custom_icon_is_a_single_selection_management_command_in_every_style() -> AppR
             req.layer = layer;
             req.items = &pair[..count];
             let available = layer && count == 1;
-            for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+            for mode in Mode::ALL {
                 req.mode = mode;
                 let (native, calls) = menu()?;
                 let list = Catalog::new(&req, &native, &policy)?;

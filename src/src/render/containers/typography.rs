@@ -64,7 +64,7 @@ fn resolve(image: Image) -> Image {
 
 #[derive(Default)]
 pub(super) struct Cache {
-    family: Option<String>,
+    family: String,
     fonts: HashMap<(i32, bool), text::Font>,
     widths: HashMap<(String, i32, bool), i32>,
     glyphs: HashMap<Key, Image>,
@@ -72,10 +72,11 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    pub fn select(&mut self, font: &text::LabelFont) {
-        if self.family != font.family {
+    pub fn select(&mut self, font: &text::LabelFont, fallback: &str) {
+        let family = font.family.as_deref().unwrap_or(fallback);
+        if self.family != family {
             *self = Self {
-                family: font.family.clone(),
+                family: family.to_owned(),
                 ..Self::default()
             };
         }
@@ -92,8 +93,12 @@ impl Cache {
                     lfQuality: ANTIALIASED_QUALITY,
                     ..Default::default()
                 };
-                let face = self.family.as_deref().unwrap_or("Microsoft YaHei UI");
-                for (slot, ch) in lf.lfFaceName.iter_mut().take(31).zip(face.encode_utf16()) {
+                for (slot, ch) in lf
+                    .lfFaceName
+                    .iter_mut()
+                    .take(31)
+                    .zip(self.family.encode_utf16())
+                {
                     *slot = ch;
                 }
                 let font = unsafe { CreateFontIndirectW(&lf) };

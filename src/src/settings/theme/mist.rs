@@ -22,8 +22,9 @@ impl Canvas<'_> {
         let pixels = self.image.pixels();
         // Low-frequency, overlapping cool reflections. Interpolate only
         // the visible span; no wallpaper capture or per-frame blur.
-        let sky = mix(a.soft, a.accent, if a.dark { 34 } else { 51 });
-        let ice = mix(a.soft, if a.dark { 0x758ad6 } else { 0x8dabe8 }, 63);
+        let mist = a.design.definition().mist;
+        let sky = mix(a.soft, a.accent, mist.sky_weight);
+        let ice = mix(a.soft, mist.ice, mist.ice_weight);
         for y in (r.top + height * 45 / 100).max(0)..bottom {
             let t = (y - r.top) as f32 / height as f32;
             let falloff = |d: f32| ((1. - d * d).max(0.).powi(2) * 255.) as u32;

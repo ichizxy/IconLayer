@@ -81,6 +81,21 @@ fn click(hwnd: HWND) {
     send(hwnd, WM_LBUTTONUP, 0, point as isize);
 }
 
+fn choose_design(d: &Dialog, design: Design) {
+    let card = FIRST_THEME + design.theme() as i32;
+    click(child(d.hwnd, card));
+    if let Some(scheme) = Mode::from_design(design).fixed_scheme() {
+        let id = match scheme {
+            ColorScheme::Light => DAY,
+            ColorScheme::Dark => NIGHT,
+        };
+        click(child(d.hwnd, id));
+        assert!(checked(d.hwnd, id));
+    }
+    assert!(checked(d.hwnd, card));
+    assert_eq!(d.look.borrow().design, design);
+}
+
 fn capture(hwnd: HWND, name: &str) -> AppResult<()> {
     let Some(dir) = std::env::var_os("ICON_LAYER_SETTINGS_CAPTURE") else {
         return Ok(());
@@ -446,11 +461,11 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
         assert!(checked(d.hwnd, DARK) && !checked(d.hwnd, PLAIN + 1));
         assert!(checked(d.hwnd, DAY) && checked(d.hwnd, SYSTEM));
         click(ctrl(THEME));
-        for id in [NATIVE, DAY, DAY + 1] {
+        for id in [NATIVE, DEFAULT_THEME, DAY, NIGHT] {
             click(ctrl(id));
             assert!(checked(d.hwnd, id), "radio {id}");
         }
-        let _ = SetFocus(Some(ctrl(DAY + 1)));
+        let _ = SetFocus(Some(ctrl(NIGHT)));
         let msg = MSG {
             hwnd: GetFocus(),
             ..tab
@@ -559,7 +574,7 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
         let first = send(tree, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE as usize, 0);
         assert_ne!(first, send(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0));
         // Switching theme must not shift a scrolled menu or lose its selection.
-        for id in [NATIVE, DAY, DAY + 1] {
+        for id in [NATIVE, DEFAULT_THEME, DAY, NIGHT] {
             click(ctrl(THEME));
             click(ctrl(id));
             click(ctrl(MENUS));
@@ -579,6 +594,7 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
         assert_eq!(saved.hidden, [(MenuScope::File, "refresh".into())].into());
         drop(d);
         let reopened = open(owner, &saved, &entries, Placement::monitor(None)?)?;
+        assert!(checked(reopened.hwnd, DEFAULT_THEME) && checked(reopened.hwnd, NIGHT));
         assert!(checked(reopened.hwnd, DARK) && checked(reopened.hwnd, LARGE));
         capture(reopened.hwnd, "reopened")?;
         click(child(reopened.hwnd, CANCEL));
@@ -654,8 +670,10 @@ fn working_area_bounds() -> AppResult<()> {
             APPEAR,
             THEME,
             MENUS,
-            DAY,
+            DEFAULT_THEME,
             NATIVE,
+            DAY,
+            NIGHT,
             SYSTEM,
             LARGE,
             PLAIN,
@@ -687,7 +705,8 @@ fn working_area_bounds() -> AppResult<()> {
         assert!(l.at(GROUP).right < l.at(MOVE).left);
         assert!(l.at(MORE).bottom < l.at(TREE).top);
         assert_eq!(l.at(DARK).right, l.at(LARGE).right);
-        assert!(l.at(DAY).bottom - l.at(DAY).top >= 32);
+        assert!(l.at(DEFAULT_THEME).bottom - l.at(DEFAULT_THEME).top >= 32);
+        assert!(l.at(DAY).top > l.at(LAST_THEME).bottom);
         assert!(l.at(WALLPAPER_BLUR).top > l.at(DAY).bottom);
         assert!(l.at(PLAIN).top > l.at(SYSTEM).bottom);
         assert!(l.at(LARGE).bottom < l.at(BADGES).top);

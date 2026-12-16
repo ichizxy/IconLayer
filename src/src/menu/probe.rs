@@ -85,10 +85,10 @@ pub fn cancelled(
     let [observed] = sessions.as_slice() else {
         return Err("未观察到唯一的菜单会话".into());
     };
-    let provider = match mode {
-        Mode::Native => "system_classic",
-        Mode::Builtin => "builtin",
-        Mode::Custom => "custom",
+    let provider = if presenter::Style::for_mode(mode).is_none() {
+        "system_classic"
+    } else {
+        mode.name()
     };
     if !observed.complete
         || observed.mode != mode

@@ -14,7 +14,7 @@ pub use icon_kernel::command::IconSize;
 pub use mode::{ColorScheme, Mode};
 pub use organization::{MenuNode, Organization};
 use std::collections::BTreeSet;
-pub use ui_core::{Design, text::LabelFont};
+pub use ui_core::{Design, Theme, text::LabelFont};
 
 type AppResult<T> = Result<T, String>;
 

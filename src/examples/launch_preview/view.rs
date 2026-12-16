@@ -152,8 +152,10 @@ fn capture(child: &Child, hwnd: HWND, path: &Path, boxes: &[[i32; 4]]) -> Test<V
     }
 }
 
+const KEYS: &[u8] = b"123456789ABCDEFGH";
+
 fn replay() -> Vec<(usize, Design)> {
-    const _: () = assert!(Design::ALL.len() <= 9);
+    const _: () = assert!(Design::ALL.len() <= KEYS.len());
     let designs = Design::ALL;
     let mut steps: Vec<_> = (1..).zip(designs.iter().copied()).collect();
     let end = designs.iter().position(|&d| d == Design::INITIAL).unwrap();
@@ -169,10 +171,10 @@ fn replay_uses_picker_keys_and_returns_to_day() {
     for (i, design) in Design::ALL.into_iter().enumerate() {
         assert!(steps.contains(&(i + 1, design)));
     }
-    assert_eq!(
-        steps,
-        [(2, Design::Night), (3, Design::Native), (1, Design::Day)]
-    );
+    // Existing number keys stay stable when a theme is appended.
+    assert_eq!(steps[..2], [(2, Design::Night), (3, Design::Native)]);
+    assert_eq!(steps.last(), Some(&(1, Design::Day)));
+    assert_eq!([KEYS[8], KEYS[9], KEYS[16]], [b'9', b'A', b'H']);
 }
 
 fn verify_selection(child: &Child, hwnd: HWND, expected: Design) -> Test<()> {
@@ -196,7 +198,7 @@ pub(super) fn switch_designs(child: &Child, hwnd: HWND, batch: &Batch, log: &mut
     }
     let mut frames = Vec::new();
     for (key, design) in replay() {
-        let code = b'0' as usize + key;
+        let code = usize::from(KEYS[key - 1]);
         child.send(hwnd, WM_KEYDOWN, code)?;
         child.send(hwnd, WM_KEYUP, code)?;
         if batch.subsystem == Subsystem::Gui {

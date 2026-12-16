@@ -59,7 +59,8 @@ fn private_wallpaper_blur() -> AppResult<()> {
             GetNextDlgTabItem(d.hwnd, Some(h(NATIVE)), false).map_err(error)?,
             h(SAVE)
         );
-        click(h(DAY + 1));
+        click(h(DEFAULT_THEME));
+        click(h(NIGHT));
         assert!(visible() && checked(d.hwnd, WALLPAPER_BLUR));
         assert!(!s.wallpaper_blur());
         assert!(!s.live_wallpaper());
@@ -93,10 +94,23 @@ fn private_wallpaper_blur() -> AppResult<()> {
             wallpaper_blur: true,
             ..Default::default()
         })?;
-        for (i, design) in Design::ALL.into_iter().enumerate() {
+        for design in Design::ALL {
             let s = session();
             let d = show(&s, 96, 380, 312)?;
-            click(child(d.hwnd, DAY + i as i32));
+            let initial = s.mode().design();
+            assert_eq!(d.look.borrow().design, initial);
+            assert!(checked(d.hwnd, FIRST_THEME + initial.theme() as i32));
+            assert_eq!(
+                d.scheme(),
+                s.mode().fixed_scheme().unwrap_or(ColorScheme::Light)
+            );
+            choose_design(&d, design);
+            for id in [DAY, NIGHT] {
+                assert_eq!(
+                    IsWindowVisible(child(d.hwnd, id)).as_bool(),
+                    design.theme().supports_scheme()
+                );
+            }
             let toggle = child(d.hwnd, WALLPAPER_BLUR);
             assert_eq!(
                 IsWindowVisible(toggle).as_bool(),
@@ -132,12 +146,12 @@ fn private_designs() -> AppResult<()> {
         let h = |id| child(d.hwnd, id);
         let visible = |id| unsafe { IsWindowVisible(h(id)) }.as_bool();
         assert_eq!(d.look.borrow().design, Design::Day);
-        assert!(checked(d.hwnd, DAY));
+        assert!(checked(d.hwnd, DEFAULT_THEME) && checked(d.hwnd, DAY));
         assert!(!visible(DAY) && !visible(WALLPAPER_BLUR));
         d.motion.test_clock(false, true);
         click(h(THEME));
         assert!(visible(DAY) && visible(WALLPAPER_BLUR) && !visible(SYSTEM));
-        click(h(DAY + 1));
+        click(h(NIGHT));
         click(h(APPEAR));
         click(h(DARK));
         send(h(POINTS), CB_SETCURSEL, 3, 0);
@@ -155,15 +169,25 @@ fn private_designs() -> AppResult<()> {
         send(tree, WM_KEYUP, VK_SPACE.0 as _, 0);
         let mut expected = draft;
         expected.hidden.insert((MenuScope::Desktop, "small".into()));
-        for id in [NATIVE, DAY, DAY + 1] {
+        for (id, mode) in [
+            (NATIVE, Mode::Native),
+            (DEFAULT_THEME, Mode::Custom),
+            (DAY, Mode::Builtin),
+            (NIGHT, Mode::Custom),
+        ] {
             click(h(THEME));
             click(h(id));
-            expected.mode = Mode::ALL[(id - DAY) as usize];
+            expected.mode = mode;
             assert_eq!(*d.draft.borrow(), expected);
             assert_eq!(s.current(), Preferences::default());
             assert_eq!(unsafe { GetFocus() }, h(id));
             assert!(checked(d.hwnd, id) && checked(d.hwnd, THEME));
-            assert_eq!(visible(WALLPAPER_BLUR), id != NATIVE);
+            assert_eq!(visible(DAY), mode.design().theme().supports_scheme());
+            assert_eq!(visible(NIGHT), visible(DAY));
+            assert_eq!(
+                visible(WALLPAPER_BLUR),
+                expected.mode.design().capabilities().wallpaper_blur
+            );
             for msg in [WM_THEMECHANGED, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE] {
                 send(d.hwnd, msg, 0, 0);
                 assert_eq!(d.look.borrow().design, expected.mode.design());
@@ -187,11 +211,13 @@ fn private_designs() -> AppResult<()> {
         drop(d);
         assert_eq!(session().current(), Preferences::default());
 
-        for id in [DAY + 1, NATIVE, DAY] {
+        for id in (FIRST_THEME + 1..=LAST_THEME).chain([FIRST_THEME]) {
             let s = session();
             let mut expected = s.current();
             let d = show(&expected)?;
-            let prev = (DAY..=NATIVE).find(|&i| checked(d.hwnd, i)).unwrap();
+            let prev = (FIRST_THEME..=LAST_THEME)
+                .find(|&i| checked(d.hwnd, i))
+                .unwrap();
             unsafe {
                 let right = MSG {
                     hwnd: GetFocus(),
@@ -214,7 +240,29 @@ fn private_designs() -> AppResult<()> {
                 assert_eq!(GetFocus(), child(d.hwnd, id));
             }
             assert!(checked(d.hwnd, id));
-            expected.mode = Mode::ALL[(id - DAY) as usize];
+            let theme = Theme::ALL[(id - FIRST_THEME) as usize];
+            expected.mode = Mode::from_design(theme.resolve(ColorScheme::Light));
+            assert_eq!(*d.draft.borrow(), expected);
+            if theme.supports_scheme() {
+                unsafe {
+                    let next = GetNextDlgTabItem(d.hwnd, Some(GetFocus()), false).map_err(error)?;
+                    assert_eq!(next, child(d.hwnd, DAY));
+                    let _ = SetFocus(Some(next));
+                    for (target, scheme) in [(NIGHT, ColorScheme::Dark), (DAY, ColorScheme::Light)]
+                    {
+                        let right = MSG {
+                            hwnd: GetFocus(),
+                            message: WM_KEYDOWN,
+                            wParam: WPARAM(VK_RIGHT.0 as _),
+                            ..Default::default()
+                        };
+                        assert!(IsDialogMessageW(d.hwnd, &right).as_bool());
+                        assert_eq!(GetFocus(), child(d.hwnd, target));
+                        assert!(checked(d.hwnd, id) && checked(d.hwnd, target));
+                        assert_eq!(d.draft.borrow().mode.design(), theme.resolve(scheme));
+                    }
+                }
+            }
             click(child(d.hwnd, SAVE));
             let answer = d.run(owner)?.ok_or("missing saved design")?;
             assert_eq!(answer, expected);
@@ -233,7 +281,7 @@ fn private_designs() -> AppResult<()> {
 #[test]
 fn private_design_layouts() -> AppResult<()> {
     // Compare the actual visible HWNDs, not just the requested DIP rectangles.
-    // A design-dependent wallpaper switch must not move other controls.
+    // Hiding scheme and wallpaper must not move other controls.
     fn geometry(d: &Dialog) -> AppResult<Vec<(i32, HWND, RECT)>> {
         let hwnd = d.hwnd;
         let layout = d.look.borrow().layout;
@@ -263,7 +311,7 @@ fn private_design_layouts() -> AppResult<()> {
                         layout.dpi
                     );
                 }
-                if id != WALLPAPER_BLUR {
+                if !matches!(id, DAY | NIGHT | WALLPAPER_BLUR) {
                     rows.push((id, h, r));
                 }
             }
@@ -285,10 +333,8 @@ fn private_design_layouts() -> AppResult<()> {
             d.motion.test_clock(false, true);
             let ctrl = |id| child(d.hwnd, id);
             let choose = |design: Design| {
-                let index = Design::ALL.iter().position(|&d| d == design).unwrap();
                 click(ctrl(THEME));
-                click(ctrl(DAY + index as i32));
-                assert_eq!(d.look.borrow().design, design);
+                choose_design(&d, design);
             };
             let appearance = geometry(&d)?;
             click(ctrl(THEME));
@@ -351,10 +397,11 @@ fn design_alignment() {
         for h in 312..=632 {
             let l = Layout::fit(96, w, h, frame::HEADER);
             let r = |id| l.at(id);
-            for id in DAY..=NATIVE {
-                assert!(r(id).right - r(id).left >= 100);
-                if id > DAY {
-                    assert!(r(id - 1).right < r(id).left);
+            for id in FIRST_THEME..=LAST_THEME {
+                let min = if Theme::ALL.len() <= 3 { 100 } else { 80 };
+                assert!(r(id).right - r(id).left >= min, "{w}×{h}, card {id}");
+                if id > FIRST_THEME {
+                    assert!(r(id - 1).right < r(id).left || r(id - 1).bottom < r(id).top);
                 }
             }
             assert_eq!(l.sidebar(), w >= 532);
@@ -369,32 +416,40 @@ fn design_alignment() {
                     assert!(r(id).right - r(id).left >= text + glyph + 6);
                 }
             }
-            assert_eq!(r(NATIVE).right, w - l.margin());
-            assert!(r(DAY).top >= frame::HEADER);
+            assert_eq!(r(LAST_THEME).right, w - l.margin());
+            assert!(r(FIRST_THEME).top >= frame::HEADER);
             if l.sidebar() {
                 assert_eq!(r(APPEAR).bottom, r(THEME).top);
                 assert_eq!(r(THEME).bottom, r(MENUS).top);
                 assert_eq!(r(APPEAR).left, r(MENUS).left);
                 assert_eq!(r(APPEAR).right, r(MENUS).right);
-                assert_eq!(r(DAY).left, l.left());
+                assert_eq!(r(FIRST_THEME).left, l.left());
                 assert_eq!(r(SYSTEM).left, r(FAMILY).left);
                 assert!(r(BADGES).bottom < r(CHECKS).top);
                 assert!(r(CHECKS).bottom < r(SHOW_LABELS).top);
                 assert!(r(MENUS).bottom < l.preview().top);
                 assert!(r(SCOPE).right - r(SCOPE).left >= 112);
                 assert!(r(SCOPE).left > r(MENUS).right);
-                assert!(r(DAY).left > r(MENUS).right);
+                assert!(r(FIRST_THEME).left > r(MENUS).right);
             } else {
                 assert_eq!(r(APPEAR).right, r(THEME).left);
                 assert_eq!(r(THEME).right, r(MENUS).left);
             }
-            assert!(r(DAY).bottom - r(DAY).top >= 32, "{w}×{h}");
-            assert!(r(DAY).bottom < r(WALLPAPER_BLUR).top);
+            assert!(r(FIRST_THEME).bottom - r(FIRST_THEME).top >= 32, "{w}×{h}");
+            assert!(r(LAST_THEME).bottom < r(DAY).top);
+            assert_eq!(r(DAY).right, r(NIGHT).left);
+            assert!(r(DAY).bottom - r(DAY).top >= 32);
+            assert!(r(LAST_THEME).bottom < r(WALLPAPER_BLUR).top);
             assert!(r(POINTS).bottom < r(PLAIN).top);
             assert!(r(GROUP).right < r(MOVE).left);
             assert!(r(SHOW_LABELS).right - r(SHOW_LABELS).left >= 144);
             let blur = r(WALLPAPER_BLUR);
-            assert_eq!(blur.left + 8, l.left());
+            if blur.top == r(DAY).top {
+                assert!(blur.left > r(NIGHT).right);
+            } else {
+                assert_eq!(blur.left + 8, l.left());
+                assert!(blur.top > r(DAY).bottom);
+            }
             assert!(blur.right - blur.left >= 152);
             assert!(blur.bottom <= l.footer());
             assert!(l.size_title().right - l.size_title().left >= 56);
@@ -424,7 +479,7 @@ fn private_borderless_session() -> AppResult<()> {
                 button
             );
             click(child(d.hwnd, THEME));
-            for id in DAY..=NATIVE {
+            for id in FIRST_THEME..=LAST_THEME {
                 click(child(d.hwnd, id));
                 let l = d.look.borrow().layout;
                 let mut full = RECT::default();

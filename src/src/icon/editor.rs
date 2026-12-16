@@ -188,7 +188,7 @@ impl<'a> Dialog<'a> {
         if current.w.checked_mul(current.h) != Some(current.data.len() as i32) {
             return Err("图标预览不可用".into());
         }
-        let look = paint::Look::new(layout)?;
+        let look = paint::Look::new(layout, options.design)?;
         let contrast = contrast();
         let r = layout.area;
         unsafe {
@@ -371,7 +371,7 @@ impl<'a> Dialog<'a> {
     fn preferences(&self, contrast: bool) {
         let a = self.colors.get();
         theme::refresh_system_theme();
-        if contrast || a.contrast || a.design == Design::Native {
+        if contrast || a.contrast || a.design.definition().scheme.is_none() {
             self.colors.set(theme::Palette::styled(
                 a.design,
                 theme::system_dark(),
@@ -431,7 +431,9 @@ impl<'a> Dialog<'a> {
         self.end_transition();
         self.sheet.take();
         let layout = Layout::monitor(dpi, POINT::default(), Some(suggested))?;
-        let old = self.look.replace(paint::Look::new(layout)?);
+        let old = self
+            .look
+            .replace(paint::Look::new(layout, self.colors.get().design)?);
         self.layout.set(layout);
         let r = layout.area;
         unsafe {

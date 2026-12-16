@@ -93,10 +93,10 @@ fn capture(hwnd: HWND, out: &std::path::Path) -> AppResult<()> {
         // operations to the isolated test or exercise the real invocation.
         native.empty = catalog::EmptyBin::attach(&native, enabled)?;
         let policy = Policy::new(&req, &ops, view());
-        for (mode, style) in [
-            (Mode::Builtin, presenter::Style::Builtin),
-            (Mode::Custom, presenter::Style::Custom),
-        ] {
+        for mode in Mode::ALL {
+            let Some(style) = presenter::Style::for_mode(mode) else {
+                continue;
+            };
             req.mode = mode;
             let catalog = Catalog::new(&req, &native, &policy)?;
             let png = out.join(format!("{}-{name}.png", mode.name()));

@@ -3,39 +3,49 @@
 use crate::{Design, Interaction, Material, Role, Style};
 
 mod controls;
+mod definition;
 mod editor;
-pub(super) mod frost;
+mod frost;
+mod menu;
 mod palette;
 #[cfg(test)]
 mod tests;
 
 pub use controls::ControlFace;
+pub use definition::*;
 pub use editor::EditorStyle;
+pub use menu::{MenuFace, MenuStyle};
 pub use palette::{PaletteAxis, PaletteStyle};
 
 impl Design {
     pub fn resolve(self, role: Role, state: Interaction) -> Style {
         // The host can request dark glass for an explicitly dark local recipe.
         // Settings and ordinary controls always use the selected scheme.
+        let theme = self.definition();
         let mut colors = match role {
-            Role::Panel | Role::Dock if state.dark && self == Self::Day => frost::colors(true),
+            Role::Panel | Role::Dock if state.dark => theme.dark,
             _ => self.colors(state.dark),
         };
         if !state.enabled {
             colors.accent = colors.disabled;
         }
-        let radius = match role {
-            Role::Settings | Role::Panel | Role::Dock => 10,
-            Role::Button | Role::Slider => 7,
-        };
-        let material = match self {
-            Self::Day | Self::Night => frost::material(role, state.heat),
-            Self::Native => Material::Solid,
+        let tokens = match role {
+            // Keep the nominal tint for callers of resolve(). The actual
+            // settings pane uses a switch and MistStyle, not panel optics.
+            Role::Settings if theme.settings_frost => {
+                RoleStyle::frosted(theme.settings_radius, 232, 0)
+            }
+            Role::Settings => RoleStyle::solid(theme.settings_radius),
+            Role::Panel => theme.panel,
+            Role::Dock => theme.dock,
+            Role::Button => RoleStyle::solid(theme.button_radius),
+            // Slider geometry follows the track and ControlFace.
+            Role::Slider => RoleStyle::solid(7),
         };
         Style {
             colors,
-            radius,
-            material,
+            radius: tokens.radius,
+            material: tokens.material(state.heat),
         }
     }
 }
@@ -63,6 +73,7 @@ impl Material {
         match self {
             Self::Solid => None,
             Self::Frosted { tint } => Some(frost::glass(tint, dark)),
+            Self::Glass(variants) => Some(variants[usize::from(dark)]),
         }
     }
 }

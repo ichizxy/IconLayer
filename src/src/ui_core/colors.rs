@@ -1,5 +1,5 @@
 //! Semantic sRGB tokens shared by all renderers (0xRRGGBB).
-use super::{Design, themes};
+use super::Design;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Colors {
@@ -54,10 +54,10 @@ impl Colors {
 
 impl Design {
     pub fn colors(self, dark: bool) -> Colors {
-        match self {
-            Design::Native if dark => Colors::DARK,
-            Design::Native => Colors::LIGHT,
-            Design::Day | Design::Night => themes::frost::colors(self.dark(dark)),
+        if self.dark(dark) {
+            self.definition().dark
+        } else {
+            self.definition().light
         }
     }
 }

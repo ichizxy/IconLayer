@@ -81,10 +81,11 @@ impl Controls {
         }
     }
 
-    /// Call before selecting controls in a new layout. The previous geometry
-    /// may be on a different axis. Leave any shared host wake intact.
+    /// A shared motion profile keeps the indicator's position and velocity
+    /// across adjacent theme buttons. A different profile starts fresh.
     pub(crate) fn set_design(&self, design: Design) {
-        if self.design.replace(design) != design {
+        let previous = self.design.replace(design);
+        if previous.definition().control_motion != design.definition().control_motion {
             self.tracks.borrow_mut().clear();
         }
     }

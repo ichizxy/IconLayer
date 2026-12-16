@@ -59,7 +59,7 @@ fn local_copy_requires_an_absent_shell_command() -> AppResult<()> {
                     assert!(source.name.is_empty());
                 }
             }
-            for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+            for mode in Mode::ALL {
                 req.mode = mode;
                 let list = session.in_menu(|| Catalog::new(&req, &shell, &policy))?;
                 let choice = Choice::Application(Action::File(Copy));
@@ -245,7 +245,7 @@ fn private_organized_extensions() -> AppResult<()> {
             Session::fixture(out.into()).commit(prefs.clone())?;
             let session = Session::fixture(out.into());
             assert_eq!(session.current().organization, prefs.organization);
-            for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+            for mode in Mode::ALL {
                 req.mode = mode;
                 session.in_menu(|| inspect(req, out, case, &policy))?;
             }
@@ -361,7 +361,7 @@ fn inspect(req: &Request<'_>, out: &Path, case: &str, policy: &files::Policy) ->
         );
         Ok(children)
     };
-    let selected = if req.mode == Mode::Native {
+    let selected = if crate::menu::presenter::Style::for_mode(req.mode).is_none() {
         probe::grouped::drive(req.owner, &path, &png, || {
             mirror::show(req.owner, req.at, &rows, &load)
         })?
@@ -434,7 +434,7 @@ fn dispatch_copy_to_spy(req: &Request<'_>, out: &Path, name: &str) -> AppResult<
             )
         })
     };
-    if req.mode == Mode::Native {
+    if crate::menu::presenter::Style::for_mode(req.mode).is_none() {
         probe::grouped::drive(req.owner, &[0, 0], &out.join(name), show)?;
     } else {
         show()?;

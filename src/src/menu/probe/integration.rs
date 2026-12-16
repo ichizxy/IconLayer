@@ -118,7 +118,6 @@ pub(crate) fn drive(
         || CHECK.with_borrow(Option::is_some)
         || !tracker::preview(owner)
         || plan.action.is_some_and(|a| tag(a).is_none())
-        || !matches!(plan.mode, Mode::Native | Mode::Builtin | Mode::Custom)
         || !matches!(
             plan.source,
             "folder_background" | "view_background" | "selection"
@@ -148,7 +147,7 @@ pub(crate) fn drive(
     // Explicit navigation tears down the projection and queries a fresh
     // HMENU from the *same* cached view. Other paths bind exactly once.
     let expected_bindings = if plan.source == "view_background" {
-        1 + u8::from(plan.native && plan.mode != Mode::Native)
+        1 + u8::from(plan.native && presenter::Style::for_mode(plan.mode).is_some())
     } else {
         0
     };
@@ -258,7 +257,7 @@ pub(in crate::menu) fn record(req: &Request<'_>, report: &Report, ok: bool) {
         } else {
             "none"
         };
-        let reason = if p.native && p.mode != Mode::Native {
+        let reason = if p.native && presenter::Style::for_mode(p.mode).is_some() {
             "explicit_system"
         } else {
             "none"

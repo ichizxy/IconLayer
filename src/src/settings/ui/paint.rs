@@ -6,10 +6,8 @@ use crate::{
     settings::theme::{self, Button, Palette, State, mix, rgb, system},
     text::{Font, LabelFont},
 };
-use desktop_settings::{
-    ColorScheme,
-    layout::{BODY_DIP, DipRect, rect},
-};
+use desktop_settings::layout::{DipRect, rect};
+use ui_core::Emblem;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 mod chrome;
 
@@ -91,7 +89,7 @@ pub(super) struct Look {
     heading: Font,
     title: Font,
     icon: Font,
-    sample: Font,
+    samples: Vec<Font>,
     sample_icon: Font,
     label: Font,
     pub contrast: bool,
@@ -168,17 +166,26 @@ impl Look {
     pub fn new(layout: Layout, prefs: &Preferences) -> AppResult<Self> {
         let font = |px, weight, face| theme::font(layout.px(px), weight, face);
         let contrast = theme::high_contrast();
-        let face = w!("Microsoft YaHei UI");
+        let typography = prefs.mode.design().definition().typography;
+        let family = HSTRING::from(typography.family);
+        let face = PCWSTR(family.as_ptr());
         let icons = w!("Segoe MDL2 Assets");
         Ok(Self {
             layout,
             design: prefs.mode.design(),
             buffer: theme::Buffer::default(),
-            body: font(BODY_DIP, 400, face)?,
-            heading: font(15, 600, face)?,
-            title: font(19, 600, face)?,
+            body: font(typography.body, 400, face)?,
+            heading: font(typography.heading, 600, face)?,
+            title: font(typography.title, 600, face)?,
             icon: font(16, 400, icons)?,
-            sample: font(11, 400, face)?,
+            samples: Design::ALL
+                .into_iter()
+                .map(|design| {
+                    let t = design.definition().typography;
+                    let name = HSTRING::from(t.family);
+                    font((t.menu - 3).clamp(9, 13), 400, PCWSTR(name.as_ptr()))
+                })
+                .collect::<AppResult<_>>()?,
             sample_icon: font(11, 400, icons)?,
             label: Font::for_label(&prefs.label_font, layout.dpi as u32, true)?,
             contrast,
@@ -295,7 +302,7 @@ impl Look {
             let a = c.layer.colors;
             let base = match id {
                 APPEAR..=MENUS if sidebar => a.soft,
-                DAY..=NATIVE | WALLPAPER_BLUR if !sidebar => a.soft,
+                FIRST_THEME..=LAST_THEME | DAY | NIGHT | WALLPAPER_BLUR if !sidebar => a.soft,
                 _ => a.paper,
             };
             c.layer.fill(draw.rc, base, 0);
@@ -337,10 +344,14 @@ impl Look {
                         c.text(r, text, &self.body, color, DT_CENTER);
                     }
                 }
-                DAY..=NATIVE => c.mode(r, state, id),
+                FIRST_THEME..=LAST_THEME => c.theme_card(r, state, id, dialog.scheme()),
                 _ => {
+                    // Compact pages already use the segment track's surface.
+                    if matches!(id, DAY | NIGHT) && !sidebar {
+                        c.layer.colors.soft = mix(a.soft, a.ink, 20);
+                    }
                     let kind = match id {
-                        SYSTEM..=LARGE | PLAIN..=DARK => Button::Option(indicator()),
+                        DAY | NIGHT | SYSTEM..=LARGE | PLAIN..=DARK => Button::Option(indicator()),
                         BADGES | CHECKS | SHOW_LABELS | WALLPAPER_BLUR => {
                             Button::Switch(dialog.motion.toggle(id, active, enabled))
                         }
@@ -401,7 +412,7 @@ impl Canvas<'_> {
         if self.look.contrast {
             self.fill(r, system(COLOR_WINDOW), 5);
         } else {
-            self.landscape(r, draft.mode.fixed_scheme());
+            self.landscape(r, draft.mode.design().definition().preview);
         }
         unsafe {
             SelectObject(self.layer.image.dc, font.0.into());
@@ -483,6 +494,32 @@ impl Canvas<'_> {
         self.text(band, text, font, ink, DT_CENTER);
     }
 
+    // A thumbnail too small for actual text still shows both menu states.
+    fn menu_chip(&mut self, r: DipRect, mode: Mode) {
+        let (paper, hover, ink, radius) = if let Some(style) = Style::for_mode(mode) {
+            let face = style.face();
+            (
+                face.colors.paper,
+                face.colors.hover,
+                face.colors.ink,
+                (face.radius + 2) / 3,
+            )
+        } else {
+            (
+                system(COLOR_MENU),
+                system(COLOR_HIGHLIGHT),
+                system(COLOR_MENUTEXT),
+                0,
+            )
+        };
+        let y = (r.top + r.bottom) / 2;
+        let width = (r.right - r.left - 22).min(38);
+        let x = (r.left + r.right - width) / 2 + 5;
+        self.fill(rect(x, y - 9, x + width, y + 9), paper, radius);
+        self.fill(rect(x + 2, y - 7, x + width - 2, y), hover, radius.min(3));
+        self.fill(rect(x + 5, y + 3, x + width - 9, y + 5), ink, 1);
+    }
+
     fn menu_sample(&mut self, r: DipRect, mode: Mode) {
         let width = (r.right - r.left - 14).min(96);
         let space = r.bottom - r.top;
@@ -517,7 +554,10 @@ impl Canvas<'_> {
             if band.bottom <= band.top {
                 continue;
             }
-            if let Some(face) = face {
+            // Tiny cards drop only the decorative glyph, not the label or arrow.
+            if let Some(face) = face
+                && width >= 70
+            {
                 self.text(
                     rect(x + 7, band.top, x + 27, band.bottom),
                     icon,
@@ -536,9 +576,14 @@ impl Canvas<'_> {
                 _ => ink,
             };
             self.text(
-                rect(x + 27, band.top, menu.right, band.bottom),
+                rect(
+                    x + if width >= 70 { 27 } else { 7 },
+                    band.top,
+                    menu.right,
+                    band.bottom,
+                ),
                 text,
-                &self.look.sample,
+                &self.look.samples[mode.design() as usize],
                 color,
                 DT_LEFT,
             );
@@ -552,27 +597,19 @@ impl Canvas<'_> {
         );
     }
 
-    fn landscape(&mut self, r: DipRect, scheme: Option<ColorScheme>) {
-        use ColorScheme::{Dark, Light};
+    fn landscape(&mut self, r: DipRect, preview: ui_core::PreviewStyle) {
         let r = native(self.look.layout.scale(r));
-        let frost = self.layer.colors.frosted();
-        let radius = self.look.layout.px(if frost { 11 } else { 5 });
+        let frost = preview.frost;
+        let radius = self
+            .look
+            .layout
+            .px(preview.radius)
+            .min((r.right - r.left) / 2)
+            .min((r.bottom - r.top) / 2);
         let stride = self.layer.image.w;
         let pixels = self.layer.image.pixels();
         let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let [sky, haze, far, middle, near] = if frost {
-            match scheme {
-                Some(Light) => [0x9fd9dd, 0x135069, 0x568b99, 0x35647e, 0x254c67],
-                None => [0xa4d9fc, 0x15497b, 0x6289ad, 0x335e89, 0x243f6a],
-                Some(Dark) => [0x162943, 0x66789d, 0x516d94, 0x304d72, 0x1a3556],
-            }
-        } else {
-            match scheme {
-                Some(Light) => [0x80c5fa, 0xffe6c8, 0x91bfdb, 0x589acb, 0x276db0],
-                None => [0xc9ebff, 0x68bdff, 0x3e9ef3, 0x1d79dc, 0x0753b2],
-                Some(Dark) => [0x16294d, 0xb29aeb, 0x716fbb, 0x435698, 0x223d73],
-            }
-        };
+        let [sky, haze, far, middle, near] = preview.colors;
         // Each ridge is shared by every scanline. Evaluate the curves once per
         // column, not for every pixel during keyboard and hover repaints.
         let ridges: Vec<_> = (0..w)
@@ -593,7 +630,7 @@ impl Canvas<'_> {
                 ]
             })
             .collect();
-        let disc = if scheme.is_none() {
+        let disc = if !matches!(preview.emblem, Emblem::Sun | Emblem::Moon) {
             0.
         } else {
             (h as f32 * 0.11).min(w as f32 * 0.06)
@@ -631,12 +668,11 @@ impl Canvas<'_> {
                 if disc > 0. && dx.abs() <= disc + 1.0 && dy.abs() <= disc + 1.0 {
                     let radius = |x: f32, y: f32| (x * x + y * y).sqrt();
                     let mut amount = coverage(disc - radius(dx, dy));
-                    let night = scheme == Some(Dark);
-                    if night {
+                    if preview.emblem == Emblem::Moon {
                         amount =
                             amount.min(coverage(radius(dx - disc * 0.55, dy + disc * 0.36) - disc));
                     }
-                    color = mix(color, if night { 0xeef6ff } else { 0xfffae5 }, amount);
+                    color = mix(color, preview.tint, amount);
                 }
                 if x == cut || x == w as usize - cut - 1 {
                     color = mix(row[x], color, alpha);

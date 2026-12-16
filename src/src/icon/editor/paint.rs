@@ -22,11 +22,13 @@ pub(super) struct Look {
 }
 
 impl Look {
-    pub fn new(layout: Layout) -> AppResult<Self> {
-        let face = w!("Microsoft YaHei UI");
+    pub fn new(layout: Layout, design: Design) -> AppResult<Self> {
+        let typography = design.definition().typography;
+        let family = windows::core::HSTRING::from(typography.family);
+        let face = windows::core::PCWSTR(family.as_ptr());
         Ok(Self {
-            body: theme::font(layout.px(14), 400, face)?,
-            heading: theme::font(layout.px(16), 600, face)?,
+            body: theme::font(layout.px(typography.body), 400, face)?,
+            heading: theme::font(layout.px(typography.editor_heading), 600, face)?,
             buffer: theme::Buffer::default(),
             stage: RefCell::default(),
             preview: RefCell::default(),

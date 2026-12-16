@@ -1,4 +1,3 @@
-variant	id	label	wallpaper_blur
-Day	day	白天	true
-Night	night	黑夜	true
+theme	id	label	wallpaper_blur
+Default	default	默认	true
 Native	native	原生	false

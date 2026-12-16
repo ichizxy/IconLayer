@@ -1,4 +1,14 @@
-use super::{Design, Spring, themes};
+use super::{Design, Spring};
+
+/// Undamped period in milliseconds and damping ratio (1 = critical).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpringSpec(pub u32, pub f64);
+
+impl SpringSpec {
+    pub fn spring(self, initial: f64) -> Spring {
+        Spring::new(initial, self.0, self.1)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum Control {
@@ -11,18 +21,42 @@ pub enum Control {
     Step,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControlMotion {
+    pub heat: SpringSpec,
+    pub press: SpringSpec,
+    pub toggle: SpringSpec,
+    pub center: SpringSpec,
+    pub width: SpringSpec,
+    pub thumb: SpringSpec,
+    pub step: SpringSpec,
+}
+
+impl ControlMotion {
+    pub const DEFAULT: Self = Self {
+        heat: SpringSpec(145, 1.),
+        press: SpringSpec(125, 0.64),
+        toggle: SpringSpec(192, 0.74),
+        center: SpringSpec(218, 0.81),
+        width: SpringSpec(195, 0.85),
+        thumb: SpringSpec(132, 0.68),
+        step: SpringSpec(160, 0.62),
+    };
+}
+
 impl Control {
-    pub fn spring(self, initial: f64, _design: Design) -> Spring {
-        let (response, damping) = match self {
-            Self::Heat => (145, 1.),
-            Self::Press => (125, 0.64),
-            Self::Toggle => (192, 0.74),
-            Self::Center => (218, 0.81),
-            Self::Width => (195, 0.85),
-            Self::Thumb => (132, 0.68),
-            Self::Step => (160, 0.62),
-        };
-        Spring::new(initial, response, damping)
+    pub fn spring(self, initial: f64, design: Design) -> Spring {
+        let motion = design.definition().control_motion;
+        match self {
+            Self::Heat => motion.heat,
+            Self::Press => motion.press,
+            Self::Toggle => motion.toggle,
+            Self::Center => motion.center,
+            Self::Width => motion.width,
+            Self::Thumb => motion.thumb,
+            Self::Step => motion.step,
+        }
+        .spring(initial)
     }
 }
 
@@ -43,6 +77,18 @@ pub struct PanelMotion {
 }
 
 impl PanelMotion {
+    pub const DEFAULT: Self = Self {
+        preview: true,
+        magnetic: false,
+        rolling: false,
+        stretch_dip: 18,
+        fold: 6.2,
+        peek: 6.6,
+        page: 7.8,
+        lens: 6.,
+        spread: 0.55,
+    };
+
     pub fn vertical(self, _vertical_edge: bool, _horizontal_content: bool) -> bool {
         false
     }
@@ -50,20 +96,6 @@ impl PanelMotion {
 
 impl Design {
     pub fn panel_motion(self) -> PanelMotion {
-        let mut motion = PanelMotion {
-            preview: true,
-            magnetic: false,
-            rolling: false,
-            stretch_dip: 18,
-            fold: 6.2,
-            peek: 6.6,
-            page: 7.8,
-            lens: 6.,
-            spread: 0.55,
-        };
-        if matches!(self, Self::Day | Self::Night) {
-            themes::frost::tune(&mut motion);
-        }
-        motion
+        self.definition().panel_motion
     }
 }

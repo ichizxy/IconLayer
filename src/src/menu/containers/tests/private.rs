@@ -83,7 +83,7 @@ fn exercise(owner: HWND) -> AppResult<()> {
     let collect = Scope::Collect {
         allow_release: true,
     };
-    for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+    for mode in Mode::ALL {
         let show = |scope, valid: &dyn Fn() -> AppResult<()>| {
             choose(owner, at, mode, &ws, scope, history, valid)
         };
@@ -93,7 +93,7 @@ fn exercise(owner: HWND) -> AppResult<()> {
             (collect, "collect", [0, 0], Collect(first)),
         ] {
             let png = out.join(format!("{name}-{}", mode.name()));
-            let selected = if mode == Mode::Native {
+            let selected = if crate::menu::presenter::Style::for_mode(mode).is_none() {
                 probe::grouped::drive(owner, &path, &png, || show(scope, &|| Ok(())))?
             } else {
                 let menu = Menu::build(&ws, scope, history)?;
@@ -117,7 +117,7 @@ fn exercise(owner: HWND) -> AppResult<()> {
         }
 
         let pick = |name: &str, cancel: bool, valid: &dyn Fn() -> AppResult<()>| {
-            if mode == Mode::Native {
+            if crate::menu::presenter::Style::for_mode(mode).is_none() {
                 let path: &[usize] = if cancel { &[] } else { &[0] };
                 probe::grouped::drive(owner, path, &out.join(name), || show(panel, valid))
             } else {

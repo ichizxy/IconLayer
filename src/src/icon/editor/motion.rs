@@ -28,13 +28,14 @@ pub(super) struct Motion {
 
 impl Motion {
     pub fn new(contrast: bool, design: Design) -> Self {
+        let motion = design.editor_style();
         Self {
             enabled: Cell::new(!contrast && motion_enabled()),
-            contact: Cell::new(Spring::new(0., 160, 0.76)),
-            zoom: Cell::new(Spring::new(0., 138, 0.74)),
-            badge: Cell::new(Spring::new(0., 205, 0.70)),
-            mark: Cell::new(Spring::new(0., 202, 0.83)),
-            sheet: Cell::new(design.editor_style().sheet_spring()),
+            contact: Cell::new(motion.contact.spring(0.)),
+            zoom: Cell::new(motion.zoom.spring(0.)),
+            badge: Cell::new(motion.badge.spring(0.)),
+            mark: Cell::new(motion.mark.spring(0.)),
+            sheet: Cell::new(motion.sheet.spring(0.)),
             status: Cell::new(Status::Idle),
             phase: Cell::new(0.),
             last: Cell::default(),

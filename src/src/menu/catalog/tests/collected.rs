@@ -81,7 +81,7 @@ fn private_collected_three_styles() -> AppResult<()> {
             let session = Session::fixture(out.clone());
             assert_eq!(session.current().hidden, prefs.hidden);
             assert_eq!(session.current().organization, prefs.organization);
-            for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+            for mode in Mode::ALL {
                 req.mode = mode;
                 session.in_menu(|| choose(&req, &policy, &out))?;
             }
@@ -114,7 +114,7 @@ fn choose(req: &Request<'_>, policy: &files::Policy, out: &Path) -> AppResult<()
     };
     assert_eq!(counts.branch.get(), 0);
     let png = out.join(format!("collected-{}", req.mode.name()));
-    let selected = if req.mode == Mode::Native {
+    let selected = if crate::menu::presenter::Style::for_mode(req.mode).is_none() {
         probe::grouped::drive(req.owner, &path, &png, || {
             mirror::show(req.owner, req.at, &rows, &load)
         })?
@@ -149,7 +149,7 @@ fn hidden_ancestors_do_not_own_a_moved_leaf() -> AppResult<()> {
         let mut req = request(&item);
         let policy = policy(&req)?;
         let root = crate::fixture::fresh_dir("nested-visibility")?;
-        for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+        for mode in Mode::ALL {
             req.mode = mode;
             for case in [
                 "root", "middle", "both", "folder", "leaf", "disabled", "restored",

@@ -5,6 +5,7 @@ use ui_core::material::{Fog, dissolve};
 
 #[derive(Default)]
 pub(super) struct Preview {
+    colors: Option<(u32, u32)>,
     daylight: u8,
     transition: Option<Transition>,
     fog: Option<Fog>,
@@ -17,6 +18,32 @@ struct Exposures {
 }
 
 impl Canvas {
+    // Only the sample canvas owns a sky. Do not replace a transparent
+    // desktop, a live texture or a system-contrast solid with theme colors.
+    pub(super) fn select_preview(&mut self, colors: Option<(u32, u32)>) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        let colors = colors.filter(|_| self.contrast.is_none());
+        if preview.colors == colors {
+            return;
+        }
+        let light = preview.daylight;
+        // Both cached exposures and both filtered planes belong to the
+        // old pair. Keep just the progress of the ongoing transition.
+        *preview = Preview {
+            colors,
+            ..Default::default()
+        };
+        if let Some((dusk, _)) = colors {
+            self.backdrop.fill(0xff000000 | dusk);
+        } else {
+            self.backdrop = super::wallpaper(self.dib.w, self.dib.h);
+        }
+        preview.set_light(&mut self.backdrop, self.dib.w, self.dib.h, light);
+        self.previous = None;
+    }
+
     pub(crate) fn draw_preview(
         &mut self,
         desktop: &Desktop,
@@ -146,7 +173,10 @@ impl Preview {
         }
         let skies = self.transition.get_or_insert_with(|| Transition {
             dusk: pixels.to_vec(),
-            dawn: sunrise(pixels, w as usize, h as usize),
+            dawn: match self.colors {
+                Some((_, dawn)) => vec![0xff000000 | dawn; pixels.len()],
+                None => sunrise(pixels, w as usize, h as usize),
+            },
             filtered: None,
         });
         dissolve(pixels, &skies.dusk, &skies.dawn, light);
@@ -177,4 +207,31 @@ impl Transition {
             .get_or_insert_with(|| (fog.clone(), Fog::new(&self.dawn, width)));
         fog.blend(a, b, light);
     }
+}
+
+#[test]
+fn swapping_preview_colors_preserves_the_light_but_not_the_old_exposures() -> AppResult<()> {
+    let area = Rect {
+        right: 48,
+        bottom: 40,
+        ..Default::default()
+    };
+    let mut sample = Canvas::new(area, super::Background::Preview)?;
+    sample.set_preview_light(140);
+    let original = sample.backdrop.clone();
+    let colors = Some((0x102030, 0x506070));
+    sample.select_preview(colors);
+    let mut expected = [0];
+    dissolve(&mut expected, &[0xff102030], &[0xff506070], 140);
+    assert!(sample.backdrop.iter().all(|&p| p == expected[0]));
+    sample.set_preview_light(255);
+    assert!(sample.backdrop.iter().all(|&p| p == 0xff506070));
+    sample.select_preview(None);
+    sample.set_preview_light(140);
+    assert_eq!(sample.backdrop, original);
+
+    let mut desk = Canvas::new(area, super::Background::Transparent)?;
+    desk.select_preview(colors);
+    assert!(desk.backdrop.iter().all(|&p| p == 0x01000000));
+    Ok(())
 }

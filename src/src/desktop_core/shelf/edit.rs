@@ -155,7 +155,8 @@ impl ColorField {
 }
 
 impl Style {
-    /// Only creation and explicit reset acquire the design's initial colors.
+    /// Only creation and explicit reset take theme defaults. The persisted
+    /// radius drives both the painted contour and its hit test thereafter.
     pub fn reset(&mut self, design: Design) {
         *self = Self {
             edge: self.edge,
@@ -163,6 +164,10 @@ impl Style {
         };
         if let Some(colors) = design.initial_panel_colors() {
             (self.tint, self.accent) = colors;
+        }
+        if let Some(radius) = design.definition().panel_radius {
+            let (min, max) = NumberField::Radius.limits();
+            self.radius = radius.clamp(min, max);
         }
     }
 }

@@ -72,7 +72,7 @@ pub(crate) fn sync_stage(stage: &str) {
 pub(crate) fn motion_design() -> AppResult<ui_core::Design> {
     use ui_core::Design;
     match std::env::var("ICON_LAYER_MOTION_DESIGN") {
-        Err(std::env::VarError::NotPresent) => Ok(Design::Day),
+        Err(std::env::VarError::NotPresent) => Ok(Design::INITIAL),
         Ok(id) if let Some(design) = Design::from_id(&id) => Ok(design),
         _ => Err("Invalid ICON_LAYER_MOTION_DESIGN".into()),
     }

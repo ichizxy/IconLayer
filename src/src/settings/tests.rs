@@ -9,8 +9,9 @@ const KEY: &str = "k0123456789abcdef";
 fn one_theme_choice_drives_storage_and_rendering() {
     use menu::Mode;
     assert_eq!(Mode::ALL.map(Mode::design), Design::ALL);
-    assert_eq!(Mode::ALL.map(Mode::label), ["白天", "黑夜", "原生"]);
-    for mode in Mode::ALL {
+    let originals = [Mode::Builtin, Mode::Custom, Mode::Native];
+    assert_eq!(originals.map(Mode::label), ["白天", "黑夜", "原生"]);
+    for mode in originals {
         assert_eq!(
             mode.design().capabilities().wallpaper_blur,
             mode != Mode::Native

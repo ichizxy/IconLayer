@@ -36,7 +36,7 @@ header {
     color: var(--quiet);
     font-size: 13px;
 }
-header.comparison { display: grid; grid-template-columns: 1fr 330px 1fr; gap: 12px }
+header.comparison { display: grid; grid-template-columns: 1fr min(calc(var(--tracks) * 110px), 50%) 1fr; gap: 12px }
 #sample { justify-self: end }
 h1 { margin: 0; font-size: 16px; font-weight: 600; color: var(--ink) }
 main { position: relative; display: grid; place-items: center; min-height: 0 }
@@ -137,7 +137,7 @@ option { background: var(--track) }
 .segments::before {
     content: "";
     position: absolute;
-    width: calc((100% - 6px) / 3);
+    width: calc((100% - 6px) / var(--tracks, 3));
     left: 3px;
     inset-block: 3px;
     border-radius: 7px;
@@ -165,6 +165,22 @@ option { background: var(--track) }
     box-shadow: inset 0 0 0 1px #657078;
 }
 #designs::before { background: #264c44 }
+#designs.wide {
+    container-type: inline-size;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    scroll-snap-type: x mandatory;
+}
+#designs.wide::before { display: none }
+#designs.wide button { flex: 0 0 25%; white-space: nowrap; scroll-snap-align: start }
+@container (width < 440px) {
+    #designs.wide button { flex-basis: calc(100% / 3) }
+}
+@container (width < 330px) {
+    #designs.wide button { flex-basis: 50% }
+}
+#designs.wide [aria-pressed=true] { background: #264c44 }
 #designs [aria-pressed=true] { color: #c0fae9 }
 #designs [aria-pressed=true] kbd { color: #132620; background: var(--accent); box-shadow: none }
 @media (prefers-reduced-motion: no-preference) {
@@ -181,7 +197,7 @@ option { background: var(--track) }
 }
 @media (max-width: 840px) {
     header.comparison { grid-template-columns: auto 1fr }
-    #designs { grid-column: 1/-1; grid-row: 2; width: min(100%, 360px); justify-self: center }
+    #designs { grid-column: 1/-1; grid-row: 2; width: min(100%, calc(var(--tracks) * 120px)); justify-self: center }
 }
 @media (max-width: 580px) {
     header { font-size: 12px }
@@ -263,6 +279,7 @@ const last = count - 1;
 const seek = $("#seek"), scene = $("#scene"), play = $("#play");
 const compare = tracks.length > 1;
 const designs = $("#designs");
+const trackKeys = "123456789ABCDEFGH";
 const labels = {
     ready: "起始", page: "切页", fold: "折叠", open: "展开", dock: "Dock 悬停",
     peek: "折叠悬停", retract: "移出收回",
@@ -277,10 +294,12 @@ const x = i => i * 1000 / last;
 const title = (compare ? "" : tracks[0].label + " · ") + (palette ? "快速样式" : "收纳盒与 Dock");
 document.title = $("h1").textContent = title;
 if (compare) {
+    $("header").style.setProperty("--tracks", tracks.length);
+    designs.classList.toggle("wide", tracks.length > 3);
     tracks.forEach(({ label }, i) => {
         const button = document.createElement("button");
         const key = document.createElement("kbd");
-        key.textContent = String(i + 1);
+        key.textContent = trackKeys[i];
         key.setAttribute("aria-hidden", "true");
         button.setAttribute("aria-keyshortcuts", key.textContent);
         button.setAttribute("aria-label", label);
@@ -410,7 +429,11 @@ function go(i) {
 function select(track) {
     selected = track;
     designs.style.setProperty("--step", tracks.indexOf(track));
-    designs.querySelectorAll("button").forEach((button, i) => button.setAttribute("aria-pressed", tracks[i] === track));
+    designs.querySelectorAll("button").forEach((button, i) => {
+        button.setAttribute("aria-pressed", tracks[i] === track);
+        if (tracks[i] === track && tracks.length > 3)
+            button.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
 }
 function switchTrack(index) {
     if (selected === tracks[index]) return;
@@ -457,8 +480,9 @@ speeds.forEach((button, index) => button.onclick = () => {
 });
 document.addEventListener("keydown", event => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
-    if (compare && /^[1-9]$/.test(event.key) && Number(event.key) <= tracks.length) {
-        switchTrack(Number(event.key) - 1);
+    const index = event.key.length === 1 ? trackKeys.indexOf(event.key.toUpperCase()) : -1;
+    if (compare && index >= 0 && index < tracks.length) {
+        switchTrack(index);
         event.preventDefault();
         return;
     }

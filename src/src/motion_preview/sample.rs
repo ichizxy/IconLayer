@@ -90,10 +90,8 @@ pub(crate) fn desktop(
     }
     // move_items activates the target tab. Set the loop origin last.
     ws.activate(first)?;
-    if let Some(colors) = design.initial_panel_colors() {
-        for panel in &mut ws.panels {
-            (panel.style.tint, panel.style.accent) = colors;
-        }
+    for panel in &mut ws.panels {
+        panel.style.reset(design);
     }
     desktop.board.set_design(design);
     desktop.install_board(ws, &layout.monitors, animate);

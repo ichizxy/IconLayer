@@ -72,12 +72,8 @@ fn parse_real_start_modes() {
         run("--preview-shell").unwrap(),
         (Source::Shell, Mode::Native)
     );
-    for (key, mode) in [
-        ("day", Mode::Builtin),
-        ("night", Mode::Custom),
-        ("native", Mode::Native),
-    ] {
-        for value in [key, mode.name()] {
+    for mode in Mode::ALL {
+        for value in [mode.id(), mode.name()] {
             assert_eq!(
                 run(&format!("--takeover --menu-mode {value}")).unwrap(),
                 (Source::Layer, mode)

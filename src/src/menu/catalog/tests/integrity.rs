@@ -170,7 +170,10 @@ fn anonymous_background_leaf_has_no_compatibility_detour() -> AppResult<()> {
         };
         let policy = policy(&req)?;
         let (shell, counts) = menu()?;
-        for mode in [Mode::Builtin, Mode::Custom] {
+        for mode in Mode::ALL
+            .into_iter()
+            .filter(|&mode| crate::menu::presenter::Style::for_mode(mode).is_some())
+        {
             req.mode = mode;
             let list = Catalog::new(&req, &shell, &policy)?;
             let leaf = list.rows.iter().find(|r| r.label == "数字扩展").unwrap();

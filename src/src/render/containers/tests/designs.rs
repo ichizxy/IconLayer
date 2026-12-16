@@ -3,6 +3,129 @@ use super::*;
 use crate::{fixture, motion_preview::sample::ITEMS};
 
 #[test]
+fn panel_and_dock_backgrounds_reach_the_compositor_without_a_wallpaper() -> AppResult<()> {
+    let area = rect(0, 0, 640, 480);
+    let m = monitor(area, 96);
+    let mut ws = Workspace::default();
+    ws.create(Layout::Grid, "工作", placement(&m, 40, 36, 384, 224))?;
+    ws.create(Layout::Dock, "常用", placement(&m, 40, 0, 480, 80))?;
+    let mut board = Board::new(ws, &[], &[m], false);
+    let mut canvas = Canvas::new(area, Background::Transparent)?;
+    for design in Design::ALL {
+        board.set_design(design);
+        let profile = design.definition().shadow;
+        let dark = design.dark(crate::settings::theme::system_dark());
+        let custom = ui_core::BackgroundStyle {
+            panel: Some(if dark {
+                (0x445566, 0x556677)
+            } else {
+                (0xfff8ef, 0xf0d6b4)
+            }),
+            dock: Some(if dark {
+                (0x223344, 0x667788)
+            } else {
+                (0xffecd8, 0xf4c397)
+            }),
+            local_tint: 32,
+            preview: None,
+        };
+        for mut frame in board.frames().iter().cloned() {
+            frame.style.transparency = 0;
+            frame.style.border = 0;
+            frame.heat = 170;
+            let colors = Palette::for_panel(&frame, None);
+            let surface = colors.surface(&frame);
+            let strength = profile.strength(colors.dark, frame.heat);
+            assert_eq!(
+                surface.shadow.is_some(),
+                profile.spread_dip > 0 && strength > 0
+            );
+            if let Some(shadow) = surface.shadow {
+                assert_eq!(shadow.spread, profile.spread_dip);
+                assert_eq!(shadow.opacity, strength as u8);
+                assert_eq!(shadow.lifted, profile.lifted);
+                assert_eq!(surface.footprint(), inset(frame.bounds, -shadow.spread));
+            }
+            let surface = Palette::resolve(&frame, None, custom).surface(&frame);
+            let stops = if frame.style.layout == Layout::Dock {
+                custom.dock
+            } else {
+                custom.panel
+            };
+            let (top, bottom) = stops.unwrap();
+            let local = |rgb| surface::mix(0xff000000 | rgb, 0xff000000 | frame.style.tint, 32);
+            assert_eq!(
+                (surface.tint.top, surface.tint.bottom),
+                (local(top), local(bottom))
+            );
+            let r = frame.bounds;
+            let p = center(r);
+            let one = rect(p.x, p.y, 1, 1);
+            surface.clip(one).unwrap().draw(
+                &mut canvas,
+                None,
+                Foreground {
+                    bounds: one,
+                    pixels: &[0],
+                },
+            );
+            assert_eq!(
+                canvas.dib.pixels()[(p.y * w(area) + p.x) as usize],
+                surface::tint_row(surface.tint, r, p.y)
+            );
+            frame.style.material = Material::Solid;
+            let solid = Palette::resolve(&frame, None, custom).surface(&frame);
+            assert_eq!(solid.tint.top, solid.tint.bottom);
+            assert!(solid.blur.is_none() && solid.edge.bevel.is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn incompatible_gradients_restore_the_local_scheme_without_changing_blur() -> AppResult<()> {
+    use crate::shelf::edit::RECIPES;
+    let m = monitor(rect(0, 0, 640, 480), 96);
+    let mut ws = Workspace::default();
+    ws.create(Layout::Grid, "工作", placement(&m, 40, 36, 384, 224))?;
+    ws.create(Layout::Dock, "常用", placement(&m, 40, 0, 480, 80))?;
+    let board = Board::new(ws, &[], &[m], false);
+    let plain = ui_core::ThemeDefinition::BASE.background;
+    let warm = ui_core::BackgroundStyle {
+        panel: Some((0xfff8ef, 0xf0d6b4)),
+        dock: Some((0xffecd8, 0xf4c397)),
+        local_tint: 36,
+        ..plain
+    };
+    let cool = ui_core::BackgroundStyle {
+        panel: Some((0x102a3c, 0x21435a)),
+        dock: Some((0x172431, 0x364651)),
+        ..warm
+    };
+    for mut f in board.frames().iter().cloned() {
+        for (recipe, background) in [(2, warm), (0, cool), (1, cool)] {
+            f.style = RECIPES[recipe].apply(f.style);
+            for transparency in [0, 22] {
+                f.style.transparency = transparency;
+                let expected = Palette::resolve(&f, None, plain).surface(&f);
+                let palette = Palette::resolve(&f, None, background);
+                let actual = palette.surface(&f);
+                assert_eq!(actual.tint.top, expected.tint.top);
+                assert_eq!(actual.tint.bottom, expected.tint.bottom);
+                assert_eq!(actual.tint.opacity, expected.tint.opacity);
+                assert_eq!(actual.blur.is_some(), expected.blur.is_some());
+                assert_eq!(palette.accent, 0xff000000 | f.style.accent);
+                for stop in [actual.tint.top, actual.tint.bottom] {
+                    assert_ne!(surface::light(stop), surface::light(palette.ink));
+                    assert_ne!(surface::light(stop), surface::light(palette.secondary));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn frost_turn_keeps_a_single_seam_and_reverses_in_place() -> AppResult<()> {
     crate::check::menus::private(|| {
         let area = rect(0, 0, 640, 400);
@@ -113,7 +236,7 @@ fn glass_focus_borrows_the_gap_without_making_it_clickable() -> AppResult<()> {
     let tab = panel.active;
     ws.move_items(d.layout_items(), &[0], Some(tab), 0)?;
     let mut board = Board::new(ws, d.layout_items(), &ms, false);
-    for design in [Design::Day, Design::Night, Design::Native] {
+    for design in Design::ALL {
         board.set_design(design);
         let f = &board.frames()[0];
         let slot = f.slots[0];
@@ -123,7 +246,10 @@ fn glass_focus_borrows_the_gap_without_making_it_clickable() -> AppResult<()> {
             x: slot.bounds.middle().x,
             y: slot.bounds.bottom,
         };
-        assert_eq!(ring.contains(gap), colors.glass.is_some());
+        assert_eq!(
+            ring.contains(gap),
+            colors.glass.is_some_and(|g| g.caption_bleed_dip > 0)
+        );
         assert_eq!(board.hit(gap).unwrap().part, Part::Body);
         assert_eq!(board.target(slot.id).unwrap().bounds, slot.bounds);
     }
@@ -138,7 +264,7 @@ fn frost_local_accent_survives_design_changes() -> AppResult<()> {
         ws.create(Layout::Grid, "冰川", placement(&m, 40, 36, 384, 224))?;
         ws.create(Layout::Dock, "常用", placement(&m, 40, 0, 480, 80))?;
         let mut board = Board::new(ws.clone(), &[], &[m], false);
-        for design in [Design::Day, Design::Night, Design::Native, Design::Day] {
+        for design in Design::ALL.into_iter().chain([Design::INITIAL]) {
             board.set_design(design);
             assert_eq!(board.workspace(), &ws);
             for frame in board.frames() {
@@ -354,7 +480,7 @@ fn live_designs_and_preview_strip_match_independent_redraws() -> AppResult<()> {
             d.board.cycle(grid, -1);
             d.board.tick(settle);
         }
-        for design in [Design::Native, Design::Day, Design::Night] {
+        for design in Design::ALL {
             d.board.set_design(design);
             d.leave();
             let mut snap = |name: &str, d: &mut Desktop| {
@@ -387,7 +513,19 @@ fn live_designs_and_preview_strip_match_independent_redraws() -> AppResult<()> {
             d.move_to(at);
             d.board.tick(settle);
             snap("preview", &mut d)?;
-            assert_eq!(d.board.frames().last().unwrap().paint.peek.len(), 4);
+            let peek = &d.board.frames().last().unwrap().paint.peek;
+            if !design.panel_motion().preview {
+                assert!(peek.is_empty());
+                d.leave();
+                d.board.tick(settle);
+                assert!(d.board.down(at));
+                d.board.up(at)?;
+                d.board.tick(settle);
+                assert!(d.board.visible(0));
+                snap("full", &mut d)?;
+                continue;
+            }
+            assert_eq!(peek.len(), 4);
             d.board.drop_feedback(Some(at));
             snap("append", &mut d)?;
             d.board.drop_feedback(None);

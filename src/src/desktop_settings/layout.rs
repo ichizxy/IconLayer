@@ -1,6 +1,6 @@
 //! Global settings geometry. DIPs are shared by all designs; round shared
 //! edges once when projecting them to physical pixels for a host.
-use crate::Mode;
+use crate::Theme;
 use ui_core::Rect;
 
 pub mod controls;
@@ -289,21 +289,49 @@ impl Layout {
         rect(left, card.top + self.row() + 1, right, card.bottom - 2)
     }
 
-    // The cards stay in place when native mode hides wallpaper.
-    fn theme_option(self, id: i32) -> DipRect {
+    // Reserve both options even when the selected package hides them.
+    fn theme_option(self, id: i32, count: i32) -> DipRect {
+        // Keep one row through four packages. Balance longer registries
+        // across rows so the last row never contains a single orphan.
+        let rows = if count <= 4 { 1 } else { (count + 2) / 3 };
         let gap = self.gap() * 2;
         let left = self.left();
         let right = self.w - self.margin();
         let top = self.tabs() + gap;
-        let height = (self.footer() - top - 2 * gap - 40).min(256);
-        if id == WALLPAPER_BLUR {
+        let available = self.footer() - top - 2 * gap - 40;
+        // On the shortest screens a dense grid needs all three rows.
+        // Put the segment next to the wallpaper switch in this case.
+        let inline = available - gap - 36 < 44 * rows + 8 * (rows - 1);
+        let extra = if inline { 0 } else { 36 + gap };
+        let height = (available - extra).min(256 * rows);
+        if matches!(id, DAY | NIGHT | WALLPAPER_BLUR) {
             let y = top + height + gap;
-            return rect(left - 8, y, right + 8, y + 40);
+            // One compact group, not a separate caption beneath each card.
+            let center = (left + right) / 2;
+            let (start, end) = if inline {
+                (left, center - 12)
+            } else {
+                (center - 120, center + 120)
+            };
+            let mid = (start + end) / 2;
+            return match id {
+                DAY => rect(start, y, mid, y + 36),
+                NIGHT => rect(mid, y, end, y + 36),
+                _ => {
+                    let x = if inline { end + 16 } else { left - 8 };
+                    rect(x, y + extra, right + 8, y + extra + 40)
+                }
+            };
         }
         let gutter = if self.w >= 600 { 12 } else { 8 };
-        let edge = |i| left + i * (right - left + gutter) / Mode::ALL.len() as i32;
-        let i = id - DAY;
-        rect(edge(i), top, edge(i + 1) - gutter, top + height)
+        let index = id - FIRST_THEME;
+        let row = index * rows / count;
+        let first = |r| (r * count + rows - 1) / rows;
+        let column = index - first(row);
+        let columns = first(row + 1) - first(row);
+        let x = |i| left + i * (right - left + gutter) / columns;
+        let y = |i| top + i * (height + 8) / rows;
+        rect(x(column), y(row), x(column + 1) - gutter, y(row + 1) - 8)
     }
 
     pub fn at(self, id: i32) -> DipRect {
@@ -313,7 +341,9 @@ impl Layout {
         match id {
             // Adjacent native hit targets are the viewports of one rail.
             APPEAR..=MENUS => self.nav(id),
-            DAY..=NATIVE | WALLPAPER_BLUR => self.theme_option(id),
+            FIRST_THEME..=LAST_THEME | DAY | NIGHT | WALLPAPER_BLUR => {
+                self.theme_option(id, Theme::ALL.len() as i32)
+            }
             SYSTEM..=LARGE => {
                 let (_, field, x) = self.fields();
                 let start = if self.sidebar() {

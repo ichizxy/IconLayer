@@ -19,7 +19,14 @@ pub(super) struct Palette {
 }
 
 impl Palette {
-    pub(super) fn surface_style(f: &PanelFrame) -> ui_core::Style {
+    pub(super) fn requests_blur(f: &PanelFrame) -> bool {
+        f.design.capabilities().wallpaper_blur
+            && f.style.material != Material::Solid
+            && (1..100).contains(&f.style.transparency)
+            && Self::surface_style(f, f.style.dark).material.is_glass()
+    }
+
+    pub(super) fn surface_style(f: &PanelFrame, dark: bool) -> ui_core::Style {
         use ui_core::{Interaction, Role};
         let role = if f.style.layout == Layout::Dock {
             Role::Dock
@@ -29,7 +36,7 @@ impl Palette {
         f.design.resolve(
             role,
             Interaction {
-                dark: f.style.dark,
+                dark,
                 heat: f64::from(f.heat) / 255.,
                 ..Default::default()
             },
@@ -56,28 +63,59 @@ impl Palette {
 
     /// The theme supplies a base, not a rewrite of stored local overrides.
     pub(super) fn for_panel(f: &PanelFrame, high: Option<Contrast>) -> Self {
+        Self::resolve(f, high, f.design.definition().background)
+    }
+
+    pub(super) fn resolve(
+        f: &PanelFrame,
+        high: Option<Contrast>,
+        background: ui_core::BackgroundStyle,
+    ) -> Self {
         let mut style = f.style;
-        let theme = Self::surface_style(f);
         // Apply the global scheme at projection only; panel recipes retain
         // their saved dark variant, material, tint, accent and opacity.
         style.dark |= f.design.dark(crate::settings::theme::system_dark());
-        let Some(glass) = theme.material.glass(style.dark) else {
-            return Self::new(style, high);
+        let theme = Self::surface_style(f, style.dark);
+        let glass = theme.material.glass(style.dark);
+        let stops = match style.layout {
+            Layout::Dock => background.dock,
+            Layout::Grid | Layout::List => background.panel,
         };
         if high.is_some() {
             // Keep completely hidden chrome hidden. Visible material
             // must not dilute the user's system contrast pair.
-            if style.transparency < 100 {
+            if (glass.is_some() || stops.is_some()) && style.transparency < 100 {
                 style.transparency = 0;
             }
             return Self::new(style, high);
         }
         if style.material == Material::Solid {
             return Self {
-                glass: Some(glass),
+                glass,
                 ..Self::new(style, None)
             };
         }
+
+        // Custom stops define the substrate independently of the optics.
+        // The tint, accent and opacity remain properties of this panel.
+        if let Some((top, bottom)) = stops {
+            let weight = u32::from(background.local_tint) + u32::from(background.local_tint > 127);
+            let local = |rgb| mix(0xff000000 | rgb, 0xff000000 | style.tint, weight);
+            let mut top = local(top);
+            let mut bottom = local(bottom);
+            if style.material == Material::Mist {
+                (top, bottom) = (mix(top, bottom, 72), mix(bottom, top, 72));
+            }
+            // A single gradient cannot cover both schemes. Check both ends
+            // after the local tint and mist have been applied. If either
+            // conflicts with the selected ink, use that scheme's recipe.
+            if light(top) != style.dark && light(bottom) != style.dark {
+                return Self::themed(style, theme.colors, glass, top, bottom);
+            }
+        }
+        let Some(glass) = glass else {
+            return Self::new(style, None);
+        };
 
         // Mix every local tint into the same lit face and cold rim. Fixed
         // weights keep dark pigments legible without a luminance cutoff.
@@ -104,13 +142,23 @@ impl Palette {
         let glow = u32::from(f.heat) / 6 + u32::from(f.paint.closed) / 5;
         top = mix(top, light, glow);
         bottom = mix(bottom, top, u32::from(f.paint.closed) / 4);
+        Self::themed(style, theme.colors, Some(glass), top, bottom)
+    }
+
+    fn themed(
+        style: Style,
+        colors: ui_core::Colors,
+        glass: Option<ui_core::Glass>,
+        top: u32,
+        bottom: u32,
+    ) -> Self {
         let mut palette = Self::gradient(style, top, bottom);
-        palette.glass = Some(glass);
+        palette.glass = glass;
         if palette.alpha >= 152 {
-            palette.ink = 0xff000000 | theme.colors.ink;
+            palette.ink = 0xff000000 | colors.ink;
             palette.secondary = mix(
                 palette.ink,
-                0xff000000 | theme.colors.muted,
+                0xff000000 | colors.muted,
                 if palette.alpha < 212 { 80 } else { 178 },
             );
             palette.active_ink = mix(palette.active_ink, palette.ink, 65);
@@ -225,26 +273,15 @@ impl Palette {
                 weight: if c.dark { 58 } else { 27 },
             }),
         };
-        let shadow = visible.then(|| {
-            let strength = if c.glass.is_some() {
-                (if c.dark { 98 } else { 63 }) + u32::from(f.heat) / 20
-            } else if c.dark {
-                76
-            } else {
-                47
-            };
-            Shadow {
-                spread: dp(f.dpi, 15),
-                opacity: (c.alpha * strength / 255) as u8,
-                lifted: c.glass.is_some(),
-            }
+        let profile = f.design.definition().shadow;
+        let strength = profile.strength(c.dark, f.heat);
+        let shadow = (visible && profile.spread_dip > 0 && strength > 0).then(|| Shadow {
+            spread: dp(f.dpi, profile.spread_dip),
+            opacity: (c.alpha * strength / 255) as u8,
+            lifted: profile.lifted,
         });
         let transmission = (c.alpha * 4).min(256) as u16;
-        let blur = (c.glass.is_some()
-            && f.design.capabilities().wallpaper_blur
-            && f.style.material != Material::Solid
-            && (1..255).contains(&c.alpha))
-        .then(|| Blur {
+        let blur = (c.high.is_none() && Self::requests_blur(f)).then(|| Blur {
             weight: transmission,
             tint_opacity: if glass {
                 self.lit_opacity(f)

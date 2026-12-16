@@ -2,10 +2,7 @@ use super::{Row, Style, layout::Panel};
 use crate::{
     AppResult,
     pixels::{Dib, Image},
-    settings::{
-        Design,
-        theme::{self, Canvas, mix, rect, rgb},
-    },
+    settings::theme::{self, Canvas, rect, rgb},
     shell::error,
     text::Font,
 };
@@ -29,27 +26,24 @@ pub(crate) struct Face {
     pub icon: u32,
     pub active: u32,
     pub radius: i32,
+    alpha: u8,
+    shadow: bool,
 }
 
 impl Style {
-    // Both the live menu and the unsaved preview use one fixed scheme.
     pub(crate) fn face(self) -> Face {
-        let day = self == Style::Builtin;
-        let design = if day { Design::Day } else { Design::Night };
-        let mut a = theme::Palette::styled(design, !day, false);
-        if day {
-            a.paper = mix(a.paper, a.soft, 128);
-            a.hover = a.active;
-        }
+        let design = self.0.design();
+        let dark = theme::system_dark();
+        let menu = design.menu_face(dark).expect("painted menu style");
+        let mut colors = theme::Palette::styled(design, dark, false);
+        colors.colors = menu.colors;
         Face {
-            colors: a,
-            icon: mix(a.muted, a.accent, 96),
-            active: if day {
-                mix(a.ink, a.accent, 106)
-            } else {
-                0xffffff
-            },
-            radius: 11,
+            colors,
+            icon: menu.icon,
+            active: menu.active,
+            radius: menu.radius,
+            alpha: menu.alpha,
+            shadow: menu.shadow,
         }
     }
 }
@@ -72,13 +66,23 @@ impl Face {
             icon: ink,
             active,
             radius: 0,
+            alpha: 255,
+            shadow: true,
         }
     }
 
     // Use the actual row height for both real and miniature highlights.
     // Only the paint changes: input and MSAA still share Layout::item.
     pub(crate) fn highlight(self, c: &mut Canvas, r: RECT) {
-        c.fill(r, self.colors.hover, (r.bottom - r.top) / 2);
+        c.fill(
+            r,
+            self.colors.hover,
+            if self.radius == 0 {
+                0
+            } else {
+                (r.bottom - r.top) / 2
+            },
+        );
     }
 }
 
@@ -87,6 +91,7 @@ pub(super) struct Skin {
     pub style: Style,
     pub alpha: Option<u8>,
     pub radius: i32,
+    pub shadow: bool,
     selection: theme::Buffer,
     face: Face,
     caption: Font,
@@ -164,14 +169,17 @@ impl Skin {
 
     pub fn new(scale: Scale, style: Style, high: bool, composed: bool) -> AppResult<Self> {
         let face = if high { Face::system() } else { style.face() };
+        let typography = style.0.design().definition().typography;
+        let family = windows::core::HSTRING::from(typography.family);
         Ok(Self {
             scale,
             style,
             face,
             selection: theme::Buffer::default(),
-            alpha: (!high && composed).then_some(250),
+            alpha: (!high && composed && face.alpha < 255).then_some(face.alpha),
             radius: scale.px(face.radius),
-            caption: font(scale.px(14), w!("Microsoft YaHei UI"))?,
+            shadow: face.shadow,
+            caption: font(scale.px(typography.menu), PCWSTR(family.as_ptr()))?,
             glyph: font(scale.px(15), w!("Segoe MDL2 Assets"))?,
             arrow: font(scale.px(12), w!("Segoe MDL2 Assets"))?,
             icons: RefCell::default(),
@@ -403,10 +411,8 @@ fn menu_themes_keep_captions_and_shortcuts_legible() {
         };
         0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
     }
-    for (style, design) in [
-        (Style::Builtin, Design::Day),
-        (Style::Custom, Design::Night),
-    ] {
+    for style in Style::painted() {
+        let design = style.0.design();
         let face = style.face();
         let c = face.colors;
         assert_eq!(c.design, design);

@@ -13,6 +13,7 @@ use crate::{
     screens::{Layout, Monitor},
     shell::error,
 };
+use desktop_settings::Mode;
 use std::{
     ops::ControlFlow::{Break, Continue},
     path::Path,
@@ -107,7 +108,7 @@ fn corners(owner: HWND, rows: &[Row], dir: &Path, layout: &Layout) -> AppResult<
             (false, work.left + 2, work.top + 2),
             (true, work.right - 2, work.bottom - 2),
         ] {
-            let mut m = Session::open(owner, POINT { x, y }, rows, Style::Custom)?;
+            let mut m = Session::open(owner, POINT { x, y }, rows, Style(Mode::Custom))?;
             let key = |s: &mut Session, k| s.press_key(&|| true, k);
             ensure!(m.work == work && m.skin.scale.dpi == monitor.dpi);
             ensure!(key(&mut m, VK_HOME)? == Continue(()));
@@ -168,7 +169,7 @@ fn settle(menu: &mut Session, levels: usize) -> AppResult<()> {
 }
 
 fn diagonal(owner: HWND, at: POINT, rows: &[Row], flip: bool, dir: &Path) -> AppResult<()> {
-    let mut m = Session::open(owner, at, rows, Style::Custom)?;
+    let mut m = Session::open(owner, at, rows, Style(Mode::Custom))?;
     let start = center(m.stack[0].panel.layout.item(4));
     ensure!(m.pointer(0, WM_MOUSEMOVE, start)? == Continue(()));
     settle(&mut m, 2)?;
@@ -236,7 +237,7 @@ fn pointer(owner: HWND, at: POINT, rows: &[Row], dir: &Path) -> AppResult<()> {
         true,
         dir,
     )?;
-    let mut m = Session::open(owner, at, rows, Style::Builtin)?;
+    let mut m = Session::open(owner, at, rows, Style(Mode::Builtin))?;
     let disabled = center(m.stack[0].panel.layout.item(1));
     ensure!(m.pointer(0, WM_LBUTTONDOWN, disabled)? == Continue(()));
     ensure!(m.pointer(0, WM_LBUTTONUP, disabled)? == Continue(()));
@@ -247,10 +248,10 @@ fn pointer(owner: HWND, at: POINT, rows: &[Row], dir: &Path) -> AppResult<()> {
     }
     ensure!(m.press_key(&|| true, VK_M)? == Break(Some(11)));
     drop(m);
-    let mut m = Session::open(owner, at, rows, Style::Custom)?;
+    let mut m = Session::open(owner, at, rows, Style(Mode::Custom))?;
     ensure!(m.press_key(&|| true, VK_F5)? == Break(Some(0)));
     drop(m);
-    let mut m = Session::open(owner, at, rows, Style::Custom)?;
+    let mut m = Session::open(owner, at, rows, Style(Mode::Custom))?;
     let reader = inspect(&m.stack[0], false)?;
     unsafe {
         ensure!(reader.accDoDefaultAction(&2.into()).is_err());
@@ -295,7 +296,7 @@ fn cascade(owner: HWND, work: Rect, rows: &[Row]) -> AppResult<()> {
                     x: if flip { work.right - 2 } else { work.left + 2 },
                     y: if up { work.bottom - 2 } else { work.top + 2 },
                 };
-                let mut m = Session::open(owner, at, &rows, Style::Custom)?;
+                let mut m = Session::open(owner, at, &rows, Style(Mode::Custom))?;
                 ensure!(m.press_key(&|| true, VK_W)? == Continue(()) && m.stack.len() == 2);
                 let row = m.stack[1].panel.layout.item(active);
                 let separator = m.stack[1].panel.layout.item(if up { 3 } else { 2 });
@@ -374,7 +375,7 @@ fn keyboard(owner: HWND, at: POINT, rows: &[Row]) -> AppResult<()> {
         item("刷新\tDel", 63),
         item("错误提示\tEnter", 11),
     ];
-    let mut m = Session::open(owner, at, &labels, Style::Builtin)?;
+    let mut m = Session::open(owner, at, &labels, Style(Mode::Builtin))?;
     for key in [VK_F5, VK_DELETE, VK_RETURN] {
         ensure!(m.press_key(&|| true, key)? == Continue(()));
     }
@@ -387,20 +388,20 @@ fn keyboard(owner: HWND, at: POINT, rows: &[Row]) -> AppResult<()> {
             ..item("打开\tEnter", 7)
         },
     ];
-    let mut m = Session::open(owner, at, &defaults, Style::Custom)?;
+    let mut m = Session::open(owner, at, &defaults, Style(Mode::Custom))?;
     ensure!(post(&mut m, WM_KEYDOWN, VK_RETURN, repeat)? == Continue(()));
     ensure!(m.press_key(&|| true, VK_RETURN)? == Break(Some(7)));
     drop(m);
-    let mut m = Session::open(owner, at, &defaults, Style::Builtin)?;
+    let mut m = Session::open(owner, at, &defaults, Style(Mode::Builtin))?;
     ensure!(m.press_key(&|| true, VK_HOME)? == Continue(()));
     ensure!(m.press_key(&|| true, VK_RETURN)? == Break(Some(4)));
     drop(m);
     defaults[1].enabled = false;
-    let mut m = Session::open(owner, at, &defaults, Style::Custom)?;
+    let mut m = Session::open(owner, at, &defaults, Style(Mode::Custom))?;
     ensure!(m.press_key(&|| true, VK_RETURN)? == Continue(()));
     ensure!(m.press_key(&|| true, VK_ESCAPE)? == Break(None));
     drop(m);
-    let mut m = Session::open(owner, at, rows, Style::Custom)?;
+    let mut m = Session::open(owner, at, rows, Style(Mode::Custom))?;
     ensure!(m.press_key(&|| true, VK_W)? == Continue(()));
     ensure!(m.press_key(&|| true, VK_T)? == Continue(()));
     ensure!(m.stack.len() == 3 && m.stack[2].panel.layout.selected == Some(0));
@@ -430,7 +431,7 @@ fn keyboard(owner: HWND, at: POINT, rows: &[Row]) -> AppResult<()> {
 
 fn scrolling(owner: HWND, at: POINT, dir: &Path) -> AppResult<()> {
     let rows: Vec<_> = (0..160).map(|i| item(&format!("文本 {i:03}"), i)).collect();
-    let mut m = Session::open(owner, at, &rows, Style::Builtin)?;
+    let mut m = Session::open(owner, at, &rows, Style(Mode::Builtin))?;
     let p = center(m.stack[0].panel.layout.area);
     let position = ((p.x as u16 as u32) | ((p.y as u16 as u32) << 16)) as isize;
     let hwnd = m.stack[0].hwnd;
@@ -505,7 +506,8 @@ fn dynamic(owner: HWND, at: POINT, dir: &Path) -> AppResult<()> {
             ..Row::default()
         },
     ];
-    for (style, name) in [(Style::Builtin, "day"), (Style::Custom, "night")] {
+    for style in Style::painted() {
+        let name = style.0.id();
         let calls = Cell::new(0);
         let load = |id| {
             calls.set(calls.get() + 1);
@@ -555,7 +557,7 @@ fn dynamic(owner: HWND, at: POINT, dir: &Path) -> AppResult<()> {
         ensure!(m.press_key(&|| true, VK_B)? == Break(Some(11)));
         ensure!(calls.get() == 3);
     }
-    let mut m = Session::open(owner, at, &rows, Style::Custom)?
+    let mut m = Session::open(owner, at, &rows, Style(Mode::Custom))?
         .with_loader(&|_| Err("加载菜单失败".into()));
     ensure!(m.press_key(&|| true, VK_H) == Err("加载菜单失败".into()));
     drop(m);
@@ -564,17 +566,18 @@ fn dynamic(owner: HWND, at: POINT, dir: &Path) -> AppResult<()> {
         valid.set(false);
         Ok(vec![item("已失效", 99)])
     };
-    let mut m = Session::open(owner, at, &rows, Style::Builtin)?.with_loader(&invalidate);
+    let mut m = Session::open(owner, at, &rows, Style(Mode::Builtin))?.with_loader(&invalidate);
     ensure!(m.press_key(&|| valid.get(), VK_H)? == Break(None));
     ensure!(m.stack.len() == 1 && !valid.get());
+    let styles = Style::painted().count();
     println!(
-        r#"{{"check":"popup_lazy","scope":"owned_hwnd","depth":3,"styles":2,"hover":true,"msaa_action":true,"empty_disabled":true,"cached":true,"stale_cancel":true,"commands":0,"status":"pass"}}"#
+        r#"{{"check":"popup_lazy","scope":"owned_hwnd","depth":3,"styles":{styles},"hover":true,"msaa_action":true,"empty_disabled":true,"cached":true,"stale_cancel":true,"commands":0,"status":"pass"}}"#
     );
     Ok(())
 }
 
 fn cancelled(owner: HWND, at: POINT, rows: &[Row]) -> AppResult<()> {
-    let open = || Session::open(owner, at, rows, Style::Custom);
+    let open = || Session::open(owner, at, rows, Style(Mode::Custom));
     let mut m = open()?;
     let outside = LPARAM(32 | (48 << 16));
     unsafe { PostMessageW(Some(owner), WM_LBUTTONDOWN, WPARAM(1), outside) }.map_err(error)?;
@@ -634,7 +637,7 @@ fn resources(owner: HWND, at: POINT, rows: &[Row]) -> AppResult<()> {
     };
     let (gdi, user) = counts();
     for _ in 0..24 {
-        let mut m = Session::open(owner, at, rows, Style::Custom)?;
+        let mut m = Session::open(owner, at, rows, Style(Mode::Custom))?;
         let hwnd = m.stack[0].hwnd;
         ensure!(m.press_key(&|| true, VK_ESCAPE)? == Break(None));
         drop(m);
@@ -653,7 +656,7 @@ fn resources(owner: HWND, at: POINT, rows: &[Row]) -> AppResult<()> {
 
 fn simulated(rows: &[Row]) -> AppResult<()> {
     let mut cases = 0;
-    for style in [Style::Builtin, Style::Custom] {
+    for style in Style::painted() {
         let dpis = [96, 120, 144, 168, 192];
         for first in 0..dpis.len() {
             let layout = Layout {
@@ -737,7 +740,12 @@ pub(super) fn run(owner: HWND, dir: &Path) -> AppResult<()> {
     scrolling(owner, at, dir)?;
     dynamic(owner, at, dir)?;
     for (high, composed, name) in [(true, true, "contrast"), (false, false, "no-dwm")] {
-        let skin = Skin::new(Scale { dpi: monitor.dpi }, Style::Custom, high, composed)?;
+        let skin = Skin::new(
+            Scale { dpi: monitor.dpi },
+            Style(Mode::Custom),
+            high,
+            composed,
+        )?;
         let mut m = Session::create(owner, at, &rows, skin, monitor.work)?;
         ensure!(m.stack[0].alpha.is_none());
         ensure!(m.press_key(&|| true, VK_HOME)? == Continue(()));
@@ -751,7 +759,6 @@ pub(super) fn run(owner: HWND, dir: &Path) -> AppResult<()> {
 #[test]
 #[ignore = "captures generated menus and checks process handle counts; run alone"]
 fn private_menu_themes() -> AppResult<()> {
-    use crate::menu::Mode;
     use crate::settings::{self, Preferences};
     crate::fixture::project_target()?;
     settings::private_session(|owner| {
@@ -786,7 +793,7 @@ fn private_menu_themes() -> AppResult<()> {
             let reopened = settings::Session::fixture(dir.clone());
             ensure!(reopened.mode() == mode);
             let Some(style) = Style::for_mode(reopened.mode()) else {
-                ensure!(mode == Mode::Native);
+                ensure!(mode.design().menu_face(false).is_none());
                 continue;
             };
             let face = style.face();
@@ -806,7 +813,7 @@ fn private_menu_themes() -> AppResult<()> {
             ensure!(menu.press_key(&|| true, VK_RETURN)? == Break(Some(3)));
         }
         for (high, name) in [(true, "contrast"), (false, "no-dwm")] {
-            let skin = Skin::new(Scale { dpi: m.dpi }, Style::Custom, high, high)?;
+            let skin = Skin::new(Scale { dpi: m.dpi }, Style(Mode::Custom), high, high)?;
             ensure!((skin.radius == 0) == high);
             ensure!(skin.alpha.is_none());
             let mut menu = Session::create(owner, at, &rows, skin, m.work)?;

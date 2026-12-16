@@ -183,9 +183,10 @@ fn latest_only_glass_damage_reaches_the_layer_and_restores_on_loss() -> AppResul
             state.desktop.board.set_design(design);
             state.desktop.sync_board();
             assert_eq!(state.canvas.wallpaper_bounds(), Some(area));
+            let glass = design.definition().panel.material.is_glass();
             assert_eq!(
                 state.wallpaper_bounds(),
-                design.capabilities().wallpaper_blur.then_some(area)
+                (glass && design.capabilities().wallpaper_blur).then_some(area)
             );
             assert!(app.settings.wallpaper_blur());
             assert_eq!(app.wallpaper_target(&state), None);

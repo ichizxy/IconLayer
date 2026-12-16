@@ -229,7 +229,7 @@ impl Ui<'_> {
                 right,
             )
         };
-        if mode == Mode::Native {
+        if crate::menu::presenter::Style::for_mode(mode).is_none() {
             native()
         } else if system {
             probe::drive(

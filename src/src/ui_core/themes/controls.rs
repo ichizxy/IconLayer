@@ -1,4 +1,4 @@
-//! Fractional control geometry; flat sliders are reserved for high contrast.
+//! Fractional control geometry. High contrast can force the flat variant.
 use crate::Design;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,7 +9,7 @@ pub enum ControlFace {
 
 impl Design {
     pub fn control_face(self) -> ControlFace {
-        ControlFace::Rounded
+        self.definition().control_face
     }
 }
 

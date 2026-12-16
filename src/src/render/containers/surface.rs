@@ -1,5 +1,5 @@
 //! Resolve host-owned background caches only for patches that need light.
-use super::super::{SurfaceDriver, Wallpaper};
+use super::super::Wallpaper;
 use super::{Canvas, Rect};
 use ui_core::material::{Background, Draw, Renderer, Target};
 
@@ -65,17 +65,7 @@ impl Renderer<Source<'_>> for Canvas {
             pixels: self.dib.pixels(),
             backdrop,
         };
-        match &mut self.surfaces {
-            SurfaceDriver::Cpu => target
-                .cpu(&mut self.containers.light_row)
-                .draw_surface(draw),
-            SurfaceDriver::Backend(backend) => {
-                if backend.draw(target, draw).is_err() {
-                    self.surfaces = SurfaceDriver::Failed;
-                }
-            }
-            // draw_frame will replay from a clean target before submission.
-            SurfaceDriver::Failed => {}
-        }
+        self.surfaces
+            .draw(target, draw, &mut self.containers.light_row);
     }
 }

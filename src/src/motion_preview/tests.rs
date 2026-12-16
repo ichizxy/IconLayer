@@ -1,4 +1,5 @@
 use super::*;
+use desktop_settings::{ColorScheme, Theme, layout::controls as settings_ids};
 
 #[test]
 fn standalone_only() -> AppResult<()> {
@@ -47,6 +48,7 @@ fn middle(r: Rect) -> Point {
 impl Preview {
     fn rail_click(&self, id: i32) -> AppResult<()> {
         let child = self.rail.child(id)?;
+        assert!(unsafe { IsWindowVisible(child) }.as_bool());
         let mut r = RECT::default();
         unsafe { GetClientRect(child, &mut r) }.map_err(error)?;
         let point = ((r.bottom / 2) << 16) | (r.right / 2);
@@ -72,11 +74,16 @@ impl Preview {
             assert_eq!(panel.design, design);
         }
         assert_eq!(self.settings.current().mode.design(), design);
+        let mut visible = 0;
         for id in rail::FIRST..=rail::LAST {
             let h = self.rail.child(id)?;
             let checked = unsafe { SendMessageW(h, BM_GETCHECK, None, None) }.0 != 0;
             assert_eq!(checked, rail::design(id) == Some(design));
+            let shown = unsafe { IsWindowVisible(h) }.as_bool();
+            assert!(!checked || shown);
+            visible += i32::from(shown);
         }
+        assert_eq!(visible, 3);
         Ok(())
     }
 
@@ -431,8 +438,19 @@ fn private_window() -> AppResult<()> {
         assert_eq!(window.stage.borrow().desktop.board.workspace(), &list);
         window.rail_click(rail::FIRST)?;
         window.assert_design(Design::Day)?;
-        window.rail_click(rail::LAST)?;
-        window.assert_design(Design::Native)?;
+        for (index, design) in Design::ALL.into_iter().enumerate() {
+            window.rail_click(rail::FIRST + index as i32)?;
+            window.assert_design(design)?;
+        }
+        for (index, design) in Design::ALL.into_iter().enumerate().rev() {
+            let key = if index < 9 {
+                VK_NUMPAD1.0 + index as u16
+            } else {
+                VK_A.0 + index as u16 - 9
+            };
+            window.press(VIRTUAL_KEY(key));
+            window.assert_design(design)?;
+        }
         window.press(VK_1);
         window.assert_design(Design::Day)?;
         window.press(VK_3);
@@ -584,6 +602,9 @@ fn private_window() -> AppResult<()> {
                 .ok()
                 .map_err(error)?;
             for id in (rail::FIRST..=rail::LAST).chain(rail::ACTIONS) {
+                if !unsafe { IsWindowVisible(window.rail.child(id)?) }.as_bool() {
+                    continue;
+                }
                 let mut r = RECT::default();
                 unsafe { GetWindowRect(window.rail.child(id)?, &mut r) }.map_err(error)?;
                 assert!(
@@ -660,7 +681,7 @@ fn private_window() -> AppResult<()> {
 
 thread_local! {
     static DRAFT: Cell<Option<(Design, bool)>> = const { Cell::new(None) };
-    static CHOICE: Cell<i32> = const { Cell::new(0) };
+    static CHOICE: Cell<Design> = const { Cell::new(Design::INITIAL) };
     static SETTINGS: RefCell<Option<Image>> = const { RefCell::new(None) };
 }
 
@@ -677,20 +698,36 @@ unsafe extern "system" fn choose_design(owner: HWND, _: u32, timer: usize, _: u3
         let child = |id| GetDlgItem(Some(dialog), id).ok();
         let checked =
             |id| child(id).is_some_and(|h| SendMessageW(h, BM_GETCHECK, None, None).0 != 0);
-        if let Some(tab) = child(11) {
+        if let Some(tab) = child(settings_ids::THEME) {
             send(tab, BM_CLICK, 0, 0);
         }
-        // settings/ui.rs: first theme radio 20; show desktop labels 42.
-        let selected = (0..Design::ALL.len()).find(|i| checked(20 + *i as i32));
-        DRAFT.set(selected.map(|i| (Design::ALL[i], checked(42))));
+        let card = |theme: Theme| settings_ids::FIRST_THEME + theme as i32;
+        let selected = Theme::ALL.into_iter().find(|&theme| checked(card(theme)));
+        let scheme = if checked(settings_ids::NIGHT) {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        };
+        DRAFT
+            .set(selected.map(|theme| (theme.resolve(scheme), checked(settings_ids::SHOW_LABELS))));
         SETTINGS.replace(print_window(dialog).ok());
-        if let Some(button) = child(CHOICE.get()) {
+        let choice = CHOICE.get();
+        if let Some(button) = child(card(choice.theme())) {
             send(button, BM_CLICK, 0, 0);
         }
-        if let Some(tab) = child(10) {
+        if let Some(scheme) = choice.definition().scheme {
+            let id = match scheme {
+                ColorScheme::Light => settings_ids::DAY,
+                ColorScheme::Dark => settings_ids::NIGHT,
+            };
+            if let Some(button) = child(id) {
+                send(button, BM_CLICK, 0, 0);
+            }
+        }
+        if let Some(tab) = child(settings_ids::APPEAR) {
             send(tab, BM_CLICK, 0, 0);
         }
-        if let Some(labels) = child(42) {
+        if let Some(labels) = child(settings_ids::SHOW_LABELS) {
             send(labels, BM_CLICK, 0, 0);
         }
         send(dialog, WM_COMMAND, timer - 300, 0);
@@ -699,7 +736,7 @@ unsafe extern "system" fn choose_design(owner: HWND, _: u32, timer: usize, _: u3
 
 fn arm_global(owner: HWND, design: Design, answer: i32) {
     DRAFT.set(None);
-    CHOICE.set(20 + Design::ALL.iter().position(|d| *d == design).unwrap() as i32);
+    CHOICE.set(design);
     assert_ne!(
         unsafe { SetTimer(Some(owner), 300 + answer as usize, 50, Some(choose_design)) },
         0

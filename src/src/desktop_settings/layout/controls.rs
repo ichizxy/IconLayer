@@ -1,5 +1,5 @@
 //! Global settings control identities, labels and keyboard order.
-use crate::{Design, IconSize, LabelStyle, Mode};
+use crate::{Design, IconSize, LabelStyle, Theme};
 
 // Stable control IDs; keep each radio group contiguous in both ID and tab order.
 pub const SAVE: i32 = 1;
@@ -7,9 +7,11 @@ pub const CANCEL: i32 = 2;
 pub const APPEAR: i32 = 10;
 pub const THEME: i32 = 11;
 pub const MENUS: i32 = 12;
-pub const DAY: i32 = 20;
-pub const NATIVE: i32 = DAY + Mode::ALL.len() as i32 - 1;
-const _: () = assert!(NATIVE < SYSTEM);
+pub const FIRST_THEME: i32 = 20;
+pub const LAST_THEME: i32 = FIRST_THEME + Theme::ALL.len() as i32 - 1;
+const _: () = assert!(LAST_THEME < SYSTEM);
+pub const DEFAULT_THEME: i32 = FIRST_THEME + Theme::Default as i32;
+pub const NATIVE: i32 = FIRST_THEME + Theme::Native as i32;
 pub const SYSTEM: i32 = 30;
 pub const LARGE: i32 = SYSTEM + SIZES.len() as i32 - 1;
 const _: () = assert!(LARGE < PLAIN);
@@ -35,6 +37,8 @@ pub const NEW_FOLDER: i32 = 56;
 pub const GROUP: i32 = 57;
 pub const MOVE: i32 = 58;
 pub const MORE: i32 = 59;
+pub const DAY: i32 = 70;
+pub const NIGHT: i32 = 71;
 pub const SIZES: [(Option<IconSize>, &str); 4] = [
     (None, "跟随系统"),
     (Some(IconSize::Small), "小"),
@@ -52,7 +56,9 @@ pub fn label(id: i32) -> &'static str {
         APPEAR => "外观",
         THEME => "主题",
         MENUS => "右键菜单",
-        DAY..=NATIVE => Mode::ALL[(id - DAY) as usize].label(),
+        FIRST_THEME..=LAST_THEME => Theme::ALL[(id - FIRST_THEME) as usize].label(),
+        DAY => "白天",
+        NIGHT => "黑夜",
         SYSTEM..=LARGE => SIZES[(id - SYSTEM) as usize].1,
         PLAIN..=DARK => LABELS[(id - PLAIN) as usize].1,
         BADGES => "显示角标",
@@ -76,12 +82,12 @@ pub fn label(id: i32) -> &'static str {
 
 pub fn appearance() -> impl Iterator<Item = i32> {
     (APPEAR..=MENUS)
-        .chain(DAY..=NATIVE)
+        .chain(FIRST_THEME..=LAST_THEME)
+        .chain([DAY, NIGHT, WALLPAPER_BLUR])
         .chain(SYSTEM..=LARGE)
         .chain([BADGES, CHECKS, SHOW_LABELS])
         .chain([FAMILY_TITLE, FAMILY, POINTS_TITLE, POINTS, PLATE_TITLE])
         .chain(PLAIN..=DARK)
-        .chain([WALLPAPER_BLUR])
 }
 
 pub fn controls() -> impl Iterator<Item = i32> {
@@ -94,7 +100,8 @@ pub fn controls() -> impl Iterator<Item = i32> {
 pub fn visible(id: i32, page: i32, design: Design) -> bool {
     match id {
         SYSTEM..=PLATE_TITLE => page == APPEAR,
-        DAY..=NATIVE => page == THEME,
+        FIRST_THEME..=LAST_THEME => page == THEME,
+        DAY | NIGHT => page == THEME && design.theme().supports_scheme(),
         WALLPAPER_BLUR => page == THEME && design.capabilities().wallpaper_blur,
         SCOPE..=TREE | NEW_FOLDER..=MORE => page == MENUS,
         NOTICE | RESTORE => false,

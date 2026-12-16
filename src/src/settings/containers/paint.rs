@@ -18,16 +18,18 @@ pub(super) struct Look {
 
 impl Look {
     pub fn new(scale: Metrics) -> AppResult<Self> {
-        let face = w!("Microsoft YaHei UI");
+        let typography = scale.design.definition().typography;
+        let family = windows::core::HSTRING::from(typography.family);
+        let face = windows::core::PCWSTR(family.as_ptr());
         let icons = w!("Segoe MDL2 Assets");
         Ok(Self {
             scale,
             form: scale.project(),
-            font: theme::font(scale.px(14), 400, face)?,
-            heading: theme::font(scale.px(15), 600, face)?,
+            font: theme::font(scale.px(typography.body), 400, face)?,
+            heading: theme::font(scale.px(typography.heading), 600, face)?,
             icon: theme::font(scale.px(16), 400, icons)?,
-            title: theme::font(scale.px(19), 600, face)?,
-            caption: theme::font(scale.px(13), 400, face)?,
+            title: theme::font(scale.px(typography.title), 600, face)?,
+            caption: theme::font(scale.px(typography.caption), 400, face)?,
             chevron: theme::font(scale.px(11), 400, icons)?,
             buffer: theme::Buffer::default(),
             contrast: theme::high_contrast(),

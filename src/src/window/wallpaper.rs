@@ -7,13 +7,7 @@ mod tests;
 
 impl State {
     fn wallpaper_bounds(&self) -> Option<Rect> {
-        // The retained canvas can still show the old design until the next paint.
-        if !self.desktop.board.design().capabilities().wallpaper_blur
-            || !self.desktop.view().visible
-        {
-            return None;
-        }
-        self.canvas.wallpaper_bounds()
+        self.canvas.wallpaper_bounds_for(&self.desktop)
     }
 }
 

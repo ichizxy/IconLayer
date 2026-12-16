@@ -16,7 +16,7 @@ Invoke-Item "$run\index.html"
 Returns a new directory with PNG frames and an offline viewer (index.html).
 Board/Canvas also records CPU timings in frames.csv. -Palette uses a fixed
 120 Hz, 144 DPI sequence. Choose one -Design (default Day) or use
--Compare to render day, night and native in separate
+-Compare to render every registered design in separate
 subdirectories on one timeline. -Video adds motion.mp4 per track with FFmpeg.
 #>
 [CmdletBinding(DefaultParameterSetName='Board', PositionalBinding=$false)]
@@ -35,7 +35,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if ($Compare -and $PSBoundParameters.ContainsKey('Design')) {
-    throw 'Choose one -Design or use -Compare for the original three tracks.'
+    throw 'Choose one -Design or use -Compare for all tracks.'
 }
 $registry = @(& "$PSScriptRoot\Get-MotionDesign.ps1")
 $tracks = if ($Compare) {

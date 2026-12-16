@@ -39,7 +39,7 @@ impl Route {
         let before = p.window.state.borrow().items.len();
         let plan = Plan {
             mode: self.mode,
-            native: self.mode == Mode::Native || self.system,
+            native: crate::menu::presenter::Style::for_mode(self.mode).is_none() || self.system,
             source,
             action,
             before,
@@ -48,7 +48,7 @@ impl Route {
         let trigger = || p.right((source == "selection").then_some(1), false);
         println!(r#"{{"integration":"right_click","case":"{case}"}}"#);
         let view = integration::drive(p.window.hwnd, plan, || {
-            if self.mode == Mode::Native {
+            if crate::menu::presenter::Style::for_mode(self.mode).is_none() {
                 trigger()
             } else {
                 let tag = if self.system {
@@ -208,7 +208,9 @@ pub fn run() -> AppResult<()> {
                 integration::tag(action).ok_or("未知操作")?
             );
             scene.check(route, &case, Some(action), false)?;
-            if route.mode == Mode::Native && action != Action::Refresh {
+            if crate::menu::presenter::Style::for_mode(route.mode).is_none()
+                && action != Action::Refresh
+            {
                 scene.preview.ready()?;
                 scene.preview.capture(&format!("{case}.png"))?;
             }

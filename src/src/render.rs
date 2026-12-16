@@ -1,5 +1,6 @@
 //! One renderer for the normal preview, DWM layer, and reference capture.
 mod backdrop;
+mod backend;
 mod containers;
 #[cfg(test)]
 mod label_tests;
@@ -20,6 +21,7 @@ use crate::{
     shell::Images,
     text,
 };
+use backend::SurfaceDriver;
 use std::{collections::HashMap, sync::Arc};
 use ui_core::budget::DESKTOP;
 use ui_core::damage::{Band, Damage, Sparse};
@@ -156,12 +158,6 @@ fn wallpaper(w: i32, h: i32) -> Vec<u32> {
         }
     }
     result
-}
-
-enum SurfaceDriver {
-    Cpu,
-    Backend(Box<dyn Backend>),
-    Failed,
 }
 
 pub struct Canvas {
@@ -537,7 +533,7 @@ impl Canvas {
             editing: None,
             labels: Labels::default(),
             containers: containers::Cache::default(),
-            surfaces: SurfaceDriver::Cpu,
+            surfaces: SurfaceDriver::default(),
             previous: None,
             pending: None,
             sparse: None,
@@ -550,7 +546,7 @@ impl Canvas {
     /// Install a compositor for this canvas, or restore direct CPU rendering.
     /// An unchanged scene must still be redrawn with the new compositor.
     pub(crate) fn set_surface_backend(&mut self, backend: Option<Box<dyn Backend>>) {
-        self.surfaces = backend.map_or(SurfaceDriver::Cpu, SurfaceDriver::Backend);
+        self.surfaces = SurfaceDriver::new(backend);
         self.previous = None;
         if let Some(preview) = &mut self.preview {
             preview.discard_exposures();
@@ -579,6 +575,7 @@ impl Canvas {
         focused: bool,
         daylight: Option<u8>,
     ) -> AppResult<()> {
+        self.select_preview(desktop.board.design().definition().background.preview);
         let mut scene = Scene::new(desktop, focused, self)?;
         images.prepare(&scene.frames);
         scene.textures = scene
@@ -605,7 +602,7 @@ impl Canvas {
         } else {
             self.paint(&scene, images, self.bounds)?;
         }
-        if matches!(self.surfaces, SurfaceDriver::Failed) {
+        if self.surfaces.needs_replay() {
             // Earlier patches (even from previous frames) may still contain
             // backend pixels. Restore from the backdrop once, including all
             // overlapping layers, without taking a full-frame backup.

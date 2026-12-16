@@ -1,5 +1,5 @@
 //! Quick styles: the projected swatch must be legible before it can be hit.
-use crate::{Colors, Design, Rect, Spring, mix_rgb};
+use crate::{Colors, Design, Rect, Spring, SpringSpec, mix_rgb};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaletteStyle {
@@ -10,22 +10,36 @@ pub struct PaletteStyle {
     pub readable_at: f64,
     pub drag_select: bool,
     pub precision_rail: bool,
+    pub unfold: SpringSpec,
+    pub legend: SpringSpec,
+    pub flip: SpringSpec,
+    pub value: SpringSpec,
+    pub press: SpringSpec,
+    pub hover: SpringSpec,
 }
 
 impl Design {
     pub fn palette_style(self) -> PaletteStyle {
-        PaletteStyle {
-            trigger_radius: 16,
-            open_radius: 22,
-            detent: 0.30,
-            readable_at: 0.88,
-            drag_select: true,
-            precision_rail: true,
-        }
+        self.definition().palette
     }
 }
 
 impl PaletteStyle {
+    pub const DEFAULT: Self = Self {
+        trigger_radius: 16,
+        open_radius: 22,
+        detent: 0.30,
+        readable_at: 0.88,
+        drag_select: true,
+        precision_rail: true,
+        unfold: SpringSpec(325, 0.84),
+        legend: SpringSpec(155, 0.96),
+        flip: SpringSpec(278, 0.86),
+        value: SpringSpec(132, 0.74),
+        press: SpringSpec(115, 0.7),
+        hover: SpringSpec(142, 0.93),
+    };
+
     pub fn paper(self, colors: Colors, contrast: bool) -> u32 {
         if contrast {
             colors.paper
@@ -57,15 +71,16 @@ pub enum PaletteAxis {
 }
 
 impl PaletteAxis {
-    pub fn spring(self, _design: Design) -> Spring {
-        let (response, damping) = match self {
-            Self::Unfold => (325, 0.84),
-            Self::Legend => (155, 0.96),
-            Self::Flip => (278, 0.86),
-            Self::Value => (132, 0.74),
-            Self::Press => (115, 0.7),
-            Self::Hover => (142, 0.93),
-        };
-        Spring::new(0., response, damping)
+    pub fn spring(self, design: Design) -> Spring {
+        let style = design.palette_style();
+        match self {
+            Self::Unfold => style.unfold,
+            Self::Legend => style.legend,
+            Self::Flip => style.flip,
+            Self::Value => style.value,
+            Self::Press => style.press,
+            Self::Hover => style.hover,
+        }
+        .spring(0.)
     }
 }

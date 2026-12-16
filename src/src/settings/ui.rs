@@ -26,7 +26,7 @@ pub(crate) mod tests;
 mod tree;
 
 use desktop_settings::{
-    Mode,
+    ColorScheme, Mode, Theme,
     layout::{Layout, controls::*},
 };
 use layout::{Placement, native};
@@ -196,7 +196,11 @@ impl Dialog {
                 }
                 APPEAR => !menus,
                 MENUS => menus,
-                DAY..=NATIVE => p.mode == Mode::ALL[(id - DAY) as usize],
+                FIRST_THEME..=LAST_THEME => {
+                    p.mode.design().theme() == Theme::ALL[(id - FIRST_THEME) as usize]
+                }
+                DAY => p.mode.fixed_scheme() != Some(ColorScheme::Dark),
+                NIGHT => p.mode.fixed_scheme() == Some(ColorScheme::Dark),
                 SYSTEM..=LARGE => p.size == SIZES[(id - SYSTEM) as usize].0,
                 PLAIN..=DARK => p.label_style == LABELS[(id - PLAIN) as usize].0,
                 BADGES => p.badges,
@@ -205,7 +209,7 @@ impl Dialog {
                 WALLPAPER_BLUR => p.wallpaper_blur,
                 _ => false,
             };
-            let kind = if id >= BADGES {
+            let kind = if matches!(id, BADGES | CHECKS | SHOW_LABELS | WALLPAPER_BLUR) {
                 BS_AUTOCHECKBOX
             } else {
                 BS_AUTORADIOBUTTON
@@ -213,11 +217,19 @@ impl Dialog {
             let mut style = WINDOW_STYLE((kind | BS_PUSHLIKE) as u32);
             if matches!(
                 id,
-                APPEAR | DAY | SYSTEM | PLAIN | BADGES | CHECKS | SHOW_LABELS | WALLPAPER_BLUR
+                APPEAR
+                    | FIRST_THEME
+                    | DAY
+                    | SYSTEM
+                    | PLAIN
+                    | BADGES
+                    | CHECKS
+                    | SHOW_LABELS
+                    | WALLPAPER_BLUR
             ) {
                 style |= WS_GROUP;
             }
-            if id >= BADGES || on {
+            if kind == BS_AUTOCHECKBOX || on {
                 style |= WS_TABSTOP;
             }
             let button = self.add(WC_BUTTON, id, style)?;
@@ -367,16 +379,49 @@ impl Dialog {
         }
     }
 
-    fn change_mode(&self, id: i32) {
-        let mode = Mode::ALL[(id - DAY) as usize];
-        if self.draft.borrow().mode == mode {
-            return;
+    // The checked radio survives being hidden by a system-following theme.
+    // It is a dialog preference, never a stored snapshot of Windows colors.
+    fn scheme(&self) -> ColorScheme {
+        if checked(self.hwnd, NIGHT) {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        }
+    }
+
+    fn change_mode(&self, id: i32) -> AppResult<()> {
+        let old = self.draft.borrow().mode;
+        let theme = match id {
+            DAY | NIGHT => old.design().theme(),
+            _ => Theme::ALL[(id - FIRST_THEME) as usize],
+        };
+        let mode = Mode::from_design(theme.resolve(self.scheme()));
+        if old == mode {
+            return Ok(());
+        }
+        let design = mode.design();
+        if old.design().definition().typography != design.definition().typography {
+            // Retain the original fonts until the last child has switched.
+            let layout = self.look.borrow().layout;
+            let prefs = Preferences {
+                mode,
+                ..self.draft.borrow().clone()
+            };
+            let next = Look::new(layout, &prefs)?;
+            let _old = self.look.replace(next);
+            // WM_SETFONT resets the native selection field size. Reapply
+            // the same combo heights and centering used on initial layout.
+            self.arrange()?;
+        } else {
+            self.look.borrow_mut().design = design;
         }
         self.draft.borrow_mut().mode = mode;
-        self.look.borrow_mut().design = mode.design();
         self.motion.set_design(mode.design());
-        self.show_control(WALLPAPER_BLUR);
+        for id in [DAY, NIGHT, WALLPAPER_BLUR] {
+            self.show_control(id);
+        }
         self.recolor();
+        Ok(())
     }
 
     fn show_control(&self, id: i32) {
@@ -409,7 +454,7 @@ impl Dialog {
 
     fn select(&self) {
         let layout = self.look.borrow().layout;
-        for ids in [APPEAR..=MENUS, SYSTEM..=LARGE, PLAIN..=DARK] {
+        for ids in [APPEAR..=MENUS, DAY..=NIGHT, SYSTEM..=LARGE, PLAIN..=DARK] {
             if let Some(id) = ids.clone().find(|&id| checked(self.hwnd, id)) {
                 let enabled = unsafe { IsWindowEnabled(child(self.hwnd, id)) }.as_bool();
                 let r = native(layout.bounds(id));
@@ -429,7 +474,7 @@ impl Dialog {
         match (id, code) {
             (SAVE | CANCEL, BN_CLICKED) => self.finish(id == SAVE),
             (APPEAR..=MENUS, BN_CLICKED) if self.page.get() != id => self.page(id)?,
-            (DAY..=NATIVE, BN_CLICKED) => self.change_mode(id),
+            (FIRST_THEME..=LAST_THEME | DAY | NIGHT, BN_CLICKED) => self.change_mode(id)?,
             (SYSTEM..=LARGE, BN_CLICKED) => {
                 self.draft.borrow_mut().size = SIZES[(id - SYSTEM) as usize].0;
                 invalidate(self.hwnd);
@@ -479,7 +524,7 @@ impl Dialog {
             _ => {}
         }
         if code == BN_CLICKED
-            && matches!(id, APPEAR..=MENUS | DAY..=NATIVE | SYSTEM..=SHOW_LABELS | WALLPAPER_BLUR)
+            && matches!(id, APPEAR..=MENUS | FIRST_THEME..=LAST_THEME | DAY | NIGHT | SYSTEM..=SHOW_LABELS | WALLPAPER_BLUR)
         {
             self.select();
         }

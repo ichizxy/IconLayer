@@ -3,16 +3,24 @@ use super::*;
 const KEY: &str = "k0123456789abcdef";
 
 #[test]
-fn only_native_follows_system_colors() {
+fn registered_modes_resolve_system_colors_and_preserve_legacy_ids() {
     use ColorScheme::{Dark, Light};
-    assert_eq!(Mode::ALL.map(Mode::id), ["day", "night", "native"]);
+    let originals = [Mode::Builtin, Mode::Custom, Mode::Native];
+    assert_eq!(originals.map(Mode::id), ["day", "night", "native"]);
     assert_eq!(
-        Mode::ALL.map(Mode::fixed_scheme),
+        originals.map(Mode::fixed_scheme),
         [Some(Light), Some(Dark), None]
     );
+    assert_eq!(Mode::ALL.map(Mode::design), Design::ALL);
     for system in [Light, Dark] {
+        for mode in Mode::ALL {
+            assert_eq!(
+                mode.resolve_scheme(system) == Dark,
+                mode.design().dark(system == Dark)
+            );
+        }
         assert_eq!(
-            Mode::ALL.map(|mode| mode.resolve_scheme(system)),
+            originals.map(|mode| mode.resolve_scheme(system)),
             [Light, Dark, system]
         );
     }

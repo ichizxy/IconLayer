@@ -266,12 +266,29 @@ fn private_theme_preview() -> AppResult<()> {
             send(hwnd, WM_PRINT, dib.dc.0 as _, PRF_CLIENT as _);
             Ok(dib.pixels().to_vec())
         };
-        let day = card(DAY)?;
-        let night = card(DAY + 1)?;
+        // Inspect the actual WM_PRINT output, not a parallel thumbnail model.
+        for design in Design::ALL {
+            choose_design(&d, design);
+            let pixels = card(FIRST_THEME + design.theme() as i32)?;
+            let contains = |rgb| pixels.iter().any(|pixel| pixel & 0xffffff == rgb);
+            assert!(
+                contains(design.definition().preview.colors[0]),
+                "{design:?}: sky"
+            );
+            if let Some(face) = design.menu_face(theme::system_dark()) {
+                assert!(contains(face.colors.paper), "{design:?}: menu");
+                assert!(contains(face.colors.hover), "{design:?}: selection");
+            }
+        }
+        choose_design(&d, Design::Day);
+        let day = card(DEFAULT_THEME)?;
+        pick(NIGHT);
+        let night = card(DEFAULT_THEME)?;
         assert!(day != night);
-        pick(DAY + 1);
-        assert!(night != card(DAY + 1)?);
-        assert!(day != card(DAY)?);
+        pick(NATIVE);
+        assert!(night != card(DEFAULT_THEME)?);
+        pick(DEFAULT_THEME);
+        assert!(night == card(DEFAULT_THEME)?);
         pick(APPEAR);
         assert!(preview(&d)? != original);
         pick(THEME);

@@ -1,7 +1,7 @@
 //! Exercise only our own live windows. Query the published MSAA interface,
 //! not its backing struct; WM_PRINTCLIENT records content, not composition.
 use super::{
-    Row, Style, access,
+    Row, access,
     input::{Flow, Session},
     window::Popup,
 };
@@ -146,10 +146,7 @@ pub(super) fn capture(menu: &Session, path: &Path) -> AppResult<()> {
     ensure!(path.symlink_metadata().is_err());
     image.save(path)?;
     let name = relative.to_string_lossy().replace('\\', "/");
-    let provider = match menu.skin.style {
-        Style::Builtin => "builtin",
-        Style::Custom => "custom",
-    };
+    let provider = menu.skin.style.0.name();
     let (left, top, width, height, dpi) = (r.left, r.top, dib.w, dib.h, panel.layout.scale.dpi);
     let (depth, rows) = (menu.stack.len(), panel.rows.len());
     println!(

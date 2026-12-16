@@ -108,7 +108,7 @@ fn design_session(owner: HWND, design: Design) -> AppResult<()> {
     assert_eq!(d.colors().design, design);
     assert_eq!(*d.current(), w);
     let scale = d.look.borrow().scale;
-    assert_eq!(scale.side(), design != Design::Native);
+    assert_eq!(scale.side(), theme::frosted(design) && scale.w >= 560);
     shot("layout")?;
     if scale.side() {
         let first = d.widget(PAGE).unwrap().area;

@@ -3,6 +3,23 @@ use crate::shelf::edit::{Choice, ColorField, NumberField, RECIPES};
 use ui_core::Design;
 
 #[test]
+fn reset_uses_the_registered_outer_radius_only_when_present() {
+    for design in Design::ALL {
+        for layout in [Layout::Grid, Layout::List, Layout::Dock] {
+            let mut style = Style::new(layout);
+            let standard = style.radius;
+            style.radius = 13;
+            style.reset(design);
+            assert_eq!(
+                style.radius,
+                design.definition().panel_radius.unwrap_or(standard)
+            );
+            assert!(style.valid());
+        }
+    }
+}
+
+#[test]
 fn numeric_edits_and_storage_agree_at_both_limits() -> AppResult<()> {
     use NumberField::*;
     // Freeze both the stored member and its legal interval independently of

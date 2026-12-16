@@ -1,15 +1,33 @@
-use crate::{Colors, Glass, Material, PanelMotion, Role};
+use crate::{Colors, Glass, PanelMotion, RoleStyle, ShadowStyle, ThemeDefinition};
 
-pub(crate) fn tune(motion: &mut PanelMotion) {
-    motion.magnetic = true;
-    motion.rolling = true;
-    motion.stretch_dip = 23;
-    motion.lens = 5.2;
-    motion.page = 6.8;
-    motion.spread = 0.48;
+impl ThemeDefinition {
+    pub const FROST: Self = Self {
+        light: colors(false),
+        dark: colors(true),
+        settings_frost: true,
+        panel: RoleStyle::frosted(10, 192, 10),
+        dock: RoleStyle::frosted(10, 158, 10),
+        shadow: ShadowStyle {
+            light: 63,
+            dark: 98,
+            heat_divisor: 20,
+            lifted: true,
+            ..Self::BASE.shadow
+        },
+        panel_motion: PanelMotion {
+            magnetic: true,
+            rolling: true,
+            stretch_dip: 23,
+            lens: 5.2,
+            page: 6.8,
+            spread: 0.48,
+            ..PanelMotion::DEFAULT
+        },
+        ..Self::BASE
+    };
 }
 
-pub(crate) fn colors(dark: bool) -> Colors {
+pub(super) const fn colors(dark: bool) -> Colors {
     if dark {
         Colors {
             paper: 0x152833,
@@ -41,17 +59,6 @@ pub(crate) fn colors(dark: bool) -> Colors {
             ..Colors::LIGHT
         }
     }
-}
-
-pub(crate) fn material(role: Role, heat: f64) -> Material {
-    let heat = (heat.clamp(0., 1.) * 10.).round() as u8;
-    let tint = match role {
-        Role::Settings => 232,
-        Role::Panel => 192 + heat,
-        Role::Dock => 158 + heat,
-        Role::Button | Role::Slider => return Material::Solid,
-    };
-    Material::Frosted { tint }
 }
 
 pub(super) fn glass(tint: u8, dark: bool) -> Glass {

@@ -41,13 +41,58 @@ pub(super) fn design(id: i32) -> Option<Design> {
     Design::ALL.get((id - FIRST) as usize).copied()
 }
 
-// A focused child and the preview HWND must forward the same number keys.
+// Keep 1–9 stable. A–H cover the remaining variants of nine packages.
+fn track(key: VIRTUAL_KEY) -> Option<i32> {
+    let code = key.0;
+    if (VK_1.0..=VK_9.0).contains(&code) {
+        Some(i32::from(code - VK_1.0))
+    } else if (VK_NUMPAD1.0..=VK_NUMPAD9.0).contains(&code) {
+        Some(i32::from(code - VK_NUMPAD1.0))
+    } else if (VK_A.0..=VK_H.0).contains(&code) {
+        Some(9 + i32::from(code - VK_A.0))
+    } else {
+        None
+    }
+}
+
 pub(super) fn shortcut(key: VIRTUAL_KEY) -> Option<i32> {
-    const _: () = assert!(Design::ALL.len() <= 9);
-    [VK_1, VK_NUMPAD1].into_iter().find_map(|first| {
-        let id = FIRST + i32::from(key.0) - i32::from(first.0);
-        (FIRST..=LAST).contains(&id).then_some(id)
-    })
+    const _: () = assert!(Design::ALL.len() <= 17);
+    let id = FIRST + track(key)?;
+    (id <= LAST).then_some(id)
+}
+
+// Keep both neighbours clickable without shrinking the three original slots.
+fn visible_start(active: i32, last: i32) -> i32 {
+    (active - 1).clamp(FIRST, last - 2)
+}
+
+#[test]
+fn full_registry_keeps_all_tracks_reachable() {
+    for i in 0..17 {
+        let key = if i < 9 { VK_1.0 + i } else { VK_A.0 + i - 9 };
+        assert_eq!(track(VIRTUAL_KEY(key)), Some(i.into()));
+        if i < 9 {
+            assert_eq!(track(VIRTUAL_KEY(VK_NUMPAD1.0 + i)), Some(i.into()));
+        }
+        let id = FIRST + i32::from(i);
+        let start = visible_start(id, FIRST + 16);
+        assert!((FIRST..=FIRST + 14).contains(&start));
+        for neighbour in (id - 1).max(FIRST)..=(id + 1).min(FIRST + 16) {
+            assert!((start..=start + 2).contains(&neighbour));
+        }
+    }
+    for key in [
+        VK_0,
+        VK_NUMPAD0,
+        VK_MULTIPLY,
+        VK_I,
+        VK_L,
+        VK_F2,
+        VK_F3,
+        VK_F5,
+    ] {
+        assert_eq!(track(key), None);
+    }
 }
 
 pub(super) struct Rail {
@@ -154,17 +199,9 @@ impl Rail {
                 return frame::caption_button(px(sample::WIDTH), self.dpi.get() as i32, id);
             }
             _ => {
-                // Give longer names one extra character of lens width.
-                let units = |count| {
-                    Design::ALL
-                        .iter()
-                        .take(count)
-                        .map(|d| d.label().chars().count() as i32 + 1)
-                        .sum::<i32>()
-                };
-                let total = units(Design::ALL.len());
-                let edge = |i| 12 + 200 * units(i as usize) / total;
-                (edge(id - FIRST), edge(id - FIRST + 1))
+                let slot = id - visible_start(self.selected(), LAST);
+                let edge = |i| 12 + 200 * i / 3;
+                (edge(slot), edge(slot + 1))
             }
         };
         theme::rect(px(l), px(7), px(r), self.height() - px(7))
@@ -257,15 +294,27 @@ impl Rail {
 
     fn arrange(&self) -> AppResult<()> {
         let face = self.face.borrow().0;
-        self.select(self.colors.get().design, false)?;
         for id in buttons() {
             let h = self.child(id)?;
-            let r = self.area(id);
             unsafe {
                 if id == LIGHT {
                     let _ = EnableWindow(h, !self.colors.get().contrast);
                 }
                 SendMessageW(h, WM_SETFONT, Some(WPARAM(face.0 as _)), None);
+            }
+        }
+        self.select(self.colors.get().design, false)
+    }
+
+    fn position(&self, start: i32) -> AppResult<()> {
+        for id in buttons() {
+            let h = self.child(id)?;
+            unsafe {
+                if id <= LAST && !(start..=start + 2).contains(&id) {
+                    let _ = ShowWindow(h, SW_HIDE);
+                    continue;
+                }
+                let r = self.area(id);
                 SetWindowPos(
                     h,
                     None,
@@ -283,11 +332,15 @@ impl Rail {
 
     pub fn select(&self, next: Design, animate: bool) -> AppResult<()> {
         let a = palette(next, self.colors.get().contrast);
+        let previous = visible_start(self.selected(), LAST);
         self.colors.set(a);
         let active = self.selected();
-        // This lens belongs to the comparison window. Keep the same spring
-        // and velocity across designs; only the material underneath changes.
+        let start = visible_start(active, LAST);
+        self.motion.set_design(next);
         self.motion.select(FIRST..=LAST, self.area(active), animate);
+        if !animate || previous != start {
+            self.position(start)?;
+        }
         unsafe {
             for id in buttons() {
                 let h = self.child(id)?;

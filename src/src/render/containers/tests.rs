@@ -241,7 +241,7 @@ fn opacity_and_contour_have_no_residual_tint() -> AppResult<()> {
         let id = ws.create(Layout::Grid, "收纳盒", placement(&m, 50, 40, 356, 236))?;
         let mut canvas = Canvas::new(bounds, Background::Transparent)?;
         let mut images = Images::stock()?;
-        for design in [Design::Native, Design::Day, Design::Night] {
+        for design in Design::ALL {
             for material in [Material::Glass, Material::Mist, Material::Solid] {
                 for (percent, alpha) in [(0, 255), (50, 128), (51, 126), (100, 1)] {
                     let style = &mut ws.panel_mut(id).unwrap().style;

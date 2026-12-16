@@ -1,67 +1,64 @@
 use crate::Design;
+pub use ui_core::ColorScheme;
 
-/// Effective colors, independent of the design and the rendering backend.
+/// A stored design ID. The original names remain available to v1 callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ColorScheme {
-    Light,
-    Dark,
-}
-
-/// The persisted theme choice. Variant names are kept for compatibility;
-/// views use the scheme methods rather than interpreting these names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Native,
-    Builtin,
-    Custom,
-}
+pub struct Mode(Design);
 
 impl Mode {
-    /// Stable picker order shared by the editor and both menu presenters.
-    pub const ALL: [Self; 3] = [Self::Builtin, Self::Custom, Self::Native];
+    #[allow(non_upper_case_globals)]
+    pub const Builtin: Self = Self(Design::Day);
+    #[allow(non_upper_case_globals)]
+    pub const Custom: Self = Self(Design::Night);
+    #[allow(non_upper_case_globals)]
+    pub const Native: Self = Self(Design::Native);
 
-    /// None means follow the system, not a fixed fallback color.
-    pub fn fixed_scheme(self) -> Option<ColorScheme> {
-        match self {
-            Self::Builtin => Some(ColorScheme::Light),
-            Self::Custom => Some(ColorScheme::Dark),
-            Self::Native => None,
+    /// Resolved storage and CLI choices. Use Theme::ALL for the picker.
+    pub const ALL: [Self; Design::ALL.len()] = {
+        let mut modes = [Self(Design::INITIAL); Design::ALL.len()];
+        let mut i = 0;
+        while i < modes.len() {
+            modes[i] = Self(Design::ALL[i]);
+            i += 1;
         }
+        modes
+    };
+
+    pub const fn from_design(design: Design) -> Self {
+        Self(design)
     }
 
-    /// The host supplies the current system scheme; never persist its snapshot.
+    pub const fn design(self) -> Design {
+        self.0
+    }
+
+    /// None means follow the system, never persist its snapshot.
+    pub fn fixed_scheme(self) -> Option<ColorScheme> {
+        self.0.definition().scheme
+    }
+
     pub fn resolve_scheme(self, system: ColorScheme) -> ColorScheme {
         self.fixed_scheme().unwrap_or(system)
     }
 
-    /// UI design is derived from the persisted mode, never stored separately.
-    pub fn design(self) -> Design {
-        match self {
-            Self::Builtin => Design::Day,
-            Self::Custom => Design::Night,
-            Self::Native => Design::Native,
-        }
-    }
-
-    /// v1 settings and canonical CLI spelling.
     pub fn id(self) -> &'static str {
-        self.design().id()
+        self.0.id()
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|mode| mode.id() == id)
+        Design::from_id(id).map(Self)
     }
 
-    /// Stable command names, also accepted as aliases on the CLI only.
+    /// Legacy command aliases are not storage keys.
     pub fn name(self) -> &'static str {
         match self {
-            Self::Native => self.id(),
             Self::Builtin => "builtin",
             Self::Custom => "custom",
+            _ => self.id(),
         }
     }
 
     pub fn label(self) -> &'static str {
-        self.design().label()
+        self.0.label()
     }
 }

@@ -127,19 +127,18 @@ impl Projection {
                 foreground: Cell::default(),
             });
         }
+        let pressed = desktop.pressed().filter(|id| {
+            !desktop.dragging()
+                && layers.iter().any(|p| {
+                    p.colors.glass.is_some() && p.frame.artwork().any(|slot| slot.id == *id)
+                })
+        });
         Self {
             start,
             layers,
             hint: board.hint().copied(),
             contact: board.contact(),
-            pressed: desktop.pressed().filter(|_| {
-                !desktop.dragging()
-                    && board
-                        .design()
-                        .resolve(ui_core::Role::Panel, Default::default())
-                        .material
-                        .is_glass()
-            }),
+            pressed,
         }
     }
 }
@@ -262,6 +261,20 @@ pub(super) struct Cache {
 }
 
 impl Canvas {
+    // A settings change can arrive before WM_PAINT. Require an eligible
+    // pane in the current projection as well as the retained raster.
+    pub(crate) fn wallpaper_bounds_for(&self, desktop: &Desktop) -> Option<Rect> {
+        let bounds = self.wallpaper_bounds()?;
+        (desktop.view().visible
+            && desktop.board.enabled()
+            && desktop
+                .board
+                .frames()
+                .iter()
+                .any(|f| Palette::requests_blur(f) && f.bounds.intersection(bounds).is_some()))
+        .then_some(bounds)
+    }
+
     pub(super) fn paint_panels(
         &mut self,
         scene: &Scene,
@@ -271,7 +284,10 @@ impl Canvas {
         if scene.panels.is_empty() {
             return Ok(());
         }
-        self.containers.text.select(&scene.font);
+        let theme = scene.panels.layers[0].frame.design.definition();
+        self.containers
+            .text
+            .select(&scene.font, theme.typography.family);
         let source = if self.preview.is_some() {
             Some(surface::Source::Preview)
         } else {
@@ -341,7 +357,7 @@ impl Cache {
         if let Some(mut viewport) = f.viewport().and_then(|r| layer.clipped(r)) {
             let layer = &mut viewport;
             let content = layer.clip();
-            if colors.glass.is_some() {
+            if colors.high.is_none() && f.design.panel_motion().magnetic {
                 frost::lens(layer, f, colors);
             }
             if f.paint.empty != 0 {
@@ -452,7 +468,8 @@ impl Content<'_> {
         }
         let image = images.peek(slot.id, slot.image_size);
         let opacity = if scene.is_cut(slot.id) { 107 } else { 255 };
-        if colors.glass.is_some()
+        if colors.high.is_none()
+            && panel.design.panel_motion().rolling
             && let Some(face) = frost::turn(panel, index)
         {
             face.draw(out, image, opacity);

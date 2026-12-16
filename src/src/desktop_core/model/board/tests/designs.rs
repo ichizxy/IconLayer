@@ -3,6 +3,34 @@ use geometry::h;
 
 const SETTLE: Duration = Duration::from_secs(1);
 
+#[test]
+fn registered_motion_drives_the_actual_dock_trajectory() {
+    for design in Design::ALL {
+        let (mut b, id, _) = populated(Layout::Dock, Edge::Bottom, 8, true);
+        b.set_design(design);
+        let before = frame(&b, id);
+        let duration = (before.style.duration_ms / 3) as u64;
+        let time = duration / 3;
+        let at = center(before.slots[0].icon);
+        let motion = design.definition().panel_motion;
+        b.move_to(at);
+        b.tick(Duration::from_millis(time));
+        let sample = frame(&b, id);
+        // The heat channel follows the same spring as the moving geometry.
+        let t = time as f64 / duration as f64;
+        let omega = motion.lens;
+        let response = |u: f64| 1. - (1. + omega * u) * (-omega * u).exp();
+        let expected = response(t)
+            + (1. - response(1.)) * t * t * (3. - 2. * t)
+            + omega.powi(2) * (-omega).exp() * t * t * (1. - t);
+        assert_eq!(sample.heat, (255. * expected).round() as u8, "{design:?}");
+        assert_eq!(sample.paint.lens.is_some(), motion.magnetic, "{design:?}");
+        b.tick(Duration::from_millis(duration - time));
+        assert!(!b.animating());
+        assert_eq!(frame(&b, id).heat, 255);
+    }
+}
+
 fn folded(edge: Edge, animate: bool) -> (Board, PanelId, Vec<LayoutItem>) {
     let (mut b, id, rows) = populated(Layout::Dock, edge, 12, false);
     let mut ws = b.workspace().clone();
@@ -114,7 +142,7 @@ fn design_swap_is_not_a_workspace_edit_or_a_file_hit() {
         b.set_design(design);
         let f = frame(&b, id);
         assert_eq!((b.design(), f.design), (design, design));
-        assert!(!f.paint.peek.is_empty());
+        assert_eq!(!f.paint.peek.is_empty(), design.panel_motion().preview);
         assert!(f.slots.is_empty() && f.locked && f.collapsed);
         assert!(!b.animating());
         assert_eq!(b.revision(), rev);

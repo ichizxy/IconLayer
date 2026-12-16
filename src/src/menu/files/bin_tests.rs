@@ -318,7 +318,7 @@ fn real_menu(mode: Mode, shift: bool, query: impl Fn() -> Option<bool>) -> AppRe
     })?;
     let policy = Policy::new(&request, &ops, view());
     let expected = occupied == Some(true);
-    if matches!(mode, Mode::Builtin | Mode::Custom) {
+    if crate::menu::presenter::Style::for_mode(mode).is_some() {
         let catalog = Catalog::new(&request, &native, &policy)?;
         let mut rows = catalog.rows.iter().filter(|r| {
             r.command

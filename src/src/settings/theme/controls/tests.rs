@@ -44,7 +44,6 @@ fn one_vertical_indicator_across_children_and_reversals() -> AppResult<()> {
         motion.test_clock(true, true);
         let first = rect(28, 12, 136, 54);
         let next = rect(28, 54, 136, 96);
-        let mut samples = Vec::new();
         for design in Design::ALL {
             motion.set_design(design);
             motion.select_side(10..=11, first, true);
@@ -54,7 +53,11 @@ fn one_vertical_indicator_across_children_and_reversals() -> AppResult<()> {
             let mark = motion.side_indicator(10, first);
             assert!(mark.center > 21. && mark.center < 63.);
             assert_eq!(mark.center - 42., motion.side_indicator(11, next).center);
-            samples.push(mark.center);
+            let now = std::time::Instant::now();
+            let mut reference = design.definition().control_motion.center.spring(33.);
+            reference.retarget(75., now, true);
+            reference.tick(now + std::time::Duration::from_millis(40));
+            assert_eq!(mark.center, reference.value() - 12.);
             motion.select_side(10..=11, first, true);
             assert_eq!(motion.side_indicator(10, first).velocity, mark.velocity);
             assert_eq!(motion.side_indicator(10, first).center, mark.center);
@@ -62,7 +65,6 @@ fn one_vertical_indicator_across_children_and_reversals() -> AppResult<()> {
             assert!(!motion.running());
             assert_eq!(motion.side_indicator(10, first).center, 21.);
         }
-        assert_eq!(samples, [samples[0]; Design::ALL.len()]);
         motion.preferences(true);
         motion.select_side(10..=11, next, true);
         assert_eq!(motion.side_indicator(11, next).center, 21.);
@@ -93,11 +95,13 @@ fn control_faces_and_continuous_index() -> AppResult<()> {
     private_session(|_| {
         for dpi in [96, 120, 144, 192] {
             let px = |n| (n * dpi + 48) / 96;
-            let body = font(px(14), 400, w!("Microsoft YaHei UI"))?;
             let icons = font(px(16), 400, w!("Segoe MDL2 Assets"))?;
             let mut sheet = Dib::new(px(288 * Design::ALL.len() as i32), px(536))?;
             let buffer = Buffer::default();
             for (column, design) in Design::ALL.into_iter().enumerate() {
+                let typography = design.definition().typography;
+                let family = windows::core::HSTRING::from(typography.family);
+                let body = font(px(typography.body), 400, PCWSTR(family.as_ptr()))?;
                 for dark in [false, true] {
                     let a = Palette::styled(design, dark, false);
                     let ox = px(column as i32 * 288);
@@ -156,7 +160,7 @@ fn control_faces_and_continuous_index() -> AppResult<()> {
                             label,
                         )?;
                     }
-                    for (i, label) in Design::ALL.into_iter().enumerate() {
+                    for (i, label) in Design::ALL.into_iter().take(4).enumerate() {
                         let i = i as i32;
                         let b = Button::Option(mark(i, 4, 64, 1.5));
                         button(

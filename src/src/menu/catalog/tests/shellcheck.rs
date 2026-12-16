@@ -87,10 +87,11 @@ pub(super) fn with_owner(name: &str, test: impl FnOnce(HWND) -> AppResult<()>) -
     result
 }
 
-const STYLES: [(Mode, presenter::Style); 2] = [
-    (Mode::Builtin, presenter::Style::Builtin),
-    (Mode::Custom, presenter::Style::Custom),
-];
+fn styles() -> impl Iterator<Item = (Mode, presenter::Style)> {
+    Mode::ALL
+        .into_iter()
+        .filter_map(|mode| presenter::Style::for_mode(mode).map(|style| (mode, style)))
+}
 
 #[test]
 #[ignore = "inert provider, owned non-input desktop and keyboard queue"]
@@ -103,7 +104,7 @@ fn private_management_shortcuts() -> AppResult<()> {
             ..*fixture
         };
         let policy = policy(&req)?;
-        for (mode, style) in STYLES {
+        for (mode, style) in styles() {
             req.mode = mode;
             let (mut shell, counts) = menu()?;
             shell.layout = Some(Rc::new(layout::Layout::attach(&shell, false, true)?));
@@ -135,7 +136,7 @@ fn private_desktop_background() -> AppResult<()> {
         );
         let session = Session::new(false, false);
         println!("desktop_background_fixture={}", out.display());
-        for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+        for mode in Mode::ALL {
             req.mode = mode;
             let mut report = Report::default();
             let validate = || req.dir.validate();
@@ -154,7 +155,7 @@ fn private_desktop_background() -> AppResult<()> {
             ));
             assert!(shell.preview.is_none());
             shell.layout.as_ref().unwrap().configure(&policy.view)?;
-            let drawn = if let Some((_, style)) = STYLES.into_iter().find(|&(m, _)| m == mode) {
+            let drawn = if let Some(style) = presenter::Style::for_mode(mode) {
                 let catalog = session.in_menu(|| Catalog::new(&req, &shell, &policy))?;
                 presenter::management::observe(
                     req.owner,
@@ -226,7 +227,7 @@ fn current_desktop_root() -> AppResult<()> {
     let dir = Bound::directory(&path)?;
     let _lock = dir.lock_directory()?;
     let preview = shell::view::Preview::default();
-    for mode in [Mode::Builtin, Mode::Custom, Mode::Native] {
+    for mode in Mode::ALL {
         let req = Request {
             layer: true,
             items: &[],
@@ -286,7 +287,7 @@ fn current_desktop_root() -> AppResult<()> {
             Ok(verified)
         };
         let verified;
-        let rows: Vec<_> = if mode == Mode::Native {
+        let rows: Vec<_> = if crate::menu::presenter::Style::for_mode(mode).is_none() {
             let controls = files::Session::attach(&shell, &policy, true)?;
             let group = manager::Group::attach(&shell, &req, Some(&policy), false)?;
             let mut filter = Filter::new(&req, &shell, group.menu, &controls, &policy);
@@ -387,10 +388,7 @@ fn check(req: &mut Request<'_>, out: &std::path::Path) -> AppResult<()> {
         prefs.hidden.insert((entry.scope, entry.key.clone()));
     }
     let mut nested = None;
-    for (mode, style) in [
-        (Mode::Builtin, presenter::Style::Builtin),
-        (Mode::Custom, presenter::Style::Custom),
-    ] {
+    for (mode, style) in styles() {
         req.mode = mode;
         let shell = fresh(req)?;
         let mut list = session.in_menu(|| Catalog::new(req, &shell, &policy))?;
@@ -449,10 +447,7 @@ fn check(req: &mut Request<'_>, out: &std::path::Path) -> AppResult<()> {
         );
     }
     session.commit(prefs)?;
-    for (mode, style) in [
-        (Mode::Builtin, presenter::Style::Builtin),
-        (Mode::Custom, presenter::Style::Custom),
-    ] {
+    for (mode, style) in styles() {
         req.mode = mode;
         let shell = fresh(req)?;
         let list = session.in_menu(|| Catalog::new(req, &shell, &policy))?;

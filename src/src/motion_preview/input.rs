@@ -53,7 +53,7 @@ impl Preview {
             return Ok(());
         }
         self.apply(Preferences {
-            mode: desktop_settings::Mode::from_id(design.id()).unwrap(),
+            mode: desktop_settings::Mode::from_design(design),
             ..self.settings.current()
         })
     }

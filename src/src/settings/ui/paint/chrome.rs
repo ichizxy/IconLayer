@@ -105,8 +105,9 @@ impl Canvas<'_> {
         );
     }
 
-    pub(super) fn mode(&mut self, r: DipRect, state: State, id: i32) {
-        let mode = Mode::ALL[(id - DAY) as usize];
+    pub(super) fn theme_card(&mut self, r: DipRect, state: State, id: i32, scheme: ColorScheme) {
+        let theme = Theme::ALL[(id - FIRST_THEME) as usize];
+        let mode = Mode::from_design(theme.resolve(scheme));
         let a = self.layer.colors;
         let edge = if state.checked {
             a.accent
@@ -116,7 +117,7 @@ impl Canvas<'_> {
         let shrink = (state.press * 2.).round() as i32;
         let body = inset(r, shrink, shrink);
         let weight = if state.checked { 2 } else { 1 };
-        let radius = self.radius().clamp(8, 14);
+        let radius = self.radius();
         self.fill(body, edge, radius);
         self.fill(
             inset(body, weight, weight),
@@ -125,16 +126,36 @@ impl Canvas<'_> {
         );
 
         let height = r.bottom - r.top;
-        let footer = (height / 4).clamp(32, 50);
-        let preview = DipRect {
-            bottom: body.bottom - footer,
-            ..inset(body, 6, 6)
+        // Dense grids put the name beside a miniature instead of clipping
+        // either the preview rows or the radio label on short work areas.
+        let compact = height < 100;
+        let (preview, band) = if compact {
+            let mid = (body.left + body.right) / 2;
+            (
+                DipRect {
+                    right: mid,
+                    ..inset(body, 5, 5)
+                },
+                DipRect { left: mid, ..body },
+            )
+        } else {
+            let bottom = body.bottom - (height / 4).clamp(32, 50);
+            (
+                DipRect {
+                    bottom,
+                    ..inset(body, 6, 6)
+                },
+                DipRect {
+                    top: bottom,
+                    ..body
+                },
+            )
         };
-        // Each card uses its own scheme, even when another radio is active.
-        self.layer.colors = Palette::styled(mode.design(), theme::system_dark(), false);
-        self.landscape(preview, mode.fixed_scheme());
+        // Each preview shows exactly what selecting this package would apply.
+        let scene = mode.design().definition().preview;
+        self.landscape(preview, scene);
         let height = preview.bottom - preview.top;
-        if mode == Mode::Native {
+        if scene.emblem == Emblem::Windows {
             // Four panes are reliable even on builds without the logo glyph.
             let x = preview.left + (preview.right - preview.left) * 17 / 100;
             let y = preview.top + height * 19 / 100;
@@ -143,30 +164,30 @@ impl Canvas<'_> {
                 for top in [y - size, y + 1] {
                     self.fill(
                         rect(left, top, left + size - 1, top + size - 1),
-                        0x1064af,
+                        scene.tint,
                         0,
                     );
                 }
             }
         }
-        // Keep the sun, moon or window clear on short work areas.
-        let offset = (height / 4 - 12).max(40 - height / 3);
-        self.menu_sample(
-            DipRect {
-                top: preview.top + offset,
-                ..preview
-            },
-            mode,
-        );
-        self.layer.colors = a;
-
-        let band = DipRect {
-            top: preview.bottom,
-            ..body
-        };
+        if compact {
+            self.menu_chip(preview, mode);
+        } else {
+            // Keep the sun, moon or window clear on short work areas.
+            let offset = (height / 4 - 12).max(40 - height / 3);
+            self.menu_sample(
+                DipRect {
+                    top: preview.top + offset,
+                    ..preview
+                },
+                mode,
+            );
+        }
         let ink = if state.checked { a.accent } else { a.ink };
         self.text(band, label(id), &self.look.heading, ink, DT_CENTER);
-        if state.checked {
+        let label_width =
+            label(id).chars().count() as i32 * a.design.definition().typography.heading;
+        if state.checked && band.right - band.left >= label_width + 54 {
             self.text(
                 DipRect {
                     left: band.right - 32,

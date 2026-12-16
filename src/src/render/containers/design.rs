@@ -2,7 +2,7 @@
 //! retained textures. System contrast uses the native pair.
 use super::*;
 pub(super) fn radius(f: &PanelFrame) -> i32 {
-    dp(f.dpi, Palette::surface_style(f).radius)
+    dp(f.dpi, Palette::surface_style(f, f.style.dark).radius)
 }
 
 pub(super) fn thumb(out: &mut Paint<'_>, f: &PanelFrame, c: Palette, r: Rect) {

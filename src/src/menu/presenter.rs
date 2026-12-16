@@ -46,28 +46,30 @@ fn no_children(_: usize) -> AppResult<Vec<Row>> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Style {
-    Builtin,
-    Custom,
-}
+pub struct Style(desktop_settings::Mode);
 
 impl Style {
-    /// Only fixed themes use a painted popup. Following Windows means a
-    /// native menu regardless of the system's current light/dark colors.
+    /// Retain the registered identity even when several menus share a scheme.
     pub(crate) fn for_mode(mode: desktop_settings::Mode) -> Option<Self> {
-        use desktop_settings::ColorScheme;
-        mode.fixed_scheme().map(|scheme| match scheme {
-            ColorScheme::Light => Self::Builtin,
-            ColorScheme::Dark => Self::Custom,
-        })
+        mode.design().definition().menu.map(|_| Self(mode))
+    }
+
+    fn painted() -> impl Iterator<Item = Self> {
+        desktop_settings::Mode::ALL
+            .into_iter()
+            .filter_map(Self::for_mode)
     }
 }
 
 #[test]
 fn native_menus_never_take_a_painted_style() {
     use desktop_settings::Mode;
-    assert_eq!(Style::for_mode(Mode::Builtin), Some(Style::Builtin));
-    assert_eq!(Style::for_mode(Mode::Custom), Some(Style::Custom));
+    for mode in Mode::ALL {
+        assert_eq!(
+            Style::for_mode(mode).map(|style| style.0),
+            mode.design().menu_face(false).map(|_| mode)
+        );
+    }
     assert_eq!(Style::for_mode(Mode::Native), None);
 }
 

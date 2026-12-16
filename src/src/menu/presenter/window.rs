@@ -49,11 +49,21 @@ impl Popup {
             ex |= WS_EX_LAYERED;
         }
         let hwnd = unsafe {
+            // Class styles are fixed by the first registration, not per HWND.
+            let name = if skin.shadow {
+                CLASS
+            } else {
+                w!("RustIconLayer.Menu.Flat")
+            };
             let class = WNDCLASSW {
                 hInstance: GetModuleHandleW(None).map_err(error)?.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW).map_err(error)?,
-                lpszClassName: CLASS,
-                style: CS_DROPSHADOW,
+                lpszClassName: name,
+                style: if skin.shadow {
+                    CS_DROPSHADOW
+                } else {
+                    WNDCLASS_STYLES::default()
+                },
                 lpfnWndProc: Some(proc),
                 ..Default::default()
             };
@@ -62,7 +72,7 @@ impl Popup {
             }
             CreateWindowExW(
                 ex,
-                CLASS,
+                name,
                 w!("右键菜单"),
                 WS_POPUP,
                 r.left,
