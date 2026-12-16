@@ -293,16 +293,16 @@ fn custom_icon_editor_surface_roundtrip_at_144dpi() -> AppResult<()> {
         art(&source)?;
         let app = open(&root, &folder)?;
         let original = capture(&app, &root, "before")?;
-        for design in Design::ALL {
+        for mode in desktop_settings::Mode::ALL {
             let before = app.settings.current();
             app.apply_settings(
                 &before,
                 Appearance {
-                    design,
+                    mode,
                     ..before.clone()
                 },
             )?;
-            invoke(&app, Step::Cancel(design))?;
+            invoke(&app, Step::Cancel(mode.design()))?;
         }
         assert!(!root.join("IconLayer/icons.bin").exists());
         invoke(&app, Step::Apply(source.clone()))?;

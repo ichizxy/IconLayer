@@ -42,7 +42,7 @@ macro_rules! binding {
     }};
 }
 
-pub(super) const MODE: Binding = binding!("菜单样式(&M)", hint::MODE);
+pub(super) const SETTINGS: Binding = binding!("设置(&S)", hint::SETTINGS);
 pub(super) const REFRESH: Binding = binding!("刷新(&F)", hint::REFRESH);
 
 // File and layout history have different captions but always share a key.
@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn only_management_bindings_forward_from_the_root() {
         for (binding, title, key) in [
-            (MODE, "菜单样式(&M)\tCtrl+Alt+M", "Ctrl+Alt+M"),
+            (SETTINGS, "设置(&S)\tCtrl+Alt+M", "Ctrl+Alt+M"),
             (REFRESH, "刷新(&F)\tF5", "F5"),
             (UNDO.layout, "撤销布局(&U)\tCtrl+Z", "Ctrl+Z"),
             (REDO.layout, "重做布局(&D)\tCtrl+Y", "Ctrl+Y"),

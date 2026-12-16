@@ -105,7 +105,6 @@ pub(super) fn history(view: Option<&Arrangement>, complete: bool) -> [Option<His
 #[derive(Clone, Copy)]
 pub(super) struct Group {
     pub menu: HMENU,
-    pub selector: HMENU,
     pub shelf: Option<(HMENU, &'static [ShelfItem])>,
     complete: bool,
     icon: bool,
@@ -154,13 +153,17 @@ impl Group {
             std::mem::forget(child);
             Some((handle, items))
         };
-        let selector = mode::attach(
-            menu,
-            req.mode,
-            native.layout.is_none() && !icon && shelf.is_none(),
-        )?;
         unsafe {
-            AppendMenuW(menu, MF_STRING, SETTINGS as _, w!("设置(&S)")).map_err(error)?;
+            if GetMenuItemCount(Some(menu)) > 0 {
+                AppendMenuW(menu, MF_SEPARATOR, 0, None).map_err(error)?;
+            }
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                SETTINGS as _,
+                &HSTRING::from(shortcuts::SETTINGS.title),
+            )
+            .map_err(error)?;
             if !complete {
                 AppendMenuW(menu, MF_SEPARATOR, 0, None).map_err(error)?;
                 AppendMenuW(menu, MF_STRING, SYSTEM as _, w!("完整原生菜单(&Y)")).map_err(error)?;
@@ -174,7 +177,6 @@ impl Group {
         std::mem::forget(popup);
         Ok(Self {
             menu,
-            selector,
             shelf,
             complete,
             icon,
@@ -183,23 +185,22 @@ impl Group {
     }
 
     pub fn resolve(self, root: HMENU, id: u32) -> AppResult<Option<Choice>> {
-        let (parent, choice) = if let Some(mode) = mode::from_selector_id(id) {
-            (self.selector, Choice::Switch(mode))
-        } else if let Some(row) = self.history.iter().flatten().find(|row| row.id == id) {
-            (self.menu, row.choice)
-        } else if let Some((menu, items)) = self.shelf
-            && let Some(row) = items.iter().find(|row| row.id == id)
-        {
-            (menu, Choice::Application(Action::Shelf(row.action)))
-        } else if id == ICON && self.icon {
-            (self.menu, Choice::Application(Action::CustomizeIcon))
-        } else if id == SETTINGS {
-            (self.menu, Choice::Application(Action::Settings))
-        } else if id == SYSTEM && !self.complete {
-            (self.menu, Choice::System)
-        } else {
-            return Ok(None);
-        };
+        let (parent, choice) =
+            if let Some(row) = self.history.iter().flatten().find(|row| row.id == id) {
+                (self.menu, row.choice)
+            } else if let Some((menu, items)) = self.shelf
+                && let Some(row) = items.iter().find(|row| row.id == id)
+            {
+                (menu, Choice::Application(Action::Shelf(row.action)))
+            } else if id == ICON && self.icon {
+                (self.menu, Choice::Application(Action::CustomizeIcon))
+            } else if id == SETTINGS {
+                (self.menu, Choice::Application(Action::Settings))
+            } else if id == SYSTEM && !self.complete {
+                (self.menu, Choice::System)
+            } else {
+                return Ok(None);
+            };
         layout::checked_branch(root, id, parent, self.menu)?;
         Ok(Some(choice))
     }

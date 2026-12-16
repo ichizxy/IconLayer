@@ -67,12 +67,12 @@ pub(crate) fn sync_stage(stage: &str) {
     }
 }
 
-/// Keep legacy measurements reproducible even when the first-run design changes.
+/// Pin measurements to a fixed scheme unless a probe specifies a theme.
 #[cfg(test)]
 pub(crate) fn motion_design() -> AppResult<ui_core::Design> {
     use ui_core::Design;
     match std::env::var("ICON_LAYER_MOTION_DESIGN") {
-        Err(std::env::VarError::NotPresent) => Ok(Design::Island),
+        Err(std::env::VarError::NotPresent) => Ok(Design::Day),
         Ok(id) if let Some(design) = Design::from_id(&id) => Ok(design),
         _ => Err("Invalid ICON_LAYER_MOTION_DESIGN".into()),
     }

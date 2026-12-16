@@ -1,5 +1,5 @@
 //! Classic Shell menus. Extensions own their text, drawing and verbs.
-//! The surface owns the top-level menu, layout actions and mode selector.
+//! The surface owns the top-level menu, layout actions and settings.
 mod catalog;
 pub(crate) mod containers;
 pub use crate::operations::create;
@@ -14,7 +14,7 @@ pub mod probe;
 pub use crate::command::{Action, ShelfAction};
 use catalog::{Catalog, Choice};
 pub(crate) use layout::Arrangement;
-pub use mode::{Mode, Source, choose_mode, parse};
+pub use mode::{Mode, Source, parse};
 pub mod presenter;
 use crate::{
     AppResult,
@@ -130,7 +130,6 @@ pub fn forward(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             .group
             .shelf
             .is_some_and(|(menu, _)| menu.0 as usize == h)
-            || h == active.group.selector.0 as usize
             || h == active.group.menu.0 as usize
             || active
                 .layout
@@ -345,7 +344,6 @@ impl Native {
             unsafe { GetMenuItemCount(Some(self.popup.0)) } - 1,
         );
         let group = manager::Group::attach(self, req, policy, complete)?;
-        let selector = group.selector;
         let filter =
             controls
                 .as_ref()
@@ -367,7 +365,7 @@ impl Native {
             owner,
             self,
             req.at,
-            selector,
+            group.menu,
             shared_tail,
             controls.as_ref(),
         )?;
@@ -504,7 +502,7 @@ impl Request<'_> {
         arrangement: Arrangement,
         check: &dyn Fn() -> AppResult<()>,
         execute: impl FnOnce(Action, &Bound) -> AppResult<()>,
-    ) -> AppResult<Option<Mode>> {
+    ) -> AppResult<()> {
         crate::settings::menu_scope(catalog::scope(self.items));
         let mut report = Report {
             source: "none",
@@ -518,7 +516,7 @@ impl Request<'_> {
         if crate::check::isolated() {
             probe::integration::record(self, &report, result.is_ok());
         }
-        probe::record(self, &report, matches!(result, Ok(None)));
+        probe::record(self, &report, result.is_ok());
         let context = match self.items {
             [] => "background",
             [item] if item.version.is_none() => "virtual",
@@ -579,14 +577,28 @@ impl Request<'_> {
         });
         let mut catalog = Catalog::default();
         catalog.choices = choices;
-        let management = catalog.management(self.mode, rows, false);
+        let management = catalog.management(rows, false);
         let rows = [management];
         let choices = &catalog.choices;
         report.source = "offline_background";
         report.rows = rows.len();
         report.provider = self.mode.name();
         let valid = || check().is_ok();
-        let selected = if self.mode == Mode::Native {
+        let selected = if let Some(style) = presenter::Style::for_mode(self.mode) {
+            if let Some((expected, png)) = probe::plan() {
+                let id = expected
+                    .map(|tag| {
+                        choices
+                            .iter()
+                            .position(|c| c.tag() == tag)
+                            .ok_or("离线视图缺少预定命令")
+                    })
+                    .transpose()?;
+                presenter::exercise(self.owner, self.at, &rows, style, &valid, id, &png)?
+            } else {
+                presenter::show(self.owner, self.at, &rows, style, &valid)?
+            }
+        } else {
             report.provider = "system_classic";
             unsafe {
                 let popup = manager::local(&rows)?;
@@ -601,25 +613,6 @@ impl Request<'_> {
                 )
                 .0 as usize;
                 id.checked_sub(1)
-            }
-        } else {
-            let style = if self.mode == Mode::Custom {
-                presenter::Style::Custom
-            } else {
-                presenter::Style::Builtin
-            };
-            if let Some((expected, png)) = probe::plan() {
-                let id = expected
-                    .map(|tag| {
-                        choices
-                            .iter()
-                            .position(|c| c.tag() == tag)
-                            .ok_or("离线视图缺少预定命令")
-                    })
-                    .transpose()?;
-                presenter::exercise(self.owner, self.at, &rows, style, &valid, id, &png)?
-            } else {
-                presenter::show(self.owner, self.at, &rows, style, &valid)?
             }
         };
         selected
@@ -663,7 +656,7 @@ impl Request<'_> {
         check: &dyn Fn() -> AppResult<()>,
         execute: impl FnOnce(Action, &Bound) -> AppResult<()>,
         report: &mut Report,
-    ) -> AppResult<Option<Mode>> {
+    ) -> AppResult<()> {
         let Host {
             preview,
             dialog_owner,
@@ -672,16 +665,11 @@ impl Request<'_> {
         if self.items.is_empty() && !self.dir.valid() {
             preview.close();
             let Some(choice) = self.local_view(&arrangement, check, report)? else {
-                return Ok(None);
+                return Ok(());
             };
             check()?;
             if crate::check::isolated() {
                 probe::permit(choice)?;
-            }
-            if let Choice::Switch(mode) = choice {
-                report.command = choice.tag();
-                report.count = 1;
-                return Ok(Some(mode));
             }
             let Choice::Application(action) = choice else {
                 return Err("离线命令不支持文件操作".into());
@@ -689,7 +677,7 @@ impl Request<'_> {
             report.command = choice.tag();
             report.count = 1;
             execute(action, self.dir)?;
-            return Ok(None);
+            return Ok(());
         }
         let validate = || {
             check()?;
@@ -726,9 +714,8 @@ impl Request<'_> {
         // Preserve the original provider-owned HMENU when no layout is
         // configured. A grouped native popup is only a Windows rendering
         // of the same verified projection as the other two styles.
-        let choice = if self.mode == Mode::Native
-            && !crate::settings::organized(catalog::scope(self.items))
-        {
+        let style = presenter::Style::for_mode(self.mode);
+        let choice = if style.is_none() && !crate::settings::organized(catalog::scope(self.items)) {
             report.provider = "system_classic";
             let selected = shell.track(self, Some(&policy), &validate)?;
             report.rows = unsafe { GetMenuItemCount(Some(shell.popup.0)) }.max(0) as usize;
@@ -736,11 +723,6 @@ impl Request<'_> {
         } else {
             let mut catalog = Catalog::new(self, &shell, &policy)?;
             report.rows = catalog.rows.len();
-            let style = if self.mode == Mode::Custom {
-                presenter::Style::Custom
-            } else {
-                presenter::Style::Builtin
-            };
             validate()?;
             report.provider = self.mode.name();
             let valid = || check().is_ok();
@@ -785,15 +767,17 @@ impl Request<'_> {
                     validate()?;
                     Ok(rows)
                 };
-                if self.mode == Mode::Native {
-                    report.provider = "system_classic";
-                    mirror::show(self.owner, self.at, &rows, &load)?
-                } else if let Some((target, png)) = &plan {
-                    presenter::exercise_lazy(
+                match (style, &plan) {
+                    (None, _) => {
+                        report.provider = "system_classic";
+                        mirror::show(self.owner, self.at, &rows, &load)?
+                    }
+                    (Some(style), Some((target, png))) => presenter::exercise_lazy(
                         self.owner, self.at, &rows, style, &valid, *target, png, &load,
-                    )?
-                } else {
-                    presenter::show_lazy(self.owner, self.at, &rows, style, &valid, &load)?
+                    )?,
+                    (Some(style), None) => {
+                        presenter::show_lazy(self.owner, self.at, &rows, style, &valid, &load)?
+                    }
                 }
             };
             if plan.is_some_and(|(target, _)| target != selected) {
@@ -828,7 +812,7 @@ impl Request<'_> {
             choice
         };
         let Some(choice) = choice else {
-            return Ok(None);
+            return Ok(());
         };
         report.command = choice.tag();
         validate()?;
@@ -837,10 +821,6 @@ impl Request<'_> {
         }
         match choice {
             Choice::System | Choice::Compatible => return Err("重复的系统菜单请求".into()),
-            Choice::Switch(mode) => {
-                report.count = 1;
-                return Ok(Some(mode));
-            }
             Choice::Application(action) => {
                 drop(projection);
                 drop(shell);
@@ -895,7 +875,7 @@ impl Request<'_> {
                 report.invoke(|| command.invoke())?;
             }
         }
-        Ok(None)
+        Ok(())
     }
 }
 

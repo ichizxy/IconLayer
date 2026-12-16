@@ -29,19 +29,13 @@ const TIMER: usize = 0x5153;
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Action {
     Cancel,
-    #[cfg(test)]
     ObserveManagement,
     Observe,
-    View {
-        new_items: bool,
-    },
+    View { new_items: bool },
     Expand,
     ExpandFile,
-    Switch(Mode),
     File(crate::operations::Command),
-    Open {
-        shift: bool,
-    },
+    Open { shift: bool },
     Replace(PathBuf),
     Hide(HWND),
 }
@@ -192,11 +186,6 @@ pub(super) fn permit(choice: Choice) -> AppResult<()> {
                 })
         }
         Choice::Native { verb: "open", .. } | Choice::Application(_) => planned,
-        Choice::Switch(mode) => {
-            planned
-                || CHECK
-                    .with_borrow(|p| p.as_ref().is_some_and(|p| p.action == Action::Switch(mode)))
-        }
         _ => false,
     };
     if ok {
@@ -213,7 +202,7 @@ struct Test {
     start: Instant,
     root: Cell<HMENU>,
     arrange: Cell<HMENU>,
-    selector: Cell<HMENU>,
+    management: Cell<HMENU>,
     shared: Cell<i32>,
     shown: Cell<HMENU>,
     at: Cell<POINT>,
@@ -237,7 +226,7 @@ pub(crate) fn label(text: &str) -> &'static str {
 }
 
 /// Same real popup and message forwarding as production, but no route to
-/// dispatch. Read the Shell-owned rows before the application adds its mode.
+/// dispatch. Read the Shell-owned rows before the application adds its group.
 pub(crate) fn view_popup(
     req: &Request<'_>,
     context: IContextMenu,
@@ -283,7 +272,7 @@ pub fn exercise(
         start: Instant::now(),
         root: Cell::default(),
         arrange: Cell::default(),
-        selector: Cell::default(),
+        management: Cell::default(),
         shared: Cell::default(),
         shown: Cell::default(),
         at: Cell::default(),
@@ -416,24 +405,20 @@ impl Test {
         if matches!(self.action, Action::Cancel | Action::Observe) {
             return unsafe { EndMenu() }.map_err(error);
         }
-        #[cfg(test)]
         if self.action == Action::ObserveManagement {
             // Inspect the application-owned final group only. Its position
             // is known after WM_INITMENUPOPUP applied the visibility policy.
             let root = self.root.get();
             let last = unsafe { GetMenuItemCount(Some(root)) } - 1;
             let group = unsafe { GetSubMenu(root, last) };
-            if group.is_invalid()
-                || !(0..unsafe { GetMenuItemCount(Some(group)) })
-                    .any(|i| unsafe { GetSubMenu(group, i) } == self.selector.get())
-            {
+            if group.is_invalid() || group != self.management.get() {
                 return Err("根菜单末尾不是桌面管理".into());
             }
             if self.child.get().is_invalid() {
                 if !self.started.replace(true) {
                     return self.key(VK_END);
                 }
-                // As in the mode switch probe, some hosts enter keyboard
+                // Some hosts enter keyboard
                 // navigation only on the first arrow key, not on End.
                 let state = unsafe { GetMenuState(root, last as u32, MF_BYPOSITION) };
                 if state != u32::MAX && state & MF_HILITE.0 != 0 {
@@ -459,49 +444,7 @@ impl Test {
             return Ok(());
         }
         if !self.started.replace(true) {
-            return self.key(if matches!(self.action, Action::Switch(_)) {
-                VK_END
-            } else {
-                VK_HOME
-            });
-        }
-        if let Action::Switch(mode) = self.action {
-            let child = self.child.get();
-            if child.is_invalid() {
-                if self.selected.get() != Some((self.submenu.get(), true)) {
-                    return self.key(VK_DOWN);
-                }
-                return self.key(VK_RIGHT);
-            }
-            let management = unsafe { GetSubMenu(self.root.get(), self.submenu.get() as i32) };
-            let selector = self.selector.get();
-            if child == management {
-                let index = (0..unsafe { GetMenuItemCount(Some(child)) })
-                    .find(|&i| unsafe { GetSubMenu(child, i) } == selector)
-                    .ok_or("菜单样式未挂接到桌面管理")?;
-                return self.key(if self.selected.get() == Some((index as u32, true)) {
-                    VK_RIGHT
-                } else {
-                    VK_DOWN
-                });
-            }
-            if child != selector {
-                return Err("检查拒绝访问错误的子菜单".into());
-            }
-            let Some((id, false)) = self.selected.get() else {
-                return self.key(VK_HOME);
-            };
-            if mode::from_selector_id(id) != Some(mode) {
-                return self.key(VK_DOWN);
-            }
-            if !self.expanded.replace(true) {
-                let popup = visible
-                    .iter()
-                    .find(|&&w| inspect::popup_handle(w) == Some(selector))
-                    .ok_or("无模式菜单窗口")?;
-                capture(*popup, &self.path.with_extension("submenu.png"))?;
-            }
-            return self.key(VK_RETURN);
+            return self.key(VK_HOME);
         }
         if matches!(self.action, Action::Expand | Action::ExpandFile) {
             let child = self.child.get();
@@ -567,9 +510,7 @@ pub(super) fn message(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) {
         WM_MENUSELECT
             if l.0 == test.root.get().0 as isize
                 || (matches!(test.action, Action::View { .. })
-                    && l.0 == test.shown.get().0 as isize)
-                || (matches!(test.action, Action::Switch(_))
-                    && l.0 == test.child.get().0 as isize) =>
+                    && l.0 == test.shown.get().0 as isize) =>
         {
             test.selected.set(Some((
                 w.0 as u32 & 65535,
@@ -595,7 +536,7 @@ pub(super) fn start(
     owner: HWND,
     native: &Native,
     at: POINT,
-    selector: HMENU,
+    management: HMENU,
     shared_tail: bool,
     controls: Option<&files::Session>,
 ) -> AppResult<()> {
@@ -604,7 +545,7 @@ pub(super) fn start(
     };
     let (root, context, flags) = (native.popup.0, &native.context, native.flags);
     test.root.set(root);
-    test.selector.set(selector);
+    test.management.set(management);
     if let Some(layout) = &native.layout {
         test.arrange.set(layout.arrange);
     }
@@ -627,18 +568,6 @@ pub(super) fn start(
                     .and_then(|f| f.id(cmd))
                     .ok_or("未发现指定的受控文件命令")?,
             );
-        } else if let Action::Switch(mode) = test.action {
-            let index = (count - 1) as u32;
-            let child = GetSubMenu(root, index as i32);
-            if !(0..GetMenuItemCount(Some(child))).any(|i| GetSubMenu(child, i) == selector) {
-                return Err("桌面管理不含菜单样式".into());
-            }
-            let command = (0..GetMenuItemCount(Some(selector)))
-                .map(|i| GetMenuItemID(selector, i))
-                .find(|&id| mode::from_selector_id(id) == Some(mode))
-                .ok_or("无模式命令")?;
-            test.submenu.set(index);
-            test.default.set(command);
         } else if test.action == Action::ExpandFile {
             let index = (0..system_count)
                 .find(|&i| !GetSubMenu(root, i).is_invalid())
@@ -721,20 +650,19 @@ pub(super) fn finish(owner: HWND, id: u32) -> AppResult<()> {
     }
     let expected = if matches!(
         test.action,
-        Action::Open { .. } | Action::Replace(_) | Action::Switch(_) | Action::File(_)
+        Action::Open { .. } | Action::Replace(_) | Action::File(_)
     ) {
         test.default.get()
     } else {
         0
     };
-    #[cfg(test)]
     if test.action == Action::ObserveManagement && !test.expanded.get() {
         return Err("未观察到桌面管理弹窗".into());
     }
     if id != expected
         || (matches!(
             test.action,
-            Action::Expand | Action::ExpandFile | Action::Switch(_) | Action::View { .. }
+            Action::Expand | Action::ExpandFile | Action::View { .. }
         ) && !test.expanded.get())
     {
         return Err(format!(

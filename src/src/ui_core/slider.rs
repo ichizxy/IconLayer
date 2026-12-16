@@ -1,4 +1,4 @@
-use super::{Colors, Family, Interaction};
+use super::{Colors, ControlFace, Interaction};
 
 /// Fractional physical pixels. The caller owns clipping and compositing.
 pub trait Painter {
@@ -29,9 +29,13 @@ impl Slider {
         ((self.lag - self.thumb) / self.unit / 7.).tanh()
     }
 
-    /// The console has its own graduated scale and calibrated keycap.
-    /// Return false before drawing to delegate that legacy path to the host.
-    pub fn paint(self, out: &mut impl Painter, family: Family, a: Colors, s: Interaction) -> bool {
+    pub fn paint(
+        self,
+        out: &mut impl Painter,
+        face: impl Into<ControlFace>,
+        a: Colors,
+        s: Interaction,
+    ) {
         let Self {
             start,
             end,
@@ -45,8 +49,8 @@ impl Slider {
         let tail = self.tail();
         let pulse = (s.press + tail.abs() * 0.7).clamp(-0.12, 1.);
         let accent = if s.enabled { a.accent } else { a.disabled };
-        match family {
-            Family::Island => {
+        match face.into() {
+            ControlFace::Rounded => {
                 let band = (2. + pulse * 0.65) * u;
                 out.shape([start, y - band, end, y + band], band, a.line);
                 out.shape([start, y - band, x, y + band], band, accent);
@@ -59,15 +63,13 @@ impl Slider {
                 let core = ((5. - pulse * 1.6) * u).min(ry).min(x - l).min(z - x);
                 out.shape([x - core, y - core, x + core, y + core], core, a.paper);
             }
-            Family::Index => {
+            ControlFace::Flat => {
                 out.shape([start, y - u, end, y + u], 0., a.border);
                 out.shape([start, y - u, x, y + u], 0., accent);
                 let ry = ((7. + s.heat + 1.3 * pulse) * u).min(y);
                 let rx = (2.5 + pulse) * u;
                 out.thumb([x - rx, y - ry, x + rx, y + ry], u, accent);
             }
-            Family::Deck => return false,
         }
-        true
     }
 }

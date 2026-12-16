@@ -84,7 +84,7 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
                 STEP.set(3);
                 // Re-selecting Settings must not create a second editor.
                 SendMessageW(TARGET.get(), tray::OPEN_SETTINGS, None, None);
-                for id in [15, 21, 33, 37, 40, 41, 11] {
+                for id in [11, 21, 10, 33, 37, 40, 41, 12] {
                     click(id)
                 }
                 if let Ok(tree) = GetDlgItem(Some(hwnd), 53) {
@@ -111,15 +111,9 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
                 }
                 click(IDOK.0);
             }
-            4 if checked(15)
-                && checked(21)
-                && checked(33)
-                && checked(37)
-                && !checked(40)
-                && !checked(41) =>
-            {
+            4 if checked(21) && checked(33) && checked(37) && !checked(40) && !checked(41) => {
                 STEP.set(5);
-                for id in [16, 20, 31, 36, 40, 41] {
+                for id in [11, 20, 10, 31, 36, 40, 41] {
                     click(id)
                 }
                 let _ = PostMessageW(
@@ -217,7 +211,7 @@ fn generated_folder_context_editor() -> AppResult<()> {
             source: folder.clone().into_os_string(),
         })?;
         app.0.settings = Session::fixture(root.clone());
-        app.menu_mode.set(menu::Mode::Builtin);
+        app.state.borrow_mut().restore_appearance(&app.settings)?;
         let owner = app.dialog_owner();
         let _ = ShowWindow(app.hwnd, SW_SHOWNORMAL);
         let point = {
@@ -425,11 +419,14 @@ fn tray_and_menu_apply_cancel_persist_and_exit_in_the_private_editor() -> AppRes
             app.last_error.borrow()
         );
         assert!(app.activity.ready());
-        assert_eq!(app.menu_mode.get(), menu::Mode::Custom);
+        assert_eq!(app.settings.current().mode, menu::Mode::Custom);
         let stored = Session::fixture(root.clone()).current();
         assert_eq!(stored.mode, menu::Mode::Custom);
-        assert_eq!(stored.design, Design::Deck);
-        assert_eq!(app.state.borrow().desktop.board.design(), stored.design);
+        assert_eq!(stored.mode.design(), Design::Night);
+        assert_eq!(
+            app.state.borrow().desktop.board.design(),
+            stored.mode.design()
+        );
         assert_eq!(stored.label_style, LabelStyle::Dark);
         assert_eq!(app.state.borrow().canvas.label_style, stored.label_style);
         let hidden = menu::default_entries()
@@ -459,14 +456,12 @@ fn tray_and_menu_apply_cancel_persist_and_exit_in_the_private_editor() -> AppRes
         });
         assert_eq!(STEP.get(), 5);
         assert_eq!(app.settings.current(), stored);
-        assert_eq!(app.state.borrow().desktop.board.design(), stored.design);
+        assert_eq!(
+            app.state.borrow().desktop.board.design(),
+            stored.mode.design()
+        );
         assert_eq!(Session::fixture(root.clone()).current(), stored);
         assert_eq!(app.state.borrow().canvas.label_style, stored.label_style);
-        app.set_menu_mode(menu::Mode::Native)?;
-        assert_eq!(
-            Session::fixture(root.clone()).current().mode,
-            menu::Mode::Native
-        );
         app.arrange(LayoutAction::Undo)?;
         assert_eq!(
             Session::fixture(root.clone()).current().size,
@@ -487,7 +482,10 @@ fn tray_and_menu_apply_cancel_persist_and_exit_in_the_private_editor() -> AppRes
         changed.bounds.bottom += 1;
         app.resize(changed)?;
         assert_eq!(app.state.borrow().canvas.label_style, stored.label_style);
-        assert_eq!(app.state.borrow().desktop.board.design(), stored.design);
+        assert_eq!(
+            app.state.borrow().desktop.board.design(),
+            stored.mode.design()
+        );
         println!(
             "labels: native -> dark saved, reopened; light cancelled by Esc; dark after undo/redo + F5 (2 items) + canvas rebuild"
         );
@@ -538,15 +536,19 @@ fn settings_write_conflict_keeps_the_render_and_undo_state() -> AppResult<()> {
         let preview = app.settings.current();
         assert_eq!(preview.mode, menu::Mode::Native);
         assert_eq!(preview.size, app.state.borrow().desktop.icon_size());
-        assert_eq!(preview.design, Design::Frost);
-        assert_eq!(app.state.borrow().desktop.board.design(), preview.design);
+        assert_eq!(preview.mode.design(), Design::Native);
+        assert_eq!(
+            app.state.borrow().desktop.board.design(),
+            preview.mode.design()
+        );
         app.0.settings = Session::fixture(root.clone());
         let initial = app.settings.current();
-        assert_eq!(initial.design, preview.design);
+        app.state.borrow_mut().restore_appearance(&app.settings)?;
+        assert_eq!(initial.mode.design(), Design::Day);
         app.paint(None)?;
         let pixels = app.state.borrow_mut().canvas.dib.image().data;
         let prior = app.state.borrow().desktop.frames();
-        let original_mode = app.menu_mode.get();
+        let original_mode = app.settings.current().mode;
         let conflicting = Appearance {
             mode: menu::Mode::Native,
             ..initial.clone()
@@ -556,7 +558,6 @@ fn settings_write_conflict_keeps_the_render_and_undo_state() -> AppResult<()> {
             &initial,
             Appearance {
                 mode: menu::Mode::Custom,
-                design: Design::Index,
                 size: Some(crate::model::IconSize::Large),
                 label_style: LabelStyle::Light,
                 label_font: crate::text::LabelFont {
@@ -571,8 +572,11 @@ fn settings_write_conflict_keeps_the_render_and_undo_state() -> AppResult<()> {
         );
         assert!(failed.is_err());
         assert_eq!(app.settings.current(), initial);
-        assert_eq!(app.state.borrow().desktop.board.design(), initial.design);
-        assert_eq!(app.menu_mode.get(), original_mode);
+        assert_eq!(
+            app.state.borrow().desktop.board.design(),
+            initial.mode.design()
+        );
+        assert_eq!(app.settings.current().mode, original_mode);
         assert_eq!(app.state.borrow().canvas.label_style, initial.label_style);
         assert_eq!(app.state.borrow().desktop.label_font(), &initial.label_font);
         assert_eq!(
@@ -590,16 +594,13 @@ fn settings_write_conflict_keeps_the_render_and_undo_state() -> AppResult<()> {
 
 #[test]
 fn private_design_restores_before_install_and_updates_the_existing_shelf() -> AppResult<()> {
-    use crate::{
-        settings,
-        shelf::{Layout as Shape, Placement, Store, Workspace},
-    };
+    use crate::shelf::{Layout as Shape, Placement, Store, Workspace};
     crate::check::menus::private(|| {
         let root = crate::fixture::fresh_dir("appearance-design")?;
         println!("design_dir={}", root.display());
         let mut app = app()?;
         Session::fixture(root.clone()).commit(Appearance {
-            design: Design::Deck,
+            mode: menu::Mode::Custom,
             ..Default::default()
         })?;
         app.0.settings = Session::fixture(root.clone());
@@ -608,7 +609,7 @@ fn private_design_restores_before_install_and_updates_the_existing_shelf() -> Ap
             let mut s = app.state.borrow_mut();
             s.restore_appearance(&app.settings)?;
             assert!(!s.desktop.board.enabled());
-            assert_eq!(s.desktop.board.design(), Design::Deck);
+            assert_eq!(s.desktop.board.design(), Design::Night);
             let id = workspace.create(
                 Shape::Grid,
                 "收藏",
@@ -628,19 +629,23 @@ fn private_design_restores_before_install_and_updates_the_existing_shelf() -> Ap
         }
         let revision = app.state.borrow().desktop.board.revision();
         let mut last = None;
-        for design in [Design::Deck, Design::Index, Design::Frost, Design::Island] {
+        for mode in [menu::Mode::Custom, menu::Mode::Native, menu::Mode::Builtin] {
+            let design = mode.design();
             let before = app.settings.current();
-            if before.design != design {
+            if before.mode != mode {
                 app.apply_settings(
                     &before,
                     Appearance {
-                        design,
+                        mode,
                         ..before.clone()
                     },
                 )?;
             }
-            assert_eq!(app.settings.in_menu(settings::menu_design), design);
-            assert_eq!(Session::fixture(root.clone()).current().design, design);
+            assert_eq!(app.settings.current().mode.design(), design);
+            assert_eq!(
+                Session::fixture(root.clone()).current().mode.design(),
+                design
+            );
             app.paint(None)?;
             let mut s = app.state.borrow_mut();
             let board = &s.desktop.board;
@@ -660,18 +665,14 @@ fn private_design_restores_before_install_and_updates_the_existing_shelf() -> Ap
         app.check_error()?;
         drop(app);
 
-        // The last save used the v1 encoding, where Island has no design line.
         let mut reopened = self::app()?;
         reopened.0.settings = Session::fixture(root);
         reopened
             .state
             .borrow_mut()
             .restore_appearance(&reopened.settings)?;
-        assert_eq!(reopened.settings.current().design, Design::Island);
-        assert_eq!(
-            reopened.state.borrow().desktop.board.design(),
-            Design::Island
-        );
+        assert_eq!(reopened.settings.current().mode.design(), Design::Day);
+        assert_eq!(reopened.state.borrow().desktop.board.design(), Design::Day);
         reopened.check_error()
     })
 }

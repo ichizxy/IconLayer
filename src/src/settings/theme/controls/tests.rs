@@ -62,15 +62,12 @@ fn one_vertical_indicator_across_children_and_reversals() -> AppResult<()> {
             assert!(!motion.running());
             assert_eq!(motion.side_indicator(10, first).center, 21.);
         }
-        assert!(
-            samples[0] < samples[1] && samples[1] < samples[2],
-            "{samples:?}"
-        );
+        assert_eq!(samples, [samples[0]; Design::ALL.len()]);
         motion.preferences(true);
         motion.select_side(10..=11, next, true);
         assert_eq!(motion.side_indicator(11, next).center, 21.);
         assert!(!motion.running());
-        let a = Palette::styled(Design::Index, false, true);
+        let a = Palette::styled(Design::Native, false, true);
         assert_eq!(a.on_blue, system(COLOR_HIGHLIGHTTEXT));
         assert_eq!(a.blue, system(COLOR_HIGHLIGHT));
         motion.stop();
@@ -223,9 +220,6 @@ fn control_faces_and_continuous_index() -> AppResult<()> {
                     assert_eq!(at(155, 238), a.accent);
                     assert_eq!(at(31, 191), a.blue);
                     assert_ne!(at(119, 191), a.blue);
-                    if design == Design::Index {
-                        assert_eq!(at(254, 117), a.accent);
-                    }
                 }
             }
             if let Some(dir) = std::env::var_os("ICON_LAYER_SETTINGS_CAPTURE") {

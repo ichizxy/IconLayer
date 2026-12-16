@@ -6,7 +6,6 @@ use crate::{
     text::Font,
 };
 use theme::{Button, Canvas};
-use ui_core::Family;
 
 #[derive(Default)]
 struct Sample {
@@ -143,16 +142,16 @@ impl Sample {
                 _ => Dib::new(w, h)?,
             };
             let a = d.colors.get();
+            let style = a.design.editor_style();
             let (area, tile) = if stage {
                 (layout.frame(), layout.px(10).max(1))
             } else {
                 // A quiet, opaque swatch so alpha edges remain visible at
                 // desktop size. Never tint the source or its crop.
-                let ground = match a.design.family() {
-                    _ if a.contrast => a.paper,
-                    Family::Island => 0x526d91,
-                    Family::Deck => 0x373631,
-                    Family::Index => 0x536e70,
+                let ground = if a.contrast {
+                    a.paper
+                } else {
+                    style.preview_ground
                 };
                 dib.pixels().fill(ground);
                 (Square::preview(w, h, layout.px(56)), 0)
@@ -166,12 +165,7 @@ impl Sample {
                 mask,
                 &mut self.xs,
             );
-            let corner = match a.design.family() {
-                _ if a.contrast => 0,
-                Family::Island => 12,
-                Family::Deck => 5,
-                Family::Index => 2,
-            };
+            let corner = if a.contrast { 0 } else { style.preview_radius };
             let radius = layout.px(corner).min(w.min(h) / 2);
             let paper = a.paper;
             let data = dib.pixels();
@@ -206,13 +200,11 @@ fn guides(c: &mut Canvas, d: &Dialog<'_>, focused: bool) {
     let zoom = d.motion.zoom.get();
     let pulse = ((zoom.target() - zoom.value()) / 25.).tanh();
     let unit = layout.dpi as f64 / 96.;
-    let (length, weight) = match c.colors.design.family() {
-        Family::Island => (15., 2.6),
-        Family::Deck => (10., 3.5),
-        Family::Index => (20., 2.),
-    };
-    let corner = ((length + 8. * grab - 5. * pulse) * unit).round() as i32;
-    let width = ((weight + grab + pulse.abs()) * unit).round().max(2.) as i32;
+    let style = c.colors.design.editor_style();
+    let corner = ((style.guide_length + 8. * grab - 5. * pulse) * unit).round() as i32;
+    let width = ((style.guide_weight + grab + pulse.abs()) * unit)
+        .round()
+        .max(2.) as i32;
     let side = area.side;
     let stride = c.image.w as usize;
     let data = c.image.pixels();
@@ -282,11 +274,7 @@ fn badge(c: &mut Canvas, d: &Dialog<'_>, r: RECT) {
             (y + v).round() as i32,
         )
     };
-    let corner = match a.design.family() {
-        Family::Island => 1.,
-        Family::Deck => 0.38,
-        Family::Index => 0.18,
-    };
+    let corner = a.design.editor_style().badge_roundness;
     let edge = (radius * corner).round() as i32;
     c.fill(disk(radius + unit), a.paper, edge + unit.round() as i32);
     c.fill(disk(radius), color, edge);

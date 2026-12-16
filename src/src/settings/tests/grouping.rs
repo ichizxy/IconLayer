@@ -317,13 +317,14 @@ fn reopen_an_old_file_without_leaking_the_catalog_or_overwriting_a_newer_layout(
     let old = format!(
         "IconLayer 1\nmode night\nsize small\nbadges false\ncheckboxes true\nlabels light\nhide file {KEY}\n"
     );
-    fs::write(&path, &old).unwrap();
+    let legacy = old.replace("hide file", "material acrylic\ndesign liquid\nhide file");
+    fs::write(&path, &legacy).unwrap();
     let open = || Session::fixture(root.clone());
     let session = open();
     let stale = open();
     let mut p = session.current();
-    assert_eq!(p.material, MenuMaterial::Default);
-    p.material = MenuMaterial::Acrylic;
+    assert_eq!(p.mode, menu::Mode::Custom);
+    assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
     let entry = entry(1, "打开 private.txt");
     session.in_menu(|| observe_menu(&[entry]));
     let roots = [key(1), KEY.into()];
@@ -332,6 +333,7 @@ fn reopen_an_old_file_without_leaking_the_catalog_or_overwriting_a_newer_layout(
     p.hidden.insert((File, group));
     session.commit(p.clone())?;
     let disk = fs::read_to_string(&path).unwrap();
+    assert!(!disk.contains("material ") && !disk.contains("design "));
     assert!(!disk.contains("private") && !disk.contains("打开"));
     let mut stale_p = stale.current();
     stale_p.create_folder(File, &roots, None, "竞争")?;
@@ -341,7 +343,6 @@ fn reopen_an_old_file_without_leaking_the_catalog_or_overwriting_a_newer_layout(
     assert_eq!(reopened.current(), p);
     reopened.in_menu(|| assert!(hidden(File, &key(1))));
     p.reset_tree(File);
-    p.material = MenuMaterial::Default;
     reopened.commit(p)?;
     assert_eq!(fs::read_to_string(&path).unwrap(), old);
     println!(

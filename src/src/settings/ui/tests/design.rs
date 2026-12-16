@@ -1,12 +1,6 @@
 use super::*;
 use crate::settings::Session;
 
-const ISLAND: i32 = FIRST_DESIGN;
-const DECK: i32 = ISLAND + 1;
-const INDEX: i32 = ISLAND + 2;
-const FROST: i32 = ISLAND + 3;
-const LIQUID: i32 = ISLAND + 4;
-
 #[test]
 fn private_wallpaper_blur() -> AppResult<()> {
     private_session(|owner| unsafe {
@@ -14,7 +8,9 @@ fn private_wallpaper_blur() -> AppResult<()> {
         let session = || Session::fixture(root.clone());
         let show = |s: &Session, dpi, w, h| {
             let place = Placement::on(dpi, layout::rect(0, 0, w, h), None)?;
-            open(owner, &s.current(), &[], place)
+            let d = open(owner, &s.current(), &[], place)?;
+            click(child(d.hwnd, THEME));
+            Ok::<_, String>(d)
         };
         let s = session();
         assert!(!s.wallpaper_blur());
@@ -33,7 +29,7 @@ fn private_wallpaper_blur() -> AppResult<()> {
             GetNextDlgTabItem(d.hwnd, Some(toggle), false).map_err(error)?,
             h(SAVE)
         );
-        let _ = SetFocus(Some(h(PLAIN)));
+        let _ = SetFocus(Some(h(DAY)));
         let tab = MSG {
             hwnd: GetFocus(),
             message: WM_KEYDOWN,
@@ -54,19 +50,16 @@ fn private_wallpaper_blur() -> AppResult<()> {
         capture(d.hwnd, "wallpaper-on")?;
         click(h(MENUS));
         assert!(!visible());
-        click(h(ISLAND));
-        click(h(FROST));
-        assert!(!visible());
         click(h(APPEAR));
-        for id in [ISLAND, DECK, INDEX, LIQUID] {
-            click(h(id));
-            assert!(!visible());
-            assert_eq!(
-                GetNextDlgTabItem(d.hwnd, Some(h(PLAIN)), false).map_err(error)?,
-                h(SAVE)
-            );
-        }
-        click(h(FROST));
+        assert!(!visible());
+        click(h(THEME));
+        click(h(NATIVE));
+        assert!(!visible());
+        assert_eq!(
+            GetNextDlgTabItem(d.hwnd, Some(h(NATIVE)), false).map_err(error)?,
+            h(SAVE)
+        );
+        click(h(DAY + 1));
         assert!(visible() && checked(d.hwnd, WALLPAPER_BLUR));
         assert!(!s.wallpaper_blur());
         assert!(!s.live_wallpaper());
@@ -103,7 +96,7 @@ fn private_wallpaper_blur() -> AppResult<()> {
         for (i, design) in Design::ALL.into_iter().enumerate() {
             let s = session();
             let d = show(&s, 96, 380, 312)?;
-            click(child(d.hwnd, FIRST_DESIGN + i as i32));
+            click(child(d.hwnd, DAY + i as i32));
             let toggle = child(d.hwnd, WALLPAPER_BLUR);
             assert_eq!(
                 IsWindowVisible(toggle).as_bool(),
@@ -113,7 +106,7 @@ fn private_wallpaper_blur() -> AppResult<()> {
             click(child(d.hwnd, SAVE));
             s.commit(d.run(owner)?.ok_or("missing design draft")?)?;
             let saved = session();
-            assert_eq!(saved.current().design, design);
+            assert_eq!(saved.mode().design(), design);
             assert!(saved.wallpaper_blur());
             assert!(!saved.live_wallpaper());
         }
@@ -137,39 +130,15 @@ fn private_designs() -> AppResult<()> {
         let s = session();
         let d = show(&s.current())?;
         let h = |id| child(d.hwnd, id);
-        let initial = d.look.borrow().layout;
-        let picker = |id| native(initial.bounds(id));
-        assert_eq!(d.look.borrow().design, Design::Frost);
-        assert!(checked(d.hwnd, FROST));
+        let visible = |id| unsafe { IsWindowVisible(h(id)) }.as_bool();
+        assert_eq!(d.look.borrow().design, Design::Day);
+        assert!(checked(d.hwnd, DAY));
+        assert!(!visible(DAY) && !visible(WALLPAPER_BLUR));
         d.motion.test_clock(false, true);
-        click(h(ISLAND));
-        d.motion.test_clock(true, true);
-        click(h(INDEX));
-        let mark = || d.motion.indicator(ISLAND, picker(ISLAND));
-        let start = mark();
-        d.motion.test_elapsed(32);
-        let travel = mark();
-        assert!(travel.center > start.center);
-        capture(d.hwnd, "design-in-flight")?;
-        click(h(ISLAND));
-        assert!((mark().center - travel.center).abs() <= 1.);
-        d.motion.test_elapsed(500);
-        assert_eq!(mark().center, start.center);
-        click(h(INDEX));
-        let l = d.look.borrow().layout;
-        assert!(l.sidebar());
-        let tab = |id| d.motion.side_indicator(id, native(l.bounds(id)));
-        let left = tab(APPEAR);
-        click(h(MENUS));
-        d.motion.test_elapsed(32);
-        let middle = tab(APPEAR);
-        assert!(middle.center > left.center && tab(MENUS).center < left.center);
-        capture(d.hwnd, "index-side-032")?;
-        click(h(APPEAR));
-        assert_eq!(middle.velocity, tab(APPEAR).velocity);
-        d.motion.test_clock(false, true);
+        click(h(THEME));
+        assert!(visible(DAY) && visible(WALLPAPER_BLUR) && !visible(SYSTEM));
         click(h(DAY + 1));
-        click(h(GLASS));
+        click(h(APPEAR));
         click(h(DARK));
         send(h(POINTS), CB_SETCURSEL, 3, 0);
         d.command(POINTS, CBN_SELCHANGE)?;
@@ -186,13 +155,21 @@ fn private_designs() -> AppResult<()> {
         send(tree, WM_KEYUP, VK_SPACE.0 as _, 0);
         let mut expected = draft;
         expected.hidden.insert((MenuScope::Desktop, "small".into()));
-        for id in [DECK, FROST, LIQUID, ISLAND, INDEX] {
+        for id in [NATIVE, DAY, DAY + 1] {
+            click(h(THEME));
             click(h(id));
-            expected.design = Design::ALL[(id - FIRST_DESIGN) as usize];
+            expected.mode = Mode::ALL[(id - DAY) as usize];
             assert_eq!(*d.draft.borrow(), expected);
             assert_eq!(s.current(), Preferences::default());
             assert_eq!(unsafe { GetFocus() }, h(id));
-            assert!(checked(d.hwnd, id) && checked(d.hwnd, MENUS));
+            assert!(checked(d.hwnd, id) && checked(d.hwnd, THEME));
+            assert_eq!(visible(WALLPAPER_BLUR), id != NATIVE);
+            for msg in [WM_THEMECHANGED, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE] {
+                send(d.hwnd, msg, 0, 0);
+                assert_eq!(d.look.borrow().design, expected.mode.design());
+            }
+            click(h(MENUS));
+            assert!(!visible(DAY) && !visible(WALLPAPER_BLUR));
             assert_eq!(send(h(SEARCH), WM_GETTEXTLENGTH, 0, 0), 2);
             assert_eq!(send(tree, TVM_GETCOUNT, 0, 0), 2);
             assert_eq!(send(tree, TVM_GETNEXTITEM, TVGN_CARET as _, 0), sub);
@@ -200,27 +177,31 @@ fn private_designs() -> AppResult<()> {
                 send(tree, TVM_GETNEXTITEM, TVGN_NEXTVISIBLE as _, first),
                 sub
             );
-            assert!(!d.motion.running());
         }
-        capture(d.hwnd, "index-filtered")?;
+        capture(d.hwnd, "night-filtered")?;
         d.look.borrow_mut().contrast = true;
-        click(h(DECK));
-        assert!(checked(d.hwnd, DECK) && checked(d.hwnd, MENUS));
-        capture(d.hwnd, "deck-system-controls")?;
+        click(h(THEME));
+        capture(d.hwnd, "night-system-controls")?;
         click(h(CANCEL));
         assert_eq!(d.run(owner)?, None);
         drop(d);
         assert_eq!(session().current(), Preferences::default());
 
-        for id in [LIQUID, ISLAND, DECK, INDEX, FROST, LIQUID, ISLAND] {
+        for id in [DAY + 1, NATIVE, DAY] {
             let s = session();
             let mut expected = s.current();
             let d = show(&expected)?;
-            let prev = (FIRST_DESIGN..=LAST_DESIGN)
-                .find(|&i| checked(d.hwnd, i))
-                .unwrap();
+            let prev = (DAY..=NATIVE).find(|&i| checked(d.hwnd, i)).unwrap();
             unsafe {
-                let picker = GetNextDlgTabItem(d.hwnd, Some(GetFocus()), true).map_err(error)?;
+                let right = MSG {
+                    hwnd: GetFocus(),
+                    message: WM_KEYDOWN,
+                    wParam: WPARAM(VK_RIGHT.0 as _),
+                    ..Default::default()
+                };
+                assert!(IsDialogMessageW(d.hwnd, &right).as_bool());
+                assert_eq!(GetFocus(), child(d.hwnd, THEME));
+                let picker = GetNextDlgTabItem(d.hwnd, Some(GetFocus()), false).map_err(error)?;
                 assert_eq!(picker, child(d.hwnd, prev));
                 let _ = SetFocus(Some(picker));
                 let msg = MSG {
@@ -233,7 +214,7 @@ fn private_designs() -> AppResult<()> {
                 assert_eq!(GetFocus(), child(d.hwnd, id));
             }
             assert!(checked(d.hwnd, id));
-            expected.design = Design::ALL[(id - FIRST_DESIGN) as usize];
+            expected.mode = Mode::ALL[(id - DAY) as usize];
             click(child(d.hwnd, SAVE));
             let answer = d.run(owner)?.ok_or("missing saved design")?;
             assert_eq!(answer, expected);
@@ -305,25 +286,31 @@ fn private_design_layouts() -> AppResult<()> {
             let ctrl = |id| child(d.hwnd, id);
             let choose = |design: Design| {
                 let index = Design::ALL.iter().position(|&d| d == design).unwrap();
-                click(ctrl(FIRST_DESIGN + index as i32));
+                click(ctrl(THEME));
+                click(ctrl(DAY + index as i32));
                 assert_eq!(d.look.borrow().design, design);
             };
             let appearance = geometry(&d)?;
+            click(ctrl(THEME));
+            let theme = geometry(&d)?;
             for design in Design::ALL {
                 choose(design);
+                assert_eq!(theme, geometry(&d)?);
+                capture(d.hwnd, &format!("{}-theme-{w}-{dpi}", design.id()))?;
+                click(ctrl(APPEAR));
                 let l = d.look.borrow().layout;
                 assert_eq!(appearance, geometry(&d)?, "{design:?} appearance, {w}×{h}");
                 if w == 380 {
                     let mut bounds = RECT::default();
                     unsafe { GetWindowRect(d.hwnd, &mut bounds) }.map_err(error)?;
-                    let x = bounds.left + (l.at(MENUS).right + l.at(ISLAND).left) / 2;
+                    let x = bounds.left + (l.at(MENUS).right + l.w - 52) / 2;
                     let y = bounds.top + frame::HEADER / 2;
                     let at = (x as u16 as isize) | ((y as u16 as isize) << 16);
                     assert_eq!(send(d.hwnd, WM_NCHITTEST, 0, at), HTCAPTION as isize);
                 }
                 capture(d.hwnd, &format!("{}-{w}-{dpi}", design.id()))?;
             }
-            choose(Design::Frost);
+            choose(Design::Day);
             click(ctrl(MENUS));
             let tree = ctrl(TREE);
             let root = send(tree, TVM_GETNEXTITEM, TVGN_ROOT as _, 0);
@@ -334,6 +321,7 @@ fn private_design_layouts() -> AppResult<()> {
             let row_height = send(tree, TVM_GETITEMHEIGHT, 0, 0);
             for design in Design::ALL {
                 choose(design);
+                click(ctrl(MENUS));
                 assert_eq!(menu, geometry(&d)?, "{design:?} menu, {w}×{h}");
                 assert_eq!(send(tree, TVM_GETITEMHEIGHT, 0, 0), row_height);
                 assert_eq!(
@@ -344,9 +332,9 @@ fn private_design_layouts() -> AppResult<()> {
             }
             if w == 380 {
                 click(ctrl(APPEAR));
-                choose(Design::Liquid);
+                choose(Design::Native);
                 d.look.borrow_mut().contrast = true;
-                capture(d.hwnd, "liquid-compact-system")?;
+                capture(d.hwnd, "native-compact-system")?;
             }
             click(ctrl(CANCEL));
             assert_eq!(d.run(owner)?, None);
@@ -363,55 +351,52 @@ fn design_alignment() {
         for h in 312..=632 {
             let l = Layout::fit(96, w, h, frame::HEADER);
             let r = |id| l.at(id);
-            for id in FIRST_DESIGN..=LAST_DESIGN {
-                assert!(r(id).right - r(id).left >= label(id).chars().count() as i32 * 14 + 10);
-                if id > FIRST_DESIGN {
-                    assert_eq!(r(id - 1).right, r(id).left);
+            for id in DAY..=NATIVE {
+                assert!(r(id).right - r(id).left >= 100);
+                if id > DAY {
+                    assert!(r(id - 1).right < r(id).left);
                 }
             }
-            assert!(r(MENUS).right + 12 <= r(ISLAND).left);
             assert_eq!(l.sidebar(), w >= 532);
             assert_eq!(r(SCOPE).top, l.search().top);
             assert_eq!(r(SCOPE).left, l.list().left);
             assert_eq!(r(RESET).left + 8, l.list().left);
             assert_eq!(r(CANCEL).right, l.list().right);
             if !l.sidebar() {
-                for id in [APPEAR, MENUS] {
+                for id in APPEAR..=MENUS {
                     let glyph = if w >= 436 { 24 } else { 0 };
                     let text = label(id).chars().count() as i32 * 15;
                     assert!(r(id).right - r(id).left >= text + glyph + 6);
                 }
             }
-            assert!(r(LAST_DESIGN).right <= w - 52);
+            assert_eq!(r(NATIVE).right, w - l.margin());
             assert!(r(DAY).top >= frame::HEADER);
             if l.sidebar() {
-                assert_eq!(r(APPEAR).bottom, r(MENUS).top);
+                assert_eq!(r(APPEAR).bottom, r(THEME).top);
+                assert_eq!(r(THEME).bottom, r(MENUS).top);
                 assert_eq!(r(APPEAR).left, r(MENUS).left);
                 assert_eq!(r(APPEAR).right, r(MENUS).right);
-                assert_eq!(r(DAY).left, r(FAMILY).left);
-                assert_eq!(r(DEFAULT_BG).left, r(FAMILY).left);
+                assert_eq!(r(DAY).left, l.left());
                 assert_eq!(r(SYSTEM).left, r(FAMILY).left);
                 assert!(r(BADGES).bottom < r(CHECKS).top);
                 assert!(r(CHECKS).bottom < r(SHOW_LABELS).top);
                 assert!(r(MENUS).bottom < l.preview().top);
-                assert!(r(SCOPE).right + 12 <= r(ISLAND).left);
                 assert!(r(SCOPE).right - r(SCOPE).left >= 112);
                 assert!(r(SCOPE).left > r(MENUS).right);
                 assert!(r(DAY).left > r(MENUS).right);
             } else {
-                assert_eq!(r(APPEAR).right, r(MENUS).left);
+                assert_eq!(r(APPEAR).right, r(THEME).left);
+                assert_eq!(r(THEME).right, r(MENUS).left);
             }
             assert!(r(DAY).bottom - r(DAY).top >= 32, "{w}×{h}");
-            assert!(r(DAY).bottom < r(DEFAULT_BG).top);
-            assert!(r(GLASS).bottom < l.options().top);
+            assert!(r(DAY).bottom < r(WALLPAPER_BLUR).top);
             assert!(r(POINTS).bottom < r(PLAIN).top);
             assert!(r(GROUP).right < r(MOVE).left);
             assert!(r(SHOW_LABELS).right - r(SHOW_LABELS).left >= 144);
             let blur = r(WALLPAPER_BLUR);
             assert_eq!(blur.left + 8, l.left());
             assert!(blur.right - blur.left >= 152);
-            assert!(blur.right + 10 <= r(SAVE).left);
-            assert_eq!(blur.top, r(SAVE).top);
+            assert!(blur.bottom <= l.footer());
             assert!(l.size_title().right - l.size_title().left >= 56);
             for id in controls().filter(|&id| id != SCOPE) {
                 let a = r(id);
@@ -438,7 +423,8 @@ fn private_borderless_session() -> AppResult<()> {
                 GetNextDlgTabItem(d.hwnd, Some(child(d.hwnd, CANCEL)), false).map_err(error)?,
                 button
             );
-            for id in [ISLAND, INDEX, DECK, LIQUID, FROST] {
+            click(child(d.hwnd, THEME));
+            for id in DAY..=NATIVE {
                 click(child(d.hwnd, id));
                 let l = d.look.borrow().layout;
                 let mut full = RECT::default();
@@ -474,6 +460,7 @@ fn private_borderless_session() -> AppResult<()> {
                     HTCLIENT as isize
                 );
             }
+            click(child(d.hwnd, APPEAR));
             click(child(d.hwnd, LARGE));
             assert!(checked(d.hwnd, LARGE));
             d.look.borrow_mut().contrast = i == 3;

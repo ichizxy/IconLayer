@@ -3,6 +3,22 @@ use super::*;
 const KEY: &str = "k0123456789abcdef";
 
 #[test]
+fn only_native_follows_system_colors() {
+    use ColorScheme::{Dark, Light};
+    assert_eq!(Mode::ALL.map(Mode::id), ["day", "night", "native"]);
+    assert_eq!(
+        Mode::ALL.map(Mode::fixed_scheme),
+        [Some(Light), Some(Dark), None]
+    );
+    for system in [Light, Dark] {
+        assert_eq!(
+            Mode::ALL.map(|mode| mode.resolve_scheme(system)),
+            [Light, Dark, system]
+        );
+    }
+}
+
+#[test]
 fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppResult<()> {
     for mode in Mode::ALL {
         for size in [
@@ -13,8 +29,6 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
         ] {
             let prefs = Preferences {
                 mode,
-                material: MenuMaterial::Default,
-                design: Design::default(),
                 wallpaper_blur: size.is_some(),
                 size,
                 label_style: LabelStyle::Native,
@@ -26,22 +40,11 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
                 organization: Organization::default(),
             };
             for label_style in [LabelStyle::Native, LabelStyle::Light, LabelStyle::Dark] {
-                for material in [
-                    MenuMaterial::Default,
-                    MenuMaterial::Cloud,
-                    MenuMaterial::Acrylic,
-                    MenuMaterial::Glass,
-                ] {
-                    for design in Design::ALL {
-                        let prefs = Preferences {
-                            label_style,
-                            material,
-                            design,
-                            ..prefs.clone()
-                        };
-                        assert_eq!(codec::decode(&codec::encode(&prefs)?)?, prefs);
-                    }
-                }
+                let prefs = Preferences {
+                    label_style,
+                    ..prefs.clone()
+                };
+                assert_eq!(codec::decode(&codec::encode(&prefs)?)?, prefs);
             }
         }
     }
@@ -84,10 +87,10 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
 #[test]
 fn v1_label_overrides_are_independent_and_preserve_menu_rules() -> AppResult<()> {
     let v1 = format!(
-        "IconLayer 1\nmode night\nsize large\nbadges false\ncheckboxes true\nlabels dark\nmaterial glass\nhide file {KEY}\nmenu file\n{KEY}\nend\n"
+        "IconLayer 1\nmode night\nsize large\nbadges false\ncheckboxes true\nlabels dark\nhide file {KEY}\nmenu file\n{KEY}\nend\n"
     );
     let old = codec::decode(&v1)?;
-    assert_eq!(old.design, Design::Island);
+    assert_eq!(old.mode.design(), Design::Night);
     assert!(!old.wallpaper_blur);
     assert!(old.show_labels);
     assert_eq!(old.label_font, LabelFont::default());
@@ -127,7 +130,6 @@ fn existing_hidden_items_survive_style_changes_and_return_to_native() -> AppResu
     );
     let mut prefs = codec::decode(&v1)?;
     assert_eq!(prefs.label_style, LabelStyle::Native);
-    assert_eq!(prefs.material, MenuMaterial::Default);
     prefs.label_style = LabelStyle::Dark;
     let mut reopened = codec::decode(&codec::encode(&prefs)?)?;
     assert_eq!(reopened, prefs);
@@ -139,14 +141,40 @@ fn existing_hidden_items_survive_style_changes_and_return_to_native() -> AppResu
 const V1: &str = "IconLayer 1\nmode day\nsize system\nbadges true\ncheckboxes true\n";
 
 #[test]
-fn first_run_bytes_are_distinct_from_v1_and_cli_aliases_are_not_file_ids() -> AppResult<()> {
+fn legacy_pickers_are_read_only_and_never_override_mode() -> AppResult<()> {
+    for mode in Mode::ALL {
+        let base = V1.replace("day", mode.id());
+        let rest = format!("wallpaper-blur\nhide file {KEY}\n");
+        let current = format!("{base}{rest}");
+        for material in [
+            "",
+            "material cloud\n",
+            "material acrylic\n",
+            "material glass\n",
+        ] {
+            for design in [
+                "",
+                "design island\n",
+                "design deck\n",
+                "design index\n",
+                "design frost\n",
+                "design liquid\n",
+            ] {
+                let old = format!("{base}{material}{design}{rest}");
+                let read = codec::decode(&old)?;
+                assert_eq!(read.mode, mode);
+                assert_eq!(codec::encode(&read)?, current);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn first_run_uses_v1_mode_and_cli_aliases_are_not_file_ids() -> AppResult<()> {
     let initial = Preferences::initial(None, true);
-    assert_eq!(
-        codec::encode(&initial)?.as_bytes(),
-        format!("{V1}design frost\n").as_bytes()
-    );
     let legacy = codec::decode(V1)?;
-    assert_eq!(legacy.design, Design::Island);
+    assert_eq!(legacy, initial);
     assert_eq!(codec::encode(&legacy)?.as_bytes(), V1.as_bytes());
     assert_eq!(codec::decode(&V1.replace('\n', "\r\n"))?, legacy);
     assert_eq!(codec::decode(V1.trim_end())?, legacy);

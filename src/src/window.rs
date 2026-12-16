@@ -393,7 +393,6 @@ pub struct Surface {
     typing: RefCell<typing::Prefix>,
     composition: typing::Composition,
     pending_rename: RefCell<Option<commands::PendingRename>>,
-    pub menu_mode: Cell<menu::Mode>,
     settings: crate::settings::Session,
     preview_view: shell::view::Preview,
     pub state: Rc<RefCell<State>>,
@@ -414,6 +413,15 @@ pub struct Surface {
 }
 
 impl Surface {
+    pub(crate) fn theme(&self) -> menu::Mode {
+        self.settings.mode()
+    }
+
+    /// Isolated probes use the same session-only launch override as the CLI.
+    pub(crate) fn start_theme(&self, mode: menu::Mode) {
+        self.state.borrow_mut().start_theme(&self.settings, mode);
+    }
+
     fn dialog_owner(&self) -> HWND {
         self.tray.as_ref().map_or(self.hwnd, tray::Tray::owner)
     }
@@ -943,6 +951,18 @@ impl std::ops::Deref for Window {
     }
 }
 
+struct Startup {
+    layout: Option<(Preferences, Option<LayoutRecord>)>,
+    theme: menu::Mode,
+}
+
+impl State {
+    fn start_theme(&mut self, settings: &crate::settings::Session, mode: menu::Mode) {
+        settings.start_view(mode, settings.current().size);
+        self.set_design(mode.design());
+    }
+}
+
 impl Window {
     pub fn new(items: Vec<Item>, layer: bool) -> AppResult<Self> {
         let source = Source::new(&items, layer)?;
@@ -965,7 +985,7 @@ impl Window {
     fn create(
         items: Vec<Item>,
         source: Source,
-        start: Option<(Preferences, Option<LayoutRecord>)>,
+        start: Option<Startup>,
         samples: bool,
     ) -> AppResult<Self> {
         let layered = source.layer;
@@ -998,7 +1018,7 @@ impl Window {
     fn build(
         items: Vec<Item>,
         source: Source,
-        start: Option<(Preferences, Option<LayoutRecord>)>,
+        start: Option<Startup>,
         samples: bool,
         layered: bool,
         mut trial: Option<Permit>,
@@ -1093,10 +1113,12 @@ impl Window {
                     .then(|| tray::Tray::new(hwnd, tray::Purpose::Daily))
                     .transpose()?;
                 let dialog_owner = tray.as_ref().map_or(hwnd, tray::Tray::owner);
-                let (preferences, record) = match start {
+                let theme = start.as_ref().map(|start| start.theme);
+                let (preferences, record) = match start.and_then(|start| start.layout) {
                     Some((prefs, record)) => (Some(prefs), record),
                     None => (None, None),
                 };
+                crate::settings::theme::refresh_system_theme();
                 let mut state = State::new(
                     hwnd,
                     items,
@@ -1114,6 +1136,9 @@ impl Window {
                     permit.place(&mut state)?;
                 }
                 let settings = state.start_settings(layer && !restricted)?;
+                if let Some(mode) = theme {
+                    state.start_theme(&settings, mode);
+                }
                 if controls == Controls::Interactive && layer && !restricted && state.files.live() {
                     state.start_shelf();
                     if let Some(shelf) = &state.shelf {
@@ -1132,7 +1157,6 @@ impl Window {
                         );
                     }
                 }
-                let mode = settings.current().mode;
                 let state = Rc::new(RefCell::new(state));
                 let source = state.borrow().source.clone();
                 let watch = (!restricted).then(|| Watch::new(hwnd, &source));
@@ -1154,7 +1178,6 @@ impl Window {
                     typing: Default::default(),
                     composition: Default::default(),
                     pending_rename: Default::default(),
-                    menu_mode: Cell::new(mode),
                     settings,
                     preview_view: Default::default(),
                     state,
@@ -1200,11 +1223,7 @@ impl Window {
         source: menu::Source,
         mode: menu::Mode,
     ) -> AppResult<()> {
-        Self::interactive(items, source).and_then(|app| {
-            app.menu_mode.set(mode);
-            app.settings.start_view(mode, app.settings.current().size);
-            app.run()
-        })
+        Self::interactive(items, source, mode)?.run()
     }
 
     pub fn run(&self) -> AppResult<()> {

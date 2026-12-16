@@ -50,11 +50,42 @@ fn only_live_layer_can_offer_shelf_commands() -> AppResult<()> {
                 if count == 0 {
                     assert!(Row::forwarded(&list.rows, "F5").is_some());
                 }
-                assert!(Row::forwarded(&list.rows, "Ctrl+Alt+M").is_some());
+                let (parent, index) = Row::forwarded(&list.rows, "Ctrl+Alt+M").unwrap();
+                let settings = &list.rows[parent].children[index];
+                assert!(!settings.submenu());
+                assert!(list.rows[parent].children.iter().all(|row| !row.submenu()
+                    || matches!(
+                        row.label.as_str(),
+                        manager::SHELF_TITLE | layout::ARRANGE_TITLE | "快速新建(&W)"
+                    )));
+                assert_eq!(
+                    list.choices[settings.command.unwrap()],
+                    Choice::Application(Action::Settings)
+                );
                 for complete in [false, true] {
                     let (shell, counts) = fixture(&req, &policy)?;
                     let group = manager::Group::attach(&shell, &req, Some(&policy), complete)?;
                     let children = level(group.menu, &shell.context, 0)?;
+                    let settings = children
+                        .iter()
+                        .find(|row| row.name == shortcuts::SETTINGS.title)
+                        .unwrap();
+                    assert_eq!(
+                        shell.selected(settings.id, None, Some(group))?,
+                        Some(Choice::Application(Action::Settings))
+                    );
+                    assert_eq!(
+                        children.iter().any(|row| row.name == "完整原生菜单(&Y)"),
+                        !complete
+                    );
+                    assert!(children.iter().all(|row| {
+                        row.child.is_invalid()
+                            || row.name == manager::SHELF_TITLE
+                            || shell
+                                .layout
+                                .as_ref()
+                                .is_some_and(|layout| layout.arrange == row.child)
+                    }));
                     let shelf = children.iter().find(|row| row.name == manager::SHELF_TITLE);
                     assert_eq!(shelf.is_some(), !expected.is_empty());
                     let Some(shelf) = shelf else {

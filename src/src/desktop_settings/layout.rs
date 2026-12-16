@@ -1,6 +1,6 @@
 //! Global settings geometry. DIPs are shared by all designs; round shared
 //! edges once when projecting them to physical pixels for a host.
-use crate::{Design, Mode};
+use crate::Mode;
 use ui_core::Rect;
 
 pub mod controls;
@@ -11,10 +11,6 @@ const CLOSE_SPACE: i32 = 52;
 const DRAG_GAP: i32 = 12;
 const CONTENT_MIN: i32 = 404;
 const SIDEBAR_MIN: i32 = 128;
-const PICKER_PAD: i32 = 10;
-const PICKER_ICON: i32 = 20;
-const PICKER_MAX_PAD: i32 = 51;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DipRect {
     pub left: i32,
@@ -32,14 +28,6 @@ pub fn rect(left: i32, top: i32, right: i32, bottom: i32) -> DipRect {
     }
 }
 
-/// Local DIP offsets within one design button, if its glyph fits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PickerIcon {
-    pub x: i32,
-    pub y: i32,
-    pub text_left: i32,
-}
-
 /// Physical child bounds after the menu editor supplies its current message.
 #[derive(Clone, Copy, Debug)]
 pub struct TreeLayout {
@@ -55,7 +43,6 @@ pub struct Layout {
     pub w: i32,
     pub h: i32,
     header: i32,
-    label_widths: [i32; Design::ALL.len()],
 }
 
 impl Layout {
@@ -75,7 +62,6 @@ impl Layout {
             w: x * 96 / dpi,
             h: y * 96 / dpi,
             header,
-            label_widths: Design::ALL.map(|d| text_width(d.label())),
         }
     }
 
@@ -156,34 +142,8 @@ impl Layout {
 
     pub fn row(self) -> i32 {
         let rows = if self.sidebar() { 7 } else { 6 };
-        // Reserve two full segmented rows for mode and material.
-        let available = self.footer()
-            - self.header
-            - 2 * 32
-            - if self.sidebar() {
-                2 * self.gap()
-            } else {
-                3 * self.gap()
-            }
-            - self.heading()
-            - if self.inline_heading() {
-                self.gap()
-            } else {
-                self.heading()
-            };
-        (self.h / 14).max(28).min(available / rows)
-    }
-
-    pub fn inline_heading(self) -> bool {
-        self.sidebar() && self.h < 492
-    }
-
-    pub fn heading(self) -> i32 {
-        if self.h < 410 {
-            self.gap()
-        } else {
-            self.h / 16
-        }
+        let space = self.footer() - self.header - self.gap() * if self.sidebar() { 2 } else { 3 };
+        (space / rows).min(64)
     }
 
     fn gap(self) -> i32 {
@@ -203,7 +163,8 @@ impl Layout {
     }
 
     pub fn lettering(self) -> DipRect {
-        let bottom = self.footer() - self.gap();
+        let count = if self.sidebar() { 7 } else { 6 };
+        let bottom = (self.footer() + self.header + count * self.row()) / 2;
         rect(
             self.left(),
             bottom - 4 * self.row(),
@@ -230,11 +191,7 @@ impl Layout {
     }
 
     pub fn search(self) -> DipRect {
-        let mut left = self.left() + 136;
-        if self.sidebar() {
-            // Keep the scope combo clear of the picker column.
-            left = left.min(self.picker(FIRST_DESIGN).left - DRAG_GAP + 10);
-        }
+        let left = self.left() + 136;
         let y = self.tabs() + self.menu_gap();
         rect(left, y, self.w - self.margin(), y + 34)
     }
@@ -257,7 +214,7 @@ impl Layout {
         self.list().top + if self.h >= 420 { 44 } else { 38 }
     }
 
-    // Keep a 12 DIP drag gap even at 380 DIP. The two leading tabs can
+    // Keep a 12 DIP drag gap even at 380 DIP. The three tabs can
     // omit their icons, never their full, accessible labels.
     fn nav_span(self) -> (i32, i32) {
         let x = match self.w {
@@ -265,8 +222,8 @@ impl Layout {
             400..500 => 14,
             _ => 20,
         };
-        let width = self.w - CLOSE_SPACE - self.picker_min() - DRAG_GAP - x;
-        (x, width.min(204))
+        let width = self.w - CLOSE_SPACE - DRAG_GAP - x;
+        (x, width.min(296))
     }
 
     fn nav(self, id: i32) -> DipRect {
@@ -276,60 +233,14 @@ impl Layout {
         }
         let pad = (self.tabs() - 32) / 2;
         let (x, width) = self.nav_span();
-        let split = x + (width - 30) / 2;
-        let (left, right) = if id == APPEAR {
-            (x, split)
-        } else {
-            (split, x + width)
-        };
+        let slot = (width - 30) / 3;
+        let left = x + (id - APPEAR) * slot;
+        let right = if id == MENUS { x + width } else { left + slot };
         rect(left, pad, right, self.tabs() - pad)
     }
 
     pub fn nav_icons(self) -> bool {
         self.sidebar() || self.w >= 436
-    }
-
-    fn picker_min(self) -> i32 {
-        self.label_widths.iter().sum::<i32>() + PICKER_PAD * self.label_widths.len() as i32
-    }
-
-    // Give every label its actual text width and an equal share of the
-    // remaining room. Glyphs appear together, regardless of picker order.
-    fn picker_pad(self) -> i32 {
-        let leading = if self.sidebar() {
-            self.left() + 112
-        } else {
-            self.nav(MENUS).right
-        } + DRAG_GAP;
-        let spare = self.w - CLOSE_SPACE - leading - self.picker_min();
-        (PICKER_PAD + spare / self.label_widths.len() as i32).clamp(PICKER_PAD, PICKER_MAX_PAD)
-    }
-
-    fn picker(self, id: i32) -> DipRect {
-        let pad = self.picker_pad();
-        let i = (id - FIRST_DESIGN) as usize;
-        let tail = &self.label_widths[i..];
-        let left = self.w - CLOSE_SPACE - tail.iter().sum::<i32>() - tail.len() as i32 * pad;
-        let mid = self.header / 2;
-        rect(left, mid - 17, left + self.label_widths[i] + pad, mid + 17)
-    }
-
-    pub fn picker_icon(self, id: i32) -> Option<PickerIcon> {
-        if !(FIRST_DESIGN..=LAST_DESIGN).contains(&id)
-            || self.picker_pad() < PICKER_PAD + PICKER_ICON
-        {
-            return None;
-        }
-        // Centre in the actual projected width (including fractional-DPI rounding).
-        let r = self.bounds(id);
-        let text = self.label_widths[(id - FIRST_DESIGN) as usize];
-        let x = ((r.right - r.left) * 96 / self.dpi - text - PICKER_ICON) / 2;
-        let y = (r.bottom - r.top) * 48 / self.dpi;
-        Some(PickerIcon {
-            x,
-            y,
-            text_left: x + PICKER_ICON,
-        })
     }
 
     pub fn size_title(self) -> DipRect {
@@ -378,41 +289,21 @@ impl Layout {
         rect(left, card.top + self.row() + 1, right, card.bottom - 2)
     }
 
-    // The two menu rows share the same text column and continuous
-    // native radio geometry as the desktop size and label style.
-    fn menu_row(self, id: i32) -> DipRect {
-        let start = self.tabs()
-            + if self.inline_heading() {
-                self.gap()
-            } else {
-                self.heading()
-            };
-        let bottom = self.options().top - self.heading();
-        let left = if self.sidebar() {
-            self.fields().1
-        } else {
-            self.left() + 58
-        };
+    // The cards stay in place when native mode hides wallpaper.
+    fn theme_option(self, id: i32) -> DipRect {
+        let gap = self.gap() * 2;
+        let left = self.left();
         let right = self.w - self.margin();
-        let (index, count, top, end) = if id >= DEFAULT_BG {
-            (
-                id - DEFAULT_BG,
-                MATERIALS.len() as i32,
-                (start + bottom + self.gap()) / 2,
-                bottom,
-            )
-        } else {
-            (
-                id - DAY,
-                Mode::ALL.len() as i32,
-                start,
-                (start + bottom - self.gap()) / 2,
-            )
-        };
-        let edge = |i| left + i * (right - left) / count;
-        let h = (end - top).min(36);
-        let y = (top + end - h) / 2;
-        rect(edge(index), y, edge(index + 1), y + h)
+        let top = self.tabs() + gap;
+        let height = (self.footer() - top - 2 * gap - 40).min(256);
+        if id == WALLPAPER_BLUR {
+            let y = top + height + gap;
+            return rect(left - 8, y, right + 8, y + 40);
+        }
+        let gutter = if self.w >= 600 { 12 } else { 8 };
+        let edge = |i| left + i * (right - left + gutter) / Mode::ALL.len() as i32;
+        let i = id - DAY;
+        rect(edge(i), top, edge(i + 1) - gutter, top + height)
     }
 
     pub fn at(self, id: i32) -> DipRect {
@@ -421,9 +312,8 @@ impl Layout {
         let mid = (self.footer() + self.h) / 2;
         match id {
             // Adjacent native hit targets are the viewports of one rail.
-            APPEAR | MENUS => self.nav(id),
-            FIRST_DESIGN..=LAST_DESIGN => self.picker(id),
-            DAY..=NATIVE | DEFAULT_BG..=GLASS => self.menu_row(id),
+            APPEAR..=MENUS => self.nav(id),
+            DAY..=NATIVE | WALLPAPER_BLUR => self.theme_option(id),
             SYSTEM..=LARGE => {
                 let (_, field, x) = self.fields();
                 let start = if self.sidebar() {
@@ -515,11 +405,6 @@ impl Layout {
                         list.bottom - 10,
                     ),
                 }
-            }
-            WALLPAPER_BLUR => {
-                let left = m - 8;
-                let right = (self.at(SAVE).left - 10).min(left + 168);
-                rect(left, mid - 17, right, mid + 17)
             }
             SAVE => rect(end - 198, mid - 17, end - 104, mid + 17),
             CANCEL => rect(end - 94, mid - 17, end, mid + 17),

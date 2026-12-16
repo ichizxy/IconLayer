@@ -314,7 +314,7 @@ pub fn modes() -> AppResult<()> {
     p.ready()?;
     p.focus_safe()?;
     let owner = p.window.hwnd;
-    verify!(p.window.menu_mode.get() == Mode::Native);
+    verify!(p.window.theme() == Mode::Native);
     probe::exercise(owner, p.dir, "native", probe::Action::Expand, || {
         p.right(None, false)
     })?;
@@ -329,16 +329,14 @@ pub fn modes() -> AppResult<()> {
     probe::exercise(
         owner,
         p.dir,
-        "native-switch",
-        probe::Action::Switch(Mode::Builtin),
+        "native-management",
+        probe::Action::ObserveManagement,
         || p.right(None, false),
     )?;
-    verify!(p.window.menu_mode.get() == Mode::Builtin);
-    for (name, mode, next) in [
-        ("builtin", Mode::Builtin, Mode::Custom),
-        ("custom", Mode::Custom, Mode::Native),
-    ] {
-        verify!(p.window.menu_mode.get() == mode);
+    verify!(p.window.theme() == Mode::Native);
+    for (name, mode) in [("builtin", Mode::Builtin), ("custom", Mode::Custom)] {
+        p.window.start_theme(mode);
+        verify!(p.window.state.borrow().desktop.board.design() == mode.design());
         p.contexts(mode, name)?;
         probe::exercise(
             owner,
@@ -347,14 +345,10 @@ pub fn modes() -> AppResult<()> {
             probe::Action::Cancel,
             || p.choose(&format!("{name}-system"), Some(LINK), Some("system"), None),
         )?;
-        let tag = if next == Mode::Custom {
-            "custom"
-        } else {
-            "native"
-        };
-        p.choose(&format!("{name}-switch"), None, Some(tag), None)?;
-        verify!(p.window.menu_mode.get() == next);
+        verify!(p.window.theme() == mode);
     }
+    p.window.start_theme(Mode::Native);
+    verify!(p.window.state.borrow().desktop.board.design() == Mode::Native.design());
     probe::exercise(
         owner,
         p.dir,
@@ -372,7 +366,7 @@ pub fn interactions() -> AppResult<()> {
     p.show()?;
     p.ready()?;
     menu::presenter::check(p.window.hwnd, p.dir)?;
-    p.window.menu_mode.set(Mode::Custom);
+    p.window.start_theme(Mode::Custom);
     for i in 0..8 {
         p.choose(&format!("repeat-{i}"), None, None, None)?;
     }
@@ -404,7 +398,7 @@ pub fn actions() -> AppResult<()> {
     p.show()?;
     p.ready()?;
     for (mode, name) in [(Mode::Builtin, "builtin"), (Mode::Custom, "custom")] {
-        p.window.menu_mode.set(mode);
+        p.window.start_theme(mode);
         let label = format!("{name}-open");
         p.choose(&label, Some(LINK), Some("open"), None)?;
         f.verify(&label, true, &[])?;
@@ -536,7 +530,7 @@ fn placeholder_alias(evidence: &Path) -> AppResult<()> {
         window: Window::new(items, false)?,
         dir: evidence,
     };
-    p.window.menu_mode.set(Mode::Custom);
+    p.window.start_theme(Mode::Custom);
     p.window.state.borrow_mut().single_click = false;
     p.show()?;
     p.ready()?;

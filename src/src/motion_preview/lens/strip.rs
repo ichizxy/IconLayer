@@ -40,7 +40,7 @@ pub(super) fn button(p: Point, dpi: u32) -> Option<Button> {
 
 pub(super) fn paint(dib: &mut Dib, font: &Font, dpi: u32, state: State, pressed: Option<Button>) {
     let high = state == State::Contrast;
-    let a = theme::Palette::styled(Design::Frost, false, high);
+    let a = theme::Palette::styled(Design::Day, false, high);
     let px = |dip| (dip * dpi as i32 + 48) / 96;
     let bar = area(dpi, 88, 472, 0);
     let toggle = win(Button::Toggle.bounds(dpi));

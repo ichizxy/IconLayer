@@ -1,6 +1,5 @@
 //! Fixed navigation and property furniture around the same native controls.
 use super::*;
-use ui_core::Family;
 
 impl Canvas<'_> {
     pub(super) fn radius(&self) -> i32 {
@@ -11,15 +10,14 @@ impl Canvas<'_> {
             .radius
     }
 
-    pub(super) fn frame(&mut self, bounds: RECT, menus: bool) {
+    pub(super) fn frame(&mut self, bounds: RECT) {
         let l = self.look.layout;
         let a = self.layer.colors;
-        let header = self.look.header();
         self.layer
             .fill(bounds, if l.sidebar() { a.paper } else { a.soft }, 0);
         self.layer.fill(
             theme::rect(l.px(l.rail()), 0, bounds.right, l.px(l.tabs())),
-            header.paper,
+            a.paper,
             0,
         );
         if l.sidebar() {
@@ -30,11 +28,6 @@ impl Canvas<'_> {
                 a.line,
                 0,
             );
-            self.layer.fill(
-                theme::rect(rail.right, 0, rail.right + 1, bounds.bottom),
-                if a.contrast { a.paper } else { 0xffffff },
-                0,
-            );
             self.text(
                 rect(24, 0, l.rail(), l.tabs()),
                 "设置",
@@ -42,15 +35,6 @@ impl Canvas<'_> {
                 a.ink,
                 DT_LEFT,
             );
-            if menus || !l.inline_heading() {
-                self.text(
-                    rect(l.left(), 0, l.at(FIRST_DESIGN).left, l.tabs()),
-                    "界面主题",
-                    &self.look.body,
-                    header.ink,
-                    DT_LEFT,
-                );
-            }
             self.line(l.left(), l.w - l.margin(), l.footer(), a.line);
             return;
         }
@@ -71,49 +55,12 @@ impl Canvas<'_> {
         let card = l.options();
         let field = l.lettering();
         let left = l.left();
-        let title = |r, text| self.text(r, text, &self.look.heading, a.ink, DT_LEFT);
-        if l.inline_heading() {
-            self.text(
-                rect(left, 0, l.at(FIRST_DESIGN).left, l.tabs()),
-                "菜单风格",
-                &self.look.heading,
-                self.look.header().ink,
-                DT_LEFT,
-            );
-        } else if l.heading() >= 20 {
-            title(
-                rect(left, l.tabs(), card.right, l.tabs() + l.heading()),
-                "菜单风格",
-            );
-        }
-        if l.heading() >= 20 {
-            title(
-                rect(left, card.top - l.heading(), card.right, card.top),
-                "桌面图标",
-            );
-        }
-        let bg = l.at(DEFAULT_BG);
-        self.text(
-            rect(left, bg.top, bg.left, bg.bottom),
-            "材质",
-            &self.look.body,
-            a.ink,
-            DT_LEFT,
-        );
         if !l.sidebar() {
             for r in [card, field] {
                 self.panel(r, a.paper, a.line, self.radius());
             }
         }
         self.text(l.size_title(), "图标大小", &self.look.body, a.ink, DT_LEFT);
-        let mode = l.at(DAY);
-        self.text(
-            rect(left, mode.top, mode.left, mode.bottom),
-            "模式",
-            &self.look.body,
-            a.ink,
-            DT_LEFT,
-        );
         if l.sidebar() {
             self.line(left, card.right, field.top, a.line);
         } else {
@@ -133,6 +80,8 @@ impl Canvas<'_> {
         let glyph = if !l.nav_icons() {
             ""
         } else if id == APPEAR {
+            "\u{e771}"
+        } else if id == THEME {
             "\u{e790}"
         } else {
             "\u{e8fd}"
@@ -156,125 +105,79 @@ impl Canvas<'_> {
         );
     }
 
-    pub(super) fn mode(&mut self, r: RECT, s: State, id: i32, dialog: &Dialog) {
-        let l = self.look.layout;
-        let mark = dialog.motion.indicator(id, native(l.bounds(id)));
+    pub(super) fn mode(&mut self, r: DipRect, state: State, id: i32) {
+        let mode = Mode::ALL[(id - DAY) as usize];
         let a = self.layer.colors;
-        let text = if r.right < l.px(94) {
-            label(id).trim_end_matches("模式")
+        let edge = if state.checked {
+            a.accent
         } else {
-            label(id)
+            mix(a.border, a.accent, (state.heat * 255.) as u32)
         };
-        let ink = if s.checked { a.accent } else { a.ink };
-        self.layer.button(
-            r,
-            s,
-            Button::Option(mark),
-            "",
-            &self.look.body,
-            &self.look.icon,
+        let shrink = (state.press * 2.).round() as i32;
+        let body = inset(r, shrink, shrink);
+        let weight = if state.checked { 2 } else { 1 };
+        let radius = self.radius().clamp(8, 14);
+        self.fill(body, edge, radius);
+        self.fill(
+            inset(body, weight, weight),
+            if state.checked { a.active } else { a.paper },
+            radius - weight,
         );
-        let left = (r.right - l.px(22 + BODY_DIP * text.chars().count() as i32)) / 2;
-        if id == NATIVE {
-            // A four-pane window, including on Windows builds whose
-            // Segoe MDL2 font does not ship the Windows glyph.
-            let y = r.bottom / 2;
-            let pane = l.px(6);
-            for dx in [1, 9] {
-                for dy in [-7_i32, 1] {
-                    let x = left + l.px(dx);
-                    let y = y + l.px(dy.abs()) * dy.signum();
-                    self.layer
-                        .fill(theme::rect(x, y, x + pane, y + pane), ink, 0);
+
+        let height = r.bottom - r.top;
+        let footer = (height / 4).clamp(32, 50);
+        let preview = DipRect {
+            bottom: body.bottom - footer,
+            ..inset(body, 6, 6)
+        };
+        // Each card uses its own scheme, even when another radio is active.
+        self.layer.colors = Palette::styled(mode.design(), theme::system_dark(), false);
+        self.landscape(preview, mode.fixed_scheme());
+        let height = preview.bottom - preview.top;
+        if mode == Mode::Native {
+            // Four panes are reliable even on builds without the logo glyph.
+            let x = preview.left + (preview.right - preview.left) * 17 / 100;
+            let y = preview.top + height * 19 / 100;
+            let size = (height / 13).clamp(5, 7);
+            for left in [x - size, x + 1] {
+                for top in [y - size, y + 1] {
+                    self.fill(
+                        rect(left, top, left + size - 1, top + size - 1),
+                        0x1064af,
+                        0,
+                    );
                 }
             }
-        } else {
-            self.layer.text(
-                RECT {
-                    left,
-                    right: left + l.px(17),
-                    ..r
+        }
+        // Keep the sun, moon or window clear on short work areas.
+        let offset = (height / 4 - 12).max(40 - height / 3);
+        self.menu_sample(
+            DipRect {
+                top: preview.top + offset,
+                ..preview
+            },
+            mode,
+        );
+        self.layer.colors = a;
+
+        let band = DipRect {
+            top: preview.bottom,
+            ..body
+        };
+        let ink = if state.checked { a.accent } else { a.ink };
+        self.text(band, label(id), &self.look.heading, ink, DT_CENTER);
+        if state.checked {
+            self.text(
+                DipRect {
+                    left: band.right - 32,
+                    right: band.right - 6,
+                    ..band
                 },
-                if id == DAY { "\u{e706}" } else { "\u{e708}" },
+                "\u{e73e}",
                 &self.look.icon,
                 ink,
                 DT_CENTER,
             );
         }
-        self.layer.text(
-            RECT {
-                left: l.px(22),
-                ..r
-            },
-            text,
-            &self.look.body,
-            ink,
-            DT_CENTER,
-        );
-    }
-
-    // The native radio retains its full name even when its glyph cannot fit.
-    pub(super) fn picker(&mut self, r: RECT, state: State, id: i32, dialog: &Dialog) {
-        let l = self.look.layout;
-        let a = self.layer.colors;
-        let area = native(l.bounds(id));
-        let lens = dialog.motion.indicator(id, area);
-        let icon = l.picker_icon(id);
-        let text = label(id);
-        self.layer.button(
-            r,
-            state,
-            Button::Option(lens),
-            if icon.is_some() { "" } else { text },
-            &self.look.body,
-            &self.look.icon,
-        );
-        let Some(icon) = icon else { return };
-        let ink = if state.checked { a.accent } else { a.ink };
-        let (x, y) = (icon.x, icon.y);
-        let mut bar = |left, top, right, bottom, radius| {
-            self.fill(rect(x + left, y + top, x + right, y + bottom), ink, radius);
-        };
-        let design = Design::ALL[(id - FIRST_DESIGN) as usize];
-        let material = design
-            .resolve(ui_core::Role::Settings, Default::default())
-            .material;
-        if matches!(material, ui_core::Material::Polished { .. }) {
-            bar(0, -3, 10, 7, 5);
-            bar(9, -7, 15, -1, 3);
-        } else if material.is_glass() {
-            for i in 0..3 {
-                bar(i * 3, -6 + i * 4, 9 + i * 3, -3 + i * 4, 1);
-            }
-        } else {
-            match design.family() {
-                Family::Island => {
-                    bar(1, -5, 13, 0, 3);
-                    bar(0, 3, 14, 5, 1);
-                }
-                Family::Deck => {
-                    for (x, handle) in [(1, -2), (6, 2), (11, -3)] {
-                        bar(x, -6, x + 1, 6, 0);
-                        bar(x - 1, handle - 1, x + 2, handle + 2, 0);
-                    }
-                }
-                Family::Index => {
-                    bar(0, -5, 3, 5, 0);
-                    for y in [-5, -1, 3] {
-                        bar(5, y, 14, y + 2, 0);
-                    }
-                }
-            }
-        }
-        self.layer.text(
-            RECT {
-                left: l.px(icon.text_left),
-                ..r
-            },
-            text,
-            &self.look.body,
-            ink,
-            DT_LEFT,
-        );
     }
 }

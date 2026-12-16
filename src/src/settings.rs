@@ -11,14 +11,11 @@ use crate::{AppResult, menu, model::IconSize};
 use std::{cell::RefCell, rc::Rc};
 use windows::Win32::Foundation::HWND;
 
-pub(crate) use catalog::{
-    arrangement, hidden, menu_design, menu_material, menu_scope, migrate_key, observe_menu,
-    organized,
-};
+pub(crate) use catalog::{arrangement, hidden, menu_scope, migrate_key, observe_menu, organized};
 #[cfg(test)]
 use desktop_settings::organization;
 pub(crate) use desktop_settings::{
-    Design, LabelStyle, MenuEntry, MenuMaterial, MenuNode, MenuOrigin, MenuScope, Preferences,
+    Design, LabelStyle, MenuEntry, MenuNode, MenuOrigin, MenuScope, Preferences,
 };
 #[cfg(test)]
 pub(crate) use ui::tests::{EditorCase, inspect_editor, private_session};
@@ -64,6 +61,10 @@ impl Session {
             catalog: Rc::new(RefCell::new(catalog::Catalog::new(current))),
             store: RefCell::new(store),
         }
+    }
+
+    pub(crate) fn mode(&self) -> menu::Mode {
+        self.catalog.borrow().current().mode
     }
 
     pub(crate) fn current(&self) -> Preferences {

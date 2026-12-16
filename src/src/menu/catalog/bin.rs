@@ -2,7 +2,7 @@
 //! the unique root slot's presentation. Its offset is never dispatched.
 use super::*;
 
-// Outside QueryContextMenu's range, the mode selector and file actions.
+// Outside QueryContextMenu's range and file actions.
 pub(in crate::menu) const EMPTY_BIN: u32 = 0x8400;
 
 pub(in crate::menu) struct EmptyBin {

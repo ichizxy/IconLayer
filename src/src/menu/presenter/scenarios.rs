@@ -750,12 +750,13 @@ pub(super) fn run(owner: HWND, dir: &Path) -> AppResult<()> {
 
 #[test]
 #[ignore = "captures generated menus and checks process handle counts; run alone"]
-fn private_materials() -> AppResult<()> {
-    use crate::settings::{self, Design, MenuMaterial, Preferences};
+fn private_menu_themes() -> AppResult<()> {
+    use crate::menu::Mode;
+    use crate::settings::{self, Preferences};
     crate::fixture::project_target()?;
     settings::private_session(|owner| {
-        let dir = crate::fixture::fresh_dir("menu-materials")?;
-        println!("private_materials_dir={}", dir.display());
+        let dir = crate::fixture::fresh_dir("menu-themes")?;
+        println!("private_menu_themes_dir={}", dir.display());
         unsafe {
             let _ = ShowWindow(owner, SW_SHOWNORMAL);
             if !IsWindowVisible(owner).as_bool() {
@@ -776,72 +777,45 @@ fn private_materials() -> AppResult<()> {
         };
         let rows = sample();
         let prefs = settings::Session::fixture(dir.clone());
-        for design in Design::ALL {
-            let output = if design == Design::Island {
-                dir.clone()
-            } else {
-                let path = dir.join(format!("{design:?}"));
-                std::fs::create_dir(&path).map_err(|e| e.to_string())?;
-                path
+        for mode in Mode::ALL {
+            let name = mode.id();
+            prefs.commit(Preferences {
+                mode,
+                ..Default::default()
+            })?;
+            let reopened = settings::Session::fixture(dir.clone());
+            ensure!(reopened.mode() == mode);
+            let Some(style) = Style::for_mode(reopened.mode()) else {
+                ensure!(mode == Mode::Native);
+                continue;
             };
-            for material in [
-                MenuMaterial::Default,
-                MenuMaterial::Cloud,
-                MenuMaterial::Acrylic,
-                MenuMaterial::Glass,
-            ] {
-                prefs.commit(Preferences {
-                    design,
-                    material,
-                    ..Default::default()
-                })?;
-                let reopened = settings::Session::fixture(dir.clone());
-                reopened.in_menu(|| -> AppResult<()> {
-                    for (style, name) in [(Style::Builtin, "day"), (Style::Custom, "night")] {
-                        let mut menu = Session::open(owner, at, &rows, style)?;
-                        ensure!(menu.skin.material == material);
-                        let face = style.face(design, material);
-                        ensure!(menu.skin.radius == menu.skin.scale.px(face.radius));
-                        for key in [VK_HOME, VK_DOWN, VK_DOWN] {
-                            ensure!(menu.press_key(&|| true, key)? == Continue(()));
-                        }
-                        ensure!(menu.stack[0].panel.layout.selected == Some(4));
-                        capture(&menu, &output.join(format!("{name}-{material:?}.png")))?;
-                        ensure!(menu.press_key(&|| true, VK_RIGHT)? == Continue(()));
-                        inspect(&menu.stack[0], true)?;
-                        capture(
-                            &menu,
-                            &output.join(format!("{name}-{material:?}-child.png")),
-                        )?;
-                        ensure!(menu.press_key(&|| true, VK_RETURN)? == Break(Some(3)));
-                    }
-                    Ok(())
-                })?;
-                ensure!(settings::menu_material() == MenuMaterial::Default);
-                ensure!(settings::menu_design() == Design::Island);
+            let face = style.face();
+            ensure!(face.colors.design == mode.design());
+            let mut menu = Session::open(owner, at, &rows, style)?;
+            ensure!(menu.skin.radius == menu.skin.scale.px(face.radius));
+            for key in [VK_HOME, VK_DOWN, VK_DOWN] {
+                ensure!(menu.press_key(&|| true, key)? == Continue(()));
             }
-            println!("materials={design:?}, day/night, keyboard -- selection, submenu, MSAA");
+            ensure!(menu.stack[0].panel.layout.selected == Some(4));
+            inspect(&menu.stack[0], false)?;
+            capture(&menu, &dir.join(format!("{name}.png")))?;
+            ensure!(menu.press_key(&|| true, VK_RIGHT)? == Continue(()));
+            inspect(&menu.stack[0], true)?;
+            inspect(&menu.stack[1], false)?;
+            capture(&menu, &dir.join(format!("{name}-child.png")))?;
+            ensure!(menu.press_key(&|| true, VK_RETURN)? == Break(Some(3)));
         }
-        prefs.in_menu(|| {
-            for (high, name) in [(true, "contrast"), (false, "no-dwm")] {
-                let skin = Skin::new(Scale { dpi: m.dpi }, Style::Custom, high, high)?;
-                ensure!(
-                    skin.material
-                        == if high {
-                            MenuMaterial::Default
-                        } else {
-                            MenuMaterial::Glass
-                        }
-                );
-                ensure!(skin.alpha.is_none());
-                let mut menu = Session::create(owner, at, &rows, skin, m.work)?;
-                ensure!(menu.press_key(&|| true, VK_HOME)? == Continue(()));
-                capture(&menu, &dir.join(format!("glass-{name}.png")))?;
-            }
-            dynamic(owner, at, &dir)?;
-            scrolling(owner, at, &dir)?;
-            resources(owner, at, &rows)
-        })
+        for (high, name) in [(true, "contrast"), (false, "no-dwm")] {
+            let skin = Skin::new(Scale { dpi: m.dpi }, Style::Custom, high, high)?;
+            ensure!((skin.radius == 0) == high);
+            ensure!(skin.alpha.is_none());
+            let mut menu = Session::create(owner, at, &rows, skin, m.work)?;
+            ensure!(menu.press_key(&|| true, VK_HOME)? == Continue(()));
+            capture(&menu, &dir.join(format!("{name}.png")))?;
+        }
+        dynamic(owner, at, &dir)?;
+        scrolling(owner, at, &dir)?;
+        resources(owner, at, &rows)
     })
 }
 

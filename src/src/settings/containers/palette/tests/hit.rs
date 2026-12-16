@@ -31,7 +31,7 @@ fn tap(d: &Dialog, at: POINT) {
 fn lift_between_clock_and_paint() -> AppResult<()> {
     isolated(|owner| {
         let (w, id) = fixture()?;
-        let d = open_with(owner, &w, id, false, Design::Frost)?;
+        let d = open_with(owner, &w, id, false, Design::Day)?;
         manual(&d, true);
         let p = &d.palette;
         let host = d.child(QUICK);
@@ -155,7 +155,7 @@ fn immediate_targets() -> AppResult<()> {
             [(false, false, 200), (true, true, 200), (true, false, 0)]
         {
             w.panel_mut(id).unwrap().style.duration_ms = duration;
-            let d = open_with(owner, &w, id, false, Design::Deck)?;
+            let d = open_with(owner, &w, id, false, Design::Night)?;
             manual(&d, enabled);
             d.look.borrow_mut().contrast = contrast;
             click(&d, TRIGGER);
@@ -214,7 +214,7 @@ fn capsule_edges() -> AppResult<()> {
 fn moving_edge_and_clipped_corner() -> AppResult<()> {
     isolated(|owner| {
         let (w, id) = fixture()?;
-        let d = open_with(owner, &w, id, false, Design::Frost)?;
+        let d = open_with(owner, &w, id, false, Design::Day)?;
         manual(&d, true);
         route(&d, WM_MOUSEMOVE, 0, center(d.geometry().button));
         step(&d, 65_000)?;
@@ -267,7 +267,7 @@ fn staggered_sweep() -> AppResult<()> {
             let j = keys.iter().rposition(Option::is_none).unwrap();
             let r = keys[i].unwrap();
             let mut at = center(r);
-            if design == Design::Island {
+            if design == Design::Native {
                 // The projected label is still below its final destination.
                 at.y = r.bottom - 2;
                 assert!(!input::contains(g.swatches[i], at));
@@ -321,7 +321,7 @@ fn projected_rail() -> AppResult<()> {
                 },
             );
             assert_eq!(d.palette_style().transparency, initial);
-            if design == Design::Deck {
+            {
                 for expected in [initial, initial + 1] {
                     route(&d, WM_MOUSEWHEEL, 60 << 16, c);
                     assert_eq!(d.palette_style().transparency, expected);

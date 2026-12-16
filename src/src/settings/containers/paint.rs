@@ -2,7 +2,6 @@
 //! capture, selected states and keyboard navigation stay with comctl32.
 use super::*;
 use crate::settings::theme::{self, Button, Canvas, Palette, inset, rgb};
-use ui_core::Family;
 
 pub(super) struct Look {
     pub scale: Metrics,
@@ -59,13 +58,8 @@ impl Look {
 
 impl Dialog {
     pub(super) fn colors(&self) -> Palette {
-        let dark = self
-            .draft
-            .borrow()
-            .panel(self.panel)
-            .is_some_and(|p| p.style.dark);
         let look = self.look.borrow();
-        Palette::styled(look.scale.design, dark, look.contrast)
+        Palette::styled(look.scale.design, theme::system_dark(), look.contrast)
     }
 
     pub(super) fn combo(&self, h: HWND, print: HDC, hot: bool) -> bool {
@@ -258,11 +252,7 @@ impl Dialog {
                             .is_some_and(|p| field.get(p.style) == color);
                         let size =
                             px(15).min(x).min(y) - (state.press * f64::from(px(2))).round() as i32;
-                        let (dot, radius) = match a.design.family() {
-                            Family::Island => (rect(x - size, y - size, x + size, y + size), size),
-                            Family::Deck => (rect(x - size, y - size, x + size, y + size), px(5)),
-                            Family::Index => (rect(0, y - size, r.right, y + size), px(2)),
-                        };
+                        let (dot, radius) = (rect(x - size, y - size, x + size, y + size), size);
                         if selected || state.hot {
                             b.fill(dot, if selected { a.accent } else { a.muted }, radius);
                         }

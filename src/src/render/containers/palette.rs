@@ -58,6 +58,9 @@ impl Palette {
     pub(super) fn for_panel(f: &PanelFrame, high: Option<Contrast>) -> Self {
         let mut style = f.style;
         let theme = Self::surface_style(f);
+        // Apply the global scheme at projection only; panel recipes retain
+        // their saved dark variant, material, tint, accent and opacity.
+        style.dark |= f.design.dark(crate::settings::theme::system_dark());
         let Some(glass) = theme.material.glass(style.dark) else {
             return Self::new(style, high);
         };
@@ -113,16 +116,6 @@ impl Palette {
             palette.active_ink = mix(palette.active_ink, palette.ink, 65);
         }
         palette
-    }
-
-    pub(super) fn keycap(self) -> u32 {
-        // The contact face uses the console's warm porcelain / graphite;
-        // the user's material still tints it and supplies the entire case.
-        mix(
-            mix(self.top, self.bottom, 128),
-            if self.dark { 0xff48463e } else { 0xfffff9e9 },
-            192,
-        )
     }
 
     fn opacity(style: Style) -> u32 {
@@ -229,7 +222,7 @@ impl Palette {
             wash: classic.then_some(Wash {
                 bottom: f.grip.bottom,
                 color: c.accent,
-                weight: if f.style.dark { 58 } else { 27 },
+                weight: if c.dark { 58 } else { 27 },
             }),
         };
         let shadow = visible.then(|| {

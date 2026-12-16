@@ -29,7 +29,7 @@ impl State {
         if !daily {
             settings.start_view(menu::Mode::Native, self.desktop.icon_size());
             // Keep the supplied layout, but render the same theme as the editor.
-            self.set_design(settings.current().design);
+            self.set_design(settings.current().mode.design());
             return Ok(settings);
         }
         if !cfg!(test)
@@ -60,10 +60,10 @@ impl State {
         self.images.set_badges(prefs.badges);
         self.checkboxes = prefs.checkboxes;
         self.desktop.set_checkboxes(prefs.checkboxes);
-        self.set_design(prefs.design);
+        self.set_design(prefs.mode.design());
     }
 
-    fn set_design(&mut self, design: Design) {
+    pub(super) fn set_design(&mut self, design: Design) {
         if self.desktop.board.design() != design {
             self.desktop.board.set_design(design);
             self.desktop.sync_board();
@@ -233,8 +233,7 @@ impl Surface {
 
     pub(super) fn show_settings(&self, revision: u64) -> AppResult<()> {
         self.check_operation(revision)?;
-        let mut current = self.settings.current();
-        current.mode = self.menu_mode.get();
+        let current = self.settings.current();
         let answer = self.with_editor(|| self.settings.edit(self.dialog_owner(), &current));
         if !self.activity.closed()
             && let Some(next) = answer?
@@ -266,7 +265,6 @@ impl Surface {
             staged = Some((desktop, resized));
         }
         self.settings.commit(next.clone())?;
-        self.menu_mode.set(next.mode);
         {
             let mut state = self.state.borrow_mut();
             if let Some((desktop, resized)) = staged {
@@ -280,17 +278,6 @@ impl Surface {
         }
         self.redraw();
         self.sync_access();
-        Ok(())
-    }
-
-    pub(super) fn set_menu_mode(&self, mode: menu::Mode) -> AppResult<()> {
-        if self.menu_mode.get() != mode {
-            self.settings.commit(Appearance {
-                mode,
-                ..self.settings.current()
-            })?;
-            self.menu_mode.set(mode);
-        }
         Ok(())
     }
 

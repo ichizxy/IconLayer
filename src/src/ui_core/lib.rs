@@ -20,20 +20,12 @@ pub mod text;
 mod themes;
 
 pub use cadence::Cadence;
-pub use colors::Colors;
+pub use colors::{Colors, mix_rgb};
 pub use geometry::{Contour, Point, Rect, corner_inset};
 pub use motion::{Control, PanelMotion};
 pub use slider::{Painter, Slider};
 pub use spring::Spring;
-pub use themes::Glass;
-
-/// Layout compatibility is independent of persistence and color.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Family {
-    Island,
-    Deck,
-    Index,
-}
+pub use themes::{ControlFace, EditorStyle, Glass, PaletteAxis, PaletteStyle};
 
 /// Visual effects supported by a design, never permission to sample a source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,44 +36,55 @@ pub struct Capabilities {
 struct Registration {
     id: &'static str,
     label: &'static str,
-    family: Family,
     capabilities: Capabilities,
 }
 
-// Design, ALL, LEGACY and registration() come from designs.tsv in picker order.
+// Design, ALL and registration() come from designs.tsv in picker order.
 include!(concat!(env!("OUT_DIR"), "/designs.rs"));
 
 #[test]
-fn registry_keeps_previous_preferences_and_comparison_tracks() {
-    assert_eq!(Design::default().id(), "island");
-    assert_eq!(Design::INITIAL.id(), "frost");
-    assert_eq!(Design::LEGACY.map(Design::id), ["island", "deck", "index"]);
+fn registry_pins_the_three_settings_choices() {
+    assert_eq!(Design::ALL.map(Design::id), ["day", "night", "native"]);
+    assert_eq!(Design::ALL.map(Design::label), ["白天", "黑夜", "原生"]);
+    assert_eq!(Design::default(), Design::Day);
+    assert_eq!(Design::INITIAL, Design::Day);
+    for fallback in [false, true] {
+        assert_eq!(
+            Design::ALL.map(|d| d.dark(fallback)),
+            [false, true, fallback]
+        );
+    }
     for design in Design::ALL {
         assert_eq!(Design::from_id(design.id()), Some(design));
         assert!(!design.label().is_empty());
     }
-    assert_eq!(Design::from_id("Island"), None);
+    for removed in ["island", "deck", "index", "frost", "liquid"] {
+        assert_eq!(Design::from_id(removed), None);
+    }
 }
 
 impl Default for Design {
-    /// Unstyled projections, historical snapshots and v1 preferences.
     fn default() -> Self {
-        Self::Island
+        Self::INITIAL
     }
 }
 
 impl Design {
-    /// First launch only. An existing record with no design stays Island.
-    pub const INITIAL: Self = Self::Frost;
+    pub const INITIAL: Self = Self::Day;
+
+    pub const fn dark(self, fallback: bool) -> bool {
+        match self {
+            Self::Day => false,
+            Self::Night => true,
+            Self::Native => fallback,
+        }
+    }
 
     pub fn id(self) -> &'static str {
         self.registration().id
     }
     pub fn label(self) -> &'static str {
         self.registration().label
-    }
-    pub fn family(self) -> Family {
-        self.registration().family
     }
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|d| d.id() == id)
@@ -99,34 +102,6 @@ impl Design {
             .material
             .is_glass()
             .then_some((panel.colors.soft, panel.colors.accent))
-    }
-
-    pub fn resolve(self, role: Role, state: Interaction) -> Style {
-        let mut colors = self.colors(state.dark);
-        let radius = match (role, self.family()) {
-            (Role::Settings, _) if self == Self::Liquid => 14,
-            (Role::Button | Role::Slider, _) if self == Self::Liquid => 11,
-            (Role::Settings | Role::Panel | Role::Dock, Family::Island) => 10,
-            (Role::Settings, Family::Deck) => 5,
-            (Role::Panel | Role::Dock, Family::Deck) => 6,
-            (Role::Panel | Role::Dock, Family::Index) => 3,
-            (_, Family::Island) => 7,
-            (_, Family::Deck) => 4,
-            (_, Family::Index) => 2,
-        };
-        let material = match self {
-            Self::Frost => themes::frost::material(role, state.heat),
-            Self::Liquid => themes::liquid::material(role, state.heat),
-            Self::Island | Self::Deck | Self::Index => Material::Solid,
-        };
-        if !state.enabled {
-            colors.accent = colors.disabled;
-        }
-        Style {
-            colors,
-            radius,
-            material,
-        }
     }
 }
 
@@ -163,7 +138,6 @@ impl Default for Interaction {
 pub enum Material {
     Solid,
     Frosted { tint: u8 },
-    Polished { tint: u8 },
 }
 
 #[derive(Clone, Copy, Debug)]

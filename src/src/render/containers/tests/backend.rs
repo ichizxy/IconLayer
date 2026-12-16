@@ -59,7 +59,7 @@ fn scene() -> AppResult<(Desktop, Rect)> {
         ws.move_items(d.layout_items(), &[item], Some(tab), 0)?;
     }
     d.board = Board::new(ws, d.layout_items(), &ms, false);
-    d.board.set_design(Design::Frost);
+    d.board.set_design(Design::Day);
     d.sync_board();
     d.select_item(0);
     Ok((d, area))

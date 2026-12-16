@@ -1,4 +1,4 @@
-//! The rows produced by QueryContextMenu, before adding the mode switch.
+//! The rows produced by QueryContextMenu, before adding desktop management.
 //! Visible text is a comparison cue. Only a unique, in-range leaf can have
 //! a separately reported canonical verb; neither value authorizes a command.
 use crate::{AppResult, menu::probe};

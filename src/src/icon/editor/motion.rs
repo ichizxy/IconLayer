@@ -3,7 +3,6 @@
 use super::*;
 use crate::animation::{Spring, motion_enabled};
 use std::time::Instant;
-use ui_core::Family;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Status {
@@ -29,20 +28,13 @@ pub(super) struct Motion {
 
 impl Motion {
     pub fn new(contrast: bool, design: Design) -> Self {
-        // The floating sheet flexes; the console latches and the index
-        // settles without overshoot. Input always updates the crop directly.
-        let (sheet, damping) = match design.family() {
-            Family::Island => (245, 0.86),
-            Family::Deck => (208, 0.93),
-            Family::Index => (182, 1.),
-        };
         Self {
             enabled: Cell::new(!contrast && motion_enabled()),
             contact: Cell::new(Spring::new(0., 160, 0.76)),
             zoom: Cell::new(Spring::new(0., 138, 0.74)),
             badge: Cell::new(Spring::new(0., 205, 0.70)),
             mark: Cell::new(Spring::new(0., 202, 0.83)),
-            sheet: Cell::new(Spring::new(0., sheet, damping)),
+            sheet: Cell::new(design.editor_style().sheet_spring()),
             status: Cell::new(Status::Idle),
             phase: Cell::new(0.),
             last: Cell::default(),

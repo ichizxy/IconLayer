@@ -108,11 +108,7 @@ fn design_session(owner: HWND, design: Design) -> AppResult<()> {
     assert_eq!(d.colors().design, design);
     assert_eq!(*d.current(), w);
     let scale = d.look.borrow().scale;
-    assert_eq!(
-        scale.side(),
-        matches!(design, Design::Index | Design::Frost | Design::Liquid)
-    );
-    assert_eq!(scale.channels(), design == Design::Deck);
+    assert_eq!(scale.side(), design != Design::Native);
     shot("layout")?;
     if scale.side() {
         let first = d.widget(PAGE).unwrap().area;
@@ -181,9 +177,7 @@ fn design_session(owner: HWND, design: Design) -> AppResult<()> {
     assert_eq!(read(d.child(ALPHA)), "23");
     key(&d, VK_LEFT)?;
     assert_eq!(read(d.child(ALPHA)), "22");
-    if design == Design::Deck {
-        deck_precision(&d);
-    }
+    check_precision(&d);
     key(&d, VK_ESCAPE)?;
     step(&d, 700_000)?;
     assert!(!d.palette.lifted());
@@ -260,7 +254,7 @@ fn stroke(h: HWND) -> impl Fn(u32, i32) {
     }
 }
 
-fn deck_precision(d: &Dialog) {
+fn check_precision(d: &Dialog) {
     use windows::Win32::System::SystemServices::MK_CONTROL;
     let rail = d.child(ALPHA + TRACK);
     let ctrl = MK_CONTROL.0 as usize | 1;

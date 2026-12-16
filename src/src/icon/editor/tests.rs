@@ -49,7 +49,7 @@ fn click(hwnd: HWND) {
 
 fn options(custom: bool, count: usize) -> Options<'static> {
     Options {
-        design: Design::Island,
+        design: Design::Native,
         custom,
         count,
         prepare: &|_| unreachable!("dialog fixtures stop before storage"),

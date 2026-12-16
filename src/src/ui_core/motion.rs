@@ -1,4 +1,4 @@
-use super::{Design, Family, Spring, themes};
+use super::{Design, Spring, themes};
 
 #[derive(Clone, Copy)]
 pub enum Control {
@@ -12,10 +12,7 @@ pub enum Control {
 }
 
 impl Control {
-    pub fn spring(self, initial: f64, design: Design) -> Spring {
-        if design == Design::Liquid {
-            return themes::liquid::spring(self, initial);
-        }
+    pub fn spring(self, initial: f64, _design: Design) -> Spring {
         let (response, damping) = match self {
             Self::Heat => (145, 1.),
             Self::Press => (125, 0.64),
@@ -24,12 +21,6 @@ impl Control {
             Self::Width => (195, 0.85),
             Self::Thumb => (132, 0.68),
             Self::Step => (160, 0.62),
-        };
-        // Short-travel keys bottom out sooner; an editor caret has no bounce.
-        let (response, damping) = match design.family() {
-            Family::Island => (response, damping),
-            Family::Deck => (response * 4 / 5, (damping + 0.08_f64).min(1.)),
-            Family::Index => (response * 2 / 3, 1.),
         };
         Spring::new(initial, response, damping)
     }
@@ -49,62 +40,29 @@ pub struct PanelMotion {
     pub page: f64,
     pub lens: f64,
     pub spread: f64,
-    axis: Axis,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Axis {
-    Horizontal,
-    Edge,
-    Content,
 }
 
 impl PanelMotion {
-    pub fn vertical(self, vertical_edge: bool, horizontal_content: bool) -> bool {
-        match self.axis {
-            Axis::Horizontal => false,
-            Axis::Edge => vertical_edge,
-            Axis::Content => !horizontal_content,
-        }
+    pub fn vertical(self, _vertical_edge: bool, _horizontal_content: bool) -> bool {
+        false
     }
 }
 
 impl Design {
     pub fn panel_motion(self) -> PanelMotion {
         let mut motion = PanelMotion {
-            preview: false,
+            preview: true,
             magnetic: false,
             rolling: false,
-            stretch_dip: 0,
+            stretch_dip: 18,
             fold: 6.2,
             peek: 6.6,
             page: 7.8,
             lens: 6.,
             spread: 0.55,
-            axis: Axis::Horizontal,
         };
-        match self.family() {
-            Family::Island => {
-                motion.preview = true;
-                motion.stretch_dip = 18;
-                match self {
-                    Self::Frost => themes::frost::tune(&mut motion),
-                    Self::Liquid => themes::liquid::tune(&mut motion),
-                    _ => {}
-                }
-            }
-            Family::Deck => {
-                motion.page = 8.6;
-                motion.lens = 8.6;
-                motion.spread = 0.72;
-                motion.axis = Axis::Edge;
-            }
-            Family::Index => {
-                motion.page = 5.8;
-                motion.lens = 5.8;
-                motion.spread = 0.38;
-                motion.axis = Axis::Content;
-            }
+        if matches!(self, Self::Day | Self::Night) {
+            themes::frost::tune(&mut motion);
         }
         motion
     }

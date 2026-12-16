@@ -4,8 +4,6 @@ mod input;
 mod layout;
 #[cfg(test)]
 pub(in crate::menu) mod management;
-mod material;
-pub(crate) use material::material_preview;
 mod paint;
 mod probe;
 mod scenarios;
@@ -51,6 +49,26 @@ fn no_children(_: usize) -> AppResult<Vec<Row>> {
 pub enum Style {
     Builtin,
     Custom,
+}
+
+impl Style {
+    /// Only fixed themes use a painted popup. Following Windows means a
+    /// native menu regardless of the system's current light/dark colors.
+    pub(crate) fn for_mode(mode: desktop_settings::Mode) -> Option<Self> {
+        use desktop_settings::ColorScheme;
+        mode.fixed_scheme().map(|scheme| match scheme {
+            ColorScheme::Light => Self::Builtin,
+            ColorScheme::Dark => Self::Custom,
+        })
+    }
+}
+
+#[test]
+fn native_menus_never_take_a_painted_style() {
+    use desktop_settings::Mode;
+    assert_eq!(Style::for_mode(Mode::Builtin), Some(Style::Builtin));
+    assert_eq!(Style::for_mode(Mode::Custom), Some(Style::Custom));
+    assert_eq!(Style::for_mode(Mode::Native), None);
 }
 
 pub fn show(

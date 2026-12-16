@@ -9,8 +9,12 @@ impl Surface {
             match effect {
                 Effect::Schedule(hint) => self.state.borrow_mut().notify(hint),
                 Effect::RefreshContrast => {
+                    crate::settings::theme::refresh_system_theme();
                     let contrast = crate::render::Contrast::detect();
-                    self.state.borrow_mut().canvas.contrast = contrast;
+                    let mut state = self.state.borrow_mut();
+                    state.canvas.contrast = contrast;
+                    // A native theme change can leave frame geometry identical.
+                    state.canvas.refresh_labels();
                 }
                 Effect::RecheckBackground => self.revoke_wallpaper_if_needed(),
                 Effect::ApplySettings => {

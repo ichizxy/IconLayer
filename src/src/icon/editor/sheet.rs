@@ -5,7 +5,6 @@
 use super::*;
 use crate::pixels::Dib;
 use theme::{Canvas, inset};
-use ui_core::Family;
 
 pub(super) struct Sheet {
     reason: Prompt,
@@ -243,11 +242,7 @@ impl Dialog<'_> {
             lerp(origin.right, target.right, t),
             lerp(origin.bottom, target.bottom, t * t),
         );
-        let (start, end, flex) = match a.design.family() {
-            Family::Island => (7, 14, 8),
-            Family::Deck => (4, 6, 3),
-            Family::Index => (2, 2, 0),
-        };
+        let (start, end, flex) = a.design.editor_style().sheet_corners;
         let radius = lerp(layout.px(start), layout.px(end), t)
             + (progress.velocity().abs().min(12.) * layout.px(flex) as f64 / 12.).round() as i32
                 * i32::from(projection);
@@ -255,7 +250,7 @@ impl Dialog<'_> {
         c.panel(
             body,
             // Meet the projected text's paper before the text appears;
-            // otherwise a second rectangular panel shows through on Deck.
+            // otherwise a second rectangular panel shows through.
             theme::mix(from, a.paper, ((t / 0.30).min(1.) * 255.) as u32),
             a.border,
             radius,

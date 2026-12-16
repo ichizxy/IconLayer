@@ -32,8 +32,8 @@ pub(crate) fn choose(
 ) -> AppResult<Option<Command>> {
     valid()?;
     let menu = rows::Menu::build(workspace, scope, history)?;
-    let selected = match mode {
-        Mode::Native => {
+    let selected = match presenter::Style::for_mode(mode) {
+        None => {
             let popup = manager::local(&menu.rows)?;
             valid()?;
             let id = unsafe {
@@ -48,12 +48,7 @@ pub(crate) fn choose(
             };
             (id.0 as usize).checked_sub(1)
         }
-        Mode::Builtin | Mode::Custom => {
-            let style = if mode == Mode::Custom {
-                presenter::Style::Custom
-            } else {
-                presenter::Style::Builtin
-            };
+        Some(style) => {
             // The presenter stops on invalidation via a boolean. Keep the
             // original error distinct from an ordinary Escape dismissal.
             let failure = std::cell::OnceCell::new();

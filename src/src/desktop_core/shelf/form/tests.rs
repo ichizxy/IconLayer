@@ -55,7 +55,7 @@ fn identities_and_tab_order_are_independent_of_presentation() {
                     );
                     assert!(!c.label.is_empty());
                 }
-                assert!(form.dividers(page).count() > usize::from(m.channels()));
+                assert!(form.dividers(page).count() > 0);
                 assert_eq!(adjacent_page(adjacent_page(page, true), false), page);
             }
         }
@@ -66,7 +66,7 @@ fn identities_and_tab_order_are_independent_of_presentation() {
 
 #[test]
 fn labels_groups_sliders_and_swatches_resolve_to_the_same_parameter() {
-    let form = Metrics::fit(Design::Deck, 144, 1600, 960, HEADER_HEIGHT).project();
+    let form = Metrics::fit(Design::Night, 144, 1600, 960, HEADER_HEIGHT).project();
     let get = |id| form.widget(id).unwrap();
     let mut ids = std::collections::BTreeSet::new();
     for &c in form.widgets() {
@@ -117,7 +117,7 @@ fn labels_groups_sliders_and_swatches_resolve_to_the_same_parameter() {
 
 #[test]
 fn projected_choices_and_edits_change_only_valid_draft_values() -> AppResult<()> {
-    let design = Design::Frost;
+    let design = Design::Day;
     let form = Metrics::fit(design, 96, 880, 740, HEADER_HEIGHT).project();
     let get = |id| form.widget(id).unwrap();
     let mut w = Workspace::default();

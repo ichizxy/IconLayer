@@ -109,7 +109,6 @@ pub enum Route {
     Consume,
     Run(Action),
     CycleShelf { backwards: bool },
-    MenuMode,
     Popup,
     Navigate(Key),
 }
@@ -169,7 +168,7 @@ macro_rules! shortcuts {
 shortcuts! {
     OPEN = Enter();
     PROPERTIES = Enter(alt);
-    MODE = M(ctrl, alt);
+    SETTINGS = M(ctrl, alt);
     REFRESH = F5();
     CANCEL_CUT = Escape();
     NEW_FOLDER = N(ctrl, shift);
@@ -186,7 +185,10 @@ shortcuts! {
 
 /// Only management bindings can cross from a popup root into its children.
 pub fn forwards(hint: &str) -> bool {
-    matches!(hint, hint::MODE | hint::REFRESH | hint::UNDO | hint::REDO)
+    matches!(
+        hint,
+        hint::SETTINGS | hint::REFRESH | hint::UNDO | hint::REDO
+    )
 }
 
 impl Chord {
@@ -224,7 +226,7 @@ impl Chord {
         }
         // A popup may have opened with Shift held for extended verbs.
         match self.without_shift() {
-            MODE => Some(hint::MODE),
+            SETTINGS => Some(hint::SETTINGS),
             PROPERTIES => Some(hint::PROPERTIES),
             REFRESH => Some(hint::REFRESH),
             // Resolve the Delete row now; sample Shift again at invocation.
@@ -266,8 +268,8 @@ impl Chord {
             return file;
         }
         let once = |route| if ctx.repeated { Route::Consume } else { route };
-        if self.without_shift() == MODE {
-            return once(Route::MenuMode);
+        if self.without_shift() == SETTINGS {
+            return once(Route::Run(Action::Settings));
         }
         // Other Enter and F5 combinations keep their desktop defaults.
         if self.code == OPEN.code {

@@ -1,7 +1,6 @@
 //! Child windows expose native roles, state and ranges. Only their visible
 //! surface is shared. All gesture capture is scoped to this dialog.
 use super::*;
-use ui_core::Family;
 use windows::Win32::System::SystemServices::{MK_CONTROL, SS_NOTIFY};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 
@@ -152,7 +151,7 @@ impl Dialog {
     }
 
     // The OS retains capture, focus, keyboard and range semantics. Intercept
-    // only Deck's precision modifier and detented wheel in the open palette.
+    // only the precision modifier and detented wheel in the open palette.
     fn main_rail(&self, h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> AppResult<bool> {
         let p = &self.palette;
         if msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE || msg == WM_LBUTTONUP {
@@ -164,7 +163,14 @@ impl Dialog {
         if msg == WM_KILLFOCUS && !unsafe { IsChild(self.child(QUICK), HWND(w.0 as _)) }.as_bool() {
             self.close_palette(false)?;
         }
-        if self.look.borrow().scale.design.family() != Family::Deck {
+        if !self
+            .look
+            .borrow()
+            .scale
+            .design
+            .palette_style()
+            .precision_rail
+        {
             return Ok(false);
         }
         if msg == WM_MOUSEWHEEL && unsafe { GetCapture() }.is_invalid() {
@@ -419,7 +425,13 @@ impl Dialog {
         };
         let fine = id == RAIL
             && w.0 & MK_CONTROL.0 as usize != 0
-            && self.look.borrow().scale.design.family() == Family::Deck;
+            && self
+                .look
+                .borrow()
+                .scale
+                .design
+                .palette_style()
+                .precision_rail;
         match msg {
             WM_MOUSEMOVE => {
                 if id == 0 || id != TRIGGER && !p.open() {
@@ -464,7 +476,7 @@ impl Dialog {
                 let hwnd = self.quick(id);
                 let scale = self.look.borrow().scale;
                 let drag = match id {
-                    TRIGGER if scale.design.family() == Family::Island && !p.open() => {
+                    TRIGGER if scale.design.palette_style().drag_select && !p.open() => {
                         Drag::Armed(map(at, Some(host), None))
                     }
                     TRIGGER => Drag::Tap,
@@ -618,7 +630,14 @@ impl Dialog {
                 let p = &self.palette;
                 let at = map(point(l), None, Some(self.child(QUICK)));
                 if p.open() && p.drag.get().is_none() && p.presented.get().hit(at) == RAIL {
-                    if self.look.borrow().scale.design.family() != Family::Deck {
+                    if !self
+                        .look
+                        .borrow()
+                        .scale
+                        .design
+                        .palette_style()
+                        .precision_rail
+                    {
                         return Ok(false);
                     }
                     self.wheel(w)?;

@@ -23,7 +23,7 @@ fn one_canvas_command_can_change_the_finish_without_rebuilding_its_foreground() 
         let tab = ws.panel(id).unwrap().active;
         ws.move_items(d.layout_items(), &[0], Some(tab), 0)?;
         d.board = Board::new(ws, d.layout_items(), &ms, false);
-        d.board.set_design(Design::Frost);
+        d.board.set_design(Design::Day);
         d.sync_board();
         let mut images = Images::stock()?;
         let mut c = Canvas::new(area, Background::Transparent)?;
@@ -100,7 +100,7 @@ fn moving_light_keeps_both_labels_and_icons_sharp_and_skips_the_gap() -> AppResu
             ws.move_items(d.layout_items(), &items, Some(tab), 0)?;
         }
         d.board = Board::new(ws.clone(), d.layout_items(), &ms, false);
-        d.board.set_design(Design::Frost);
+        d.board.set_design(Design::Day);
         d.sync_board();
         let mut images = Images::stock()?;
         for (id, art) in [2, 6, 8, 8, 2, 6].into_iter().enumerate() {
@@ -208,7 +208,7 @@ fn moving_light_keeps_both_labels_and_icons_sharp_and_skips_the_gap() -> AppResu
         first.placement.x += 66;
         first.style.radius = 12;
         d.board = Board::new(ws, d.layout_items(), &ms, false);
-        d.board.set_design(Design::Frost);
+        d.board.set_design(Design::Day);
         d.sync_board();
         c.draw(&d, &mut images, true)?;
         assert_eq!(c.dib.pixels()[shadow], 0x01000000);
@@ -258,7 +258,7 @@ fn live_foreground_survives_only_unchanged_ui_and_never_contains_light() -> AppR
         let tab = ws.panel(grid).unwrap().active;
         ws.move_items(d.layout_items(), &[0], Some(tab), 0)?;
         d.board = Board::new(ws, d.layout_items(), &ms, false);
-        d.board.set_design(Design::Frost);
+        d.board.set_design(Design::Day);
         d.sync_board();
         let mut images = Images::stock()?;
         let mut c = Canvas::new(area, Background::Transparent)?;
@@ -337,7 +337,7 @@ fn live_moving_light_is_screen_anchored_and_only_damages_affected_panes() -> App
             ws.move_items(d.layout_items(), &[i], Some(tab), 0)?;
         }
         d.board = Board::new(ws.clone(), d.layout_items(), &ms, false);
-        d.board.set_design(Design::Frost);
+        d.board.set_design(Design::Day);
         d.sync_board();
         let mut images = Images::stock()?;
         let art = Image {
@@ -432,7 +432,7 @@ fn live_moving_light_is_screen_anchored_and_only_damages_affected_panes() -> App
         assert!(c.set_wallpaper(Some(source(area, q.x))));
         ws.panel_mut(grid).unwrap().placement = placement(&ms[1], 50, 105, 410, 276);
         d.board = Board::new(ws, d.layout_items(), &ms, false);
-        d.board.set_design(Design::Frost);
+        d.board.set_design(Design::Day);
         d.sync_board();
         c.draw(&d, &mut images, true)?;
         c.check_patches(&d, &images, true, &[area])?;
@@ -453,14 +453,14 @@ fn only_translucent_frost_on_a_transparent_canvas_requests_frames() -> AppResult
         let frame = source(area, 160);
         let mut c = Canvas::new(area, Background::Transparent)?;
         for (design, material, t, active) in [
-            (Design::Frost, Material::Mist, 30, true),
-            (Design::Liquid, Material::Glass, 30, false),
-            (Design::Liquid, Material::Mist, 30, false),
-            (Design::Frost, Material::Glass, 0, false),
-            (Design::Frost, Material::Glass, 100, false),
-            (Design::Frost, Material::Solid, 42, false),
-            (Design::Deck, Material::Glass, 30, false),
-            (Design::Frost, Material::Glass, 90, true),
+            (Design::Day, Material::Mist, 30, true),
+            (Design::Native, Material::Glass, 30, false),
+            (Design::Night, Material::Mist, 30, true),
+            (Design::Day, Material::Glass, 0, false),
+            (Design::Day, Material::Glass, 100, false),
+            (Design::Day, Material::Solid, 42, false),
+            (Design::Native, Material::Glass, 30, false),
+            (Design::Day, Material::Glass, 90, true),
         ] {
             let style = &mut ws.panel_mut(id).unwrap().style;
             style.material = material;
@@ -471,7 +471,7 @@ fn only_translucent_frost_on_a_transparent_canvas_requests_frames() -> AppResult
             assert_eq!(c.wallpaper_bounds(), active.then_some(area));
             assert_eq!(c.set_wallpaper(Some(frame.clone())), active);
             c.draw(&d, &mut images, true)?;
-            if design == Design::Liquid {
+            if design == Design::Native {
                 // A preceding sampled frame must not survive the switch,
                 // even if another frame arrives while the switch is drawn.
                 let mut fresh = Canvas::new(area, Background::Transparent)?;

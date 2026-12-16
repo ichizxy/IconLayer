@@ -1,29 +1,9 @@
-//! Switches and trackbars share the same actuator in the Deck design.
+//! Switches and trackbars share a common interaction state.
 //! Motion changes its grip and shoulders, never the native value or range.
 use super::*;
-use ui_core::Family;
+use ui_core::ControlFace;
 
 impl Canvas<'_> {
-    fn grip(&mut self, r: RECT, s: State, x: f64, travel: f64, lag: f64) {
-        let a = self.colors;
-        let u = self.unit();
-        let y = f64::from(r.bottom) / 2.;
-        let ry = ((8.5 + 0.5 * s.heat - s.press) * u).min(y);
-        let rx = (6.7 - 0.7 * s.press + 1.5 * lag.abs()) * u;
-        let cx = x + lag * u;
-        // Clamp only the shoulders near an endpoint: the hairline always
-        // tracks the OS position, including on immediate reversal.
-        let l = (cx - rx).max(0.);
-        let z = (cx + rx).min(f64::from(r.right));
-        let face = tint(a.paper, a.active, 0.4 * s.heat);
-        let edge = if s.enabled { a.muted } else { a.disabled };
-        self.key([l, y - ry, z, y + ry], s.press, face, edge);
-        let top = y - ry + 3. * u;
-        let bottom = y + ry - 3.5 * u;
-        let cap = tint(edge, a.signal(s.enabled), travel);
-        self.shape([x - u, top, x + u, bottom], 0.5 * u, cap);
-    }
-
     pub(super) fn switch(&mut self, r: RECT, s: State, knob: Spring) -> i32 {
         let a = self.colors;
         let u = self.unit();
@@ -62,8 +42,8 @@ impl Canvas<'_> {
             self.shape([l, cy - ry + u, z, cy + ry + u], ry, tint(fill, 0, 0.20));
             self.shape([l, cy - ry, z, cy + ry], ry, a.on_blue);
         } else {
-            match a.design.family() {
-                Family::Island => {
+            match a.design.control_face() {
+                ControlFace::Rounded => {
                     // A constant light thumb keeps its contrast at midpoint.
                     let blue = if s.enabled {
                         tint(a.blue, 0, 0.1 * s.heat)
@@ -84,14 +64,7 @@ impl Canvas<'_> {
                     let z = (cx + rx).min(right - 1.5 * u);
                     self.shape([l, cy - ry, z, cy + ry], ry, a.on_blue);
                 }
-                Family::Deck => {
-                    self.surface(track, 4. * u, a.soft, a.border);
-                    let slot = [left + 4. * u, cy - 2. * u, right - 4. * u, cy + 2. * u];
-                    self.shape(slot, u, a.border);
-                    self.shape([slot[0], slot[1], cx, slot[3]], u, a.signal(s.enabled));
-                    self.grip(r, s, cx, k, -speed * knob.velocity().signum());
-                }
-                Family::Index => {
+                ControlFace::Flat => {
                     let d = 8. * u;
                     let active = if s.enabled { a.accent } else { a.disabled };
                     let edge = tint(if s.enabled { a.muted } else { ink }, active, k);
@@ -134,7 +107,6 @@ impl Canvas<'_> {
     }
 
     pub(in crate::settings) fn rail(&mut self, r: RECT, channel: RECT, s: State, x: f64, lag: f64) {
-        let y = f64::from(r.bottom) / 2.;
         let a = self.colors;
         let u = self.unit();
         let start = f64::from(channel.left);
@@ -155,37 +127,12 @@ impl Canvas<'_> {
             dark: a.dark,
         };
         let style = a.design.resolve(Role::Slider, state);
-        let (family, colors) = if a.contrast {
-            (Family::Index, a.colors)
+        let (face, colors) = if a.contrast {
+            (ControlFace::Flat, a.colors)
         } else {
-            (a.design.family(), style.colors)
+            (a.design.control_face(), style.colors)
         };
-        if !slider.paint(self, family, colors, state) {
-            self.ticks(start, end, y, a.border);
-            self.shape([start, y - 2. * u, end, y + 2. * u], u, a.border);
-            self.shape([start, y - 2. * u, x, y + 2. * u], u, a.signal(s.enabled));
-            self.grip(r, s, x, 1., slider.tail());
-        }
-    }
-
-    // The fine dividers share one CPU access / GDI flush.
-    fn ticks(&mut self, start: f64, end: f64, y: f64, color: u32) {
-        let u = self.unit();
-        let count = if end - start >= 120. * u { 20 } else { 10 };
-        let (width, height) = (self.image.w, self.image.h);
-        let bottom = ((y - 4. * u).round() as i32).min(height);
-        let pixels = self.image.pixels();
-        for i in 0..=count {
-            let t = f64::from(i) / f64::from(count);
-            let x = (start + (end - start) * t).round() as i32;
-            if (0..width).contains(&x) {
-                let len = if i % 5 == 0 { 9. } else { 6. };
-                let top = (y - u * len).round() as i32;
-                for row in top.max(0)..bottom {
-                    pixels[(row * width + x) as usize] = color;
-                }
-            }
-        }
+        slider.paint(self, face, colors, state);
     }
 }
 

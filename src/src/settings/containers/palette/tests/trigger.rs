@@ -43,7 +43,7 @@ fn reveal_reverse_and_tab() -> AppResult<()> {
         let icon = center(original);
         let neighbours = || [RESET, SAVE, CANCEL].map(|id| bounds(d.child(id)));
         let fixed = neighbours();
-        let stop = detent(Design::Island);
+        let stop = Design::Native.palette_style().detent;
         let axis = || p.motion.get().unfold;
         capture(&d, "trigger-00-idle")?;
         at(&d, WM_MOUSEMOVE, icon);
@@ -243,10 +243,10 @@ fn compact_contrast_and_stationary() -> AppResult<()> {
     isolated(|owner| {
         let (w, id) = fixture()?;
         for (design, dpi) in [
-            (Design::Island, 96),
-            (Design::Island, 192),
-            (Design::Deck, 120),
-            (Design::Index, 168),
+            (Design::Native, 96),
+            (Design::Native, 192),
+            (Design::Night, 120),
+            (Design::Native, 168),
         ] {
             // Keep the client near its 390 DIP lower bound. The generic
             // compact fixture can still have 84 DIP free at a reduced DPI.
@@ -269,7 +269,7 @@ fn compact_contrast_and_stationary() -> AppResult<()> {
             assert_eq!(read(h), "快速样式");
             assert!(original.left > bounds(d.child(RESET)).right);
             assert!(original.right < bounds(d.child(SAVE)).left);
-            if design == Design::Island {
+            if design == Design::Native {
                 capture(&d, &format!("trigger-20-narrow-{dpi}"))?;
             }
             click(&d, TRIGGER);

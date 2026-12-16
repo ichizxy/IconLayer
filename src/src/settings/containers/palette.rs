@@ -8,7 +8,7 @@ use crate::{
     pixels::Dib,
 };
 use std::time::Instant;
-use ui_core::Family;
+use ui_core::PaletteAxis;
 
 mod frame;
 mod input;
@@ -148,14 +148,6 @@ impl Quick {
     }
 
     pub(super) fn new(design: Design) -> Self {
-        let spring = |response, damping: f64| {
-            let (ms, ratio) = match design.family() {
-                Family::Island => (response, damping),
-                Family::Deck => (response * 4 / 5, (damping + 0.09).min(1.)),
-                Family::Index => (response * 2 / 3, 1.),
-            };
-            Spring::new(0., ms, ratio)
-        };
         Self {
             lifted: Cell::default(),
             enabled: Cell::new(motion_enabled()),
@@ -167,12 +159,12 @@ impl Quick {
             wheel: Cell::default(),
             precision: Cell::default(),
             motion: Cell::new(Motion {
-                unfold: spring(325, 0.84),
-                legend: spring(155, 0.96),
-                flip: spring(278, 0.86),
-                value: spring(132, 0.74),
-                press: spring(115, 0.7),
-                hover: spring(142, 0.93),
+                unfold: PaletteAxis::Unfold.spring(design),
+                legend: PaletteAxis::Legend.spring(design),
+                flip: PaletteAxis::Flip.spring(design),
+                value: PaletteAxis::Value.spring(design),
+                press: PaletteAxis::Press.spring(design),
+                hover: PaletteAxis::Hover.spring(design),
             }),
             faces: Cell::default(),
             backdrop: RefCell::default(),
@@ -278,16 +270,6 @@ impl Geometry {
             swatches,
             rail,
         }
-    }
-}
-
-// One travel axis, three detents. Only deliberate hover / focus stops
-// at the middle detent; a tap travels straight through without a caption.
-fn detent(design: Design) -> f64 {
-    match design.family() {
-        Family::Island => 0.30,
-        Family::Deck => 0.20,
-        Family::Index => 0.13,
     }
 }
 
@@ -556,7 +538,7 @@ impl Dialog {
         }
         let s = self.look.borrow().scale;
         let stop = if show && self.geometry().reach >= s.px(76) {
-            detent(s.design)
+            s.design.palette_style().detent
         } else {
             0.
         };

@@ -53,14 +53,14 @@ impl Preview {
             return Ok(());
         }
         self.apply(Preferences {
-            design,
+            mode: desktop_settings::Mode::from_id(design.id()).unwrap(),
             ..self.settings.current()
         })
     }
 
     fn apply(&self, next: Preferences) -> AppResult<()> {
         self.stage.borrow_mut().apply(&next)?;
-        let design = next.design;
+        let design = next.mode.design();
         self.settings.commit(next)?;
         self.rail.select(design, true)
     }

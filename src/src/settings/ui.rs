@@ -3,10 +3,8 @@
 //! a draft; the owner is responsible for persistence and reflow.
 #[cfg(test)]
 use super::MenuEntry;
-use super::{
-    Design, LabelStyle, MenuMaterial, MenuScope, Preferences, catalog::Directory, frame, theme,
-};
-use crate::{AppResult, menu::Mode, model::IconSize, shell::error};
+use super::{Design, LabelStyle, MenuScope, Preferences, catalog::Directory, frame, theme};
+use crate::{AppResult, model::IconSize, shell::error};
 use std::cell::{Cell, RefCell};
 use windows::{
     Win32::{
@@ -27,7 +25,10 @@ mod paint;
 pub(crate) mod tests;
 mod tree;
 
-use desktop_settings::layout::{Layout, controls::*};
+use desktop_settings::{
+    Mode,
+    layout::{Layout, controls::*},
+};
 use layout::{Placement, native};
 use paint::Look;
 
@@ -68,7 +69,7 @@ struct Dialog {
     dropdown: Cell<Option<(i32, usize)>>,
     look: RefCell<Look>,
     motion: theme::Controls,
-    menus: Cell<bool>,
+    page: Cell<i32>,
     rebuilding: Cell<bool>,
     view: RefCell<tree::View>,
     drag: Cell<Option<usize>>,
@@ -112,7 +113,7 @@ fn open(
         directory,
         motion: theme::Controls::new(hwnd, look.contrast),
         look: RefCell::new(look),
-        menus: Cell::new(false),
+        page: Cell::new(APPEAR),
         rebuilding: Cell::new(false),
         view: RefCell::default(),
         drag: Cell::default(),
@@ -134,7 +135,7 @@ fn open(
         if !crate::check::isolated() {
             let _ = SetForegroundWindow(hwnd);
         }
-        let initial = if dialog.menus.get() { MENUS } else { APPEAR };
+        let initial = dialog.page.get();
         let _ = SetFocus(Some(child(hwnd, initial)));
         let _ = UpdateWindow(hwnd);
     }
@@ -182,7 +183,7 @@ impl Dialog {
 
     fn controls(&self, p: &Preferences) -> AppResult<()> {
         let menus = self.directory.initial.is_some();
-        self.motion.set_design(p.design);
+        self.motion.set_design(p.mode.design());
         for id in appearance() {
             let on = match id {
                 FAMILY_TITLE..=PLATE_TITLE => {
@@ -195,9 +196,7 @@ impl Dialog {
                 }
                 APPEAR => !menus,
                 MENUS => menus,
-                FIRST_DESIGN..=LAST_DESIGN => p.design == Design::ALL[(id - FIRST_DESIGN) as usize],
                 DAY..=NATIVE => p.mode == Mode::ALL[(id - DAY) as usize],
-                DEFAULT_BG..=GLASS => p.material == MATERIALS[(id - DEFAULT_BG) as usize].0,
                 SYSTEM..=LARGE => p.size == SIZES[(id - SYSTEM) as usize].0,
                 PLAIN..=DARK => p.label_style == LABELS[(id - PLAIN) as usize].0,
                 BADGES => p.badges,
@@ -214,16 +213,7 @@ impl Dialog {
             let mut style = WINDOW_STYLE((kind | BS_PUSHLIKE) as u32);
             if matches!(
                 id,
-                FIRST_DESIGN
-                    | APPEAR
-                    | DAY
-                    | DEFAULT_BG
-                    | SYSTEM
-                    | PLAIN
-                    | BADGES
-                    | CHECKS
-                    | SHOW_LABELS
-                    | WALLPAPER_BLUR
+                APPEAR | DAY | SYSTEM | PLAIN | BADGES | CHECKS | SHOW_LABELS | WALLPAPER_BLUR
             ) {
                 style |= WS_GROUP;
             }
@@ -235,7 +225,6 @@ impl Dialog {
                 send(button, BM_SETCHECK, BST_CHECKED.0 as usize, 0);
             }
         }
-        self.update_materials(p.mode);
         self.enable_labels(p.show_labels);
         let combo = self.add(
             WC_COMBOBOX,
@@ -258,7 +247,7 @@ impl Dialog {
             SEARCH,
             WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         )?;
-        send(edit, EM_SETCUEBANNER, 1, w!("搜索菜单项").0 as isize);
+        send(edit, EM_SETCUEBANNER, 0, paint::SEARCH_HINT.0 as isize);
         send(edit, EM_SETLIMITTEXT, tree::SEARCH_LIMIT, 0);
         for id in [NEW_FOLDER, GROUP, MOVE, MORE] {
             self.add(WC_BUTTON, id, WS_TABSTOP | WS_GROUP)?;
@@ -275,7 +264,7 @@ impl Dialog {
         self.add(WC_BUTTON, CANCEL, WS_TABSTOP)?;
         self.arrange()?;
         self.recolor();
-        self.page(menus)
+        self.page(if menus { MENUS } else { APPEAR })
     }
 
     fn arrange(&self) -> AppResult<()> {
@@ -348,7 +337,7 @@ impl Dialog {
             }
         }
         frame::arrange(self.hwnd, layout.dpi)?;
-        if self.menus.get() {
+        if self.page.get() == MENUS {
             self.layout_tree()?;
         }
         self.select();
@@ -360,6 +349,15 @@ impl Dialog {
         let a = self.look.borrow().palette();
         invalidate(child(self.hwnd, frame::CLOSE));
         let tree = child(self.hwnd, TREE);
+        let style = if !a.contrast && a.design.dark(theme::system_dark()) {
+            w!("DarkMode_Explorer")
+        } else {
+            w!("Explorer")
+        };
+        unsafe {
+            let _ = SetWindowTheme(tree, style, None);
+        }
+        paint::search_hint(child(self.hwnd, SEARCH), a);
         send(tree, TVM_SETBKCOLOR, 0, theme::rgb(a.paper).0 as isize);
         send(tree, TVM_SETTEXTCOLOR, 0, theme::rgb(a.ink).0 as isize);
         // Theme changes repaint in place; no HWND is moved by the switch.
@@ -369,29 +367,20 @@ impl Dialog {
         }
     }
 
-    fn change_design(&self, id: i32) {
-        let next = Design::ALL[(id - FIRST_DESIGN) as usize];
-        if self.look.borrow().design == next {
+    fn change_mode(&self, id: i32) {
+        let mode = Mode::ALL[(id - DAY) as usize];
+        if self.draft.borrow().mode == mode {
             return;
         }
-        // Continue from its displayed lens, even on a mid-flight reversal.
-        let layout = self.look.borrow().layout;
-        let mut r = native(layout.bounds(id));
-        let lens = self.motion.indicator(id, r);
-        r.left += (lens.center - lens.width / 2.).round() as i32;
-        r.right = r.left + lens.width.round() as i32;
-        self.motion.set_design(next);
-        self.motion.select(FIRST_DESIGN..=LAST_DESIGN, r, false);
-        self.draft.borrow_mut().design = next;
-        self.look.borrow_mut().design = next;
-        // Keep the native edit caret, tree scroll position and row heights.
-        self.select();
+        self.draft.borrow_mut().mode = mode;
+        self.look.borrow_mut().design = mode.design();
+        self.motion.set_design(mode.design());
         self.show_control(WALLPAPER_BLUR);
         self.recolor();
     }
 
     fn show_control(&self, id: i32) {
-        let visible = visible(id, self.menus.get(), self.look.borrow().design);
+        let visible = visible(id, self.page.get(), self.look.borrow().design);
         unsafe {
             let _ = ShowWindow(
                 child(self.hwnd, id),
@@ -400,42 +389,31 @@ impl Dialog {
         }
     }
 
-    fn page(&self, menus: bool) -> AppResult<()> {
-        self.menus.set(menus);
+    fn page(&self, page: i32) -> AppResult<()> {
+        self.page.set(page);
         for id in controls() {
             self.show_control(id);
         }
-        if menus {
-            self.refresh_tree()?;
+        if page == MENUS {
+            // The menu tree survives page changes, including its scroll
+            // position, collapsed branches, search and keyboard selection.
+            if send(child(self.hwnd, TREE), TVM_GETCOUNT, 0, 0) == 0 {
+                self.refresh_tree()?;
+            } else {
+                self.layout_tree()?;
+            }
         }
         invalidate(self.hwnd);
         Ok(())
     }
 
-    fn update_materials(&self, mode: Mode) {
-        for id in DEFAULT_BG..=GLASS {
-            let ctrl = child(self.hwnd, id);
-            unsafe {
-                let _ = EnableWindow(ctrl, mode != Mode::Native);
-            }
-            invalidate(ctrl);
-        }
-    }
-
     fn select(&self) {
         let layout = self.look.borrow().layout;
-        for ids in [
-            FIRST_DESIGN..=LAST_DESIGN,
-            APPEAR..=MENUS,
-            DAY..=NATIVE,
-            DEFAULT_BG..=GLASS,
-            SYSTEM..=LARGE,
-            PLAIN..=DARK,
-        ] {
+        for ids in [APPEAR..=MENUS, SYSTEM..=LARGE, PLAIN..=DARK] {
             if let Some(id) = ids.clone().find(|&id| checked(self.hwnd, id)) {
                 let enabled = unsafe { IsWindowEnabled(child(self.hwnd, id)) }.as_bool();
                 let r = native(layout.bounds(id));
-                if layout.sidebar() && matches!(id, APPEAR | MENUS) {
+                if layout.sidebar() && matches!(id, APPEAR..=MENUS) {
                     self.motion.select_side(ids, r, enabled);
                 } else {
                     self.motion.select(ids, r, enabled);
@@ -450,23 +428,8 @@ impl Dialog {
     fn command(&self, id: i32, code: u32) -> AppResult<()> {
         match (id, code) {
             (SAVE | CANCEL, BN_CLICKED) => self.finish(id == SAVE),
-            (FIRST_DESIGN..=LAST_DESIGN, BN_CLICKED) => self.change_design(id),
-            (APPEAR | MENUS, BN_CLICKED) if self.menus.get() != (id == MENUS) => {
-                self.page(id == MENUS)?
-            }
-            (DAY..=NATIVE, BN_CLICKED) => {
-                let mode = Mode::ALL[(id - DAY) as usize];
-                self.draft.borrow_mut().mode = mode;
-                self.update_materials(mode);
-                invalidate(self.hwnd);
-            }
-            (DEFAULT_BG..=GLASS, BN_CLICKED) if self.draft.borrow().mode != Mode::Native => {
-                self.draft.borrow_mut().material = MATERIALS[(id - DEFAULT_BG) as usize].0;
-                invalidate(self.hwnd);
-                for id in DAY..NATIVE {
-                    invalidate(child(self.hwnd, id));
-                }
-            }
+            (APPEAR..=MENUS, BN_CLICKED) if self.page.get() != id => self.page(id)?,
+            (DAY..=NATIVE, BN_CLICKED) => self.change_mode(id),
             (SYSTEM..=LARGE, BN_CLICKED) => {
                 self.draft.borrow_mut().size = SIZES[(id - SYSTEM) as usize].0;
                 invalidate(self.hwnd);
@@ -516,7 +479,7 @@ impl Dialog {
             _ => {}
         }
         if code == BN_CLICKED
-            && matches!(id, APPEAR..=MENUS | DAY..=GLASS | SYSTEM..=SHOW_LABELS | WALLPAPER_BLUR)
+            && matches!(id, APPEAR..=MENUS | DAY..=NATIVE | SYSTEM..=SHOW_LABELS | WALLPAPER_BLUR)
         {
             self.select();
         }
@@ -539,7 +502,7 @@ impl Dialog {
             return false;
         }
         let key = VIRTUAL_KEY(msg.wParam.0 as u16);
-        if self.menus.get() && self.tree_key(msg.hwnd, key) {
+        if self.page.get() == MENUS && self.tree_key(msg.hwnd, key) {
             return true;
         }
         if key == VK_ESCAPE && send(child(self.hwnd, SCOPE), CB_GETDROPPEDSTATE, 0, 0) == 0 {
@@ -559,10 +522,15 @@ impl Dialog {
         }
         unsafe {
             if GetKeyState(VK_CONTROL.0 as i32) < 0 && matches!(key, VK_TAB | VK_F) {
-                let tab = if self.menus.get() && key == VK_TAB {
-                    APPEAR
-                } else {
+                let tab = if key == VK_F {
                     MENUS
+                } else {
+                    let step = if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+                        -1
+                    } else {
+                        1
+                    };
+                    APPEAR + (self.page.get() - APPEAR + step).rem_euclid(MENUS - APPEAR + 1)
                 };
                 send(child(self.hwnd, tab), BM_CLICK, 0, 0);
                 let target = child(self.hwnd, if key == VK_F { SEARCH } else { tab });
@@ -656,15 +624,13 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 return LRESULT(0);
             }
             match msg {
-                WM_SYSCOLORCHANGE if d.look.borrow().contrast => d.recolor(),
-                WM_SETTINGCHANGE => {
+                WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_SETTINGCHANGE => {
+                    theme::refresh_system_theme();
                     let contrast = theme::high_contrast();
                     d.motion.preferences(contrast);
                     d.caption.request_frame(hwnd, &d.motion);
-                    if d.look.borrow().contrast != contrast {
-                        d.look.borrow_mut().contrast = contrast;
-                        d.recolor();
-                    }
+                    d.look.borrow_mut().contrast = contrast;
+                    d.recolor();
                 }
                 WM_NCHITTEST => return frame::hit(hwnd, l, d.look.borrow().layout.dpi),
                 WM_COMMAND if w.0 == frame::CLOSE as usize => {

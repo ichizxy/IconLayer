@@ -54,7 +54,7 @@ fn native_caption_keeps_style_and_window_bounds() -> AppResult<()> {
         };
         let before = frame()?;
         for (dark, contrast) in [(true, false), (false, false), (false, true)] {
-            Palette::styled(Design::Deck, dark, contrast).caption(hwnd);
+            Palette::styled(Design::Native, dark, contrast).caption(hwnd);
             assert_eq!(frame()?, before);
         }
         DestroyWindow(hwnd).map_err(error)

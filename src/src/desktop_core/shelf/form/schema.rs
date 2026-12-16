@@ -1,5 +1,5 @@
 //! Declaration order is also keyboard order. Each row names its normal
-//! line and its Deck lane; consecutive parameters with the same index
+//! line; consecutive parameters with the same index
 //! share the available width. No second list of controls for wide layouts.
 use super::{Choice, ColorField, NumberField};
 use crate::shelf::{Edge, Header, Layout, Material};
@@ -60,16 +60,14 @@ pub(super) enum Input {
 
 pub(super) struct Row {
     pub line: i32,
-    pub lane: i32,
     pub id: i32,
     pub label: &'static str,
     pub input: Input,
 }
 
-const fn row(line: i32, lane: i32, id: i32, label: &'static str, input: Input) -> Row {
+const fn row(line: i32, id: i32, label: &'static str, input: Input) -> Row {
     Row {
         line,
-        lane,
         id,
         label,
         input,
@@ -114,63 +112,56 @@ pub(super) const PAGES: &[Page] = &[
         label: "布局",
         split: 2,
         rows: &[
-            row(0, 0, NAME, "标签页名称", Name),
-            row(1, 0, MODE, "排列方式", MODES),
-            row(2, 1, LOCK, "锁定位置与大小", Toggle(Choice::Lock)),
-            row(3, 1, SCREEN, "显示器", Screen),
-            row(4, 2, EDGE, "Dock 贴边", EDGES),
-            row(5, 3, WIDTH, "宽度", Number(NumberField::Width)),
-            row(5, 3, HEIGHT, "高度", Number(NumberField::Height)),
-            row(6, 3, X, "横坐标", Number(NumberField::X)),
-            row(6, 3, Y, "纵坐标", Number(NumberField::Y)),
+            row(0, NAME, "标签页名称", Name),
+            row(1, MODE, "排列方式", MODES),
+            row(2, LOCK, "锁定位置与大小", Toggle(Choice::Lock)),
+            row(3, SCREEN, "显示器", Screen),
+            row(4, EDGE, "Dock 贴边", EDGES),
+            row(5, WIDTH, "宽度", Number(NumberField::Width)),
+            row(5, HEIGHT, "高度", Number(NumberField::Height)),
+            row(6, X, "横坐标", Number(NumberField::X)),
+            row(6, Y, "纵坐标", Number(NumberField::Y)),
         ],
     },
     Page {
         label: "外观",
         split: 5,
         rows: &[
-            row(0, 0, THEME, "颜色模式", THEMES),
-            row(1, 0, MATERIAL, "材质", MATERIALS),
-            row(2, 1, ALPHA, "透明度 %", Number(NumberField::Transparency)),
-            row(3, 2, TINT, "底色", Color(ColorField::Tint)),
-            row(4, 2, ACCENT, "强调色", Color(ColorField::Accent)),
-            row(5, 3, RADIUS, "圆角", Number(NumberField::Radius)),
-            row(6, 3, BORDER, "描边", Number(NumberField::Border)),
+            row(0, THEME, "颜色模式", THEMES),
+            row(1, MATERIAL, "材质", MATERIALS),
+            row(2, ALPHA, "透明度 %", Number(NumberField::Transparency)),
+            row(3, TINT, "底色", Color(ColorField::Tint)),
+            row(4, ACCENT, "强调色", Color(ColorField::Accent)),
+            row(5, RADIUS, "圆角", Number(NumberField::Radius)),
+            row(6, BORDER, "描边", Number(NumberField::Border)),
         ],
     },
     Page {
         label: "标题与图标",
         split: 2,
         rows: &[
-            row(0, 0, HEADER, "标题栏", HEADERS),
+            row(0, HEADER, "标题栏", HEADERS),
             row(
                 1,
-                0,
                 HEAD_SIZE,
                 "标题栏高度",
                 Number(NumberField::HeaderHeight),
             ),
-            row(2, 1, ICON, "图标尺寸", Number(NumberField::IconSize)),
-            row(3, 1, GAP, "图标间距", Number(NumberField::Gap)),
-            row(4, 2, LABELS, "显示图标文字", Toggle(Choice::Labels)),
-            row(5, 2, FONT, "文字大小", Number(NumberField::FontSize)),
+            row(2, ICON, "图标尺寸", Number(NumberField::IconSize)),
+            row(3, GAP, "图标间距", Number(NumberField::Gap)),
+            row(4, LABELS, "显示图标文字", Toggle(Choice::Labels)),
+            row(5, FONT, "文字大小", Number(NumberField::FontSize)),
         ],
     },
     Page {
         label: "动效",
         split: 2,
         rows: &[
-            row(0, 0, ZOOM, "悬停放大 %", Number(NumberField::Zoom)),
-            row(
-                1,
-                0,
-                DURATION,
-                "时长 (毫秒)",
-                Number(NumberField::DurationMs),
-            ),
-            row(2, 1, COLLAPSED, "折叠", Toggle(Choice::Collapse)),
-            row(3, 1, AUTO, "自动收起", Toggle(Choice::AutoCollapse)),
-            row(4, 2, DELAY, "延迟 (毫秒)", Number(NumberField::DelayMs)),
+            row(0, ZOOM, "悬停放大 %", Number(NumberField::Zoom)),
+            row(1, DURATION, "时长 (毫秒)", Number(NumberField::DurationMs)),
+            row(2, COLLAPSED, "折叠", Toggle(Choice::Collapse)),
+            row(3, AUTO, "自动收起", Toggle(Choice::AutoCollapse)),
+            row(4, DELAY, "延迟 (毫秒)", Number(NumberField::DelayMs)),
         ],
     },
 ];

@@ -89,7 +89,6 @@ fn launch(root: &Path, items: Vec<Item>, custom: Option<Change>) -> AppResult<Wi
     let mut app = preview_items(items)?;
     app.0.tray = Some(tray::Tray::new(app.hwnd, tray::Purpose::Daily)?);
     app.0.settings = Session::fixture(root.to_owned());
-    app.menu_mode.set(app.settings.current().mode);
     let mut s = app.state.borrow_mut();
     s.restore_appearance(&app.settings)?;
     s.images.use_custom_icons(Ok(root.to_owned()));

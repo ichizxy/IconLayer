@@ -44,7 +44,7 @@ impl Route {
             action,
             before,
         };
-        p.window.menu_mode.set(self.mode);
+        p.window.start_theme(self.mode);
         let trigger = || p.right((source == "selection").then_some(1), false);
         println!(r#"{{"integration":"right_click","case":"{case}"}}"#);
         let view = integration::drive(p.window.hwnd, plan, || {
@@ -61,7 +61,7 @@ impl Route {
                 Ok(())
             }
         })?;
-        verify!(p.window.menu_mode.get() == self.mode);
+        verify!(p.window.theme() == self.mode);
         Ok(view)
     }
 }

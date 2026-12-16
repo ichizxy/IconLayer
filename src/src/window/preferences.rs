@@ -76,27 +76,46 @@ fn desktop_does_not_resolve_preview_storage_or_bypass_isolation() {
     assert_eq!(preview_scope(menu::Source::Shell), Some("shell-preview"));
     let (mode, _) = menu::parse(&["--takeover".into()]).unwrap();
     assert_eq!(preview_scope(mode), None);
-    assert!(Window::start(Vec::new(), mode, || panic!("opened preview storage")).is_err());
-    assert!(Window::interactive(Vec::new(), mode).is_err());
+    assert!(
+        Window::start(Vec::new(), mode, menu::Mode::Native, || panic!(
+            "opened preview storage"
+        ))
+        .is_err()
+    );
+    assert!(Window::interactive(Vec::new(), mode, menu::Mode::Native).is_err());
 }
 
 impl Window {
-    pub(crate) fn interactive(items: Vec<Item>, mode: menu::Source) -> AppResult<Self> {
+    pub(super) fn interactive(
+        items: Vec<Item>,
+        mode: menu::Source,
+        theme: menu::Mode,
+    ) -> AppResult<Self> {
         if crate::check::isolated() {
             return Err("隔离会话不能访问个人布局".into());
         }
-        Self::start(items, mode, crate::fixture::preview_data)
+        Self::start(items, mode, theme, crate::fixture::preview_data)
     }
 
     fn start(
         items: Vec<Item>,
         mode: menu::Source,
+        theme: menu::Mode,
         root: impl FnOnce() -> AppResult<PathBuf>,
     ) -> AppResult<Self> {
         // Never open, restore or overwrite a previous desktop layout, even
         // when a preview has a valid store or a writer is still running.
         let Some(name) = preview_scope(mode) else {
-            return Self::new(items, true);
+            let source = Source::new(&items, true)?;
+            return Self::create(
+                items,
+                source,
+                Some(Startup {
+                    layout: None,
+                    theme,
+                }),
+                false,
+            );
         };
         let source = Source::new(&items, false)?;
         let start = match root().and_then(|path| Preferences::open(&path, name)) {
@@ -106,7 +125,15 @@ impl Window {
                 None
             }
         };
-        Self::create(items, source, start, true)
+        Self::create(
+            items,
+            source,
+            Some(Startup {
+                layout: start,
+                theme,
+            }),
+            true,
+        )
     }
 
     /// Exercise the interactive selector and both stores without creating an HWND.
@@ -176,7 +203,7 @@ impl Window {
         if !layout_fixture(root) || mode == menu::Source::Layer {
             return Err("预览测试只能使用独立夹具".into());
         }
-        Self::start(items, mode, || Ok(root.to_owned()))
+        Self::start(items, mode, menu::Mode::Native, || Ok(root.to_owned()))
     }
 
     pub(crate) fn check_layout(
@@ -195,7 +222,10 @@ impl Window {
         Self::create(
             items,
             source,
-            Some(Preferences::open(root, "preview")?),
+            Some(Startup {
+                layout: Some(Preferences::open(root, "preview")?),
+                theme: menu::Mode::Native,
+            }),
             false,
         )
     }

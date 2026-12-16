@@ -138,7 +138,6 @@ impl Dialog {
                 ),
         )?;
         unsafe {
-            let _ = SetWindowTheme(tree, w!("Explorer"), None);
             // The checkbox state image list is created by the control only
             // after creation. It is owned by the caller, not the control.
             let style = GetWindowLongPtrW(tree, GWL_STYLE);
@@ -263,7 +262,7 @@ impl Dialog {
     // A structural edit reveals its result even when the previous search
     // excluded the destination. Keep expanded native branches intact.
     pub(super) fn rebuild(&self, focus: Option<&str>) -> AppResult<()> {
-        if !self.menus.get() || self.rebuilding.replace(true) {
+        if self.page.get() != MENUS || self.rebuilding.replace(true) {
             return Ok(());
         }
         self.cancel_drag();

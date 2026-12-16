@@ -1,16 +1,16 @@
-use super::{Row, Style, layout::Panel, material::Plates};
+use super::{Row, Style, layout::Panel};
 use crate::{
     AppResult,
     pixels::{Dib, Image},
     settings::{
-        self, Design, MenuMaterial,
+        Design,
         theme::{self, Canvas, mix, rect, rgb},
     },
     shell::error,
     text::Font,
 };
 use std::{cell::RefCell, collections::HashMap};
-use ui_core::{Family, popup::Scale};
+use ui_core::popup::Scale;
 use windows::{
     Win32::{
         Foundation::*,
@@ -29,43 +29,27 @@ pub(crate) struct Face {
     pub icon: u32,
     pub active: u32,
     pub radius: i32,
-    material: MenuMaterial,
 }
 
 impl Style {
-    // Popups snapshot the owning Session at open. Settings instead passes
-    // its unsaved draft, so neither path depends on an ambient paint scope.
-    pub(crate) fn face(self, design: Design, material: MenuMaterial) -> Face {
+    // Both the live menu and the unsaved preview use one fixed scheme.
+    pub(crate) fn face(self) -> Face {
         let day = self == Style::Builtin;
-        let color = |light, dark| if day { light } else { dark };
+        let design = if day { Design::Day } else { Design::Night };
         let mut a = theme::Palette::styled(design, !day, false);
         if day {
             a.paper = mix(a.paper, a.soft, 128);
             a.hover = a.active;
         }
-        if material != MenuMaterial::Default {
-            a.muted = color(0x394e64, 0xdbe6f5);
-            a.disabled = color(0x647487, 0xa5b5c8);
-            a.line = color(0xb1c4d3, 0x506478);
-            a.hover = color(0xffffff, 0x445975);
-            if material == MenuMaterial::Acrylic {
-                a.hover = color(0xe1dcea, 0x56485b);
-                a.line = color(0xd3cdd4, 0x5d5360);
-                if design.family() == Family::Island {
-                    a.accent = color(0x6c4d8a, 0xdfc6ff);
-                }
-            }
-        }
         Face {
             colors: a,
             icon: mix(a.muted, a.accent, 96),
-            active: color(mix(a.ink, a.accent, 106), 0xffffff),
-            radius: match design.family() {
-                Family::Island => 11,
-                Family::Deck => 5,
-                Family::Index => 2,
+            active: if day {
+                mix(a.ink, a.accent, 106)
+            } else {
+                0xffffff
             },
-            material,
+            radius: 11,
         }
     }
 }
@@ -88,43 +72,13 @@ impl Face {
             icon: ink,
             active,
             radius: 0,
-            material: MenuMaterial::Default,
         }
     }
 
     // Use the actual row height for both real and miniature highlights.
     // Only the paint changes: input and MSAA still share Layout::item.
     pub(crate) fn highlight(self, c: &mut Canvas, r: RECT) {
-        let a = self.colors;
-        let h = r.bottom - r.top;
-        let px = |n| (h * n + Scale::ROW_DIP / 2) / Scale::ROW_DIP;
-        let corner = match a.design.family() {
-            Family::Island => h / 2,
-            Family::Deck => px(3),
-            Family::Index => 0,
-        };
-        if self.material != MenuMaterial::Default || a.design.family() == Family::Deck {
-            c.panel(r, a.hover, mix(a.hover, a.accent, 76), corner);
-        } else {
-            c.fill(r, a.hover, corner);
-        }
-        match a.design.family() {
-            Family::Island => {}
-            Family::Deck => {
-                let left = r.left + px(2);
-                let mid = (r.top + r.bottom) / 2;
-                let lamp = rect(left, mid - px(2), left + px(4), mid + px(2));
-                c.fill(lamp, a.accent, px(2));
-            }
-            Family::Index => c.fill(
-                RECT {
-                    right: r.left + px(3),
-                    ..r
-                },
-                a.accent,
-                0,
-            ),
-        }
+        c.fill(r, self.colors.hover, (r.bottom - r.top) / 2);
     }
 }
 
@@ -133,8 +87,6 @@ pub(super) struct Skin {
     pub style: Style,
     pub alpha: Option<u8>,
     pub radius: i32,
-    pub material: MenuMaterial,
-    plates: Plates,
     selection: theme::Buffer,
     face: Face,
     caption: Font,
@@ -211,17 +163,11 @@ impl Skin {
     }
 
     pub fn new(scale: Scale, style: Style, high: bool, composed: bool) -> AppResult<Self> {
-        let face = if high {
-            Face::system()
-        } else {
-            style.face(settings::menu_design(), settings::menu_material())
-        };
+        let face = if high { Face::system() } else { style.face() };
         Ok(Self {
             scale,
             style,
             face,
-            material: face.material,
-            plates: Plates::default(),
             selection: theme::Buffer::default(),
             alpha: (!high && composed).then_some(250),
             radius: scale.px(face.radius),
@@ -284,8 +230,7 @@ impl Skin {
         result
     }
 
-    // Select synchronously, including across submenu boundaries. Composite
-    // just this row over its actual material, not an opaque placeholder.
+    // Select synchronously, including across submenu boundaries.
     fn highlight(&self, dc: HDC, w: i32, top: i32, bottom: i32) -> AppResult<()> {
         let c = self.face.colors;
         let s = self.scale;
@@ -321,13 +266,8 @@ impl Skin {
             SelectObject(dc, GetStockObject(NULL_PEN));
             SelectObject(dc, GetStockObject(DC_BRUSH));
         }
-        if self.material == MenuMaterial::Default {
-            fill(dc, c.border, 0, 0, w, h, 0);
-            fill(dc, c.paper, 1, 1, w - 1, h - 1, (self.radius - 1).max(0));
-        } else {
-            self.plates
-                .draw(dib, self.style, self.material, self.radius)?;
-        }
+        fill(dc, c.border, 0, 0, w, h, 0);
+        fill(dc, c.paper, 1, 1, w - 1, h - 1, (self.radius - 1).max(0));
         let view = layout.viewport();
         let offset = layout.area.top;
         if layout.arrow > 0 {
@@ -359,11 +299,7 @@ impl Skin {
             let bottom = r.bottom - offset;
             if row.separator() {
                 let y = (top + bottom) / 2;
-                let start = if c.design.family() == Family::Index {
-                    scale.title()
-                } else {
-                    scale.px(11)
-                };
+                let start = scale.px(11);
                 fill(dc, c.line, start, y, w - scale.px(11), y + 1, 0);
                 continue;
             }
@@ -455,7 +391,7 @@ impl Skin {
 }
 
 #[test]
-fn tinted_surfaces_keep_captions_and_shortcuts_legible() -> AppResult<()> {
+fn menu_themes_keep_captions_and_shortcuts_legible() {
     fn luminance(rgb: u32) -> f32 {
         let linear = |shift| {
             let v = ((rgb >> shift) & 255u32) as f32 / 255.;
@@ -467,38 +403,27 @@ fn tinted_surfaces_keep_captions_and_shortcuts_legible() -> AppResult<()> {
         };
         0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
     }
-    crate::check::menus::private(|| {
-        for style in [Style::Builtin, Style::Custom] {
-            for material in [
-                MenuMaterial::Cloud,
-                MenuMaterial::Acrylic,
-                MenuMaterial::Glass,
-            ] {
-                let mut dib = Dib::new(312, 255)?;
-                Plates::default().draw(&dib, style, material, 12)?;
-                for design in Design::ALL {
-                    let face = style.face(design, material);
-                    let palette = face.colors;
-                    let mut min = [f32::MAX; 3];
-                    let inks = [palette.ink, palette.muted, palette.disabled].map(luminance);
-                    for row in dib.pixels().chunks_exact(312).skip(12).take(231) {
-                        for &bg in &row[12..300] {
-                            let paper = luminance(bg);
-                            for (limit, ink) in min.iter_mut().zip(inks) {
-                                *limit =
-                                    limit.min((paper.max(ink) + 0.05) / (paper.min(ink) + 0.05));
-                            }
-                        }
-                    }
-                    println!(
-                        "{design:?} {style:?} {material:?} minimum caption/shortcut/disabled contrast {min:.2?}"
-                    );
-                    assert!(min[0] >= 4.5 && min[1] >= 4.5 && min[2] >= 3.);
-                }
-            }
+    for (style, design) in [
+        (Style::Builtin, Design::Day),
+        (Style::Custom, Design::Night),
+    ] {
+        let face = style.face();
+        let c = face.colors;
+        assert_eq!(c.design, design);
+        for (fg, bg, min) in [
+            (c.ink, c.paper, 4.5),
+            (c.muted, c.paper, 4.5),
+            (c.disabled, c.paper, 3.0),
+            (face.active, c.hover, 4.5),
+        ] {
+            let (a, b) = (luminance(fg), luminance(bg));
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            assert!(
+                ratio >= min,
+                "{style:?}: #{fg:06x} on #{bg:06x} = {ratio:.2}"
+            );
         }
-        Ok(())
-    })
+    }
 }
 
 #[test]

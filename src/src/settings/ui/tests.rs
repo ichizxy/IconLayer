@@ -148,10 +148,7 @@ fn measure_frost_motion() -> AppResult<()> {
                 return Err("请先取消 ICON_LAYER_SETTINGS_CAPTURE，截图模式停用真实时钟".into());
             }
             let output = crate::check::perf::motion::fastest()?;
-            let prefs = Preferences {
-                design: Design::Frost,
-                ..Default::default()
-            };
+            let prefs = Preferences::default();
             let d = open(
                 owner,
                 &prefs,
@@ -177,9 +174,8 @@ fn measure_frost_motion() -> AppResult<()> {
 fn private_motion() -> AppResult<()> {
     private_session(|owner| {
         let place = Placement::on(144, layout::rect(0, 0, 1920, 1080), None)?;
-        // This pixel reference exercises the original blue Island controls.
         let prefs = Preferences {
-            design: Design::Island,
+            mode: Mode::Native,
             ..Default::default()
         };
         let d = open(owner, &prefs, &fixture(), place)?;
@@ -252,14 +248,14 @@ fn private_motion() -> AppResult<()> {
         assert_eq!(marker(SYSTEM).center, start.center);
         assert!(!d.motion.running());
         capture(d.hwnd, "settled-600")?;
-        click(h(MENUS));
-        assert!(d.menus.get());
+        click(h(THEME));
+        assert_eq!(d.page.get(), THEME);
         d.motion.test_elapsed(53);
         let top = d.motion.side_indicator(APPEAR, area(APPEAR));
-        let bottom = d.motion.side_indicator(MENUS, area(MENUS));
+        let bottom = d.motion.side_indicator(THEME, area(THEME));
         assert_eq!(
             top.center - bottom.center,
-            f64::from(area(MENUS).top - area(APPEAR).top)
+            f64::from(area(THEME).top - area(APPEAR).top)
         );
         // The moving accent crosses both native clips at the sidebar seam.
         let pixel = |id| -> AppResult<u32> {
@@ -272,8 +268,8 @@ fn private_motion() -> AppResult<()> {
             };
             Ok(face(id)?[row as usize * w + 1] & 0xffffff)
         };
-        assert_eq!(pixel(APPEAR)?, theme::Palette::LIGHT.accent);
-        assert_eq!(pixel(MENUS)?, theme::Palette::LIGHT.accent);
+        assert_eq!(pixel(APPEAR)?, d.look.borrow().palette().accent);
+        assert_eq!(pixel(THEME)?, d.look.borrow().palette().accent);
         capture(d.hwnd, "tabs-053")?;
         d.motion.test_clock(false, true);
         click(h(APPEAR));
@@ -393,7 +389,6 @@ fn with_owner(scenarios: fn(HWND) -> AppResult<()>) -> AppResult<()> {
 }
 
 fn scenarios(owner: HWND) -> AppResult<()> {
-    menu_materials(owner)?;
     appearance_tree_search_scroll_and_commit(owner)?;
     reopen_and_restore_across_scopes(owner)?;
     println!("mouse, Tab, Space, 101 rows, search, scope, reset, Save: ok");
@@ -403,69 +398,6 @@ fn scenarios(owner: HWND) -> AppResult<()> {
     quit_is_reposted(owner)?;
     owner_shutdown_closes_the_editor(owner)?;
     println!("compact view, Cancel, Esc, WM_QUIT(23), owner shutdown: ok");
-    Ok(())
-}
-
-fn menu_materials(owner: HWND) -> AppResult<()> {
-    use crate::settings::{Session, menu_material};
-    let root = crate::fixture::fresh_dir("settings-materials")?;
-    let session = || Session::fixture(root.clone());
-    let show = |s: &Session| {
-        let place = Placement::on(144, layout::rect(0, 0, 1920, 1080), None)?;
-        open(owner, &s.current(), &[], place)
-    };
-    let s = session();
-    let d = show(&s)?;
-    let ctrl = |id| child(d.hwnd, id);
-    assert!(checked(d.hwnd, DAY) && checked(d.hwnd, DEFAULT_BG));
-    capture(d.hwnd, "day-default-144")?;
-    click(ctrl(DEFAULT_BG + 1));
-    assert_eq!(d.draft.borrow().material, MenuMaterial::Cloud);
-    capture(d.hwnd, "day-cloud-144")?;
-    click(ctrl(DAY + 1));
-    assert!(checked(d.hwnd, DEFAULT_BG + 1));
-    click(ctrl(DEFAULT_BG + 2));
-    assert_eq!(d.draft.borrow().material, MenuMaterial::Acrylic);
-    capture(d.hwnd, "night-acrylic-144")?;
-    click(ctrl(GLASS));
-    capture(d.hwnd, "night-glass-144")?;
-    click(ctrl(NATIVE));
-    for id in DEFAULT_BG..=GLASS {
-        assert!(!unsafe { IsWindowEnabled(ctrl(id)) }.as_bool());
-    }
-    assert!(checked(d.hwnd, GLASS));
-    capture(d.hwnd, "native-144")?;
-    assert_eq!(s.in_menu(menu_material), MenuMaterial::Default);
-    click(ctrl(SAVE));
-    s.commit(d.run(owner)?.ok_or("Save cancelled")?)?;
-    drop(d);
-
-    let s = session();
-    let d = show(&s)?;
-    let ctrl = |id| child(d.hwnd, id);
-    assert!(checked(d.hwnd, NATIVE) && checked(d.hwnd, GLASS));
-    assert!(!unsafe { IsWindowEnabled(ctrl(GLASS)) }.as_bool());
-    click(ctrl(DAY));
-    assert!(unsafe { IsWindowEnabled(ctrl(GLASS)) }.as_bool());
-    assert!(checked(d.hwnd, GLASS));
-    capture(d.hwnd, "day-glass-144")?;
-    click(ctrl(SAVE));
-    s.commit(d.run(owner)?.ok_or("Save cancelled")?)?;
-    drop(d);
-    assert_eq!(session().in_menu(menu_material), MenuMaterial::Glass);
-    let d = show(&s)?;
-    assert!(checked(d.hwnd, DAY) && checked(d.hwnd, GLASS));
-    d.look.borrow_mut().contrast = true;
-    click(child(d.hwnd, DEFAULT_BG));
-    assert_eq!(d.draft.borrow().material, MenuMaterial::Default);
-    capture(d.hwnd, "system-controls-144")?;
-    click(child(d.hwnd, CANCEL));
-    assert_eq!(d.run(owner)?, None);
-    assert_eq!(session().in_menu(menu_material), MenuMaterial::Glass);
-    println!(
-        "{} 144dpi day/default/cloud → night/acrylic/glass → native disabled → Save → reopen → day/glass → Save → default Cancel: ok",
-        crate::fixture::evidence(&root)
-    );
     Ok(())
 }
 
@@ -485,11 +417,8 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
         assert!(IsWindowVisible(d.hwnd).as_bool());
         capture(d.hwnd, "appearance")?;
         assert!(IsDialogMessageW(d.hwnd, &tab).as_bool());
-        assert_eq!(GetFocus(), ctrl(DAY));
+        assert_eq!(GetFocus(), ctrl(SYSTEM));
         for (key, target) in [
-            (VK_TAB, DEFAULT_BG),
-            (VK_RIGHT, DEFAULT_BG + 1),
-            (VK_TAB, SYSTEM),
             (VK_TAB, BADGES),
             (VK_TAB, CHECKS),
             (VK_TAB, SHOW_LABELS),
@@ -512,15 +441,24 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
             }
         }
         assert_eq!(d.draft.borrow().label_style, LabelStyle::Light);
-        assert_eq!(d.draft.borrow().material, MenuMaterial::Cloud);
         capture(d.hwnd, "light")?;
         click(ctrl(DARK));
         assert!(checked(d.hwnd, DARK) && !checked(d.hwnd, PLAIN + 1));
         assert!(checked(d.hwnd, DAY) && checked(d.hwnd, SYSTEM));
-        println!(
-            "Tab: theme -> background -> size -> toggles -> font -> points -> plate; Right: cloud, light; click: dark"
-        );
-        for id in [NATIVE, DAY, DAY + 1, SYSTEM + 1, SYSTEM, SYSTEM + 2, LARGE] {
+        click(ctrl(THEME));
+        for id in [NATIVE, DAY, DAY + 1] {
+            click(ctrl(id));
+            assert!(checked(d.hwnd, id), "radio {id}");
+        }
+        let _ = SetFocus(Some(ctrl(DAY + 1)));
+        let msg = MSG {
+            hwnd: GetFocus(),
+            ..tab
+        };
+        assert!(IsDialogMessageW(d.hwnd, &msg).as_bool());
+        assert_eq!(GetFocus(), ctrl(WALLPAPER_BLUR));
+        click(ctrl(APPEAR));
+        for id in [SYSTEM + 1, SYSTEM, SYSTEM + 2, LARGE] {
             click(ctrl(id));
             assert!(checked(d.hwnd, id), "radio {id}");
         }
@@ -530,7 +468,6 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
         click(ctrl(CHECKS));
         click(ctrl(MENUS));
         assert!(!IsWindowVisible(ctrl(DAY)).as_bool());
-        assert!(!IsWindowVisible(ctrl(GLASS)).as_bool());
         assert!(!IsWindowVisible(ctrl(DARK)).as_bool());
         assert!(!IsWindowVisible(ctrl(FAMILY)).as_bool());
         assert!(!IsWindowVisible(ctrl(POINTS)).as_bool());
@@ -622,8 +559,10 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
         let first = send(tree, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE as usize, 0);
         assert_ne!(first, send(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0));
         // Switching theme must not shift a scrolled menu or lose its selection.
-        for id in FIRST_DESIGN..=LAST_DESIGN {
+        for id in [NATIVE, DAY, DAY + 1] {
+            click(ctrl(THEME));
             click(ctrl(id));
+            click(ctrl(MENUS));
             assert_eq!(
                 send(tree, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE as usize, 0),
                 first
@@ -634,7 +573,6 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
         assert_eq!(d.answer.get(), Some(true));
         let saved = d.run(owner)?.ok_or("Save cancelled")?;
         assert_eq!(saved.mode, Mode::Custom);
-        assert_eq!(saved.material, MenuMaterial::Cloud);
         assert_eq!(saved.size, Some(IconSize::Large));
         assert_eq!(saved.label_style, LabelStyle::Dark);
         assert!(!saved.badges && !saved.checkboxes);
@@ -714,11 +652,10 @@ fn working_area_bounds() -> AppResult<()> {
         let l = Layout::for_work_area(dpi, w, h, frame::HEADER);
         for id in [
             APPEAR,
+            THEME,
             MENUS,
             DAY,
             NATIVE,
-            DEFAULT_BG,
-            GLASS,
             SYSTEM,
             LARGE,
             PLAIN,
@@ -751,9 +688,7 @@ fn working_area_bounds() -> AppResult<()> {
         assert!(l.at(MORE).bottom < l.at(TREE).top);
         assert_eq!(l.at(DARK).right, l.at(LARGE).right);
         assert!(l.at(DAY).bottom - l.at(DAY).top >= 32);
-        assert!(l.at(DEFAULT_BG).top > l.at(DAY).bottom);
-        assert!(l.at(GLASS).bottom < l.options().top);
-        assert_eq!(l.at(GLASS).right, l.at(NATIVE).right);
+        assert!(l.at(WALLPAPER_BLUR).top > l.at(DAY).bottom);
         assert!(l.at(PLAIN).top > l.at(SYSTEM).bottom);
         assert!(l.at(LARGE).bottom < l.at(BADGES).top);
         if l.sidebar() {

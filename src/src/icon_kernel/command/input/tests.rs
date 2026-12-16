@@ -165,7 +165,7 @@ fn navigation_keeps_modifiers_and_only_activation_swallows_repeats_after_ime() {
             Tab if key.ctrl && !key.alt => CycleShelf {
                 backwards: key.shift,
             },
-            M if key.ctrl && key.alt => MenuMode,
+            M if key.ctrl && key.alt => Run(Action::Settings),
             Enter => Run(Action::Open),
             Apps => Popup,
             F10 if key.shift => Popup,
@@ -184,7 +184,7 @@ fn navigation_keeps_modifiers_and_only_activation_swallows_repeats_after_ime() {
         assert_eq!(key.desktop(FIRST), first, "{key:?}");
         if key.code.before_ime(false, true) == Gate::ConsultIme {
             let next = match first {
-                Popup | MenuMode | Run(Action::Open) => Consume,
+                Popup | Run(Action::Settings | Action::Open) => Consume,
                 _ => first,
             };
             assert_eq!(key.desktop(repeat), next, "{key:?}");

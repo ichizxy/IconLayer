@@ -71,7 +71,7 @@ fn sample(ms: &[Monitor], names: &[&str]) -> AppResult<Desktop> {
 }
 
 #[test]
-fn deck_keycaps_clear_the_caption_and_full_bleed_art_through_zoom() -> AppResult<()> {
+fn night_keeps_caption_in_its_slot_and_art_full_bleed_through_zoom() -> AppResult<()> {
     crate::check::menus::private(|| {
         for dpi in [96, 144] {
             let area = rect(0, 0, 780, 520);
@@ -85,9 +85,9 @@ fn deck_keycaps_clear_the_caption_and_full_bleed_art_through_zoom() -> AppResult
                 ws.move_items(d.layout_items(), &[id], Some(tab), 0)?;
             }
             d.board = Board::new(ws, d.layout_items(), &ms, true);
-            d.board.set_design(Design::Deck);
+            d.board.set_design(Design::Night);
             d.sync_board();
-            let key = d.board.slot(0).unwrap().bounds;
+            let label = d.board.slot(0).unwrap().label.unwrap();
             let rest = *d.board.slot(1).unwrap();
             let color = 0xffbd1754;
             let solid = Image {
@@ -112,9 +112,8 @@ fn deck_keycaps_clear_the_caption_and_full_bleed_art_through_zoom() -> AppResult
                 .zip(&bare.data)
                 .rposition(|(a, b)| a != b)
                 .unwrap();
-            assert!(last as i32 / w(area) < key.bottom - dp(dpi, 4));
+            assert!((label.top..label.bottom).contains(&(last as i32 / w(area))));
 
-            let mut pad = None;
             let mut peak = 0;
             for (hover, ms) in [(false, 0), (true, 24), (true, 200), (false, 28), (true, 24)] {
                 if hover {
@@ -131,21 +130,17 @@ fn deck_keycaps_clear_the_caption_and_full_bleed_art_through_zoom() -> AppResult
                 canvas.check_patches(&d, &images, true, &[area, strip])?;
                 let start = (strip.top * w(area) + r.left) as usize;
                 let scanline = &canvas.dib.pixels()[start..start + w(r) as usize];
-                let margin = scanline.iter().position(|&p| p == color).unwrap();
                 assert_eq!(
-                    scanline.iter().rev().position(|&p| p == color),
-                    Some(margin)
+                    scanline.iter().filter(|&&p| p == color).count(),
+                    w(slot.icon) as usize
                 );
-                assert!(margin >= dp(dpi, 3) as usize);
-                assert_eq!(*pad.get_or_insert(margin), margin);
                 peak = peak.max(w(slot.icon));
             }
             assert!(peak > w(rest.icon));
             assert_eq!(w(rest.icon), dp(dpi, 48));
             assert_eq!(peak, w(rest.icon) + w(rest.icon) * 28 / 100);
-            assert_eq!(pad, Some(dp(dpi, 4) as usize));
 
-            // Without a visible keycap the artwork fills the logical icon.
+            // High contrast and transparent panels also keep full artwork.
             let mut ws = d.board.workspace().clone();
             ws.panel_mut(dock).unwrap().style.transparency = 100;
             for high in [true, false] {
@@ -157,7 +152,7 @@ fn deck_keycaps_clear_the_caption_and_full_bleed_art_through_zoom() -> AppResult
                 });
                 if !high {
                     d.board = Board::new(ws.clone(), d.layout_items(), &ms, false);
-                    d.board.set_design(Design::Deck);
+                    d.board.set_design(Design::Night);
                 }
                 d.leave();
                 canvas.draw(&d, &mut images, true)?;
@@ -175,7 +170,7 @@ fn deck_keycaps_clear_the_caption_and_full_bleed_art_through_zoom() -> AppResult
 }
 
 #[test]
-fn deck_full_bleed_art_never_shrinks_as_the_dock_size_increases() -> AppResult<()> {
+fn night_full_bleed_art_never_shrinks_as_the_dock_size_increases() -> AppResult<()> {
     crate::check::menus::private(|| {
         let color = 0xffbd1754;
         let solid = Image {
@@ -201,12 +196,11 @@ fn deck_full_bleed_art_never_shrinks_as_the_dock_size_increases() -> AppResult<(
                     style.icon_size = size;
                     style.zoom = zoom;
                     d.board = Board::new(ws.clone(), d.layout_items(), &ms, false);
-                    d.board.set_design(Design::Deck);
+                    d.board.set_design(Design::Night);
                     d.leave();
                     let rest = *d.board.slot(0).unwrap();
                     assert_eq!(w(rest.icon), dp(dpi, size));
                     images.cache_sample(0, rest.image_size, &solid);
-                    let mut inset = None;
                     for (hover, last) in [false, true].into_iter().zip(&mut previous) {
                         if hover {
                             d.move_to(center(rest.icon));
@@ -223,13 +217,7 @@ fn deck_full_bleed_art_never_shrinks_as_the_dock_size_increases() -> AppResult<(
                             "{dpi}dpi, size={size}, zoom={zoom}, hover={hover}: {last} -> {width}"
                         );
                         *last = width;
-                        let margin = w(r) - width;
-                        assert!(margin >= 2 && width > 0);
-                        assert_eq!(
-                            row.iter().position(|&p| p == color),
-                            Some(margin as usize / 2)
-                        );
-                        assert_eq!(*inset.get_or_insert(margin), margin);
+                        assert_eq!(width, w(r));
                         if size == 35 {
                             let strip = rect(r.left, center(r).y, w(r), 1);
                             canvas.check_patches(&d, &images, true, &[area, strip])?;
@@ -253,7 +241,7 @@ fn opacity_and_contour_have_no_residual_tint() -> AppResult<()> {
         let id = ws.create(Layout::Grid, "收纳盒", placement(&m, 50, 40, 356, 236))?;
         let mut canvas = Canvas::new(bounds, Background::Transparent)?;
         let mut images = Images::stock()?;
-        for design in [Design::Island, Design::Frost, Design::Liquid] {
+        for design in [Design::Native, Design::Day, Design::Night] {
             for material in [Material::Glass, Material::Mist, Material::Solid] {
                 for (percent, alpha) in [(0, 255), (50, 128), (51, 126), (100, 1)] {
                     let style = &mut ws.panel_mut(id).unwrap().style;
@@ -551,7 +539,7 @@ fn frost_filters_only_owned_light_and_rebuilds_clipped_pixels_exactly() -> AppRe
         let tab = ws.panel(grid).unwrap().active;
         ws.move_items(d.layout_items(), &[0], Some(tab), 0)?;
         d.board = Board::new(ws, d.layout_items(), &ms, false);
-        d.board.set_design(Design::Frost);
+        d.board.set_design(Design::Day);
         let mut images = Images::stock()?;
         let slot = *d.board.slot(0).unwrap();
         let art = Image {

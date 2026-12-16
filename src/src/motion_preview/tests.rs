@@ -71,7 +71,7 @@ impl Preview {
         for panel in self.stage.borrow().desktop.board.frames() {
             assert_eq!(panel.design, design);
         }
-        assert_eq!(self.settings.current().design, design);
+        assert_eq!(self.settings.current().mode.design(), design);
         for id in rail::FIRST..=rail::LAST {
             let h = self.rail.child(id)?;
             let checked = unsafe { SendMessageW(h, BM_GETCHECK, None, None) }.0 != 0;
@@ -324,7 +324,7 @@ fn private_window() -> AppResult<()> {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
         let window = Preview::open()?;
-        window.assert_design(Design::Frost)?;
+        window.assert_design(Design::Day)?;
         let narrow = theme::rect(-380, 80, 0, 540);
         let (bounds, scale) = fit(narrow, 144, None);
         assert!(bounds.left >= narrow.left && bounds.top >= narrow.top);
@@ -430,35 +430,35 @@ fn private_window() -> AppResult<()> {
         assert_eq!(window.panel.get(), dock);
         assert_eq!(window.stage.borrow().desktop.board.workspace(), &list);
         window.rail_click(rail::FIRST)?;
-        window.assert_design(Design::Island)?;
+        window.assert_design(Design::Day)?;
         window.rail_click(rail::LAST)?;
-        window.assert_design(Design::Liquid)?;
-        window.press(VK_4);
-        window.assert_design(Design::Frost)?;
-        window.press(VK_5);
-        window.assert_design(Design::Liquid)?;
+        window.assert_design(Design::Native)?;
+        window.press(VK_1);
+        window.assert_design(Design::Day)?;
+        window.press(VK_3);
+        window.assert_design(Design::Native)?;
         window.pump(480);
-        captures.push(("liquid-list", window.client()?));
+        captures.push(("native-list", window.client()?));
         assert_eq!(window.stage.borrow().desktop.board.workspace(), &list);
         window.rail_click(rail::FIRST + 2)?;
-        window.assert_design(Design::Index)?;
+        window.assert_design(Design::Native)?;
         window.pump(48);
-        captures.push(("index-glide", window.client()?));
+        captures.push(("native-glide", window.client()?));
         window.press(VK_2);
-        window.assert_design(Design::Deck)?;
+        window.assert_design(Design::Night)?;
         window.pump(450);
         assert_eq!(window.stage.borrow().desktop.board.workspace(), &list);
-        captures.push(("deck-list", window.client()?));
+        captures.push(("night-list", window.client()?));
         window.press(VK_F5);
-        window.assert_design(Design::Deck)?;
+        window.assert_design(Design::Night)?;
         assert_eq!(window.stage.borrow().desktop.board.workspace(), &original);
-        captures.push(("deck", window.client()?));
+        captures.push(("night", window.client()?));
         window.rail_click(rail::FIRST)?;
-        window.assert_design(Design::Island)?;
+        window.assert_design(Design::Day)?;
         window.press(VK_3);
         window.pump(450);
-        window.assert_design(Design::Index)?;
-        captures.push(("index", window.client()?));
+        window.assert_design(Design::Native)?;
+        captures.push(("native", window.client()?));
         assert_eq!(window.pump(85), 0, "idle rail wake");
 
         // Traverse the real button group before returning to the scene.
@@ -470,19 +470,19 @@ fn private_window() -> AppResult<()> {
         window.press(VK_TAB);
         let index = window.rail.child(rail::FIRST + 2)?;
         assert_eq!(unsafe { GetFocus() }, index);
-        send(index, WM_KEYDOWN, VK_NUMPAD5.0 as _, 0);
-        window.assert_design(Design::Liquid)?;
-        let liquid = window.rail.child(rail::LAST)?;
-        assert_eq!(unsafe { GetFocus() }, liquid);
+        send(index, WM_KEYDOWN, VK_NUMPAD1.0 as _, 0);
+        window.assert_design(Design::Day)?;
+        let day = window.rail.child(rail::FIRST)?;
+        assert_eq!(unsafe { GetFocus() }, day);
         window.pump(480);
-        captures.push(("liquid", window.client()?));
-        send(liquid, WM_KEYDOWN, VK_3.0 as _, 0);
+        captures.push(("day", window.client()?));
+        send(day, WM_KEYDOWN, VK_3.0 as _, 0);
         assert_eq!(unsafe { GetFocus() }, index);
         send(index, WM_KEYDOWN, VK_LEFT.0 as _, 0);
-        window.assert_design(Design::Deck)?;
-        let deck = window.rail.child(rail::FIRST + 1)?;
-        assert_eq!(unsafe { GetFocus() }, deck);
-        send(deck, WM_KEYDOWN, VK_TAB.0 as _, 0);
+        window.assert_design(Design::Night)?;
+        let night = window.rail.child(rail::FIRST + 1)?;
+        assert_eq!(unsafe { GetFocus() }, night);
+        send(night, WM_KEYDOWN, VK_TAB.0 as _, 0);
         let light = window.rail.child(rail::LIGHT)?;
         if unsafe { IsWindowEnabled(light) }.as_bool() {
             assert_eq!(unsafe { GetFocus() }, light);
@@ -511,7 +511,7 @@ fn private_window() -> AppResult<()> {
         send(window.hwnd, WM_CONTEXTMENU, window.hwnd.0 as _, at);
         assert!(PREVIEWED.get(), "no context preview");
         window.press(VK_1);
-        window.assert_design(Design::Island)?;
+        window.assert_design(Design::Day)?;
 
         // The gallery hasn't been opened since F5; these are the first
         // requests for its images and must not create file hits.
@@ -542,8 +542,8 @@ fn private_window() -> AppResult<()> {
             stage.verify_artwork(&f.paint.peek[0]);
         }
         let folded = window.stage.borrow().desktop.board.workspace().clone();
-        window.press(VK_4);
-        window.assert_design(Design::Frost)?;
+        window.press(VK_2);
+        window.assert_design(Design::Night)?;
         window.settled();
         assert_eq!(window.frame(grid).paint.peek, f.paint.peek);
         window.mouse(WM_MOUSELEAVE, grip);
@@ -552,9 +552,10 @@ fn private_window() -> AppResult<()> {
         window.mouse(WM_MOUSEMOVE, grip);
         window.settled();
         assert_eq!(window.frame(grid).paint.peek, f.paint.peek);
-        window.press(VK_2);
+        window.press(VK_3);
         window.settled();
-        assert!(window.frame(grid).paint.peek.is_empty());
+        assert_eq!(window.frame(grid).paint.peek, f.paint.peek);
+        window.press(VK_2);
         assert_eq!(window.stage.borrow().desktop.board.workspace(), &folded);
         window.press(VK_F5);
         window.pump(450);
@@ -569,7 +570,7 @@ fn private_window() -> AppResult<()> {
                 (dpi | dpi << 16) as _,
                 (&raw const at) as _,
             );
-            window.assert_design(Design::Deck)?;
+            window.assert_design(Design::Night)?;
             let mut client = RECT::default();
             unsafe { GetClientRect(window.hwnd, &mut client) }.map_err(error)?;
             {
@@ -621,7 +622,7 @@ fn private_window() -> AppResult<()> {
         // by the preference change. Measure only the actions below.
         window.pump(45);
         window.press(VK_1);
-        window.assert_design(Design::Island)?;
+        window.assert_design(Design::Day)?;
         window.click(d.tabs[1].bounds);
         assert!(window.last.get().is_none());
         assert_eq!(window.frame(grid).active, d.tabs[1].id);
@@ -676,12 +677,18 @@ unsafe extern "system" fn choose_design(owner: HWND, _: u32, timer: usize, _: u3
         let child = |id| GetDlgItem(Some(dialog), id).ok();
         let checked =
             |id| child(id).is_some_and(|h| SendMessageW(h, BM_GETCHECK, None, None).0 != 0);
-        // settings/ui.rs: first design radio 14; show desktop labels 42.
-        let selected = (0..Design::ALL.len()).find(|i| checked(14 + *i as i32));
+        if let Some(tab) = child(11) {
+            send(tab, BM_CLICK, 0, 0);
+        }
+        // settings/ui.rs: first theme radio 20; show desktop labels 42.
+        let selected = (0..Design::ALL.len()).find(|i| checked(20 + *i as i32));
         DRAFT.set(selected.map(|i| (Design::ALL[i], checked(42))));
         SETTINGS.replace(print_window(dialog).ok());
         if let Some(button) = child(CHOICE.get()) {
             send(button, BM_CLICK, 0, 0);
+        }
+        if let Some(tab) = child(10) {
+            send(tab, BM_CLICK, 0, 0);
         }
         if let Some(labels) = child(42) {
             send(labels, BM_CLICK, 0, 0);
@@ -692,7 +699,7 @@ unsafe extern "system" fn choose_design(owner: HWND, _: u32, timer: usize, _: u3
 
 fn arm_global(owner: HWND, design: Design, answer: i32) {
     DRAFT.set(None);
-    CHOICE.set(14 + Design::ALL.iter().position(|d| *d == design).unwrap() as i32);
+    CHOICE.set(20 + Design::ALL.iter().position(|d| *d == design).unwrap() as i32);
     assert_ne!(
         unsafe { SetTimer(Some(owner), 300 + answer as usize, 50, Some(choose_design)) },
         0
@@ -719,7 +726,7 @@ fn measure_frost_motion() -> AppResult<()> {
             )
             .map_err(error)?;
         }
-        w.assert_design(Design::Frost)?;
+        w.assert_design(Design::Day)?;
         output.observe(
             "preview_L",
             w.hwnd,
@@ -785,15 +792,15 @@ fn private_header() -> AppResult<()> {
         assert_eq!(window.frame(grid).style.layout, Layout::List);
         let list = window.stage.borrow().desktop.board.workspace().clone();
         window.press(VK_2);
-        arm_global(h, Design::Liquid, IDCANCEL.0);
+        arm_global(h, Design::Native, IDCANCEL.0);
         window.rail_click(rail::GLOBAL)?;
-        assert_eq!(DRAFT.get(), Some((Design::Deck, true)));
-        window.assert_design(Design::Deck)?;
+        assert_eq!(DRAFT.get(), Some((Design::Night, true)));
+        window.assert_design(Design::Night)?;
         assert!(window.stage.borrow().desktop.labels_visible());
-        arm_global(h, Design::Frost, IDOK.0);
+        arm_global(h, Design::Day, IDOK.0);
         window.press(VK_F3);
-        assert_eq!(DRAFT.get(), Some((Design::Deck, true)));
-        window.assert_design(Design::Frost)?;
+        assert_eq!(DRAFT.get(), Some((Design::Night, true)));
+        window.assert_design(Design::Day)?;
         assert!(!window.stage.borrow().desktop.labels_visible());
         assert_eq!(window.stage.borrow().desktop.board.workspace(), &list);
         assert_eq!(window.rail.daylight(), 255);
@@ -803,24 +810,24 @@ fn private_header() -> AppResult<()> {
         window.press(VK_F5);
         assert_eq!(window.rail.daylight(), 0);
         assert!(!window.rail.changing());
-        arm_global(h, Design::Liquid, IDCANCEL.0);
+        arm_global(h, Design::Native, IDCANCEL.0);
         window.rail_click(rail::GLOBAL)?;
-        assert_eq!(DRAFT.get(), Some((Design::Frost, false)));
+        assert_eq!(DRAFT.get(), Some((Design::Day, false)));
         captures.push(("settings-reopened", SETTINGS.take().unwrap()));
         assert!(!window.stage.borrow().desktop.labels_visible());
-        window.assert_design(Design::Frost)?;
+        window.assert_design(Design::Day)?;
         let original = window.stage.borrow().desktop.board.workspace().clone();
-        arm_global(h, Design::Liquid, IDOK.0);
+        arm_global(h, Design::Native, IDOK.0);
         window.press(VK_F3);
-        window.assert_design(Design::Liquid)?;
+        window.assert_design(Design::Native)?;
         assert_eq!(window.stage.borrow().desktop.board.workspace(), &original);
         window.pump(480);
-        captures.push(("saved-liquid", window.client()?));
-        arm_global(h, Design::Frost, IDCANCEL.0);
+        captures.push(("saved-native", window.client()?));
+        arm_global(h, Design::Day, IDCANCEL.0);
         window.rail_click(rail::GLOBAL)?;
-        assert_eq!(DRAFT.get(), Some((Design::Liquid, true)));
-        window.assert_design(Design::Liquid)?;
-        captures.push(("settings-reopened-liquid", SETTINGS.take().unwrap()));
+        assert_eq!(DRAFT.get(), Some((Design::Native, true)));
+        window.assert_design(Design::Native)?;
+        captures.push(("settings-reopened-native", SETTINGS.take().unwrap()));
 
         window.press(VK_L);
         window.rail_click(frame::MINIMIZE)?;

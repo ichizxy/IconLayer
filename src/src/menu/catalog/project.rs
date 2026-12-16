@@ -201,7 +201,7 @@ impl Catalog {
                 .collect();
             manage.push(group(manager::SHELF_TITLE, "\u{e8fd}", items));
         }
-        let manager = this.management(req.mode, manage, true);
+        let manager = this.management(manage, true);
         separator(&mut rows);
         rows.push(manager);
         this.rows = rows;

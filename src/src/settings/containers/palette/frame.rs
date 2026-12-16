@@ -17,11 +17,7 @@ pub(super) fn circle(x: i32, y: i32, r: i32) -> RECT {
 fn key(s: Metrics, anchor: RECT, press: f64) -> (RECT, i32) {
     let (x, y) = center(anchor);
     let radius = s.px(16) - (press * s.px(2) as f64).round() as i32;
-    let corner = match s.design.family() {
-        Family::Island => 16,
-        Family::Deck => 5,
-        Family::Index => 2,
-    };
+    let corner = s.design.palette_style().trigger_radius;
     (circle(x, y, radius), s.px(corner).min(radius))
 }
 
@@ -53,7 +49,7 @@ pub(super) fn phase(t: f64, start: f64, end: f64) -> f64 {
 }
 
 pub(super) fn caption_room(value: f64, design: Design) -> f64 {
-    let stop = detent(design);
+    let stop = design.palette_style().detent;
     phase(value, stop * 0.78, stop)
 }
 
@@ -69,7 +65,7 @@ pub(super) struct Frame {
     pub legend: f64,
     pub material: f64,
     pub tools: bool,
-    threshold: f64,
+    pub threshold: f64,
 }
 
 impl Frame {
@@ -89,9 +85,9 @@ impl Frame {
     pub fn layout(s: Metrics, g: Geometry, p: &Quick) -> Self {
         let m = p.motion.get();
         let px = |n| s.px(n);
-        let family = s.design.family();
+        let style = s.design.palette_style();
         let t = m.unfold.value().clamp(0., 1.);
-        let stop = detent(s.design);
+        let stop = style.detent;
         let stretch = phase(t, 0., stop);
         let rise = if p.lifted() { phase(t, stop, 1.) } else { 0. };
         let material = phase(rise, 0.02, 0.64);
@@ -101,16 +97,11 @@ impl Frame {
             0.
         };
         let (glyph, radius) = key(s, g.button, press);
-        let (open_radius, threshold) = match family {
-            Family::Island => (22, 0.88),
-            Family::Deck => (8, 0.85),
-            Family::Index => (2, 0.65),
-        };
         let mut pill = bounds(glyph);
         pill.left -= g.reach;
         let face = node(QUICK, glyph, radius, 1.)
             .towards(pill, radius, stretch)
-            .towards(bounds(g.body), px(open_radius), rise);
+            .towards(bounds(g.body), px(style.open_radius), rise);
         let r = native(face.bounds);
         let w = r.right - r.left;
         let h = r.bottom - r.top;
@@ -129,39 +120,20 @@ impl Frame {
         );
         let edge = |i| px(4) + (w - px(8)) * i / 4;
         let swatches = std::array::from_fn(|i| {
-            let start = match family {
-                Family::Island if matches!(i, 0 | 3) => 0.72,
-                Family::Island => 0.84,
-                Family::Deck => 0.77 + 0.025 * i as f64,
-                Family::Index => 0.91 - 0.09 * i as f64,
+            let t = phase(rise, style.reveal_start(i), 1.);
+            let slot = Rect {
+                left: edge(i as i32),
+                top: g.swatches[i].top - r.top,
+                right: edge(i as i32 + 1),
+                bottom: g.swatches[i].bottom - r.top,
             };
-            let t = phase(rise, start, 1.);
-            let slot = g.swatches[i];
-            let mut area = rect(
-                edge(i as i32),
-                slot.top - r.top,
-                edge(i as i32 + 1),
-                slot.bottom - r.top,
-            );
-            let radius = match family {
-                Family::Island => {
-                    let travel = lerp(px(32), 0, t).max(px(4) - area.top);
-                    area.top += travel;
-                    area.bottom += travel;
-                    0
-                }
-                Family::Deck | Family::Index => {
-                    let (pad, top, radius) = if family == Family::Deck {
-                        (2, 2, 4)
-                    } else {
-                        (1, 3, 2)
-                    };
-                    area = theme::inset(area, px(pad));
-                    area.top = lerp(area.bottom, area.top, t).max(px(top));
-                    px(radius)
-                }
-            };
-            node(SWATCH + i as i32, area, radius, t)
+            let (bounds, radius) = style.project(slot, t, px);
+            Node {
+                id: SWATCH + i as i32,
+                bounds,
+                radius,
+                reveal: t,
+            }
         });
         let track = g.rail.map_or_else(Node::default, |area| {
             let t = phase(rise, 0.965, 1.);
@@ -189,7 +161,7 @@ impl Frame {
             glyph,
             rise,
             material,
-            threshold,
+            threshold: style.readable_at,
             legend: m.legend.value() * caption_room(t, s.design) * (1. - phase(rise, 0., 0.16)),
             tools: p.open(),
         }

@@ -39,7 +39,7 @@ fn check_model(p: &Probe<'_>, pair: &Pair, ids: &[usize]) -> AppResult<()> {
     verify!(unsafe { IsWindowVisible(owner) }.as_bool());
     verify!(local(owner) && p.window.state.can_commit());
     verify!(unsafe { GetFocus() } == owner && unsafe { GetCapture() }.is_invalid());
-    verify!(p.window.menu_mode.get() == Mode::Native && p.selected() == ids);
+    verify!(p.window.theme() == Mode::Native && p.selected() == ids);
     let state = p.window.state.borrow();
     verify!(!state.single_click && state.desktop.selection().eq(ids.iter().copied()));
     verify!(

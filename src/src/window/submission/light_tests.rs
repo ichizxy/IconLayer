@@ -48,7 +48,7 @@ fn isolated_light_patches_form_one_receipt() -> AppResult<()> {
             )?;
         }
         desktop.board = Board::new(ws, desktop.layout_items(), &[monitor], false);
-        desktop.board.set_design(Design::Frost);
+        desktop.board.set_design(Design::Day);
         desktop.sync_board();
         let mut images = Images::stock()?;
         let mut canvas = Canvas::new(area, Background::Transparent)?;

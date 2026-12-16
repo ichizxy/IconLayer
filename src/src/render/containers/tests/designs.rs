@@ -16,14 +16,15 @@ fn frost_turn_keeps_a_single_seam_and_reverses_in_place() -> AppResult<()> {
         ws.move_items(d.layout_items(), &[1], Some(new), 0)?;
         ws.activate(old)?;
         let board = Board::new(ws, d.layout_items(), &ms, true);
-        for design in Design::LEGACY {
+        {
+            let design = Design::Native;
             let mut b = board.clone();
             b.set_design(design);
             b.cycle(grid, 1);
             assert!(b.frames()[0].paint.turn_left.is_none());
         }
         d.board = board;
-        d.board.set_design(Design::Frost);
+        d.board.set_design(Design::Day);
         let slot = *d.board.slot(0).unwrap();
         let mut images = Images::stock()?;
         let colors = [0xffff0000, 0xff0000ff];
@@ -112,7 +113,7 @@ fn glass_focus_borrows_the_gap_without_making_it_clickable() -> AppResult<()> {
     let tab = panel.active;
     ws.move_items(d.layout_items(), &[0], Some(tab), 0)?;
     let mut board = Board::new(ws, d.layout_items(), &ms, false);
-    for design in [Design::Frost, Design::Liquid, Design::Island] {
+    for design in [Design::Day, Design::Night, Design::Native] {
         board.set_design(design);
         let f = &board.frames()[0];
         let slot = f.slots[0];
@@ -137,7 +138,7 @@ fn frost_local_accent_survives_design_changes() -> AppResult<()> {
         ws.create(Layout::Grid, "冰川", placement(&m, 40, 36, 384, 224))?;
         ws.create(Layout::Dock, "常用", placement(&m, 40, 0, 480, 80))?;
         let mut board = Board::new(ws.clone(), &[], &[m], false);
-        for design in [Design::Frost, Design::Liquid, Design::Island, Design::Frost] {
+        for design in [Design::Day, Design::Night, Design::Native, Design::Day] {
             board.set_design(design);
             assert_eq!(board.workspace(), &ws);
             for frame in board.frames() {
@@ -157,7 +158,7 @@ fn frost_local_tint_changes_continuously() -> AppResult<()> {
         ws.create(Layout::Grid, "工作", placement(&m, 40, 36, 384, 224))?;
         ws.create(Layout::Dock, "常用", placement(&m, 40, 0, 480, 80))?;
         let mut board = Board::new(ws, &[], &[m], false);
-        board.set_design(Design::Frost);
+        board.set_design(Design::Day);
         for mut frame in board.frames().iter().cloned() {
             let area = rect(frame.bounds.left, frame.bounds.top, 1, h(frame.bounds));
             let column = |frame: &mut PanelFrame, tint| {
@@ -189,13 +190,13 @@ fn frost_local_tint_changes_continuously() -> AppResult<()> {
 }
 
 #[test]
-fn polished_edges_follow_local_material_and_drop_out_in_high_contrast() -> AppResult<()> {
+fn frosted_edges_follow_local_material_and_drop_out_in_high_contrast() -> AppResult<()> {
     let m = monitor(rect(0, 0, 640, 480), 96);
     let mut ws = Workspace::default();
     ws.create(Layout::Grid, "资料", placement(&m, 40, 36, 384, 224))?;
     ws.create(Layout::Dock, "常用", placement(&m, 40, 0, 480, 80))?;
     let mut board = Board::new(ws, &[], &[m], false);
-    board.set_design(Design::Liquid);
+    board.set_design(Design::Night);
     let high = Contrast {
         window: 0xff000000,
         text: 0xffffffff,
@@ -210,10 +211,11 @@ fn polished_edges_follow_local_material_and_drop_out_in_high_contrast() -> AppRe
                 frame.style.material = material;
                 let s = Palette::for_panel(&frame, None).surface(&frame);
                 assert_eq!(s.tint.opacity, 179);
-                assert!(s.blur.is_none() && s.shadow.is_some());
+                assert_eq!(s.blur.is_some(), material != Material::Solid);
+                assert!(s.shadow.is_some());
                 assert_eq!(s.edge.bevel.is_some(), material == Material::Glass);
                 if let Some(b) = s.edge.bevel {
-                    assert!(!b.diffuse && b.caustic > 0 && b.transmission > 0);
+                    assert!(b.diffuse && b.caustic == 0);
                 }
                 let palette = Palette::for_panel(&frame, Some(high));
                 let s = palette.surface(&frame);
@@ -284,7 +286,7 @@ fn live_designs_and_preview_strip_match_independent_redraws() -> AppResult<()> {
             canvas.set_preview_light(light);
             let input = start.elapsed();
             canvas.draw(d, &mut images, true)?;
-            if root.is_some() && name.starts_with("Frost") {
+            if root.is_some() && name.starts_with("Day") {
                 println!(
                     "{name}: light={input:?} raster={:?}",
                     start.elapsed() - input
@@ -313,7 +315,7 @@ fn live_designs_and_preview_strip_match_independent_redraws() -> AppResult<()> {
         d.move_to(center(d.board.slot(19).unwrap().icon));
         let settle = Duration::from_secs(1);
         d.board.tick(settle);
-        for design in Design::ALL.into_iter().skip(1).chain([Design::Island]) {
+        for design in Design::ALL {
             d.board.set_design(design);
             d.board.tick(settle);
             d.select_item(2);
@@ -352,11 +354,11 @@ fn live_designs_and_preview_strip_match_independent_redraws() -> AppResult<()> {
             d.board.cycle(grid, -1);
             d.board.tick(settle);
         }
-        for design in [Design::Island, Design::Frost, Design::Liquid] {
+        for design in [Design::Native, Design::Day, Design::Night] {
             d.board.set_design(design);
             d.leave();
             let mut snap = |name: &str, d: &mut Desktop| {
-                if design == Design::Island {
+                if design == Design::Native {
                     record(name, d, 0)
                 } else {
                     record(&format!("{design:?}-{name}"), d, 0)

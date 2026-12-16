@@ -3,7 +3,7 @@
 .SYNOPSIS
 Measure successful HWND submissions on a private non-input desktop.
 .EXAMPLE
-.\src\tools\Measure-Motion.ps1 -Design Frost -BudgetHz 120
+.\src\tools\Measure-Motion.ps1 -Design Day -BudgetHz 120
 .EXAMPLE
 $run = .\src\tools\Measure-Motion.ps1 -Layout Reference -Dev -Json | ConvertFrom-Json
 .\src\tools\Measure-Motion.ps1 -Csv $run.csv -BudgetHz 240
@@ -17,7 +17,7 @@ prove a dropped frame. Within each scene/run, other submissions interrupt
 timer gaps; wakes without submissions do not. mean_hz divides gap count by
 total gap seconds for submissions and wakes. Percentiles use nearest rank.
 Only raw layered_motion frames.csv is supported, not offline Export-Motion.
-Design selects the installed Board (default Island), not a saved preference.
+Design selects the installed Board (default Day), not a saved preference.
 CSV alone cannot verify the design, fixture, build, idle or blank-pointer checks.
 #>
 [CmdletBinding(DefaultParameterSetName='Live', PositionalBinding=$false)]
@@ -27,7 +27,7 @@ param(
     [Parameter(ParameterSetName='Live')]
     [ArgumentCompleter({ param($command,$parameter,$word) (& "$PSScriptRoot\Get-MotionDesign.ps1").variant -like "$word*" })]
     [ValidateScript({ [bool](& "$PSScriptRoot\Get-MotionDesign.ps1" -Design $_) })]
-    [string] $Design = 'Island',
+    [string] $Design = 'Day',
     [Parameter(ParameterSetName='Live')] [switch] $Dev,
     [Parameter(Mandatory,ParameterSetName='Import')] [string] $Csv,
     [ValidateRange(24,480)] [int] $BudgetHz = 144,

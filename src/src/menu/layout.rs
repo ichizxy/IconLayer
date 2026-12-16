@@ -286,11 +286,7 @@ impl Groups {
         let root = native.popup.0;
         let mut g = Self::default();
         for &item in &tree.items {
-            require(
-                item.id != REFRESH
-                    && !rows().any(|(id, _, _)| id == item.id)
-                    && mode::from_selector_id(item.id).is_none(),
-            )?;
+            require(item.id != REFRESH && !rows().any(|(id, _, _)| id == item.id))?;
             if item.parent != root {
                 continue;
             }

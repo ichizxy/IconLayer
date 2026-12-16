@@ -1,20 +1,15 @@
 //! Global settings control identities, labels and keyboard order.
-use crate::{Design, IconSize, LabelStyle, MenuMaterial, Mode};
+use crate::{Design, IconSize, LabelStyle, Mode};
 
 // Stable control IDs; keep each radio group contiguous in both ID and tab order.
 pub const SAVE: i32 = 1;
 pub const CANCEL: i32 = 2;
 pub const APPEAR: i32 = 10;
-pub const MENUS: i32 = 11;
-pub const FIRST_DESIGN: i32 = 14;
-pub const LAST_DESIGN: i32 = FIRST_DESIGN + Design::ALL.len() as i32 - 1;
+pub const THEME: i32 = 11;
+pub const MENUS: i32 = 12;
 pub const DAY: i32 = 20;
-const _: () = assert!(LAST_DESIGN < DAY);
 pub const NATIVE: i32 = DAY + Mode::ALL.len() as i32 - 1;
-const _: () = assert!(NATIVE < DEFAULT_BG);
-pub const DEFAULT_BG: i32 = 24;
-pub const GLASS: i32 = DEFAULT_BG + MATERIALS.len() as i32 - 1;
-const _: () = assert!(GLASS < SYSTEM);
+const _: () = assert!(NATIVE < SYSTEM);
 pub const SYSTEM: i32 = 30;
 pub const LARGE: i32 = SYSTEM + SIZES.len() as i32 - 1;
 const _: () = assert!(LARGE < PLAIN);
@@ -40,12 +35,6 @@ pub const NEW_FOLDER: i32 = 56;
 pub const GROUP: i32 = 57;
 pub const MOVE: i32 = 58;
 pub const MORE: i32 = 59;
-pub const MATERIALS: [(MenuMaterial, &str); 4] = [
-    (MenuMaterial::Default, "默认"),
-    (MenuMaterial::Cloud, "水云"),
-    (MenuMaterial::Acrylic, "亚克力"),
-    (MenuMaterial::Glass, "玻璃"),
-];
 pub const SIZES: [(Option<IconSize>, &str); 4] = [
     (None, "跟随系统"),
     (Some(IconSize::Small), "小"),
@@ -61,10 +50,9 @@ pub const LABELS: [(LabelStyle, &str); 3] = [
 pub fn label(id: i32) -> &'static str {
     match id {
         APPEAR => "外观",
+        THEME => "主题",
         MENUS => "右键菜单",
-        FIRST_DESIGN..=LAST_DESIGN => Design::ALL[(id - FIRST_DESIGN) as usize].label(),
         DAY..=NATIVE => Mode::ALL[(id - DAY) as usize].label(),
-        DEFAULT_BG..=GLASS => MATERIALS[(id - DEFAULT_BG) as usize].1,
         SYSTEM..=LARGE => SIZES[(id - SYSTEM) as usize].1,
         PLAIN..=DARK => LABELS[(id - PLAIN) as usize].1,
         BADGES => "显示角标",
@@ -87,12 +75,8 @@ pub fn label(id: i32) -> &'static str {
 }
 
 pub fn appearance() -> impl Iterator<Item = i32> {
-    // Shift+Tab from the initial page tab reaches the design picker. Tab
-    // still leads straight to that page's first setting.
-    (FIRST_DESIGN..=LAST_DESIGN)
-        .chain([APPEAR, MENUS])
+    (APPEAR..=MENUS)
         .chain(DAY..=NATIVE)
-        .chain(DEFAULT_BG..=GLASS)
         .chain(SYSTEM..=LARGE)
         .chain([BADGES, CHECKS, SHOW_LABELS])
         .chain([FAMILY_TITLE, FAMILY, POINTS_TITLE, POINTS, PLATE_TITLE])
@@ -107,11 +91,12 @@ pub fn controls() -> impl Iterator<Item = i32> {
 }
 
 /// Notices and their recovery action are shown after rebuilding the tree.
-pub fn visible(id: i32, menus: bool, design: Design) -> bool {
+pub fn visible(id: i32, page: i32, design: Design) -> bool {
     match id {
-        DAY..=PLATE_TITLE => !menus,
-        WALLPAPER_BLUR => !menus && design.capabilities().wallpaper_blur,
-        SCOPE..=TREE | NEW_FOLDER..=MORE => menus,
+        SYSTEM..=PLATE_TITLE => page == APPEAR,
+        DAY..=NATIVE => page == THEME,
+        WALLPAPER_BLUR => page == THEME && design.capabilities().wallpaper_blur,
+        SCOPE..=TREE | NEW_FOLDER..=MORE => page == MENUS,
         NOTICE | RESTORE => false,
         _ => true,
     }

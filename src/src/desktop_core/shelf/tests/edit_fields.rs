@@ -106,10 +106,10 @@ fn choices_respect_locks_orientation_and_alternate_presentation() -> AppResult<(
         assert!(recipe.selected(p.style));
         assert_eq!(p.style.edge, Edge::Right);
     }
-    p.style.reset(Design::Frost);
+    p.style.reset(Design::Day);
     assert_eq!(
         (p.style.tint, p.style.accent),
-        Design::Frost.initial_panel_colors().unwrap()
+        Design::Day.initial_panel_colors().unwrap()
     );
     assert_eq!(p.style.edge, Edge::Right);
     assert_eq!(p.placement.height, wide.width);

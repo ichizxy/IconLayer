@@ -54,11 +54,7 @@ pub(in crate::menu) fn grouped(
     load: &super::Loader<'_>,
 ) -> AppResult<Option<usize>> {
     ensure!(crate::check::isolated());
-    let style = match req.mode {
-        crate::menu::Mode::Builtin => Style::Builtin,
-        crate::menu::Mode::Custom => Style::Custom,
-        _ => return Err("非自绘菜单".into()),
-    };
+    let style = Style::for_mode(req.mode).ok_or("非自绘菜单")?;
     let mut menu = Session::open(req.owner, req.at, rows, style)?.with_loader(load);
     for (depth, &index) in positions.iter().enumerate() {
         ensure!(menu.stack.len() == depth + 1);
@@ -96,7 +92,7 @@ pub(in crate::menu) fn grouped(
     Ok(None)
 }
 
-fn switcher(menu: &mut Session) -> AppResult<()> {
+fn settings_key(menu: &mut Session) -> AppResult<super::input::Flow> {
     let mut original = [0; 256];
     unsafe { GetKeyboardState(&mut original) }.map_err(error)?;
     let mut keys = [0; 256];
@@ -112,8 +108,7 @@ fn switcher(menu: &mut Session) -> AppResult<()> {
         1 | (1 << 29),
     );
     unsafe { SetKeyboardState(&original) }.map_err(error)?;
-    ensure!(result? == Continue(()));
-    Ok(())
+    result
 }
 
 pub(in crate::menu) fn keyboard(
@@ -155,22 +150,22 @@ pub(in crate::menu) fn keyboard(
     ensure!(menu.press_key(&|| true, VK_F5)? == Break(Some(refresh)));
     drop(menu);
     let mut menu = open(&rows)?;
-    switcher(&mut menu)?;
-    ensure!(menu.stack.len() == 3 && menu.stack[0].panel.layout.selected == Some(group));
-    inspect(&menu.stack[1], true)?;
-    inspect(&menu.stack[2], false)?;
-    ensure!(menu.stack[2].panel.rows.len() == 3);
-    for row in menu.stack[2].panel.rows.iter() {
-        ensure!(matches!(
-            list.choices[row.command.unwrap()],
-            Choice::Switch(_)
-        ));
-    }
-    ensure!(menu.press_key(&|| true, VK_ESCAPE)? == Continue(()));
-    // Also preserve the existing in-panel binding.
-    switcher(&mut menu)?;
-    ensure!(menu.stack.len() == 3);
-    ensure!(menu.press_key(&|| true, VK_ESCAPE)? == Continue(()));
+    let settings = list
+        .choices
+        .iter()
+        .position(|c| *c == Choice::Application(Action::Settings))
+        .ok_or("缺少设置命令")?;
+    ensure!(settings_key(&mut menu)? == Break(Some(settings)));
+    drop(menu);
+    let mut menu = open(&rows)?;
+    ensure!(menu.press_key(&|| true, VK_END)? == Continue(()));
+    ensure!(menu.press_key(&|| true, VK_RIGHT)? == Continue(()) && menu.stack.len() == 2);
+    inspect(&menu.stack[1], false)?;
+    ensure!(settings_key(&mut menu)? == Break(Some(settings)));
+    drop(menu);
+    let mut menu = open(&rows)?;
+    ensure!(menu.press_key(&|| true, VK_END)? == Continue(()));
+    ensure!(menu.press_key(&|| true, VK_RIGHT)? == Continue(()));
     ensure!(menu.press_key(&|| true, VK_F5)? == Break(Some(refresh)));
     drop(menu);
     for disable_parent in [true, false] {
@@ -181,13 +176,13 @@ pub(in crate::menu) fn keyboard(
             }
         }
         let mut menu = open(&rows)?;
-        switcher(&mut menu)?;
+        ensure!(settings_key(&mut menu)? == Continue(()));
         ensure!(menu.stack.len() == 1);
         ensure!(menu.press_key(&|| true, VK_F5)? == Continue(()));
         ensure!(menu.press_key(&|| true, VK_ESCAPE)? == Break(None));
     }
     println!(
-        "style={style:?} root_F5=refresh root_CtrlAltM=selector current_level=pass disabled=blocked forged_labels=ignored commands=0"
+        "style={style:?} root_F5=refresh root_CtrlAltM=settings current_level=pass disabled=blocked forged_labels=ignored commands=0"
     );
     Ok(())
 }

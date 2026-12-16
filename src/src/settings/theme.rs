@@ -4,7 +4,6 @@ pub(crate) use super::motion::Controls;
 use super::{Design, motion::Indicator};
 use crate::{AppResult, animation::Spring, pixels::Dib, shell::error, text::Font};
 use std::cell::RefCell;
-use ui_core::Family;
 use ui_core::{Colors, Interaction, Role};
 use windows::{
     Win32::{
@@ -47,8 +46,7 @@ impl std::ops::DerefMut for Palette {
     }
 }
 
-/// Both etched and polished surfaces share the same frosted control
-/// layout. This is independent of permission to blur the wallpaper.
+/// Frosted controls do not require wallpaper access.
 pub(super) fn frosted(design: Design) -> bool {
     design
         .resolve(Role::Settings, Interaction::default())
@@ -93,36 +91,26 @@ impl Palette {
             .radius
     }
 
-    // A console's position lamp is brighter than its text ink.
-    fn signal(self, enabled: bool) -> u32 {
-        if !enabled {
-            self.disabled
-        } else if self.design.family() == Family::Deck && !self.contrast {
-            0xf06b12
-        } else {
-            self.accent
-        }
-    }
-
     pub const LIGHT: Self = Self {
-        design: Design::Island,
+        design: Design::Native,
         contrast: false,
         dark: false,
         colors: Colors::LIGHT,
     };
     #[cfg(test)]
     pub const DARK: Self = Self {
-        design: Design::Island,
+        design: Design::Night,
         contrast: false,
         dark: true,
         colors: Colors::DARK,
     };
 
     pub fn new(dark: bool, contrast: bool) -> Self {
-        Self::styled(Design::Island, dark, contrast)
+        Self::styled(Design::Native, dark, contrast)
     }
 
     pub fn styled(design: Design, dark: bool, contrast: bool) -> Self {
+        let dark = design.dark(dark);
         if !contrast {
             let state = Interaction {
                 dark,
@@ -167,6 +155,38 @@ pub(crate) fn rgb(c: u32) -> COLORREF {
 
 pub(super) fn system(index: SYS_COLOR_INDEX) -> u32 {
     unsafe { GetSysColor(index).swap_bytes() >> 8 }
+}
+
+// Windows broadcasts changes to every top-level window. Cache the setting
+// on the UI thread; painting must never query the registry per frame.
+thread_local! {
+    static SYSTEM_DARK: std::cell::Cell<bool> = std::cell::Cell::new(read_system_dark());
+}
+
+fn read_system_dark() -> bool {
+    use windows::{Win32::System::Registry::*, core::w};
+    let mut light = 1u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut light).cast()),
+            Some(&mut 4),
+        )
+        .is_ok()
+            && light == 0
+    }
+}
+
+pub(crate) fn refresh_system_theme() {
+    SYSTEM_DARK.set(read_system_dark());
+}
+
+pub(crate) fn system_dark() -> bool {
+    SYSTEM_DARK.get()
 }
 
 pub(crate) fn high_contrast() -> bool {
@@ -224,10 +244,7 @@ pub(crate) fn inset(r: RECT, n: i32) -> RECT {
     rect(r.left + n, r.top + n, r.right - n, r.bottom - n)
 }
 
-pub(crate) fn mix(a: u32, b: u32, t: u32) -> u32 {
-    let channel = |n: u32| ((((a >> n) & 255) * (255 - t) + ((b >> n) & 255) * t) / 255) << n;
-    channel(0) | channel(8) | channel(16)
-}
+pub(crate) use ui_core::mix_rgb as mix;
 
 // Horizontal inset and fractional coverage of a rounded rectangle's first
 // and last visible pixel on this scanline. Also used for the landscape tiles.

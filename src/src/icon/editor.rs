@@ -11,10 +11,7 @@ use crate::{
     shell::error,
 };
 use std::cell::{Cell, RefCell};
-use ui_core::{
-    Family,
-    crop::{Crop, Drag, Square},
-};
+use ui_core::crop::{Crop, Drag, Square};
 use windows::{
     Win32::{
         Foundation::*,
@@ -245,7 +242,11 @@ impl<'a> Dialog<'a> {
                 prompt: Cell::default(),
                 layout: Cell::new(layout),
                 look: RefCell::new(look),
-                colors: Cell::new(theme::Palette::styled(design, false, contrast)),
+                colors: Cell::new(theme::Palette::styled(
+                    design,
+                    theme::system_dark(),
+                    contrast,
+                )),
                 controls,
                 motion: Motion::new(contrast, design),
                 sheet: RefCell::default(),
@@ -364,23 +365,24 @@ impl<'a> Dialog<'a> {
 
     fn update_caption(&self) {
         let a = self.colors.get();
-        theme::Palette::styled(a.design, a.design.family() == Family::Deck, a.contrast)
-            .caption(self.hwnd);
+        a.caption(self.hwnd);
     }
 
     fn preferences(&self, contrast: bool) {
         let a = self.colors.get();
-        if contrast || a.contrast {
-            self.colors
-                .set(theme::Palette::styled(a.design, false, contrast));
+        theme::refresh_system_theme();
+        if contrast || a.contrast || a.design == Design::Native {
+            self.colors.set(theme::Palette::styled(
+                a.design,
+                theme::system_dark(),
+                contrast,
+            ));
             self.look.borrow().forget_samples();
             // Neither the frozen editor nor its reverse transition should
             // reintroduce a previous system palette.
             self.end_transition();
             self.sheet.take();
-            if contrast != a.contrast {
-                self.update_caption();
-            }
+            self.update_caption();
         }
         self.controls.preferences(contrast);
         self.motion.preferences(contrast);

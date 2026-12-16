@@ -1,10 +1,10 @@
 //! Composite only the footprint of the expanded control. Cache the pixels
 //! behind it at entry and on theme changes, not on each spring sample.
-use super::frame::{center, circle, lerp, phase};
+use super::frame::{center, circle, phase};
 use super::*;
 use crate::settings::theme::{Canvas, inset, mix, rgb};
 use crate::shelf::edit::Choice;
-use ui_core::{Family, scene::Projection};
+use ui_core::scene::Projection;
 
 fn blend(a: u32, b: u32, t: f64) -> u32 {
     mix(a, b, (255. * t.clamp(0., 1.)) as u32)
@@ -222,11 +222,7 @@ impl Surface<'_> {
         } else {
             blend(a.blue, 0, 0.16 * self.hover(TRIGGER))
         };
-        let paper = match a.design.family() {
-            Family::Island if !a.contrast => blend(a.paper, a.active, 0.19),
-            Family::Deck => a.soft,
-            _ => a.paper,
-        };
+        let paper = a.design.palette_style().paper(a.colors, a.contrast);
         if rise > 0. && !self.look.contrast {
             shadow(b, r, corner, px(9), phase(rise, 0., 0.18));
         }
@@ -309,154 +305,66 @@ impl Surface<'_> {
         } else {
             blend(a.border, a.accent, self.hover(id))
         };
-        let ink = match (selected, a.contrast, a.design.family()) {
-            (true, true, Family::Deck | Family::Index) => a.on_blue,
-            (true, _, _) => a.accent,
-            _ => a.ink,
-        };
-        match a.design.family() {
-            Family::Index => {
-                let row = r;
-                let fill = if selected {
-                    a.active
+        let ink = if selected { a.accent } else { a.ink };
+        let aim = self.aim.filter(|&at| self.frame.swatch(at) == Some(id));
+        let mut x = center(r).0;
+        // Fit the ring and the caption between the two focus strokes.
+        let y = r.top + px(23);
+        let mut growth = self.hover(id) * 1.5 - self.press(id) * 2.;
+        if let Some(at) = aim {
+            // Pull each chip towards the finger; only the committed
+            // recipe wears a checkmark.
+            x += (at.x - x) / 8;
+            growth = 1.5;
+            let key = rect(
+                r.left + px(1),
+                r.top - px(2),
+                r.right - px(1),
+                r.bottom + px(5),
+            );
+            b.fill(key, a.blue, px(18));
+        }
+        let ring = selected || self.focused == id;
+        if ring {
+            growth = growth.min(1.);
+        }
+        let size = ((px(16) as f64 + px(1) as f64 * growth) * t).round() as i32;
+        if size < 2 {
+            return;
+        }
+        if ring {
+            let outer = (size + px(4)).min(px(20));
+            b.fill(circle(x, y, outer), outline, outer);
+            b.fill(circle(x, y, outer - px(2)), a.paper, outer - px(2));
+        }
+        let dot = circle(x, y, size);
+        b.panel(dot, recipe.tint, outline, size);
+        let v = (size as f64 * 0.65).round() as i32;
+        b.fill(circle(x, y, v), recipe.accent, v);
+        if selected && t > 0.65 {
+            let check = if recipe.dark { 0x191c26 } else { 0xffffff };
+            label(b, dot, "\u{e73e}", &self.look.icon, check);
+        }
+        if t > 0.55 {
+            label(
+                b,
+                rect(r.left, y + px(19), r.right, y + px(35)),
+                recipe.name,
+                &self.look.caption,
+                if aim.is_some() {
+                    a.on_blue
                 } else {
-                    blend(a.paper, a.hover, self.hover(id))
-                };
-                b.fill(row, fill, px(2));
-                if selected {
-                    b.fill(
-                        RECT {
-                            bottom: row.top + px(2),
-                            ..row
-                        },
-                        a.accent,
-                        0,
-                    );
-                }
-                if t >= 0.65 {
-                    let x = center(row).0;
-                    let y = row.top + px(16);
-                    let size = px(11) - lerp(0, px(2), self.press(id));
-                    b.panel(circle(x, y, size), recipe.tint, a.border, px(2));
-                    b.fill(circle(x, y, size / 2), recipe.accent, px(1));
-                    label(
-                        b,
-                        RECT {
-                            top: y + size,
-                            ..row
-                        },
-                        recipe.name,
-                        &self.look.caption,
-                        ink,
-                    );
-                }
-            }
-            Family::Deck => {
-                let base = r;
-                let depth = lerp(px(3), px(1), self.press(id));
-                let cap = RECT {
-                    top: base.top + px(3) - depth,
-                    bottom: base.bottom - depth,
-                    ..base
-                };
-                if cap.bottom <= cap.top {
-                    return;
-                }
-                let shadow = if a.contrast {
-                    a.border
-                } else {
-                    blend(a.border, 0, 0.28)
-                };
-                b.fill(base, shadow, px(4));
-                b.panel(
-                    cap,
-                    if selected { a.active } else { a.paper },
-                    outline,
-                    px(4),
-                );
-                let x = center(r).0;
-                let y = cap.top + lerp(0, px(18), t);
-                let size = lerp(0, px(12), t);
-                if size > 1 {
-                    b.panel(circle(x, y, size), recipe.tint, outline, px(3));
-                    b.fill(circle(x, y, size * 3 / 4), recipe.accent, size);
-                    if selected && t > 0.85 {
-                        let check = if recipe.dark { 0x191c26 } else { 0xffffff };
-                        label(b, circle(x, y, size), "\u{e73e}", &self.look.icon, check);
-                    }
-                }
-                if t >= 0.85 {
-                    let text = RECT {
-                        top: y + size,
-                        ..cap
-                    };
-                    label(b, text, recipe.name, &self.look.caption, ink);
-                }
-            }
-            Family::Island => {
-                let aim = self.aim.filter(|&at| self.frame.swatch(at) == Some(id));
-                let mut x = center(r).0;
-                // Fit the ring and the caption between the two focus strokes.
-                let y = r.top + px(23);
-                let mut growth = self.hover(id) * 1.5 - self.press(id) * 2.;
-                if let Some(at) = aim {
-                    // Pull each chip towards the finger; only the committed
-                    // recipe wears a checkmark.
-                    x += (at.x - x) / 8;
-                    growth = 1.5;
-                    let key = rect(
-                        r.left + px(1),
-                        r.top - px(2),
-                        r.right - px(1),
-                        r.bottom + px(5),
-                    );
-                    b.fill(key, a.blue, px(18));
-                }
-                let ring = selected || self.focused == id;
-                if ring {
-                    growth = growth.min(1.);
-                }
-                let size = ((px(16) as f64 + px(1) as f64 * growth) * t).round() as i32;
-                if size < 2 {
-                    return;
-                }
-                if ring {
-                    let outer = (size + px(4)).min(px(20));
-                    b.fill(circle(x, y, outer), outline, outer);
-                    b.fill(circle(x, y, outer - px(2)), a.paper, outer - px(2));
-                }
-                let dot = circle(x, y, size);
-                b.panel(dot, recipe.tint, outline, size);
-                let v = (size as f64 * 0.65).round() as i32;
-                b.fill(circle(x, y, v), recipe.accent, v);
-                if selected && t > 0.65 {
-                    let check = if recipe.dark { 0x191c26 } else { 0xffffff };
-                    label(b, dot, "\u{e73e}", &self.look.icon, check);
-                }
-                if t > 0.55 {
-                    label(
-                        b,
-                        rect(r.left, y + px(19), r.right, y + px(35)),
-                        recipe.name,
-                        &self.look.caption,
-                        if aim.is_some() {
-                            a.on_blue
-                        } else {
-                            blend(a.paper, ink, phase(t, 0.55, 1.))
-                        },
-                    );
-                }
-            }
+                    blend(a.paper, ink, phase(t, 0.55, 1.))
+                },
+            );
         }
         if self.focused == id
             && let Some(mut area) = self.frame.bounds(id)
         {
-            if a.design.family() == Family::Island {
-                // Canvas::focus insets by 3 DIP. Use the full projected
-                // height, retaining the horizontal inset between siblings.
-                area.top -= px(3);
-                area.bottom += px(3);
-            }
+            // Canvas::focus insets by 3 DIP. Use the full projected
+            // height, retaining the horizontal inset between siblings.
+            area.top -= px(3);
+            area.bottom += px(3);
             b.focus(area, false);
         }
     }

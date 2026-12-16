@@ -24,7 +24,7 @@ fn export() -> AppResult<()> {
         let root = fixture::fresh_dir("motion")?;
         let _pin = Bound::directory(&root)?.lock_directory()?;
         let designs = if compare {
-            &Design::LEGACY[..]
+            &Design::ALL[..]
         } else {
             &[crate::check::motion_design()?][..]
         };

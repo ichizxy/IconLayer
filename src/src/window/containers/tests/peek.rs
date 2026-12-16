@@ -55,7 +55,7 @@ fn preview(animate: bool) -> AppResult<Window> {
     ws.activate(tab)?;
     ws.move_items(s.desktop.layout_items(), &[0, 1, 2, 3], Some(tab), 0)?;
     s.install_test_shelf(&root, ws, animate)?;
-    s.desktop.board.set_design(crate::settings::Design::Island);
+    s.desktop.board.set_design(crate::settings::Design::Day);
     drop(s);
     hover(&app);
     Ok(app)

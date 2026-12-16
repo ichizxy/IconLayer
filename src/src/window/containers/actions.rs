@@ -24,7 +24,7 @@ impl Surface {
             revision: s.revision,
             generation: s.generation,
             board: s.desktop.board.revision(),
-            mode: self.menu_mode.get(),
+            mode: self.settings.mode(),
         }
     }
 
@@ -39,7 +39,7 @@ impl Surface {
             || !s.desktop.board.enabled()
             || s.generation != ctx.generation
             || s.desktop.board.revision() != ctx.board
-            || self.menu_mode.get() != ctx.mode
+            || self.settings.mode() != ctx.mode
             || s.revision != ctx.revision
             || self.activity.closed()
         {

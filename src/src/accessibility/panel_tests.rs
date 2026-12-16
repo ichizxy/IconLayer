@@ -76,7 +76,7 @@ fn shelf_controls_preserve_icon_contract_and_revoke_hidden_nodes() -> AppResult<
             }],
             false,
         )?;
-        app.menu_mode.set(menu::Mode::Builtin);
+        app.start_theme(menu::Mode::Builtin);
         unsafe {
             let _ = ShowWindow(app.hwnd, SW_SHOWNORMAL);
             if !IsWindowVisible(app.hwnd).as_bool() {

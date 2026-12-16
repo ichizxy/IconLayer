@@ -363,7 +363,9 @@ impl Preview {
                     self.schedule();
                     self.invalidate();
                 }
-                WM_DPICHANGED | WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_SYSCOLORCHANGE => {
+                WM_DPICHANGED | WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_SYSCOLORCHANGE
+                | WM_THEMECHANGED => {
+                    crate::settings::theme::refresh_system_theme();
                     let (dpi, suggested) = if msg == WM_DPICHANGED && l.0 != 0 {
                         ((w.0 & 0xffff) as u32, *(l.0 as *const RECT))
                     } else {

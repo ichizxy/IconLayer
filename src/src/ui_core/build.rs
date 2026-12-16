@@ -10,21 +10,17 @@ fn identifier(name: &str) -> bool {
 fn main() {
     println!("cargo:rerun-if-changed=designs.tsv");
     let mut rows = include_str!("designs.tsv").lines();
-    assert_eq!(
-        rows.next(),
-        Some("variant\tid\tlabel\tfamily\twallpaper_blur\tlegacy")
-    );
+    assert_eq!(rows.next(), Some("variant\tid\tlabel\twallpaper_blur"));
     let mut variants = Vec::<&str>::new();
     let mut ids = Vec::new();
     let mut all = Vec::new();
-    let mut legacy = Vec::new();
     let mut arms = String::new();
     for row in rows {
         let fields = row.split('\t').collect::<Vec<_>>();
-        let &[variant, id, label, family, blur, compare] = fields.as_slice() else {
-            panic!("Expected six fields in designs.tsv: {row}");
+        let &[variant, id, label, blur] = fields.as_slice() else {
+            panic!("Expected four fields in designs.tsv: {row}");
         };
-        assert!(identifier(variant) && identifier(family), "{row}");
+        assert!(identifier(variant), "{row}");
         assert!(
             !variants
                 .iter()
@@ -43,19 +39,13 @@ fn main() {
         ids.push(id);
         variants.push(variant);
         all.push(format!("Self::{variant}"));
-        if compare
-            .parse::<bool>()
-            .expect("legacy must be true or false")
-        {
-            legacy.push(format!("Self::{variant}"));
-        }
         let blur = blur
             .parse::<bool>()
             .expect("wallpaper_blur must be true or false");
         writeln!(
             arms,
             "Self::{variant} => Registration {{
-                id: {id:?}, label: {label:?}, family: Family::{family},
+                id: {id:?}, label: {label:?},
                 capabilities: Capabilities {{ wallpaper_blur: {blur} }},
             }},"
         )
@@ -66,7 +56,6 @@ fn main() {
         pub enum Design {{ {} }}
         impl Design {{
             pub const ALL: [Self; {}] = [{}];
-            pub const LEGACY: [Self; 3] = [{}];
             fn registration(self) -> Registration {{
                 match self {{ {arms} }}
             }}
@@ -74,7 +63,6 @@ fn main() {
         variants.join(", "),
         all.len(),
         all.join(", "),
-        legacy.join(", "),
     );
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("designs.rs"), code).unwrap();

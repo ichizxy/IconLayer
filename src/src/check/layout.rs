@@ -152,7 +152,7 @@ fn validate(p: &Probe) -> AppResult<()> {
     Ok(())
 }
 fn menu(p: &Probe, mode: Mode, name: &str, action: &'static str) -> AppResult<()> {
-    p.window.menu_mode.set(mode);
+    p.window.start_theme(mode);
     probe::drive(p.dir, &format!("menu-{name}"), Some(action), None, || {
         p.right(None, false)
     })?;
@@ -280,7 +280,7 @@ fn interactive(p: &Probe, dir: &Path) -> AppResult<()> {
         },
     )?;
     case(p, "shown", "native blank-space menu restores icons", || {
-        p.window.menu_mode.set(Mode::Native);
+        p.window.start_theme(Mode::Native);
         let plan = integration::Plan {
             mode: Mode::Native,
             native: true,

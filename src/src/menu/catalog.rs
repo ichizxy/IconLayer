@@ -24,7 +24,6 @@ pub(super) enum Choice {
     Application(Action),
     System,
     Compatible,
-    Switch(Mode),
 }
 
 impl Choice {
@@ -35,7 +34,6 @@ impl Choice {
             Self::OpenWith => "openas",
             Self::Compatible => "compatibility",
             Self::System => "system",
-            Self::Switch(mode) => mode.name(),
             Self::Application(action) => action.tag(),
         }
     }
@@ -203,6 +201,7 @@ impl Catalog {
                 Choice::Application(Action::Refresh | Action::Layout(_) | Action::File(_)) => {
                     shortcut(choice.tag())
                 }
+                Choice::Application(Action::Settings) => shortcuts::SETTINGS.key,
                 Choice::Native { verb, .. } => shortcut(verb),
                 _ => "",
             },
@@ -236,20 +235,9 @@ impl Catalog {
         group("快速新建(&W)", "\u{e710}", items)
     }
 
-    pub(super) fn management(&mut self, current: Mode, mut items: Vec<Row>, system: bool) -> Row {
+    pub(super) fn management(&mut self, mut items: Vec<Row>, system: bool) -> Row {
         separator(&mut items);
-        let modes = Mode::ALL
-            .into_iter()
-            .map(|mode| {
-                let mut row = self.row(&mode::menu_label(mode), "", Choice::Switch(mode));
-                row.checked = mode == current;
-                row
-            })
-            .collect();
-        let mut selector = group(shortcuts::MODE.title, "\u{e790}", modes);
-        selector.accelerator = shortcuts::MODE.key;
-        items.push(selector);
-        items.push(self.app("设置(&S)", "\u{e713}", Action::Settings));
+        items.push(self.app(shortcuts::SETTINGS.title, "\u{e713}", Action::Settings));
         if system {
             separator(&mut items);
             items.push(self.row("完整原生菜单(&Y)", "\u{e8a9}", Choice::System));

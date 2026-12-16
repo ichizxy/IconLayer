@@ -168,17 +168,7 @@ pub fn encode(prefs: &Preferences) -> AppResult<String> {
         LabelStyle::Light => text.push_str("labels light\n"),
         LabelStyle::Dark => text.push_str("labels dark\n"),
     }
-    match prefs.material {
-        MenuMaterial::Default => {}
-        MenuMaterial::Cloud => text.push_str("material cloud\n"),
-        MenuMaterial::Acrylic => text.push_str("material acrylic\n"),
-        MenuMaterial::Glass => text.push_str("material glass\n"),
-    }
-    // v1 used absence for Island. Keep its encoding and capacity unchanged.
-    if prefs.design != Design::Island {
-        text.push_str(&format!("design {}\n", prefs.design.id()));
-    }
-    // Keep the opt-in even when another design temporarily hides its switch.
+    // Keep the opt-in when the native theme hides the switch.
     if prefs.wallpaper_blur {
         text.push_str("wallpaper-blur\n");
     }
@@ -239,17 +229,24 @@ pub fn decode(text: &str) -> AppResult<Preferences> {
         Some("labels dark") => LabelStyle::Dark,
         _ => return Err(INVALID.into()),
     };
-    let material = match lines.next_if(|s| s.starts_with("material ")) {
-        None => MenuMaterial::Default,
-        Some("material cloud") => MenuMaterial::Cloud,
-        Some("material acrylic") => MenuMaterial::Acrylic,
-        Some("material glass") => MenuMaterial::Glass,
-        _ => return Err(INVALID.into()),
-    };
-    let design = match lines.next_if(|s| s.starts_with("design ")) {
-        None => Design::Island,
-        Some(line) => Design::from_id(&line["design ".len()..]).ok_or(INVALID)?,
-    };
+    // Legacy v1 pickers: validate once at their original positions but
+    // never override mode or write these records back on the next edit.
+    if let Some(line) = lines.next_if(|s| s.starts_with("material "))
+        && !matches!(
+            line,
+            "material cloud" | "material acrylic" | "material glass"
+        )
+    {
+        return Err(INVALID.into());
+    }
+    if let Some(line) = lines.next_if(|s| s.starts_with("design "))
+        && !matches!(
+            line,
+            "design island" | "design deck" | "design index" | "design frost" | "design liquid"
+        )
+    {
+        return Err(INVALID.into());
+    }
     let wallpaper_blur = lines.next_if_eq(&"wallpaper-blur").is_some();
     let show_labels = lines.next_if_eq(&"labels-hidden").is_none();
     let family = lines
@@ -279,8 +276,6 @@ pub fn decode(text: &str) -> AppResult<Preferences> {
     }
     let prefs = Preferences {
         mode,
-        material,
-        design,
         wallpaper_blur,
         size,
         label_style,

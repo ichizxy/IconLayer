@@ -908,7 +908,8 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 return LRESULT(0);
             }
             match msg {
-                WM_SETTINGCHANGE => {
+                WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                    theme::refresh_system_theme();
                     let contrast = theme::high_contrast();
                     d.motion.preferences(contrast || d.zero_duration.get());
                     d.caption.request_frame(hwnd, &d.motion);

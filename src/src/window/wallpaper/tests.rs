@@ -17,7 +17,7 @@ impl Surface {
     pub(crate) fn test_frost(&self) -> AppResult<()> {
         assert!(!self.wallpaper.active() && check::isolated());
         let mut prefs = self.settings.current();
-        prefs.design = Design::Frost;
+        prefs.mode = desktop_settings::Mode::Builtin;
         prefs.wallpaper_blur = true;
         self.settings.commit(prefs)?;
         assert!(self.settings.wallpaper_blur());
@@ -75,7 +75,7 @@ fn latest_only_glass_damage_reaches_the_layer_and_restores_on_loss() -> AppResul
         style.auto_collapse = true;
         style.delay_ms = 5000;
         state.install_test_shelf(&root, ws, false)?;
-        state.desktop.board.set_design(Design::Frost);
+        state.desktop.board.set_design(Design::Day);
         state.desktop.sync_board();
         state.canvas.contrast = None;
         let pane = state.desktop.board.frames()[0].bounds;

@@ -218,7 +218,7 @@ impl Ui<'_> {
         cmd: Command,
         id: Option<usize>,
     ) -> AppResult<()> {
-        self.p.window.menu_mode.set(mode);
+        self.p.window.start_theme(mode);
         let right = || self.p.right(id, false);
         let native = || {
             probe::exercise(
@@ -260,7 +260,7 @@ impl Ui<'_> {
         enabled: bool,
         edit: Option<&str>,
     ) -> AppResult<()> {
-        self.p.window.menu_mode.set(mode);
+        self.p.window.start_theme(mode);
         TRACE.with_borrow_mut(|t| t.as_mut().unwrap().menu_key = Some(cmd));
         let tag = match cmd {
             Undo => "undo",
@@ -439,7 +439,7 @@ impl Ui<'_> {
                     prior.valid()
                         && p.window.state.borrow().bind(self.id(&b)?).version == prior.version
                 );
-                p.window.menu_mode.set(Mode::Custom);
+                p.window.start_theme(Mode::Custom);
                 probe::drive(p.dir, "forgotten-undo", None, None, || p.right(None, false))?;
                 verify!(
                     TRACE.with_borrow(|t| t.as_ref().and_then(|t| t.undo_available)) == Some(false)
@@ -460,7 +460,7 @@ impl Ui<'_> {
             &[],
             None,
             || {
-                p.window.menu_mode.set(Mode::Native);
+                p.window.start_theme(Mode::Native);
                 for (fallback, name) in [(false, "empty-view"), (true, "empty-folder")] {
                     TRACE.with_borrow_mut(|t| t.as_mut().unwrap().force_folder = fallback);
                     probe::exercise(p.window.hwnd, p.dir, name, probe::Action::Cancel, || {
@@ -568,7 +568,7 @@ impl Ui<'_> {
             &[],
             None,
             || {
-                p.window.menu_mode.set(Mode::Native);
+                p.window.start_theme(Mode::Native);
                 probe::exercise(
                     p.window.hwnd,
                     p.dir,
@@ -580,7 +580,7 @@ impl Ui<'_> {
                     (Mode::Builtin, "single-builtin"),
                     (Mode::Custom, "single-custom"),
                 ] {
-                    p.window.menu_mode.set(mode);
+                    p.window.start_theme(mode);
                     TRACE.with_borrow_mut(|t| {
                         let t = t.as_mut().unwrap();
                         t.paste_enabled = Some(false);
@@ -930,7 +930,7 @@ impl Ui<'_> {
                 verify!(p.window.state.borrow().canvas.cut.is_empty());
                 self.key(VK_F5, &[])?;
                 verify!(p.selected().is_empty());
-                p.window.menu_mode.set(Mode::Custom);
+                p.window.start_theme(Mode::Custom);
                 probe::drive(p.dir, "stale-paste-disabled", None, None, || {
                     p.right(None, false)
                 })?;

@@ -341,7 +341,6 @@ impl Cache {
         if let Some(mut viewport) = f.viewport().and_then(|r| layer.clipped(r)) {
             let layer = &mut viewport;
             let content = layer.clip();
-            design::grid(layer, f, colors);
             if colors.glass.is_some() {
                 frost::lens(layer, f, colors);
             }
@@ -409,7 +408,7 @@ impl Content<'_> {
         };
         let focus = f.focused && scene.focused;
         let mark = f.selected || f.hot || focus;
-        let (icon, label) = design::cell(out, panel, colors, slot, alpha, mark);
+        let (icon, label) = (slot.icon, slot.label);
         if colors.glass.is_some() && (mark || scene.panels.pressed == Some(slot.id)) {
             let pressed = scene.panels.pressed == Some(slot.id);
             frost::mark(out, panel, colors, slot, f.selected, focus, pressed);

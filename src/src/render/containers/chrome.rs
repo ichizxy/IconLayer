@@ -1,7 +1,6 @@
 use super::*;
 use surface::ring;
 use typography::Cache;
-use ui_core::Family;
 
 fn center(r: Rect) -> (i32, i32) {
     (r.left + w(r) / 2, r.top + h(r) / 2)
@@ -41,11 +40,7 @@ fn button(out: &mut Paint<'_>, f: &PanelFrame, c: Palette, r: Rect, part: Part) 
     let scale = (f.dpi as f32 / 96.).min(w(r) as f32 / 18.);
     if hot {
         let bg = c.high.map_or(fade(c.ink, 35), |hc| hc.highlight);
-        let radius = if f.design.family() == Family::Island {
-            w(r) / 2
-        } else {
-            design::radius(f)
-        };
+        let radius = w(r) / 2;
         round(out, inset(r, dp(f.dpi, 2)), radius, bg);
     }
     let color = if hot {
@@ -108,16 +103,6 @@ fn title_area(
         r.left += d(20);
     } else if w(r) >= d(64) {
         match f.style.header {
-            Header::Pill if f.design.family() == Family::Index => {
-                design::bookmark(out, r.left + d(4), y - d(8), d(10), d(16), color);
-                r.left += d(21);
-            }
-            Header::Pill if f.design.family() == Family::Deck => {
-                let led = rect(r.left + d(4), y - d(6), d(12), d(12));
-                let on = fade(c.accent, alpha * (255 - u32::from(f.paint.closed)) / 255);
-                ring(out, led, d(6), on, color, d(2));
-                r.left += d(21);
-            }
             Header::Pill if c.glass.is_some() => {
                 // Two overlapping leaves echo the tab and its raised face.
                 let back = rect(r.left + d(3), y - d(7), d(13), d(11));
@@ -217,8 +202,6 @@ fn tabs(
             round(out, r, h(r) / 2, high.highlight);
         } else if c.glass.is_some() && pill {
             frost::indicator(out, f, c, r, alpha);
-        } else if f.design.family() != Family::Island {
-            design::tabs(out, f, c, alpha, r);
         } else if pill {
             let base = if c.dark { 0xff191e2b } else { 0xffffffff };
             let glow = fade(c.accent, if c.dark { 76 } else { 26 });
@@ -252,17 +235,7 @@ fn tabs(
         if !active && f.hot == Some(Part::Tab(tab.id)) {
             round(out, r, design::radius(f), fade(c.ink, 22));
         }
-        let index = f.design.family() == Family::Index && c.high.is_none();
-        let deck = f.design.family() == Family::Deck && c.high.is_none();
-        let metered = deck && design::metered_tab(f);
-        if index {
-            r.left += if w(r) > d(48) { d(20) } else { d(3) };
-        } else if deck && !metered && w(r) >= d(78) {
-            r.left += d(14);
-        }
-        if metered {
-            r.bottom -= d(5);
-        } else if !pill && c.high.is_none() {
+        if !pill && c.high.is_none() {
             r.bottom -= d(2);
         }
         let ink = if active {
@@ -272,9 +245,6 @@ fn tabs(
             c.secondary
         };
         let mut ty = Type::new(d(13), c.text(ink));
-        if index {
-            ty.center = 0;
-        }
         ty.strong = active;
         ty.alpha = if active { 255 } else { alpha };
         if active && let Some((to, t)) = caption {
@@ -287,7 +257,7 @@ fn tabs(
                 top: mix(r.top, to.top),
                 bottom: mix(r.bottom, to.bottom),
             };
-            ty.center = if index { 0 } else { 255 - t };
+            ty.center = 255 - t;
             ty.px = mix(d(13), d(14));
             if t >= 128 {
                 ty.ink = c.text(c.ink);

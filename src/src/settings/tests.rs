@@ -6,24 +6,20 @@ mod grouping;
 const KEY: &str = "k0123456789abcdef";
 
 #[test]
-fn stable_theme_ids_and_first_run_are_independent_of_legacy_defaults() {
-    assert_eq!(Design::LEGACY.map(Design::id), ["island", "deck", "index"]);
-    assert_eq!(
-        Design::ALL.map(Design::id),
-        ["island", "deck", "index", "frost", "liquid"]
-    );
-    for design in Design::ALL {
-        assert_eq!(Design::from_id(design.id()), Some(design));
+fn one_theme_choice_drives_storage_and_rendering() {
+    use menu::Mode;
+    assert_eq!(Mode::ALL.map(Mode::design), Design::ALL);
+    assert_eq!(Mode::ALL.map(Mode::label), ["白天", "黑夜", "原生"]);
+    for mode in Mode::ALL {
         assert_eq!(
-            design.capabilities().wallpaper_blur,
-            design == Design::Frost
+            mode.design().capabilities().wallpaper_blur,
+            mode != Mode::Native
         );
     }
-    assert_eq!(Design::Frost.label(), "霜璃");
-    assert_eq!(Design::Liquid.label(), "液态");
-    assert_eq!(Design::Liquid.family(), ui_core::Family::Island);
-    assert_eq!(Design::default(), Design::Island);
-    assert_eq!(Session::new(false, true).current().design, Design::Frost);
+    assert_eq!(
+        Session::new(false, true).current().mode.design(),
+        Design::Day
+    );
 }
 
 #[test]
@@ -69,47 +65,32 @@ fn popup_context_is_scoped_to_its_owner_and_latest_query() {
 }
 
 #[test]
-fn design_is_scoped_and_unknown_or_duplicate_designs_are_not_replaced() -> AppResult<()> {
+fn invalid_legacy_records_are_preserved() -> AppResult<()> {
     crate::check::isolate();
     let root = crate::fixture::fresh_dir("settings-design")?;
     let open = || Session::fixture(root.clone());
-    let deck = open();
-    let index = Session::new(false, true);
-    deck.commit(Preferences {
-        design: Design::Deck,
-        material: MenuMaterial::Glass,
+    let night = open();
+    let day = Session::new(false, true);
+    night.commit(Preferences {
         mode: menu::Mode::Custom,
-        ..deck.current()
+        ..night.current()
     })?;
-    index.commit(Preferences {
-        design: Design::Index,
-        ..index.current()
-    })?;
-    assert_eq!(open().current(), deck.current());
-    deck.in_menu(|| {
-        assert_eq!(menu_design(), Design::Deck);
-        assert_eq!(menu_material(), MenuMaterial::Glass);
-        index.in_menu(|| {
-            assert_eq!(menu_design(), Design::Index);
-            assert_eq!(menu_material(), MenuMaterial::Default);
-        });
-        assert_eq!(menu_design(), Design::Deck);
-    });
-    assert_eq!(menu_design(), Design::Island);
-
+    assert_eq!(open().current(), night.current());
     let path = root.join("IconLayer/settings.txt");
     let valid = fs::read_to_string(&path).unwrap();
-    assert!(valid.ends_with("design deck\n"));
+    assert!(valid.contains("\nmode night\n") && !valid.contains("design "));
     for invalid in [
+        "material unknown",
+        "material acrylic\nmaterial glass",
         "design future",
         "design deck\ndesign index",
         "design deck\ndesign deck",
     ] {
-        let corrupt = valid.replace("design deck", invalid);
+        let corrupt = format!("{valid}{invalid}\n");
         fs::write(&path, &corrupt).unwrap();
-        for session in [&deck, &open()] {
+        for session in [&night, &open()] {
             let before = session.current();
-            assert!(session.commit(index.current()).is_err());
+            assert!(session.commit(day.current()).is_err());
             assert_eq!(session.current(), before);
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
@@ -127,7 +108,6 @@ fn settings_are_lazy_private_atomic_and_reopened_without_paths() -> AppResult<()
     let first = open();
     let stale = open();
     assert_eq!(first.current().mode, menu::Mode::Builtin);
-    assert_eq!(first.current().design, Design::Frost);
     assert!(!first.current().checkboxes && first.current().badges);
     assert!(!path.parent().unwrap().exists());
     let item = MenuEntry {
@@ -141,7 +121,6 @@ fn settings_are_lazy_private_atomic_and_reopened_without_paths() -> AppResult<()
     assert!(!path.parent().unwrap().exists());
     let mut prefs = Preferences {
         mode: menu::Mode::Custom,
-        material: MenuMaterial::Cloud,
         size: Some(IconSize::Large),
         badges: false,
         ..first.current()
@@ -150,21 +129,17 @@ fn settings_are_lazy_private_atomic_and_reopened_without_paths() -> AppResult<()
     first.commit(prefs.clone())?;
     let disk = fs::read_to_string(&path).unwrap();
     assert!(!disk.contains("private") && !disk.contains("Sensitive"));
-    assert!(disk.lines().any(|line| line == "design frost"));
+    assert!(disk.lines().any(|line| line == "mode night"));
     assert!(stale.commit(Preferences::default()).is_err());
     assert_eq!(open().current(), prefs);
     first.in_menu(|| {
-        assert_eq!(menu_material(), MenuMaterial::Cloud);
         assert!(hidden(item.scope, KEY));
         assert!(!hidden(MenuScope::Multiple, KEY));
         stale.in_menu(|| {
-            assert_eq!(menu_material(), MenuMaterial::Default);
             assert!(!hidden(item.scope, KEY));
         });
-        assert_eq!(menu_material(), MenuMaterial::Cloud);
         assert!(hidden(item.scope, KEY));
     });
-    assert_eq!(menu_material(), MenuMaterial::Default);
     assert!(!hidden(item.scope, KEY));
     let reopened = open();
     let label = || {

@@ -119,7 +119,7 @@ pub(super) fn open(
     id: PanelId,
     compact: bool,
 ) -> AppResult<Box<Dialog>> {
-    open_with(owner, w, id, compact, Design::Island)
+    open_with(owner, w, id, compact, Design::Native)
 }
 
 pub(super) fn open_with(
@@ -161,7 +161,7 @@ fn measure_frost_motion() -> AppResult<()> {
             x: (work.left + work.right) / 2,
             y: (work.top + work.bottom) / 2,
         };
-        let pos = Position::on(Design::Frost, output.dpi, work, anchor, None)?;
+        let pos = Position::on(Design::Day, output.dpi, work, anchor, None)?;
         let (w, id) = fixture()?;
         let d = Dialog::open(owner, pos, &w, id, vec![("first".into(), "样本".into())])?;
         send(d.child(PAGE + 1), BM_CLICK, 0, 0);
@@ -638,7 +638,7 @@ fn private_window() -> AppResult<()> {
             POINT { x: 80, y: 80 },
             &workspace,
             panel,
-            Design::Island,
+            Design::Native,
             &mut |_| Err("宿主关闭后不应预览".into()),
         )?;
         assert!(answer.is_none() && !IsWindow(Some(owner)).as_bool());
@@ -650,7 +650,7 @@ fn private_window() -> AppResult<()> {
 fn frost_local_colors_reset_and_explicit_swatches() -> AppResult<()> {
     isolated(|owner| {
         let (w, id) = fixture()?;
-        let d = open_with(owner, &w, id, false, Design::Frost)?;
+        let d = open_with(owner, &w, id, false, Design::Day)?;
         let click = |key| send(d.child(key), BM_CLICK, 0, 0);
         let colors = || {
             let s = d.current().panel(id).unwrap().style;
@@ -659,7 +659,7 @@ fn frost_local_colors_reset_and_explicit_swatches() -> AppResult<()> {
         click(PAGE + 1);
         assert_eq!(colors(), (0xe9f2ff, 0x326be8));
         click(RESET);
-        let theme = Design::Frost.colors(false);
+        let theme = Design::Day.colors(false);
         assert_eq!(colors(), (theme.soft, theme.accent));
         capture(&d, "frost-defaults")?;
         click(TINT + 1);
@@ -673,18 +673,18 @@ fn frost_local_colors_reset_and_explicit_swatches() -> AppResult<()> {
         post(d.child(SAVE), BM_CLICK, 0, 0)?;
         let saved = d.run(owner, &mut |_| Ok(()))?.unwrap();
         drop(d);
-        let d = open_with(owner, &saved, id, false, Design::Frost)?;
+        let d = open_with(owner, &saved, id, false, Design::Day)?;
         send(d.child(PAGE + 1), BM_CLICK, 0, 0);
         assert_eq!(read(d.child(TINT)), "#E9F2FE");
         assert_eq!(read(d.child(ACCENT)), "#326BE8");
         drop(d);
 
-        let d = open_with(owner, &saved, id, false, Design::Liquid)?;
+        let d = open_with(owner, &saved, id, false, Design::Night)?;
         assert_eq!(*d.current(), saved);
         send(d.child(PAGE + 1), BM_CLICK, 0, 0);
         send(d.child(RESET), BM_CLICK, 0, 0);
         let local = d.current().panel(id).unwrap().style;
-        let colors = Design::Liquid.colors(false);
+        let colors = Design::Night.colors(false);
         assert_eq!((local.tint, local.accent), (colors.soft, colors.accent));
         capture(&d, "liquid-defaults")?;
         post(d.child(CANCEL), BM_CLICK, 0, 0)?;
@@ -701,7 +701,7 @@ fn frost_window() -> AppResult<()> {
     isolated(|owner| {
         let (mut w, id) = fixture()?;
         w.convert(id, Layout::Dock)?;
-        let d = open_with(owner, &w, id, false, Design::Frost)?;
+        let d = open_with(owner, &w, id, false, Design::Day)?;
         assert_eq!(read(d.hwnd), "Dock 设置");
         let close = d.child(frame::CLOSE);
         assert_eq!(read(close), "关闭");
@@ -754,7 +754,7 @@ fn frost_window() -> AppResult<()> {
             .unwrap();
         assert_eq!(seen, [value]);
         drop(d);
-        let d = open_with(owner, &saved, id, true, Design::Frost)?;
+        let d = open_with(owner, &saved, id, true, Design::Day)?;
         send(d.child(PAGE + 1), BM_CLICK, 0, 0);
         assert_eq!(read(d.child(ALPHA)), value.to_string());
         assert_eq!(send(d.child(ALPHA + TRACK), GET_POS, 0, 0), value as isize);

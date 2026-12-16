@@ -367,7 +367,7 @@ fn show_private(app: &Window) {
         }
         let _ = SetFocus(Some(app.hwnd));
     }
-    app.menu_mode.set(menu::Mode::Builtin);
+    app.start_theme(menu::Mode::Builtin);
 }
 
 #[test]
@@ -502,13 +502,13 @@ fn cancel_menu(app: &Window, open: impl FnOnce()) -> AppResult<()> {
 }
 
 #[test]
-fn frost_local_colors_initialized_only_on_creation() -> AppResult<()> {
+fn night_local_colors_initialized_only_on_creation() -> AppResult<()> {
     check::menus::process::private_test(|| {
         use ui_core::Design;
         let root = fixture::fresh_dir("host-colors")?;
         let app = Window::new(vec![item(&root)?], false)?;
         let at = screen(app.hwnd, Point { x: 240, y: 96 })?;
-        let theme = Design::Frost.colors(false);
+        let theme = Design::Night.colors(true);
         let verify = |ws: &Workspace| {
             assert_eq!(ws.panels.len(), 2);
             for panel in &ws.panels {
@@ -518,7 +518,7 @@ fn frost_local_colors_initialized_only_on_creation() -> AppResult<()> {
         };
         {
             let mut s = app.state.borrow_mut();
-            s.desktop.board.set_design(Design::Frost);
+            s.desktop.board.set_design(Design::Night);
             verify(&placement::first_run(&s.desktop, &s.layout.monitors)?);
             s.install_test_shelf(&root, Workspace::default(), false)?;
         }
@@ -528,7 +528,7 @@ fn frost_local_colors_initialized_only_on_creation() -> AppResult<()> {
         let stored = Store::isolated(&root)?;
         verify(stored.record().unwrap());
         let mut s = app.state.borrow_mut();
-        s.desktop.board.set_design(Design::Island);
+        s.desktop.board.set_design(Design::Day);
         assert_eq!(s.desktop.board.workspace(), stored.record().unwrap());
         Ok(())
     })

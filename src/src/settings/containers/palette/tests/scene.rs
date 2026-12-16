@@ -118,7 +118,7 @@ fn clipped_pixels_match_interaction() -> AppResult<()> {
 fn keyboard_cue_changes_pixels_not_focus_or_hit_target() -> AppResult<()> {
     isolated(|owner| {
         let (w, id) = fixture()?;
-        for design in [Design::Deck, Design::Frost] {
+        for design in [Design::Night, Design::Day] {
             let d = open_with(owner, &w, id, false, design)?;
             manual(&d, false);
             keyboard_cues(&d, false);
@@ -183,10 +183,10 @@ fn keyboard_cue_changes_pixels_not_focus_or_hit_target() -> AppResult<()> {
 }
 
 #[test]
-fn island_focus_clears_ring_and_caption() -> AppResult<()> {
+fn chip_focus_clears_ring_and_caption() -> AppResult<()> {
     isolated(|owner| {
         let (w, id) = fixture()?;
-        for design in [Design::Frost, Design::Island] {
+        for design in [Design::Day, Design::Native] {
             for compact in [false, true] {
                 let d = open_with(owner, &w, id, compact, design)?;
                 manual(&d, false);
@@ -249,7 +249,7 @@ fn island_focus_clears_ring_and_caption() -> AppResult<()> {
 fn reverse_with_a_visible_rail() -> AppResult<()> {
     isolated(|owner| {
         let (w, id) = fixture()?;
-        let d = open_with(owner, &w, id, false, Design::Frost)?;
+        let d = open_with(owner, &w, id, false, Design::Day)?;
         manual(&d, true);
         click(&d, TRIGGER);
         step(&d, 700_000)?;
@@ -283,10 +283,10 @@ fn native_projection() -> AppResult<()> {
             let checked = |suffix: &str| -> AppResult<()> {
                 check(&d)?;
                 assert_eq!(trigger, d.quick(TRIGGER));
-                if design == Design::Frost {
+                if design == Design::Day {
                     let f = d.palette.presented.get();
                     println!(
-                        "Frost {suffix}: face={:?} radius={} trigger={:?} swatch={:?} rail={:?}",
+                        "Day {suffix}: face={:?} radius={} trigger={:?} swatch={:?} rail={:?}",
                         f.face.bounds,
                         f.face.radius,
                         f.bounds(TRIGGER),

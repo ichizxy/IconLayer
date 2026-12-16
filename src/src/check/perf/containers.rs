@@ -486,7 +486,7 @@ fn exercise(adaptive: bool, study: Study) -> AppResult<()> {
         Study::Motion => crate::check::motion_design()?,
         Study::Glass => {
             p.window.test_frost()?;
-            ui_core::Design::Frost
+            ui_core::Design::Day
         }
     };
     let ([a, b, d], blank) = install(&p, adaptive, count, design)?;

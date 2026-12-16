@@ -3,7 +3,7 @@ use super::{
     ids::*,
     schema::{Input, PAGES, Row, swatches},
 };
-use ui_core::{Design, Family, Interaction, Rect, Role};
+use ui_core::{Design, Interaction, Rect, Role};
 
 const MIN_CLIENT: i32 = 390;
 const COMPACT_WIDTH: i32 = 455;
@@ -72,12 +72,7 @@ impl Metrics {
             .resolve(Role::Settings, Interaction::default())
             .material
             .is_glass();
-        let (max_w, max_h) = match design.family() {
-            _ if glass => (672, 516),
-            Family::Island => (544, 530),
-            Family::Deck => (632, 516),
-            Family::Index => (636, 442),
-        };
+        let (max_w, max_h) = if glass { (672, 516) } else { (544, 530) };
         let w = (width * 96 / dpi).min(max_w);
         Self {
             design,
@@ -85,7 +80,7 @@ impl Metrics {
             w,
             h: (height * 96 / dpi).min(max_h),
             header,
-            side: (glass || design.family() == Family::Index) && w >= 560,
+            side: glass && w >= 560,
         }
     }
 
@@ -123,16 +118,11 @@ impl Metrics {
         if self.side { 152 } else { 0 }
     }
 
-    pub fn channels(self) -> bool {
-        self.design.family() == Family::Deck && self.w >= 600 && self.h >= 484
-    }
-
     fn margin(self) -> i32 {
-        match self.design.family() {
-            _ if self.side => 14,
-            Family::Island if self.w >= COMPACT_WIDTH => 24,
-            Family::Deck if self.w >= COMPACT_WIDTH => 18,
-            _ => 14,
+        if !self.side && self.w >= COMPACT_WIDTH {
+            24
+        } else {
+            14
         }
     }
 
@@ -199,23 +189,6 @@ impl Metrics {
         }
     }
 
-    fn channel(self, cell: Dip, input: Input) -> Slot {
-        let (l, r) = (cell.left + 12, cell.right - 12);
-        let cy = (cell.top + cell.bottom) / 2;
-        let slider = matches!(input, Input::Number(field) if !field.is_placement());
-        Slot {
-            title: dip(l, cy - 31, if slider { r - READOUT - 8 } else { r }, cy - 3),
-            control: if matches!(input, Input::Toggle(_)) {
-                dip(l - 8, cy - 20, r + 8, cy + 20)
-            } else {
-                dip(l, cy, r, cy + 34)
-            },
-            readout: dip(r - READOUT, cy - 31, r, cy - 3),
-        }
-    }
-
-    /// Build once per geometry change. The host reuses this projection while
-    /// mounting pages, drawing, validating edits and moving keyboard focus.
     pub fn project(self) -> Form {
         let margin = self.margin();
         let width = if self.w < COMPACT_WIDTH { 74 } else { 94 };
@@ -235,11 +208,7 @@ impl Metrics {
             // The edit is an independently positioned child. Expand its
             // rounded physical edges, not the unrounded logical slot.
             let focus = if matches!(kind, Kind::Edit(_)) {
-                let pad = self.px(if self.h < COMPACT_HEIGHT || self.channels() {
-                    4
-                } else {
-                    6
-                });
+                let pad = self.px(if self.h < COMPACT_HEIGHT { 4 } else { 6 });
                 let side = self.px(EDIT_INSET);
                 Rect {
                     left: area.left - side,
@@ -274,49 +243,21 @@ impl Metrics {
             let mut append = |row: &Row, slot| {
                 row.expand(slot, |key, label, kind, r| add(id, key, label, kind, r))
             };
-            if self.channels() {
-                let y = |i| self.tabs() + (self.footer() - self.tabs()) * i / (last.lane + 1);
-                for lane in page.rows.chunk_by(|a, b| a.lane == b.lane) {
-                    let strip = dip(6, y(lane[0].lane), self.w - 6, y(lane[0].lane + 1));
-                    for (column, row) in lane.iter().enumerate() {
-                        let cell = strip.segment(column, lane.len(), 0);
-                        let r = self.scale(cell);
-                        if column > 0 {
-                            form.dividers.push((
-                                id,
-                                Rect {
-                                    right: r.left + 1,
-                                    ..r
-                                },
-                            ));
-                        }
-                        form.dividers.push((
-                            id,
-                            Rect {
-                                bottom: r.top + 1,
-                                ..r
-                            },
-                        ));
-                        append(row, self.channel(cell, row.input));
-                    }
-                }
-            } else {
-                let sections = self.sections(last.line + 1, page.split);
-                let [(first, _), (second, _)] = sections;
-                let y = self.px((first.bottom + second.top) / 2);
-                form.dividers.push((
-                    id,
-                    Rect {
-                        left: self.px(first.left),
-                        top: y,
-                        right: self.px(first.right),
-                        bottom: y + 1,
-                    },
-                ));
-                for line in page.rows.chunk_by(|a, b| a.line == b.line) {
-                    for (column, row) in line.iter().enumerate() {
-                        append(row, self.slot(sections, row, column, line.len()));
-                    }
+            let sections = self.sections(last.line + 1, page.split);
+            let [(first, _), (second, _)] = sections;
+            let y = self.px((first.bottom + second.top) / 2);
+            form.dividers.push((
+                id,
+                Rect {
+                    left: self.px(first.left),
+                    top: y,
+                    right: self.px(first.right),
+                    bottom: y + 1,
+                },
+            ));
+            for line in page.rows.chunk_by(|a, b| a.line == b.line) {
+                for (column, row) in line.iter().enumerate() {
+                    append(row, self.slot(sections, row, column, line.len()));
                 }
             }
         }

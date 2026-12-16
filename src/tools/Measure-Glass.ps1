@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-Compare Frost Dock motion with no source and a synthetic 30 Hz texture.
+Compare Day Dock motion with no source and a synthetic 30 Hz texture.
 .EXAMPLE
 .\src\tools\Measure-Glass.ps1
 .EXAMPLE
@@ -108,7 +108,7 @@ try {
             $session.monitors = [int]$Matches[1]
             $session.target_dpi = [int]$Matches[2]
         }
-        '^design=Frost$' { $session.design = 'Frost' }
+        '^design=Day$' { $session.design = 'Day' }
         '^case=(none|motion) ' {
             $status[$Matches[1]] = ConvertFrom-StringData ($_ -replace ' ', [Environment]::NewLine)
         }
@@ -132,7 +132,7 @@ $report = $session | ConvertTo-Json -Depth 4
 $report | Set-Content -LiteralPath (Join-Path $dir 'summary.json') -Encoding UTF8
 if ($Json) { $report; return }
 
-"$Layout | Frost | $($session.surface) | $($session.target_dpi) DPI | $($session.items) items"
+"$Layout | Day | $($session.surface) | $($session.target_dpi) DPI | $($session.items) items"
 'P95 ms | same-input width gap, draw + ULW, input to first upload / width change'
 $session.cases | Format-Table case,uploads,moved,pixels,
     @{L='Gap';E='same_input_gap_p95_ms';F='F3'},@{L='Draw+ULW';E='draw_ulw_p95_ms';F='F3'},

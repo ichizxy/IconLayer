@@ -1,6 +1,5 @@
 use super::*;
 use std::ffi::OsString;
-use windows::core::HSTRING;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -59,73 +58,6 @@ pub fn parse(args: &[OsString]) -> AppResult<(Source, Mode)> {
         None => Mode::Native,
     };
     Ok((source, mode))
-}
-
-const BASE: u32 = 0x8100;
-pub(super) fn from_selector_id(id: u32) -> Option<Mode> {
-    Mode::ALL.get(id.checked_sub(BASE)? as usize).copied()
-}
-
-pub(super) fn menu_label(mode: Mode) -> String {
-    let key = match mode {
-        Mode::Builtin => 'D',
-        Mode::Custom => 'K',
-        Mode::Native => 'N',
-    };
-    format!("{}(&{key})", mode.label())
-}
-
-fn list(current: Mode) -> AppResult<Popup> {
-    let popup = Popup(unsafe { CreatePopupMenu() }.map_err(error)?);
-    for (i, mode) in Mode::ALL.into_iter().enumerate() {
-        let flags = if mode == current {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        let label = HSTRING::from(menu_label(mode));
-        unsafe { AppendMenuW(popup.0, flags, BASE as usize + i, &label) }.map_err(error)?;
-    }
-    Ok(popup)
-}
-
-pub fn choose_mode(owner: HWND, current: Mode) -> AppResult<Option<Mode>> {
-    let popup = list(current)?;
-    let mut pt = POINT { x: 12, y: 12 };
-    unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(owner, &mut pt) }
-        .ok()
-        .map_err(error)?;
-    let id = unsafe {
-        TrackPopupMenuEx(
-            popup.0,
-            (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
-            pt.x,
-            pt.y,
-            owner,
-            None,
-        )
-    }
-    .0;
-    Ok(from_selector_id(id as u32))
-}
-
-pub(super) fn attach(root: HMENU, mode: Mode, shared_tail: bool) -> AppResult<HMENU> {
-    let list = list(mode)?;
-    unsafe {
-        if !shared_tail {
-            AppendMenuW(root, MF_SEPARATOR, 0, None).map_err(error)?;
-        }
-        AppendMenuW(
-            root,
-            MF_POPUP,
-            list.0.0 as usize,
-            &HSTRING::from(shortcuts::MODE.title),
-        )
-        .map_err(error)?;
-    }
-    let handle = list.0;
-    std::mem::forget(list); // DestroyMenu(root) now releases the attached child.
-    Ok(handle)
 }
 
 #[test]
@@ -205,18 +137,4 @@ fn legacy_builtin_requires_the_exact_original_pair_in_either_order() {
     ] {
         assert!(run(bad).is_err(), "{bad}");
     }
-}
-
-#[test]
-fn selector_ids_match_the_visible_order() {
-    assert_eq!(from_selector_id(BASE - 1), None);
-    for (index, mode) in Mode::ALL.iter().enumerate() {
-        assert_eq!(from_selector_id(BASE + index as u32), Some(*mode));
-        assert_eq!(
-            menu_label(*mode),
-            ["白天模式(&D)", "夜晚模式(&K)", "原生模式(&N)"][index]
-        );
-    }
-    assert_eq!(from_selector_id(BASE + 3), None);
-    assert_eq!(Mode::ALL.map(Mode::name), ["builtin", "custom", "native"]);
 }

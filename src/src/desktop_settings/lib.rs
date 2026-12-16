@@ -11,7 +11,7 @@ pub mod organization;
 pub mod tree;
 
 pub use icon_kernel::command::IconSize;
-pub use mode::Mode;
+pub use mode::{ColorScheme, Mode};
 pub use organization::{MenuNode, Organization};
 use std::collections::BTreeSet;
 pub use ui_core::{Design, text::LabelFont};
@@ -77,20 +77,9 @@ pub enum MenuOrigin {
     Management,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum MenuMaterial {
-    #[default]
-    Default,
-    Cloud,
-    Acrylic,
-    Glass,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preferences {
     pub mode: Mode,
-    pub material: MenuMaterial,
-    pub design: Design,
     pub wallpaper_blur: bool,
     pub size: Option<IconSize>,
     pub label_style: LabelStyle,
@@ -106,8 +95,6 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             mode: Mode::Builtin,
-            material: MenuMaterial::Default,
-            design: Design::INITIAL,
             wallpaper_blur: false,
             size: None,
             label_style: LabelStyle::Native,

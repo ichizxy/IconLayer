@@ -2,7 +2,6 @@
 //! coordinate system, and native buttons own focus, capture and radio state.
 use super::*;
 use crate::text::Font;
-use ui_core::Family;
 use windows::{
     Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
     core::HSTRING,
@@ -35,7 +34,7 @@ pub(super) fn font(dpi: u32) -> AppResult<Font> {
 }
 
 fn palette(design: Design, contrast: bool) -> theme::Palette {
-    theme::Palette::styled(design, design.family() == Family::Deck, contrast)
+    theme::Palette::styled(design, theme::system_dark(), contrast)
 }
 
 pub(super) fn design(id: i32) -> Option<Design> {

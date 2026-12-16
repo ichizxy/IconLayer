@@ -2,13 +2,81 @@
 //! are real HWNDs; the system still owns focus, toggles and keyboard input.
 use super::*;
 use crate::{
-    menu::presenter::{self, Style},
+    menu::presenter::Style,
     settings::theme::{self, Button, Palette, State, mix, rgb, system},
     text::{Font, LabelFont},
 };
-use desktop_settings::layout::{BODY_DIP, DipRect, rect};
-use ui_core::Family;
+use desktop_settings::{
+    ColorScheme,
+    layout::{BODY_DIP, DipRect, rect},
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 mod chrome;
+
+pub(super) const SEARCH_HINT: PCWSTR = w!("搜索菜单项");
+
+// Windows draws EM_SETCUEBANNER in fixed gray even on a dark edit field.
+// Only replace the idle hint, never the edit text, caret, selection or IME.
+pub(super) fn search_hint(edit: HWND, palette: Palette) {
+    unsafe {
+        if !palette.contrast && palette.design.dark(theme::system_dark()) {
+            let _ = SetWindowSubclass(edit, Some(hint_proc), 1, rgb(palette.muted).0 as usize);
+        } else {
+            let _ = RemoveWindowSubclass(edit, Some(hint_proc), 1);
+        }
+    }
+}
+
+unsafe extern "system" fn hint_proc(
+    h: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    ink: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(h, Some(hint_proc), id);
+        }
+        if matches!(msg, WM_PAINT | WM_PRINTCLIENT)
+            && GetFocus() != h
+            && GetWindowTextLengthW(h) == 0
+        {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = if msg == WM_PAINT {
+                BeginPaint(h, &mut ps)
+            } else {
+                HDC(w.0 as _)
+            };
+            let saved = SaveDC(dc);
+            let mut r = RECT::default();
+            let _ = GetClientRect(h, &mut r);
+            let brush = send(
+                GetParent(h).unwrap_or_default(),
+                WM_CTLCOLOREDIT,
+                dc.0 as _,
+                h.0 as _,
+            );
+            FillRect(dc, &r, HBRUSH(brush as _));
+            SelectObject(dc, HGDIOBJ(send(h, WM_GETFONT, 0, 0) as _));
+            SetTextColor(dc, COLORREF(ink as u32));
+            SetBkMode(dc, TRANSPARENT);
+            DrawTextW(
+                dc,
+                &mut SEARCH_HINT.as_wide().to_vec(),
+                &mut r,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT,
+            );
+            let _ = RestoreDC(dc, saved);
+            if msg == WM_PAINT {
+                let _ = EndPaint(h, &ps);
+            }
+            return LRESULT(0);
+        }
+        DefSubclassProc(h, msg, w, l)
+    }
+}
 
 // The embedded desktop sample reflects the chosen label style, not the
 // appearance of the settings window that surrounds it.
@@ -89,17 +157,7 @@ impl Look {
     }
 
     pub fn palette(&self) -> Palette {
-        Palette::styled(self.design, false, self.contrast)
-    }
-
-    fn header(&self) -> Palette {
-        if self.design.family() == Family::Deck {
-            let mut console = Palette::styled(self.design, true, self.contrast);
-            console.paper = console.soft;
-            console
-        } else {
-            self.palette()
-        }
+        Palette::styled(self.design, theme::system_dark(), self.contrast)
     }
 
     pub fn set_label_font(&mut self, spec: &LabelFont) -> AppResult<()> {
@@ -114,7 +172,7 @@ impl Look {
         let icons = w!("Segoe MDL2 Assets");
         Ok(Self {
             layout,
-            design: prefs.design,
+            design: prefs.mode.design(),
             buffer: theme::Buffer::default(),
             body: font(BODY_DIP, 400, face)?,
             heading: font(15, 600, face)?,
@@ -176,11 +234,11 @@ impl Look {
         let list = layout.list();
         let a = self.palette();
         self.surface(dc, bounds, |c| {
-            c.frame(bounds, dialog.menus.get());
-            if !dialog.menus.get() {
+            c.frame(bounds);
+            if dialog.page.get() == APPEAR {
                 c.properties();
                 c.label_preview(layout.preview(), &dialog.draft.borrow());
-            } else {
+            } else if dialog.page.get() == MENUS {
                 c.layer.field(
                     native(layout.scale(field)),
                     true,
@@ -215,7 +273,7 @@ impl Look {
                 &self.buffer,
                 &dialog.motion,
                 self.layout.dpi,
-                self.header(),
+                self.palette(),
             );
         }
         if self.contrast || label(id).is_empty() {
@@ -224,32 +282,25 @@ impl Look {
         let ctrl = draw.hdr.hwndFrom;
         let active = send(ctrl, BM_GETCHECK, 0, 0) == BST_CHECKED.0 as isize;
         let state = dialog.motion.button(draw, active);
-        let State { hot, enabled, .. } = state;
+        let enabled = state.enabled;
         let base = self.layout.at(id);
         let w = base.right - base.left;
         let h = base.bottom - base.top;
         let r = rect(0, 0, w, h);
         let text = label(id);
-        let impulse = (state.rate.abs() / 27.).min(1.);
         let squeeze = (state.press * 2.).round() as i32;
         let indicator = || dialog.motion.indicator(id, native(self.layout.bounds(id)));
         self.surface(draw.hdc, draw.rc, |c| {
             let sidebar = self.layout.sidebar();
-            if matches!(id, FIRST_DESIGN..=LAST_DESIGN)
-                || (!sidebar && matches!(id, APPEAR | MENUS))
-            {
-                c.layer.colors = self.header();
-            }
             let a = c.layer.colors;
             let base = match id {
-                APPEAR | MENUS if sidebar => a.soft,
-                DAY..=NATIVE | DEFAULT_BG..=GLASS if !sidebar => a.soft,
+                APPEAR..=MENUS if sidebar => a.soft,
+                DAY..=NATIVE | WALLPAPER_BLUR if !sidebar => a.soft,
                 _ => a.paper,
             };
             c.layer.fill(draw.rc, base, 0);
             match id {
-                APPEAR | MENUS => c.nav(draw.rc, state, id, dialog),
-                FIRST_DESIGN..=LAST_DESIGN => c.picker(draw.rc, state, id, dialog),
+                APPEAR..=MENUS => c.nav(draw.rc, state, id, dialog),
                 NEW_FOLDER..=MORE => {
                     if state.heat > 0. && enabled {
                         c.fill(
@@ -286,56 +337,7 @@ impl Look {
                         c.text(r, text, &self.body, color, DT_CENTER);
                     }
                 }
-                DAY..=NATIVE => c.mode(draw.rc, state, id, dialog),
-                DEFAULT_BG..=GLASS if sidebar => {
-                    c.layer.button(
-                        draw.rc,
-                        state,
-                        Button::Option(indicator()),
-                        text,
-                        &self.body,
-                        &self.icon,
-                    );
-                }
-                DEFAULT_BG..=GLASS => {
-                    let edge = match (enabled, active, hot) {
-                        (true, true, _) => a.blue,
-                        (true, false, true) => a.accent,
-                        (false, true, _) => a.disabled,
-                        _ => a.border,
-                    };
-                    let thickness = if active { 2 } else { 1 };
-                    let body = inset(r, squeeze, squeeze);
-                    let inside = inset(body, thickness, thickness);
-                    let radius = c.radius().min(7) + squeeze + (impulse * 2.).round() as i32;
-                    c.fill(body, edge, radius);
-                    let inner = radius - thickness;
-                    let ink = match dialog.draft.borrow().mode {
-                        Mode::Native => {
-                            c.fill(inside, a.soft, inner);
-                            a.muted
-                        }
-                        mode => {
-                            let dark = mode == Mode::Custom;
-                            let style = if dark { Style::Custom } else { Style::Builtin };
-                            let material = MATERIALS[(id - DEFAULT_BG) as usize].0;
-                            c.material(inside, inner, style, material);
-                            style.face(self.design, material).colors.ink
-                        }
-                    };
-                    let offset = if active { 18 } else { 0 };
-                    if active {
-                        let x = (w - text.chars().count() as i32 * BODY_DIP - offset) / 2;
-                        c.text(
-                            rect(x, 0, x + 16, h),
-                            "\u{e73e}",
-                            &self.icon,
-                            ink,
-                            DT_CENTER,
-                        );
-                    }
-                    c.text(rect(offset, 0, w, h), text, &self.body, ink, DT_CENTER);
-                }
+                DAY..=NATIVE => c.mode(r, state, id),
                 _ => {
                     let kind = match id {
                         SYSTEM..=LARGE | PLAIN..=DARK => Button::Option(indicator()),
@@ -351,12 +353,8 @@ impl Look {
                 }
             }
             if state.focused {
-                let inverse = id == SAVE
-                    || (!sidebar
-                        && matches!(id, DEFAULT_BG..=GLASS)
-                        && dialog.draft.borrow().mode == Mode::Custom);
                 c.layer
-                    .focus(theme::inset(draw.rc, self.layout.px(squeeze)), inverse);
+                    .focus(theme::inset(draw.rc, self.layout.px(squeeze)), id == SAVE);
             }
         })
         .is_ok()
@@ -394,58 +392,16 @@ impl Canvas<'_> {
             .text(native(self.look.layout.scale(r)), text, font, color, align);
     }
 
-    fn material(&mut self, area: DipRect, radius: i32, style: Style, material: MenuMaterial) {
-        if self.texture(area, radius, style, material) {
-            return;
-        }
-        let face = style.face(self.look.design, material);
-        self.fill(area, face.colors.paper, radius);
-    }
-
-    fn texture(&self, area: DipRect, radius: i32, style: Style, material: MenuMaterial) -> bool {
-        if material == MenuMaterial::Default {
-            return false;
-        }
-        let r = native(self.look.layout.scale(area));
-        let d = self.look.layout.px(radius * 2);
-        let dc = self.layer.image.dc;
-        // Each button has its own unclipped DIB. Only clip the menu surface,
-        // never the caption or focus rectangle.
-        unsafe {
-            let region = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, d, d);
-            if region.is_invalid() {
-                return false;
-            }
-            let clipped = SelectClipRgn(dc, Some(region)) != RGN_ERROR;
-            let _ = DeleteObject(region.into());
-            let ok = clipped && presenter::material_preview(dc, r, style, material);
-            SelectClipRgn(dc, None);
-            ok
-        }
-    }
-
     fn label_preview(&mut self, r: DipRect, draft: &Preferences) {
         let font = &self.look.label;
         let layout = self.look.layout;
         let dip = |px| (px * 96 + layout.dpi - 1) / layout.dpi;
         let mut size = SIZE::default();
         let text = "项目";
-        let mut r = r;
         if self.look.contrast {
             self.fill(r, system(COLOR_WINDOW), 5);
-        } else if layout.sidebar() {
-            let id = DAY
-                + Mode::ALL
-                    .iter()
-                    .position(|mode| *mode == draft.mode)
-                    .unwrap_or_default() as i32;
-            self.landscape(r, id);
-            let height = ((r.bottom - r.top) / 3).min(62);
-            let menu = rect(r.left + 4, r.bottom - height - 8, r.right - 4, r.bottom - 8);
-            self.menu_sample(menu, id, draft.material);
-            r.bottom = menu.top;
         } else {
-            self.landscape(r, DAY);
+            self.landscape(r, draft.mode.fixed_scheme());
         }
         unsafe {
             SelectObject(self.layer.image.dc, font.0.into());
@@ -527,38 +483,32 @@ impl Canvas<'_> {
         self.text(band, text, font, ink, DT_CENTER);
     }
 
-    fn menu_sample(&mut self, r: DipRect, id: i32, material: MenuMaterial) {
-        let native = id == NATIVE;
+    fn menu_sample(&mut self, r: DipRect, mode: Mode) {
         let width = (r.right - r.left - 14).min(96);
         let space = r.bottom - r.top;
         let height = (space - if space >= 40 { 10 } else { 4 }).min(60);
         let y = (r.top + r.bottom) / 2;
         let x = (r.left + r.right - width) / 2;
         let menu = rect(x, y - height / 2, x + width, y + height / 2);
-        let style = if id == DAY {
-            Style::Builtin
+        let (face, ink) = if let Some(style) = Style::for_mode(mode) {
+            let face = style.face();
+            self.fill(menu, face.colors.paper, (face.radius + 1) / 2);
+            (Some(face), face.colors.ink)
         } else {
-            Style::Custom
-        };
-        let face = style.face(self.look.design, material);
-        let ink = if native {
             self.fill(menu, system(COLOR_MENU), 0);
-            system(COLOR_MENUTEXT)
-        } else {
-            self.material(menu, (face.radius + 1) / 2, style, material);
-            face.colors.ink
+            (None, system(COLOR_MENUTEXT))
         };
         // A compact work area can fit just the submenu row.
         let split = if height >= 30 { y } else { menu.top };
         let selected = rect(x + 3, menu.top + 3, x + width - 3, split);
         if split == y {
-            if native {
-                self.fill(selected, system(COLOR_HIGHLIGHT), 0);
-            } else {
+            if let Some(face) = face {
                 face.highlight(
                     &mut self.layer,
                     layout::native(self.look.layout.scale(selected)),
                 );
+            } else {
+                self.fill(selected, system(COLOR_HIGHLIGHT), 0);
             }
         }
         let normal = rect(x + 3, split, x + width - 3, menu.bottom - 3);
@@ -567,7 +517,7 @@ impl Canvas<'_> {
             if band.bottom <= band.top {
                 continue;
             }
-            if !native {
+            if let Some(face) = face {
                 self.text(
                     rect(x + 7, band.top, x + 27, band.bottom),
                     icon,
@@ -580,9 +530,9 @@ impl Canvas<'_> {
                     DT_CENTER,
                 );
             }
-            let color = match (band == selected, native) {
-                (true, true) => system(COLOR_HIGHLIGHTTEXT),
-                (true, false) => face.active,
+            let color = match (band == selected, face) {
+                (true, None) => system(COLOR_HIGHLIGHTTEXT),
+                (true, Some(face)) => face.active,
                 _ => ink,
             };
             self.text(
@@ -602,7 +552,8 @@ impl Canvas<'_> {
         );
     }
 
-    fn landscape(&mut self, r: DipRect, id: i32) {
+    fn landscape(&mut self, r: DipRect, scheme: Option<ColorScheme>) {
+        use ColorScheme::{Dark, Light};
         let r = native(self.look.layout.scale(r));
         let frost = self.layer.colors.frosted();
         let radius = self.look.layout.px(if frost { 11 } else { 5 });
@@ -610,16 +561,16 @@ impl Canvas<'_> {
         let pixels = self.layer.image.pixels();
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let [sky, haze, far, middle, near] = if frost {
-            match id {
-                DAY => [0x9fd9dd, 0x135069, 0x568b99, 0x35647e, 0x254c67],
-                NATIVE => [0xa4d9fc, 0x15497b, 0x6289ad, 0x335e89, 0x243f6a],
-                _ => [0x162943, 0x66789d, 0x516d94, 0x304d72, 0x1a3556],
+            match scheme {
+                Some(Light) => [0x9fd9dd, 0x135069, 0x568b99, 0x35647e, 0x254c67],
+                None => [0xa4d9fc, 0x15497b, 0x6289ad, 0x335e89, 0x243f6a],
+                Some(Dark) => [0x162943, 0x66789d, 0x516d94, 0x304d72, 0x1a3556],
             }
         } else {
-            match id {
-                DAY => [0x80c5fa, 0xffe6c8, 0x91bfdb, 0x589acb, 0x276db0],
-                NATIVE => [0xc9ebff, 0x68bdff, 0x3e9ef3, 0x1d79dc, 0x0753b2],
-                _ => [0x16294d, 0xb29aeb, 0x716fbb, 0x435698, 0x223d73],
+            match scheme {
+                Some(Light) => [0x80c5fa, 0xffe6c8, 0x91bfdb, 0x589acb, 0x276db0],
+                None => [0xc9ebff, 0x68bdff, 0x3e9ef3, 0x1d79dc, 0x0753b2],
+                Some(Dark) => [0x16294d, 0xb29aeb, 0x716fbb, 0x435698, 0x223d73],
             }
         };
         // Each ridge is shared by every scanline. Evaluate the curves once per
@@ -642,13 +593,13 @@ impl Canvas<'_> {
                 ]
             })
             .collect();
-        let disc = if frost {
+        let disc = if scheme.is_none() {
             0.
         } else {
             (h as f32 * 0.11).min(w as f32 * 0.06)
         };
         let cx = w as f32 * 0.17;
-        let cy = h as f32 * 0.30;
+        let cy = h as f32 * 0.19;
         let coverage = |amount: f32| ((amount + 0.5).clamp(0., 1.) * 255.) as u32;
         for y in 0..h {
             let band = mix(
@@ -677,14 +628,15 @@ impl Canvas<'_> {
                     band
                 };
                 let (dx, dy) = (x as f32 - cx, v - cy);
-                if disc > 0. && id != NATIVE && dx.abs() <= disc + 1.0 && dy.abs() <= disc + 1.0 {
+                if disc > 0. && dx.abs() <= disc + 1.0 && dy.abs() <= disc + 1.0 {
                     let radius = |x: f32, y: f32| (x * x + y * y).sqrt();
                     let mut amount = coverage(disc - radius(dx, dy));
-                    if id != DAY {
+                    let night = scheme == Some(Dark);
+                    if night {
                         amount =
                             amount.min(coverage(radius(dx - disc * 0.55, dy + disc * 0.36) - disc));
                     }
-                    color = mix(color, if id == DAY { 0xfffae5 } else { 0xeef6ff }, amount);
+                    color = mix(color, if night { 0xeef6ff } else { 0xfffae5 }, amount);
                 }
                 if x == cut || x == w as usize - cut - 1 {
                     color = mix(row[x], color, alpha);

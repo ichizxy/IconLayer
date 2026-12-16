@@ -3,9 +3,9 @@
 .SYNOPSIS
 Render Board/Canvas or quick-style controls on a private, non-input desktop.
 .EXAMPLE
-.\src\tools\Export-Motion.ps1 -Design Frost -Video
+.\src\tools\Export-Motion.ps1 -Design Day -Video
 .EXAMPLE
-.\src\tools\Export-Motion.ps1 -Design Liquid -Palette
+.\src\tools\Export-Motion.ps1 -Design Night -Palette
 .EXAMPLE
 $run = .\src\tools\Export-Motion.ps1 -Fps 144 -Dpi 120
 Import-Csv "$run\frames.csv" | Where-Object scene -eq reverse
@@ -15,8 +15,8 @@ Invoke-Item "$run\index.html"
 .DESCRIPTION
 Returns a new directory with PNG frames and an offline viewer (index.html).
 Board/Canvas also records CPU timings in frames.csv. -Palette uses a fixed
-120 Hz, 144 DPI sequence. Choose one -Design (default Island) or use
--Compare to render island, deck and index in separate
+120 Hz, 144 DPI sequence. Choose one -Design (default Day) or use
+-Compare to render day, night and native in separate
 subdirectories on one timeline. -Video adds motion.mp4 per track with FFmpeg.
 #>
 [CmdletBinding(DefaultParameterSetName='Board', PositionalBinding=$false)]
@@ -28,7 +28,7 @@ param(
     [Parameter(Mandatory,ParameterSetName='Palette')] [switch] $Palette,
     [ArgumentCompleter({ param($command,$parameter,$word) (& "$PSScriptRoot\Get-MotionDesign.ps1").variant -like "$word*" })]
     [ValidateScript({ [bool](& "$PSScriptRoot\Get-MotionDesign.ps1" -Design $_) })]
-    [string] $Design = 'Island',
+    [string] $Design = 'Day',
     [switch] $Compare,
     [switch] $Video
 )
@@ -39,7 +39,7 @@ if ($Compare -and $PSBoundParameters.ContainsKey('Design')) {
 }
 $registry = @(& "$PSScriptRoot\Get-MotionDesign.ps1")
 $tracks = if ($Compare) {
-    $registry | Where-Object legacy
+    $registry
 } else {
     $registry | Where-Object variant -eq $Design
 }

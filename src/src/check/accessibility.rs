@@ -250,7 +250,7 @@ fn workflow(p: &Probe, dir: &Path) -> AppResult<()> {
     );
     verify!(p.selected() == [last.id] && p.frame(last.id).focused);
     publish_tree(p, "renamed")?;
-    p.window.menu_mode.set(Mode::Custom);
+    p.window.start_theme(Mode::Custom);
     probe::drive(p.dir, "popup", None, None, || key(p, VK_APPS, false))?;
     verify!(p.dir.join("popup.png").is_file() && p.selected() == [last.id]);
     p.relayout(layout(144))?;

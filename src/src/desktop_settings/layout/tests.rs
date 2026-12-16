@@ -1,39 +1,19 @@
 use super::*;
+use crate::Design;
 
 const HEADER: i32 = 48;
 
 #[test]
-fn picker_follows_the_labels_even_when_the_longest_one_moves() {
-    // The last icon-free width is particularly sensitive to an unusually
-    // wide first button: the free space, not that button's width, must win.
-    for w in [380, 531, 532, 659, 660, 672] {
-        let reference = Layout::fit(96, w, 410, HEADER);
-        let mut designs = Design::ALL;
-        for _ in 0..designs.len() {
-            designs.rotate_left(1);
-            let mut l = reference;
-            l.label_widths = designs.map(|design| text_width(design.label()));
-            let mut left = reference.at(FIRST_DESIGN).left;
-            assert!(l.at(MENUS).right + 12 <= left);
-            assert_eq!(l.search(), reference.search());
-            let mut spare = None;
-            for (i, design) in designs.iter().enumerate() {
-                let id = FIRST_DESIGN + i as i32;
-                let r = l.at(id);
-                assert_eq!(r.left, left);
-                let width = design.label().chars().count() as i32 * BODY_DIP;
-                let pad = r.right - r.left - width;
-                assert!(pad >= 10);
-                assert_eq!(*spare.get_or_insert(pad), pad);
-                let icon = l.picker_icon(id);
-                assert_eq!(icon.is_some(), w >= 660);
-                if let Some(icon) = icon {
-                    assert!(icon.x >= 0 && icon.x < icon.text_left);
-                    assert!(icon.text_left + width <= r.right - r.left);
-                }
-                left = r.right;
-            }
-            assert_eq!(left, w - 52);
+fn narrow_navigation_leaves_a_drag_target() {
+    for w in 380..532 {
+        let l = Layout::fit(96, w, 410, HEADER);
+        assert!(l.at(MENUS).right + DRAG_GAP <= w - CLOSE_SPACE);
+        for id in APPEAR..=MENUS {
+            let bounds = l.at(id);
+            assert!(
+                bounds.right - bounds.left
+                    >= text_width(label(id)) + if l.nav_icons() { 30 } else { 12 }
+            );
         }
     }
 }
@@ -55,7 +35,7 @@ fn disjoint(l: Layout, targets: &[(i32, Rect)]) {
 }
 
 #[test]
-fn both_pages_have_disjoint_targets_after_dpi_rounding() {
+fn all_pages_have_disjoint_targets_after_dpi_rounding() {
     for (dpi, w, h) in [
         (96, 380, 312),
         (96, 531, 410),
@@ -72,16 +52,16 @@ fn both_pages_have_disjoint_targets_after_dpi_rounding() {
         assert_eq!(l.sidebar(), l.w >= 532);
         assert_eq!(l.nav_icons(), l.w >= 436);
         for design in Design::ALL {
-            for menus in [false, true] {
+            for page in APPEAR..=MENUS {
                 let targets: Vec<_> = controls()
-                    .filter(|&id| visible(id, menus, design))
+                    .filter(|&id| visible(id, page, design))
                     .map(|id| (id, l.bounds(id)))
                     .collect();
                 disjoint(l, &targets);
             }
         }
-        for id in FIRST_DESIGN..LAST_DESIGN {
-            assert_eq!(l.bounds(id).right, l.bounds(id + 1).left);
+        for id in DAY..NATIVE {
+            assert!(l.bounds(id).right < l.bounds(id + 1).left);
         }
         for id in [FAMILY, POINTS, SCOPE] {
             let closed = l.bounds(id);
@@ -106,7 +86,7 @@ fn tree_reserves_notice_and_restore_before_sizing_visible_rows() {
         ] {
             let g = l.tree(Some(text), empty, restore);
             let mut targets: Vec<_> = controls()
-                .filter(|&id| visible(id, true, Design::INITIAL) && id != TREE)
+                .filter(|&id| visible(id, MENUS, Design::INITIAL) && id != TREE)
                 .map(|id| (id, l.bounds(id)))
                 .collect();
             targets.push((NOTICE, g.notice));

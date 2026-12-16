@@ -203,8 +203,8 @@ impl Stage {
         d.set_checkboxes(prefs.checkboxes);
         self.images.set_badges(prefs.badges);
         self.canvas.label_style = prefs.label_style;
-        if d.board.design() != prefs.design {
-            d.board.set_design(prefs.design);
+        if d.board.design() != prefs.mode.design() {
+            d.board.set_design(prefs.mode.design());
             d.sync_board();
         }
         Ok(())

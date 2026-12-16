@@ -110,22 +110,13 @@ fn body(test: Option<&Test>, menu: HMENU, count: i32) -> AppResult<(std::ops::Ra
     let Some(test) = test else {
         return Ok((0..count, 0));
     };
-    let modes = test.selector.get();
-    let group = unsafe { GetSubMenu(menu, count - 1) };
-    let size = Mode::ALL.len() as i32;
+    let group = test.management.get();
     if test.root.get() != menu
         || count < 1
-        || modes.is_invalid()
         || group.is_invalid()
-        || !(0..unsafe { GetMenuItemCount(Some(group)) })
-            .any(|i| unsafe { GetSubMenu(group, i) } == modes)
-        || unsafe { GetMenuItemCount(Some(modes)) } != size
-        || (0..size).any(|i| {
-            mode::from_selector_id(unsafe { GetMenuItemID(modes, i) })
-                != Some(Mode::ALL[i as usize])
-        })
+        || unsafe { GetSubMenu(menu, count - 1) } != group
     {
-        return Err("无法识别桌面管理和菜单样式".into());
+        return Err("无法识别桌面管理".into());
     }
     let arrange = test.arrange.get();
     if !arrange.is_invalid() && unsafe { GetSubMenu(group, 0) } != arrange {

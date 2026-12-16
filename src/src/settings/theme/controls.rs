@@ -1,6 +1,6 @@
 //! Only the paint geometry moves. No HWND is resized during a gesture.
 use super::*;
-use ui_core::Family;
+use ui_core::ControlFace;
 
 fn tint(a: u32, b: u32, amount: f64) -> u32 {
     mix(a, b, (amount.clamp(0., 1.) * 255.).round() as u32)
@@ -71,18 +71,6 @@ impl Canvas<'_> {
         self.shape([l + radius, t + 1., r - radius, t + 1. + u], u, light);
     }
 
-    /// The lip and the face occupy one fixed key slot. On bottom-out the lip
-    /// disappears into the chassis; neither this HWND nor its siblings move.
-    fn key(&mut self, slot: [f64; 4], travel: f64, fill: u32, edge: u32) {
-        let [l, t, r, b] = slot;
-        let u = self.unit();
-        let travel = travel.clamp(-0.1, 1.);
-        let depth = (2.3 - 2. * travel) * u;
-        let radius = (4.5 - travel) * u;
-        self.shape(slot, radius, tint(edge, 0, 0.18));
-        self.surface([l, t + 1.7 * travel * u, r, b - depth], radius, fill, edge);
-    }
-
     /// A narrow reflected edge follows the curved face during compression.
     fn lip(&mut self, [l, t, r, _]: [f64; 4], radius: f64, fill: u32) {
         let u = self.unit();
@@ -101,11 +89,7 @@ impl Canvas<'_> {
         let (radius, stretch) = if a.frosted() {
             ((a.corner() as f64 + 2.) * u, 4. * speed * u)
         } else {
-            match a.design.family() {
-                Family::Island => (h * 0.5, 7. * speed * u),
-                Family::Deck => (5. * u, 1.5 * speed * u),
-                Family::Index => (2. * u, 0.),
-            }
+            a.design.control_face().segment(h, u, speed)
         };
         let left = if mark.first { 0. } else { -radius };
         let right = if mark.last { w } else { w + radius };
@@ -137,8 +121,8 @@ impl Canvas<'_> {
             self.glass(lens, radius - u, fill, edge);
             return;
         }
-        match a.design.family() {
-            Family::Island => {
+        match a.design.control_face() {
+            ControlFace::Rounded => {
                 self.shape(back, radius, a.soft);
                 if s.heat > 0. && !s.checked {
                     let v = (2. + s.press) * u;
@@ -157,31 +141,7 @@ impl Canvas<'_> {
                 self.surface(body, radius, fill, tint(edge, fill, 0.86 * speed));
                 self.lip(body, radius, fill);
             }
-            Family::Deck => {
-                self.shape(back, radius, a.soft);
-                // As the bar passes underneath, lower the approaching key
-                // and raise the departing one in the same physical stroke.
-                let coverage = ((z.min(w) - l.max(0.)) / (w - 4. * u).max(1.)).clamp(0., 1.);
-                let face = tint(a.paper, a.hover, s.heat);
-                self.key(
-                    [u, u, w - u, h - u],
-                    (0.68 * coverage).max(s.press),
-                    tint(face, a.active, coverage),
-                    tint(a.border, accent, 0.42 * coverage),
-                );
-                let half = (half * 0.47).min(18. * u);
-                self.shape(
-                    [
-                        mark.center - half,
-                        h - 6. * u,
-                        mark.center + half,
-                        h - 4. * u,
-                    ],
-                    u,
-                    a.signal(s.enabled),
-                );
-            }
-            Family::Index => {
+            ControlFace::Flat => {
                 self.surface(back, radius, tint(a.paper, a.hover, s.heat), a.border);
                 let pad = u * s.press;
                 self.shape(
@@ -225,8 +185,8 @@ impl Canvas<'_> {
             return;
         }
 
-        let (half, base, depth, radius, color) = match a.design.family() {
-            Family::Island => {
+        let (half, base, depth, radius, color) = match a.design.control_face() {
+            ControlFace::Rounded => {
                 if s.heat > 0. {
                     let v = (7. + 2. * s.press) * u;
                     self.shape([2. * u, v, w - 2. * u, h - v], h / 2., s.hover(a));
@@ -234,21 +194,7 @@ impl Canvas<'_> {
                 let half = (mark.width * 0.36).min(27. * u) + speed * 17. * u;
                 (half, h, (3. - 0.8 * speed) * u, 2. * u, accent)
             }
-            Family::Deck => {
-                let y = ((h - 38. * u) / 2.).max(2. * u);
-                let l = (mark.center - mark.width / 2.).max(0.);
-                let z = (mark.center + mark.width / 2.).min(w);
-                let weight = ((z - l) / w.max(1.)).clamp(0., 1.);
-                self.key(
-                    [2. * u, y, w - 2. * u, h - y],
-                    s.press.max(0.7 * weight),
-                    tint(s.hover(a), a.active, weight),
-                    tint(a.border, accent, 0.5 * weight),
-                );
-                let half = (mark.width * 0.25).min(22. * u) + 5. * u * speed;
-                (half, h - y - 4. * u, 2. * u, u, a.signal(s.enabled))
-            }
-            Family::Index => {
+            ControlFace::Flat => {
                 if s.heat > 0. {
                     self.shape([0., u, w, h - u], 2. * u, s.hover(a));
                 }
@@ -274,16 +220,7 @@ impl Canvas<'_> {
                 (a.corner() as f64 + 1. + s.press + flex) * u,
             )
         } else {
-            match a.design.family() {
-                // The sides bow out while the top and bottom compress.
-                Family::Island => (
-                    (1. + s.press * 1.8 - flex * 1.4).max(0.) * u,
-                    (1. + s.press * 2.2 + flex * 0.65).max(0.) * u,
-                    h * 0.34 + (4. * s.press + 2. * flex) * u,
-                ),
-                Family::Deck => (u, u, 4. * u),
-                Family::Index => ((1. + s.press) * u, (1. + s.press) * u, 2. * u),
-            }
+            a.design.control_face().action(h, u, s.press, flex)
         };
         let body = [x, y, w - x, h - y];
         let (fill, edge, ink) = match kind {
@@ -300,13 +237,9 @@ impl Canvas<'_> {
             _ if s.enabled => (s.hover(a), tint(a.border, a.accent, s.heat), a.ink),
             _ => (a.soft, a.line, a.disabled),
         };
-        if a.design.family() == Family::Deck {
-            self.key(body, s.press, fill, edge);
-        } else {
-            self.surface(body, radius, fill, edge);
-            if a.design.family() == Family::Island && s.enabled {
-                self.lip(body, radius, fill);
-            }
+        self.surface(body, radius, fill, edge);
+        if s.enabled {
+            self.lip(body, radius, fill);
         }
         ink
     }
@@ -322,17 +255,7 @@ impl Canvas<'_> {
     ) {
         let a = self.colors;
         let ink = if s.enabled { a.ink } else { a.disabled };
-        let offset = match a.design.family() {
-            Family::Island => s.press,
-            // Reserve a little breathing room above the position lamp
-            // even on a compact 26 DIP key with its face depressed.
-            Family::Deck if matches!(kind, Button::Option(_) | Button::Tab(..)) => s.press - 2.,
-            Family::Deck if matches!(kind, Button::Primary | Button::Secondary) => {
-                2. * s.press - 1.
-            }
-            Family::Deck => s.press,
-            Family::Index => 0.,
-        };
+        let offset = s.press;
         let v = (self.unit() * offset).round() as i32;
         let title = RECT {
             top: v,

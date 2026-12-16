@@ -108,16 +108,13 @@ fn design_swap_is_not_a_workspace_edit_or_a_file_hit() {
     b.replace(ws.clone(), &rows);
     let at = center(frame(&b, id).grip);
     let rev = b.revision();
-    assert_eq!(b.design(), Design::Island);
+    assert_eq!(b.design(), Design::Day);
     b.move_to(at);
-    for design in Design::ALL.into_iter().skip(1).chain([Design::Island]) {
+    for design in Design::ALL.into_iter().skip(1).chain([Design::Day]) {
         b.set_design(design);
         let f = frame(&b, id);
         assert_eq!((b.design(), f.design), (design, design));
-        assert_eq!(
-            f.paint.peek.is_empty(),
-            !matches!(design, Design::Island | Design::Frost | Design::Liquid)
-        );
+        assert!(!f.paint.peek.is_empty());
         assert!(f.slots.is_empty() && f.locked && f.collapsed);
         assert!(!b.animating());
         assert_eq!(b.revision(), rev);
@@ -194,7 +191,7 @@ fn all_designs_keep_active_viewports_hits_and_pending_folds() {
         let original = frame(&b, id).clone();
         let delay = b.frame_delay();
         let revision = b.revision();
-        for design in Design::ALL.into_iter().skip(1).chain([Design::Island]) {
+        for design in Design::ALL.into_iter().skip(1).chain([Design::Day]) {
             b.set_design(design);
             let f = frame(&b, id);
             assert_eq!(f.style, original.style);
@@ -220,7 +217,7 @@ fn frost_magnet_stops_at_outer_cells_but_blends_across_gaps() {
     for edge in [Edge::Bottom, Edge::Left] {
         for count in [1, 2] {
             let (mut b, id, _) = populated(Layout::Dock, edge, count, true);
-            b.set_design(Design::Frost);
+            b.set_design(Design::Day);
             let idle = frame(&b, id).clone();
             assert_eq!(idle.slots.len(), count);
             let r = idle.content;
@@ -272,7 +269,7 @@ fn frost_magnet_stops_at_outer_cells_but_blends_across_gaps() {
 
 #[test]
 fn frost_magnet_reverses_on_the_live_slots_and_never_becomes_a_target() {
-    for design in [Design::Frost, Design::Liquid] {
+    for design in [Design::Day, Design::Night] {
         magnetic_reversals(design);
     }
 }

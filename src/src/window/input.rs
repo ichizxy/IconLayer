@@ -108,7 +108,7 @@ impl Surface {
                 layer: preview.1,
                 at,
                 keys,
-                mode: self.menu_mode.get(),
+                mode: self.settings.mode(),
             };
             self.redraw();
             let arrangement = menu::Arrangement::read(&self.state.borrow().desktop);
@@ -132,12 +132,7 @@ impl Surface {
             if self.activity.closed() || result.is_err() {
                 self.preview_view.close();
             }
-            let change = result?;
-            if let Some(mode) = change {
-                self.check_operation(revision)?;
-                self.set_menu_mode(mode)?;
-            }
-            Ok(())
+            result
         });
     }
 
@@ -335,16 +330,6 @@ impl Surface {
             Route::Popup => self.popup(None, keys, false),
             Route::Navigate(key) => self.state.borrow_mut().desktop.key(key, keys),
             Route::Run(action) => self.perform_action(action),
-            Route::MenuMode => {
-                let revision = self.state.borrow().revision;
-                self.perform(Mode::Menu, || {
-                    if let Some(mode) = menu::choose_mode(self.hwnd, self.menu_mode.get())? {
-                        self.check_operation(revision)?;
-                        self.set_menu_mode(mode)?;
-                    }
-                    Ok(())
-                });
-            }
         }
         true
     }
