@@ -154,3 +154,29 @@ fn observation_and_save_errors_stop_the_tick_at_the_failing_callback() {
         |_| {},
     );
 }
+
+#[test]
+fn custom_cadence_is_elapsed_time_and_reserves_the_slot_before_reentry() {
+    let defaults = Policy::default();
+    assert_eq!(
+        (defaults.period_ms.get(), defaults.observation_ms.get()),
+        (60, 250)
+    );
+    let policy = Policy {
+        period_ms: NonZeroU32::new(25).unwrap(),
+        observation_ms: NonZeroU32::new(110).unwrap(),
+    };
+    let activity = Activity::default();
+    let observations = core::cell::Cell::new(0);
+    for ms in [25, 109, 110, 219, 220, 1000] {
+        let now = Duration::from_millis(ms);
+        activity
+            .heartbeat_with(policy, ObserveOnly, now, |service| {
+                assert_eq!(service, Observe);
+                observations.set(observations.get() + 1);
+                activity.heartbeat_with::<()>(policy, ObserveOnly, now, |_| panic!("reentered"))
+            })
+            .unwrap();
+    }
+    assert_eq!(observations.get(), 3);
+}

@@ -6,6 +6,7 @@ pub(crate) mod native;
 mod objects;
 mod overlay;
 pub(crate) mod recycle;
+pub(crate) mod shutdown;
 pub mod view;
 use crate::{
     AppResult, Item,
@@ -660,11 +661,7 @@ impl Images {
 }
 
 pub fn finish_images(worker: thread::JoinHandle<()>) -> AppResult<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::{Foundation::HANDLE, System::Com::CoWaitForMultipleHandles};
-    let handle = HANDLE(worker.as_raw_handle());
-    unsafe { CoWaitForMultipleHandles(0, 3000, &[handle]) }.map_err(|_| "图像线程未及时退出")?;
-    worker.join().map_err(|_| "图像线程异常退出".into())
+    shutdown::IMAGES.finish(worker)
 }
 
 impl Drop for Images {

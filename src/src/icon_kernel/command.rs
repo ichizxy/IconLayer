@@ -1,5 +1,6 @@
 //! Application intents, snapshot binding and file command policy.
 //! No handles, file system, clipboard or menu provider are required.
+pub mod dispatch;
 pub mod input;
 mod outcome;
 #[cfg(test)]

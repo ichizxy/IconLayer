@@ -23,6 +23,104 @@ const IDLE: Readers = Readers {
 const FULL: Kind = Kind::Automatic { recent_hint: false };
 
 #[test]
+fn custom_intervals_cover_shell_checks_retries_and_start_to_start_sweeps() {
+    let mut p = Policy::with_limits(Limits {
+        coalesce: Duration::from_millis(12),
+        retry: Duration::from_millis(40),
+        sweep: Duration::from_millis(100),
+        ..Limits::default()
+    })
+    .unwrap();
+    p.schedule(at(27).now, Hint::Shell);
+    assert!(!p.due(at(38), true, IDLE));
+    let fast = start(p.plan(at(39), true, IDLE, Request::Poll));
+    assert_eq!(fast.kind, Kind::Automatic { recent_hint: true });
+    // No spawn acknowledgement: the same batch must still be due.
+    let full = start(p.plan(at(40), true, IDLE, Request::Poll));
+    assert_eq!(full.kind, FULL);
+    assert!(full.scheduled && !full.forced());
+    p.started();
+    assert!(p.completed(&full, at(55), true, false));
+    assert!(p.install(full, at(60)));
+    assert!(!p.due(at(79), false, IDLE));
+    assert!(p.due(at(80), false, IDLE));
+    assert!(!p.due(at(139), true, IDLE));
+    assert!(p.due(at(140), true, IDLE));
+}
+
+#[test]
+fn reader_capacity_is_local_and_never_blocks_synchronous_checks() {
+    let policy = |max_readers| {
+        Policy::with_limits(Limits {
+            max_readers,
+            ..Limits::default()
+        })
+        .unwrap()
+    };
+    let mut single = policy(1);
+    let mut triple = policy(3);
+    let one = Readers {
+        retiring: 1,
+        ..IDLE
+    };
+    let three = Readers {
+        retiring: 3,
+        ..IDLE
+    };
+    assert_eq!(
+        single.plan(at(2850), true, one, Request::Poll),
+        Action::Wait
+    );
+    assert_eq!(
+        start(triple.plan(at(2850), true, one, Request::Poll)).kind,
+        FULL
+    );
+    assert!(!triple.due(at(2850), true, three));
+    assert_eq!(
+        start(single.plan(at(2850), true, one, Request::Check)).kind,
+        Kind::Check
+    );
+}
+
+#[test]
+fn reversed_time_does_not_expire_the_last_scan_or_a_queued_hint() {
+    let mut p = Policy::default();
+    let ticket = start(p.plan(at(3000), true, IDLE, Request::Poll));
+    p.started();
+    assert!(p.install(ticket, at(3050)));
+    p.schedule(at(3100).now, Hint::Shell);
+    assert!(!p.due(at(10), false, IDLE));
+    assert!(!p.due(at(3050), true, IDLE));
+    assert!(!p.due(at(3249), true, IDLE));
+    assert!(p.due(at(3250), true, IDLE));
+}
+
+#[test]
+fn invalid_limits_do_not_silently_fall_back_to_defaults() {
+    let base = Limits::default();
+    for limits in [
+        Limits {
+            coalesce: Duration::ZERO,
+            ..base
+        },
+        Limits {
+            retry: base.coalesce,
+            ..base
+        },
+        Limits {
+            sweep: base.retry - Duration::from_millis(1),
+            ..base
+        },
+        Limits {
+            max_readers: 0,
+            ..base
+        },
+    ] {
+        assert!(Policy::with_limits(limits).is_none());
+    }
+}
+
+#[test]
 fn healthy_sweeps_and_unhealthy_retries_count_from_start_not_completion() {
     let mut p = Policy::default();
     assert!(!p.due(at(899), false, IDLE));

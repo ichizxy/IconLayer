@@ -136,19 +136,9 @@ impl Refresh {
     }
 
     // Only after the window has been revoked, outside any model borrow.
-    // As for images, pump COM while the STA exits, with one shared deadline.
     pub(super) fn finish(self) -> AppResult<()> {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::System::Com::CoWaitForMultipleHandles;
-        let start = Instant::now();
-        for scan in self.pending.into_iter().chain(self.retired) {
-            let remaining = Duration::from_secs(3).saturating_sub(start.elapsed());
-            let handle = HANDLE(scan.task.as_raw_handle());
-            unsafe { CoWaitForMultipleHandles(0, remaining.as_millis() as u32, &[handle]) }
-                .map_err(|_| "目录读取线程未及时退出")?;
-            let _ = scan.task.join().map_err(|_| "目录读取线程异常")?;
-        }
-        Ok(())
+        let scans = self.pending.into_iter().chain(self.retired);
+        shell::shutdown::CATALOG.finish_all(scans.map(|scan| scan.task))
     }
 }
 

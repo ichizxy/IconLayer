@@ -1,8 +1,10 @@
 //! Commit application commands only after the popup has been dismantled.
 //! A rename is a second user decision, never an implicit undo of creation.
+mod native;
+
 use super::*;
 use crate::{
-    command::{Action, FileTarget, Request},
+    command::{Action, Request},
     operations::{Command, Outcome, cut_ids},
 };
 use file_policy::completion::{Completion, Rescan};
@@ -27,22 +29,6 @@ impl Surface {
         });
     }
 
-    pub(super) fn open_selection(
-        &self,
-        names: &[Bound],
-        mut open: impl FnMut(&Bound) -> AppResult<shell::Invocation>,
-    ) -> AppResult<()> {
-        names.iter().try_for_each(Bound::validate)?;
-        for name in names {
-            // Dismissing the chooser stops the batch, just like a failed
-            // launch, but leaves the surface ready without an error.
-            if self.activity.closed() || open(name)? == shell::Invocation::Cancelled {
-                break;
-            }
-        }
-        Ok(())
-    }
-
     /// Non-modal entry points bind the current selection once. A popup
     /// already has its own snapshot and calls dispatch directly.
     pub(super) fn perform_action(&self, action: Action) {
@@ -64,93 +50,6 @@ impl Surface {
         self.dispatch(Request::bind(action, root, &items, revision), None)
     }
 
-    pub(super) fn dispatch(
-        &self,
-        request: Request<'_>,
-        shelf: Option<(containers::Context, POINT)>,
-    ) -> AppResult<()> {
-        let Request {
-            action,
-            items,
-            dir: root,
-            revision,
-        } = request;
-        if crate::check::isolated() {
-            crate::menu::probe::integration::commit(action, self.state.borrow().items.len());
-        }
-        match action {
-            Action::Shelf(command) => {
-                let (ctx, at) = shelf.ok_or("收纳请求已过期")?;
-                self.shelf_action(command, ctx, items, at)
-            }
-            Action::File(cmd) => self.file_command(cmd, items, root, revision),
-            Action::Open => self.open_selection(items, |name| {
-                shell::activate(self.dialog_owner(), name, || {
-                    self.check_operation(revision)?;
-                    // Binding the default command can pump WM_ENABLE.
-                    if !unsafe { IsWindowEnabled(self.hwnd) }.as_bool() {
-                        return Err("窗口不可用".into());
-                    }
-                    Ok(())
-                })
-            }),
-            Action::Properties => {
-                self.check_operation(revision)?;
-                menu::properties(self.dialog_owner(), items, root, &|| {
-                    self.check_operation(revision)
-                })
-            }
-            Action::CancelCut => {
-                let result = self.files.cancel_cut();
-                self.refresh_cut();
-                result
-            }
-            Action::Refresh => self.rescan(true),
-            Action::Settings => self.show_settings(revision),
-            Action::CustomizeIcon => self.customize_icon(items, revision),
-            Action::ByName => self.arrange(LayoutAction::Sort(Sort::Name)),
-            Action::ByType => self.arrange(LayoutAction::Sort(Sort::Type)),
-            Action::Layout(action) => self.arrange(action),
-            Action::New(kind) => {
-                self.check_operation(revision)?;
-                let created = crate::operations::create::in_directory(kind, root)?;
-                self.files.clear_history();
-                {
-                    let mut state = self.state.borrow_mut();
-                    if !state.desktop.view().visible {
-                        state.desktop.apply(LayoutAction::Visible)?;
-                    }
-                    state.desktop.clear_history();
-                }
-                self.check_operation(revision)?;
-                self.rescan(true)?;
-                self.check_operation(revision)?;
-                created.validate()?;
-                let frame = {
-                    let mut s = self.state.borrow_mut();
-                    let (id, _) = s
-                        .items
-                        .iter()
-                        .enumerate()
-                        .find(|(id, i)| {
-                            i.source == created.source
-                                && s.stamps[*id]
-                                    .zip(created.version)
-                                    .is_some_and(|(a, b)| a.same_file(&b))
-                        })
-                        .ok_or("已创建；当前视图尚未显示新项目，请刷新")?;
-                    s.desktop.select_created(id)?;
-                    // The owned EDIT popup remains usable above a panel even
-                    // when no exposed cell is free. Only the validated new
-                    // object gets this anchor; hidden files stay unselected.
-                    s.desktop.icon_frame(id)
-                };
-                self.redraw();
-                self.rename_item(&created, &frame, revision)
-            }
-        }
-    }
-
     pub(super) fn refresh_cut(&self) {
         let staged = self.files.cut_items();
         let mut s = self.state.borrow_mut();
@@ -162,42 +61,39 @@ impl Surface {
         }
     }
 
-    fn file_command(
-        &self,
-        cmd: Command,
-        items: &[Bound],
-        dir: &Bound,
-        revision: u64,
-    ) -> AppResult<()> {
-        self.check_operation(revision)?;
-        if let Some(action) =
-            cmd.preferred_layout(|action| self.state.borrow().desktop.can_apply(action))
-        {
-            return self.arrange(action);
-        }
-        if !self.files.available(cmd, items, dir) {
-            self.refresh_cut();
-            if matches!(cmd.target(), FileTarget::History(_)) {
-                return Err(self.files.history_error(cmd).into());
-            }
-            return Err("当前项目不支持此操作".into());
-        }
-        if cmd == Command::Rename {
-            let [item] = items else {
-                return Err("请只选择一个项目".into());
-            };
-            let frame = {
-                let s = self.state.borrow();
-                s.desktop
-                    .frames()
-                    .into_iter()
-                    .find(|f| !f.ghost && s.items[f.id].source == item.source)
-                    .ok_or("项目已改变")?
-            };
-            self.rename_item(item, &frame, revision)
-        } else {
-            self.dispatch_file(cmd, items, dir, None, revision)
-        }
+    fn edit_created(&self, created: &Bound, revision: u64) -> AppResult<()> {
+        let frame = {
+            let mut s = self.state.borrow_mut();
+            let (id, _) = s
+                .items
+                .iter()
+                .enumerate()
+                .find(|(id, i)| {
+                    i.source == created.source
+                        && s.stamps[*id]
+                            .zip(created.version)
+                            .is_some_and(|(a, b)| a.same_file(&b))
+                })
+                .ok_or("已创建；当前视图尚未显示新项目，请刷新")?;
+            s.desktop.select_created(id)?;
+            // Only the validated new object gets this anchor, even when
+            // there is no exposed cell. Hidden files stay unselected.
+            s.desktop.icon_frame(id)
+        };
+        self.redraw();
+        self.rename_item(created, &frame, revision)
+    }
+
+    fn edit_existing(&self, item: &Bound, revision: u64) -> AppResult<()> {
+        let frame = {
+            let s = self.state.borrow();
+            s.desktop
+                .frames()
+                .into_iter()
+                .find(|f| !f.ghost && s.items[f.id].source == item.source)
+                .ok_or("项目已改变")?
+        };
+        self.rename_item(item, &frame, revision)
     }
 
     fn rename_item(
@@ -236,13 +132,7 @@ impl Surface {
                 return Ok(());
             }
         }
-        self.dispatch_file(
-            Command::Rename,
-            std::slice::from_ref(item),
-            &parent,
-            Some(&next),
-            revision,
-        )
+        self.commit_rename(item, &parent, &next, revision)
     }
 
     // Opening a modal warning inside the EDIT pump would eat the outside
@@ -275,26 +165,41 @@ impl Surface {
             }
             // The prompt pumps messages. Recheck the original binding and
             // operation at dispatch; focus may now be on another item.
-            self.dispatch_file(Command::Rename, &[item], &parent, Some(&next), revision)
+            self.commit_rename(&item, &parent, &next, revision)
         });
     }
 
-    fn dispatch_file(
+    fn commit_rename(
+        &self,
+        item: &Bound,
+        parent: &Bound,
+        next: &str,
+        revision: u64,
+    ) -> AppResult<()> {
+        self.check_operation(revision)?;
+        let result = self.run_file(
+            Command::Rename,
+            std::slice::from_ref(item),
+            parent,
+            Some(next),
+            revision,
+        );
+        self.finish_file(Completion::command(Command::Rename), result)
+    }
+
+    fn run_file(
         &self,
         cmd: Command,
         items: &[Bound],
         dir: &Bound,
         rename: Option<&str>,
         revision: u64,
-    ) -> AppResult<()> {
-        self.check_operation(revision)?;
+    ) -> AppResult<Outcome> {
         if crate::check::isolated() {
             crate::check::operations::dispatched(cmd);
         }
-        let result = self
-            .files
-            .execute(cmd, items, dir, rename, &|| self.check_operation(revision));
-        self.finish_file(Completion::command(cmd), result)
+        self.files
+            .execute(cmd, items, dir, rename, &|| self.check_operation(revision))
     }
 
     // A disk operation and the following reflow have distinct outcomes. Pass

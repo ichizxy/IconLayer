@@ -621,7 +621,11 @@ fn open_cancel_stops_selection_and_clears_window_error() -> AppResult<()> {
         }];
         let source = Source::new(&items, false)?;
         let app = Window::build(items, source, None, false, false, None, true)?;
-        let target = app.state.borrow().bind(0);
+        let (dir, target, revision) = {
+            let s = app.state.borrow();
+            (s.root(), s.bind(0), s.revision)
+        };
+        let selection = [target.clone(), target];
         for (code, attempts) in [
             (E_ACCESSDENIED, 1),
             (ERROR_CANCELLED.to_hresult(), 1),
@@ -629,8 +633,11 @@ fn open_cancel_stops_selection_and_clears_window_error() -> AppResult<()> {
         ] {
             let mut calls = 0;
             app.perform(Mode::Open, || {
-                app.open_selection(&[target.clone(), target.clone()], |_| {
+                let request = Request::bind(Action::Open, &dir, &selection, revision);
+                app.dispatch_with_opener(request, None, |item, rev| {
                     assert!(app.activity.running(Mode::Open));
+                    assert_eq!(rev, revision);
+                    assert!(std::ptr::eq(item, &selection[calls]));
                     calls += 1;
                     shell::Invocation::from_result(code.ok())
                 })

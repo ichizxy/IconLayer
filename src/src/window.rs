@@ -30,7 +30,7 @@ use crate::{
     AppResult, Item,
     live::trial::{Permit, tray},
     menu,
-    model::{Desktop, LayoutAction, LayoutRecord, Mods, Point, ReflowError, Sort},
+    model::{Desktop, LayoutAction, LayoutRecord, Mods, Point, ReflowError},
     ole,
     render::{Background, Canvas},
     screens::Layout,
@@ -38,7 +38,7 @@ use crate::{
     snapshot::{self, Bound, Entry, Source, Stamp, Watch},
 };
 use desktop_core::refresh::{Hint, Kind, Ticket};
-use icon_kernel::session::{Activity, Finish, Mode, Quiet};
+use icon_kernel::session::{Activity, Finish, Mode, Quiet, lifecycle::Pause};
 use windows::{
     Win32::{
         Foundation::*,
@@ -399,6 +399,8 @@ pub struct Surface {
     pub(crate) files: Rc<crate::operations::Operations>,
     watch: RefCell<Option<Watch>>,
     activity: Activity,
+    service_policy: heartbeat::Policy,
+    registration: Cell<Option<heartbeat::Registration>>,
     heartbeat_epoch: Instant,
     wheel: Cell<i32>,
     shelf_frame: Cell<Option<Instant>>,
@@ -657,10 +659,7 @@ impl Surface {
             return;
         }
         self.fatal.replace(Some(reason));
-        self.activity.close();
-        self.suspend();
-        self.access.close();
-        self.invalidate_operation();
+        self.begin_close();
         unsafe { PostQuitMessage(1) };
     }
 
@@ -709,18 +708,14 @@ impl Surface {
             }
             // Only the post-submit, strictly covered frame can resume input.
             if guard.exit_requested()? {
-                self.activity.close();
-                self.suspend();
-                self.invalidate_operation();
+                self.begin_close();
                 unsafe { PostQuitMessage(0) };
                 return Ok(());
             }
             if let Some(trial) = &self.trial {
                 trial.observe(self.hwnd)?;
             } else if submitted && !self.activity.closed() {
-                self.state.borrow_mut().suspended = false;
-                self.sync_wallpaper();
-                self.schedule_shelf();
+                self.activity.resume(self, Pause::Display);
                 self.sync_access();
             }
         }
@@ -732,7 +727,7 @@ impl Surface {
     // and synchronously submitting the new layered bitmap. The caller must
     // confirm the binding again before clearing suspended.
     pub(crate) fn submit_display(&self, layout: Layout) -> AppResult<()> {
-        self.suspend();
+        self.activity.pause(self, Pause::Display);
         self.invalidate_operation();
         // Cancellation can synchronously close the window. Only the
         // original phase knows which menu or drag must be dismissed.
@@ -745,24 +740,16 @@ impl Surface {
             .unwrap_or(Ok(()))
     }
 
-    fn suspend(&self) {
-        self.state.borrow_mut().suspended = true;
-        self.stop_wallpaper();
-        self.stop_shelf();
+    fn begin_close(&self) {
+        if !self.activity.closed() {
+            self.activity.drain(self);
+            self.access.close();
+            self.invalidate_operation();
+        }
     }
 
     fn revoke(&self) {
-        self.suspend();
-        self.activity.close();
-        self.access.close();
-        if self.trial.is_none() && self.state.borrow().source.layer {
-            let _ = unsafe {
-                windows::Win32::System::DataExchange::RemoveClipboardFormatListener(self.hwnd)
-            };
-        }
-        self.preview_view.close();
-        self.controller.revoke();
-        drop(self.watch.take());
+        self.activity.destroy(self);
     }
 
     fn message(&self, msg: u32, w: WPARAM, l: LPARAM) -> AppResult<Option<LRESULT>> {
@@ -809,33 +796,36 @@ impl Surface {
                     self.tray_settings();
                 }
                 WM_CLOSE | WM_DESTROY => {
-                    self.activity.close();
-                    self.suspend();
-                    self.access.close();
-                    self.invalidate_operation();
+                    self.begin_close();
                     if msg == WM_DESTROY {
                         self.revoke();
                     }
                     PostQuitMessage(0);
                 }
                 WM_NCDESTROY => {
+                    self.revoke();
                     SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                     return Ok(None);
                 }
                 WM_SHOWWINDOW => {
-                    {
-                        let mut s = self.state.borrow_mut();
-                        s.was_shown |= w.0 != 0;
-                        s.suspended =
-                            self.activity.closed() || w.0 == 0 || self.activity.displaying();
-                    }
                     if w.0 == 0 {
-                        self.stop_wallpaper();
+                        self.activity.pause(self, Pause::Hidden);
                         self.invalidate_operation();
                     } else {
-                        self.sync_wallpaper();
+                        // Before the first show, offscreen checks and initial
+                        // synchronization run normally. Showing is not a
+                        // confirmation of a pending display submission.
+                        let first = {
+                            let mut s = self.state.borrow_mut();
+                            !std::mem::replace(&mut s.was_shown, true) && !s.suspended
+                        };
+                        if first {
+                            self.sync_wallpaper();
+                            self.schedule_shelf();
+                        } else {
+                            self.activity.resume(self, Pause::Hidden);
+                        }
                     }
-                    self.schedule_shelf();
                     return Ok(None);
                 }
                 WM_ERASEBKGND => return Ok(Some(LRESULT(1))),
@@ -1188,7 +1178,9 @@ impl Window {
                     controller,
                     files,
                     watch: RefCell::new(watch),
-                    activity: Activity::default(),
+                    activity: Activity::uninitialized(),
+                    service_policy: heartbeat::Policy::default(),
+                    registration: Cell::default(),
                     preferences: RefCell::new(preferences),
                     wheel: Cell::new(0),
                     shelf_frame: Cell::new(None),
@@ -1206,12 +1198,9 @@ impl Window {
                 }
             };
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*app.0 as *const Surface) as isize);
-            if SetTimer(Some(hwnd), heartbeat::TIMER, heartbeat::PERIOD_MS, None) == 0 {
-                return Err("无法启动窗口计时器".into());
-            }
-            if layer && !restricted {
-                windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd)
-                    .map_err(error)?;
+            if !app.activity.initialize(&*app)? {
+                app.check_error()?;
+                return Err("窗口已关闭".into());
             }
             if layered {
                 app.paint(None)?;
@@ -1339,9 +1328,7 @@ impl Window {
             self.trial_observation("exit");
         }
         if let Some(session) = session {
-            self.activity.close();
-            self.stop_wallpaper();
-            self.invalidate_operation();
+            self.begin_close();
             self.revoke();
             let shield = self.trial.as_ref().filter(|t| t.check_shield()).map(|_| {
                 let input = self.state.borrow().items[0].source.clone();

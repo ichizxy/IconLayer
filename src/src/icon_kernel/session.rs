@@ -4,6 +4,7 @@ use crate::command::Action;
 use core::{cell::Cell, time::Duration};
 
 pub mod heartbeat;
+pub mod lifecycle;
 
 #[cfg(test)]
 mod tests;
@@ -70,20 +71,12 @@ pub struct Activity {
     phase: Cell<Phase>,
     last_observation: Cell<Duration>,
     clipboard_dirty: Cell<bool>,
-    // Closing is irreversible, but cancellation still needs the active
-    // phase (e.g. to dismiss a popup) until the current callback returns.
-    closed: Cell<bool>,
+    // Closing services must not erase the active operation: cancellation
+    // still needs its owner (e.g. to dismiss a popup) until it returns.
+    services: lifecycle::Services,
 }
 
 impl Activity {
-    pub fn close(&self) {
-        self.closed.set(true);
-    }
-
-    pub fn closed(&self) -> bool {
-        self.closed.get()
-    }
-
     pub fn ready(&self) -> bool {
         !self.closed() && self.phase.get() == Phase::Idle
     }

@@ -2,13 +2,29 @@
 //! initial listing. The host owns workers, the watcher and all catalog data.
 use core::time::Duration;
 
-const COALESCE: Duration = Duration::from_millis(150);
-const RETRY: Duration = Duration::from_millis(900);
-// Start-to-start, leaving two timer ticks and a thumbnail update within
-// the external-link synchronization budget of 3250 ms.
-const SWEEP: Duration = Duration::from_millis(2850);
-// One replacement may run while a superseded read is stuck inside the OS.
-const MAX_READERS: usize = 2;
+/// Per-listing bounds. The host still decides when to poll and owns every reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub coalesce: Duration,
+    /// Also bounds the fast path for recent Shell-only hints.
+    pub retry: Duration,
+    pub sweep: Duration,
+    /// Automatic reads, including superseded workers still inside the OS.
+    pub max_readers: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            coalesce: Duration::from_millis(150),
+            retry: Duration::from_millis(900),
+            // Start-to-start, leaving two ticks and a thumbnail update within
+            // the external-link synchronization budget of 3250 ms.
+            sweep: Duration::from_millis(2850),
+            max_readers: 2, // One replacement while a superseded read is stuck.
+        }
+    }
+}
 
 /// Later notifications can strengthen a batch, never postpone or weaken it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -78,11 +94,28 @@ impl Ticket {
 
 #[derive(Default)]
 pub struct Policy {
+    limits: Limits,
     last_scan: Duration,
     queued: Option<(Duration, Hint)>,
 }
 
 impl Policy {
+    /// Allow a Shell hint to mature before the full retry, and retry an
+    /// unhealthy source at least as often as a healthy one. Never disable reads.
+    pub fn with_limits(limits: Limits) -> Option<Self> {
+        if limits.coalesce.is_zero()
+            || limits.coalesce >= limits.retry
+            || limits.retry > limits.sweep
+            || limits.max_readers == 0
+        {
+            return None;
+        }
+        Some(Self {
+            limits,
+            ..Self::default()
+        })
+    }
+
     pub fn schedule(&mut self, now: Duration, hint: Hint) {
         let (_, strength) = self.queued.get_or_insert((now, hint));
         *strength = (*strength).max(hint);
@@ -105,9 +138,16 @@ impl Policy {
             return refresh || finished;
         }
         let elapsed = |at| current.now.saturating_sub(at);
-        let due = self.queued.is_some_and(|(at, _)| elapsed(at) >= COALESCE)
-            || elapsed(self.last_scan) >= if healthy { SWEEP } else { RETRY };
-        due && (!healthy || refresh || readers.retiring < MAX_READERS)
+        let interval = if healthy {
+            self.limits.sweep
+        } else {
+            self.limits.retry
+        };
+        let due = self
+            .queued
+            .is_some_and(|(at, _)| elapsed(at) >= self.limits.coalesce)
+            || elapsed(self.last_scan) >= interval;
+        due && (!healthy || refresh || readers.retiring < self.limits.max_readers)
     }
 
     pub fn plan(
@@ -133,7 +173,7 @@ impl Policy {
         } else if healthy {
             Kind::Automatic {
                 recent_hint: self.hint() == Some(Hint::Shell)
-                    && current.now.saturating_sub(self.last_scan) < RETRY,
+                    && current.now.saturating_sub(self.last_scan) < self.limits.retry,
             }
         } else {
             Kind::Retry

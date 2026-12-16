@@ -1,0 +1,154 @@
+//! Windows bindings for a single command. Providers retain the last-moment
+//! identity and revision checks inside their own reentrant native calls.
+use super::*;
+use crate::command::FileTarget;
+use icon_kernel::command::{
+    CreateKind,
+    dispatch::{Access, Failure, Services, View},
+};
+use std::ops::ControlFlow;
+
+type Popup = (containers::Context, POINT);
+
+struct Native<'a, F> {
+    surface: &'a Surface,
+    open: F,
+}
+
+impl Surface {
+    pub(in crate::window) fn dispatch(
+        &self,
+        request: Request<'_>,
+        shelf: Option<Popup>,
+    ) -> AppResult<()> {
+        self.dispatch_with_opener(request, shelf, |item, revision| {
+            shell::activate(self.dialog_owner(), item, || {
+                self.check_operation(revision)?;
+                // Binding the default command can pump WM_ENABLE.
+                if !unsafe { IsWindowEnabled(self.hwnd) }.as_bool() {
+                    return Err("窗口不可用".into());
+                }
+                Ok(())
+            })
+        })
+    }
+
+    pub(in crate::window) fn dispatch_with_opener(
+        &self,
+        request: Request<'_>,
+        shelf: Option<Popup>,
+        open: impl FnMut(&Bound, u64) -> AppResult<shell::Invocation>,
+    ) -> AppResult<()> {
+        if crate::check::isolated() {
+            menu::probe::integration::commit(request.action, self.state.borrow().items.len());
+        }
+        let mut native = Native {
+            surface: self,
+            open,
+        };
+        request
+            .dispatch(&mut native, shelf)
+            .map_err(|reason| match reason {
+                Failure::Provider(error) => error,
+                Failure::MissingShelf => "收纳请求已过期".into(),
+                Failure::SingleItemRequired => "请只选择一个项目".into(),
+                Failure::Unavailable(cmd) if matches!(cmd.target(), FileTarget::History(_)) => {
+                    self.files.history_error(cmd).into()
+                }
+                Failure::Unavailable(_) => "当前项目不支持此操作".into(),
+            })
+    }
+}
+
+impl<F: FnMut(&Bound, u64) -> AppResult<shell::Invocation>> Services<Bound> for Native<'_, F> {
+    type Error = String;
+    type Shelf = Popup;
+
+    fn check(&mut self, revision: u64, access: Access) -> AppResult<()> {
+        let host = self.surface;
+        // LocalView limits authority here; trial input decides which commands reach this gate.
+        if access == Access::LocalView
+            && host.trial.is_some()
+            && !self.closed()
+            && host.state.borrow().revision == revision
+        {
+            return Ok(());
+        }
+        host.check_operation(revision)
+    }
+
+    fn closed(&self) -> bool {
+        self.surface.activity.closed()
+    }
+
+    fn validate(&mut self, item: &Bound) -> AppResult<()> {
+        item.validate()
+    }
+
+    fn activate(&mut self, item: &Bound, revision: u64) -> AppResult<ControlFlow<()>> {
+        Ok(match (self.open)(item, revision)? {
+            shell::Invocation::Cancelled => ControlFlow::Break(()),
+            shell::Invocation::Dispatched => ControlFlow::Continue(()),
+        })
+    }
+
+    fn can_arrange(&mut self, action: LayoutAction) -> bool {
+        self.surface.state.borrow().desktop.can_apply(action)
+    }
+
+    fn present(&mut self, view: View<'_, Bound, Popup>, revision: u64) -> AppResult<()> {
+        let host = self.surface;
+        match view {
+            View::Arrange(action) => host.arrange(action),
+            View::Refresh => host.rescan(true),
+            View::Settings => host.show_settings(revision),
+            View::CustomizeIcon(item) => host.customize_icon(std::slice::from_ref(item), revision),
+            View::Properties { dir, items } => {
+                menu::properties(host.dialog_owner(), items, dir, &|| {
+                    host.check_operation(revision)
+                })
+            }
+            View::Shelf(command, (ctx, at), items) => host.shelf_action(command, ctx, items, at),
+            View::Rename(item) => host.edit_existing(item, revision),
+            View::EditCreated(item) => host.edit_created(item, revision),
+        }
+    }
+
+    fn create(&mut self, kind: CreateKind, dir: &Bound) -> AppResult<Bound> {
+        let created = crate::operations::create::in_directory(kind, dir)?;
+        self.surface.files.clear_history();
+        let mut state = self.surface.state.borrow_mut();
+        if !state.desktop.view().visible {
+            state.desktop.apply(LayoutAction::Visible)?;
+        }
+        state.desktop.clear_history();
+        Ok(created)
+    }
+
+    fn cancel_cut(&mut self) -> AppResult<()> {
+        self.surface.files.cancel_cut()
+    }
+
+    fn refresh_cut(&mut self) {
+        self.surface.refresh_cut();
+    }
+
+    fn available(&mut self, command: Command, items: &[Bound], dir: &Bound) -> bool {
+        self.surface.files.available(command, items, dir)
+    }
+
+    fn execute_file(
+        &mut self,
+        command: Command,
+        items: &[Bound],
+        dir: &Bound,
+        revision: u64,
+    ) -> AppResult<Outcome> {
+        self.surface.run_file(command, items, dir, None, revision)
+    }
+
+    fn finish_file(&mut self, command: Command, receipt: AppResult<Outcome>) -> AppResult<()> {
+        self.surface
+            .finish_file(Completion::command(command), receipt)
+    }
+}
