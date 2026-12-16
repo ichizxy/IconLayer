@@ -82,6 +82,19 @@ fn receiver_check() -> AppResult<()> {
 
 fn run() -> AppResult<()> {
     let target = runtime::fresh_test_target()?;
+    if cfg!(feature = "portable") {
+        let root = runtime::local_data()?;
+        if env::current_exe().map_err(io_error)?.parent() != Some(root.as_path())
+            || runtime::app_folder(&root, "config")? != "config"
+            || runtime::app_folder(&root, "data")? != "data"
+            || runtime::app_folder(&target, "data")? != "IconLayer"
+        {
+            return Err("便携存储目录不匹配".into());
+        }
+        println!(r#"{{"storage":"portable"}}"#);
+    } else {
+        println!(r#"{{"storage":"profile"}}"#);
+    }
     // Check the installed image's selector, never dispatch a desktop session.
     let (entry, expected) = if cfg!(feature = "desktop") {
         ("desktop", menu::parse(&["--takeover".into()])?)

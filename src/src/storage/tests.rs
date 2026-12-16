@@ -3,6 +3,31 @@ use crate::{fixture, icon, settings, shelf};
 use desktop_settings::{Preferences, codec};
 
 #[test]
+fn package_storage_does_not_depend_on_the_working_directory() -> AppResult<()> {
+    let package = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    if cfg!(feature = "portable") {
+        assert_eq!(fixture::local_data()?, package);
+        assert_eq!(Slot::Settings.directory(&package)?, package.join("config"));
+        assert_eq!(Slot::Shelf.directory(&package)?, package.join("data"));
+        assert_eq!(Slot::Icons.directory(&package)?, package.join("data"));
+    } else {
+        assert_eq!(
+            Slot::Settings.directory(&package)?,
+            package.join("IconLayer")
+        );
+    }
+    let isolated = package.join("isolated");
+    for slot in [Slot::Settings, Slot::Shelf, Slot::Icons] {
+        assert_eq!(slot.directory(&isolated)?, isolated.join("IconLayer"));
+    }
+    Ok(())
+}
+
+#[test]
 fn only_the_same_record_is_busy_during_the_final_reread() -> AppResult<()> {
     crate::check::isolate();
     let root = fixture::fresh_dir("record-writers")?;

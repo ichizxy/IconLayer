@@ -26,7 +26,11 @@ struct Runtime {
     _pins: Vec<File>,
 }
 
+/// Only personal stores use this root. Explicit check roots stay isolated.
 pub(crate) fn local_data() -> AppResult<PathBuf> {
+    if cfg!(feature = "portable") {
+        return executable_dir();
+    }
     unsafe {
         let raw = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, None)
             .map_err(|_| "用户存储不可用")?;
@@ -34,6 +38,42 @@ pub(crate) fn local_data() -> AppResult<PathBuf> {
         CoTaskMemFree(Some(raw.0.cast()));
         Ok(path)
     }
+}
+
+fn executable_dir() -> AppResult<PathBuf> {
+    let mut path = env::current_exe().map_err(|_| UNAVAILABLE)?;
+    path.pop();
+    Ok(path)
+}
+
+/// Isolated checks supply their own roots and retain the original on-disk
+/// fixture format, including when run from a portable distribution.
+pub(crate) fn app_folder(root: &Path, portable: &'static str) -> AppResult<&'static str> {
+    if cfg!(feature = "portable") && root == executable_dir()? {
+        Ok(portable)
+    } else {
+        Ok("IconLayer")
+    }
+}
+
+fn cache_root(exe: &Path, receiver: bool) -> AppResult<PathBuf> {
+    if cfg!(feature = "portable") && receiver {
+        // A shell preview copies its receiver into target/<sample>/.
+        // Only accept the exact cache tree. The receiver also checks the
+        // original receipt and file identity before writing a response.
+        let target = exe.ancestors().nth(2).ok_or(UNAVAILABLE)?;
+        let root = target.ancestors().nth(4).ok_or(UNAVAILABLE)?;
+        if target
+            != root
+                .join("cache/runtime")
+                .join(env!("CARGO_PKG_VERSION"))
+                .join("target")
+        {
+            return Err(UNAVAILABLE.into());
+        }
+        return Ok(root.to_owned());
+    }
+    local_data()
 }
 
 // A directory merely named "target" is NOT a project or trial credential.
@@ -123,9 +163,14 @@ impl Runtime {
             let pins = chain(&path)?;
             (path, pins)
         } else {
-            let mut path = local_data()?;
+            let mut path = cache_root(&exe, receiver)?;
             let mut pins = chain(&path)?;
-            for part in ["IconLayer", "runtime", env!("CARGO_PKG_VERSION"), "target"] {
+            let folder = if cfg!(feature = "portable") {
+                "cache"
+            } else {
+                "IconLayer"
+            };
+            for part in [folder, "runtime", env!("CARGO_PKG_VERSION"), "target"] {
                 path.push(part);
                 child(&path, &mut pins, !receiver)?;
             }

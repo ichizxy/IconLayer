@@ -12,6 +12,8 @@ publish = false
 [features]
 # Only the packaged GUI binds an empty command line to the real desktop.
 desktop = ["dep:image"]
+# A portable executable never switches profiles based on the working directory.
+portable = ["desktop"]
 
 [build-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["ico"], optional = true }

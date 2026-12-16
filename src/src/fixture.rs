@@ -8,7 +8,7 @@ mod runtime;
 pub mod witness;
 pub(crate) use interactive::{ShellSamples, shortcut};
 pub use receiver::{receipt, receive, verify};
-pub(crate) use runtime::{evidence, local_data, preview_data, project_target, target};
+pub(crate) use runtime::{app_folder, evidence, local_data, preview_data, project_target, target};
 
 use crate::{AppResult, Item, pixels::Image};
 use std::{fs, path::PathBuf};

@@ -39,7 +39,7 @@ impl Preferences {
     fn open(root: &Path, scope: &str) -> AppResult<Start> {
         let mut path = root.to_owned();
         let mut locks = vec![Bound::directory(root)?.lock_directory()?];
-        for part in ["IconLayer", "layouts", scope] {
+        for part in [crate::fixture::app_folder(root, "data")?, "layouts", scope] {
             path.push(part);
             match fs::create_dir(&path) {
                 Err(e) if e.kind() != ErrorKind::AlreadyExists => {

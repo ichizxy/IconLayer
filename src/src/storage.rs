@@ -19,8 +19,6 @@ pub(crate) mod handle;
 #[cfg(test)]
 mod tests;
 
-const DIRECTORY: &str = "IconLayer";
-
 pub(crate) fn personal() -> bool {
     !cfg!(test) && !crate::check::isolated() && std::env::var_os("ICON_LAYER_TEST_ROOT").is_none()
 }
@@ -32,6 +30,14 @@ pub(crate) enum Slot {
 }
 
 impl Slot {
+    fn directory(&self, root: &Path) -> AppResult<std::path::PathBuf> {
+        let folder = match self {
+            Self::Settings => "config",
+            Self::Shelf | Self::Icons => "data",
+        };
+        Ok(root.join(crate::fixture::app_folder(root, folder)?))
+    }
+
     fn name(&self) -> &'static str {
         match self {
             Self::Settings => "settings.txt",
@@ -62,7 +68,7 @@ impl FixedFile {
         read: impl FnOnce(&Path) -> AppResult<Option<T>>,
     ) -> AppResult<Option<T>> {
         let _root = self.pin(root)?;
-        let dir = root.join(DIRECTORY);
+        let dir = self.slot.directory(root)?;
         match dir.symlink_metadata() {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(self.io.into()),
@@ -221,7 +227,7 @@ impl FixedFile {
         verify: impl FnOnce(&Path) -> AppResult<()>,
     ) -> AppResult<T> {
         let _root = self.pin(root)?;
-        let dir = root.join(DIRECTORY);
+        let dir = self.slot.directory(root)?;
         if let Err(e) = fs::create_dir(&dir)
             && e.kind() != ErrorKind::AlreadyExists
         {
