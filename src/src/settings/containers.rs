@@ -558,6 +558,14 @@ impl Dialog {
                     let _ = EnableWindow(h, enabled || matches!(c.kind, Kind::Text { .. }));
                 }
                 match c.kind {
+                    Kind::Text {
+                        target: WIDTH | HEIGHT,
+                    } => {
+                        let title = c.caption(p);
+                        if read(h) != title {
+                            write(h, title)?;
+                        }
+                    }
                     Kind::Tab | Kind::Switch(_) | Kind::Radio { .. } => {
                         send(h, BM_SETCHECK, usize::from(c.checked(page, p)), 0);
                     }

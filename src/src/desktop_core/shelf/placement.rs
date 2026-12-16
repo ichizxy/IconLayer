@@ -8,6 +8,10 @@ use crate::{
 };
 use ui_core::Design;
 
+// Enough for twelve default icons along either axis. These are limits, not
+// the initial on-screen dimensions; the board projects the actual content.
+pub(super) const DOCK_LIMITS: (i32, i32) = (720, 112);
+
 fn dip(px: i32, m: &Monitor) -> i32 {
     (px as f64 * 96. / m.dpi.max(1) as f64).round() as i32
 }
@@ -21,7 +25,7 @@ fn size(m: &Monitor) -> (i32, i32) {
 
 pub fn at(m: &Monitor, p: Point, kind: Layout) -> Placement {
     let dock = kind == Layout::Dock;
-    let (width, height) = if dock { (400, 86) } else { (358, 260) };
+    let (width, height) = if dock { DOCK_LIMITS } else { (358, 260) };
     let (w, h) = size(m);
     Placement {
         screen: m.id.clone(),
@@ -40,6 +44,7 @@ impl Workspace {
         m: &Monitor,
         p: Point,
         design: Design,
+        total: usize,
     ) -> AppResult<&mut Panel> {
         let dock = layout == Layout::Dock;
         let free = dock
@@ -54,6 +59,12 @@ impl Workspace {
         new.style.reset(design);
         if free {
             new.style.edge = Edge::Free;
+        }
+        if dock {
+            let bounds = Board::initial_bounds(new, m, total);
+            let width = bounds.right - bounds.left;
+            let x = (p.x - m.work.left - width / 2).clamp(0, m.work.right - m.work.left - width);
+            new.placement.x = dip(x, m);
         }
         Ok(new)
     }
@@ -155,7 +166,7 @@ fn seed(mut occupied: Vec<Rect>, monitors: &[Monitor], design: Design) -> AppRes
                 continue;
             }
             let mut trial = ws.clone();
-            let new = trial.create_at(shape, m, Point::default(), design)?;
+            let new = trial.create_at(shape, m, Point::default(), design, 0)?;
             new.collapsed = shape != Layout::Dock;
             let id = new.id;
             let probe = Board::new(trial.clone(), &[], monitors, false);

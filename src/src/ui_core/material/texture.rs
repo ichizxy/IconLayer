@@ -45,6 +45,38 @@ impl Texture {
         self.bounds
     }
 
+    /// Export a clipped light plane to a compositor. Coordinates are relative
+    /// to its first texel, in 256ths. Preserve the original viewport phase:
+    /// re-scaling a cropped texture would introduce seams between patches.
+    pub fn samples(
+        &self,
+        area: Rect,
+    ) -> (
+        impl Iterator<Item = u32> + '_,
+        impl Iterator<Item = u32> + '_,
+        impl ExactSizeIterator<Item = &[u32]> + '_,
+    ) {
+        assert_eq!(self.bounds.intersection(area), Some(area));
+        let xs = &self.x
+            [(area.left - self.bounds.left) as usize..(area.right - self.bounds.left) as usize];
+        let ys = &self.y
+            [(area.top - self.bounds.top) as usize..(area.bottom - self.bounds.top) as usize];
+        let x = xs[0].lo as usize..xs.last().unwrap().hi as usize + 1;
+        let y = ys[0].lo as usize..ys.last().unwrap().hi as usize + 1;
+        fn positions(axis: &[Tap]) -> impl Iterator<Item = u32> + '_ {
+            axis.iter()
+                .map(|tap| u32::from(tap.lo - axis[0].lo) * 256 + u32::from(tap.t))
+        }
+        (
+            positions(xs),
+            positions(ys),
+            y.map(move |row| {
+                let offset = row * self.width;
+                &self.data[offset + x.start..offset + x.end]
+            }),
+        )
+    }
+
     /// Bind an opaque, already area-reduced plane to physical coordinates.
     /// Reject invalid dimensions, non-opaque pixels and oversized planes
     /// before allocating tap tables or applying the spatial filter.

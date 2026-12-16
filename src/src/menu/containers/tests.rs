@@ -45,7 +45,9 @@ fn edit_locked_convert_and_restore_empty() -> AppResult<()> {
     let panel = |ws: &Workspace| Menu::build(ws, Scope::Panel(id), history);
     let available = commands(&panel(&ws)?);
     assert!(!available.contains(&RemoveTab(old)) && !available.contains(&Detach(old)));
-    assert!(available.contains(&Convert(id, Layout::Dock)));
+    for vertical in [false, true] {
+        assert!(available.contains(&Dock { id, vertical }));
+    }
     assert!(available.contains(&Collapse(id, true)));
     let active = ws.add_tab(id, "排期")?;
     assert!(commands(&panel(&ws)?).contains(&Detach(active)));

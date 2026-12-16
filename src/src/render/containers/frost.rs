@@ -163,7 +163,7 @@ pub(super) fn lens(out: &mut Paint<'_>, f: &PanelFrame, c: Palette) {
         return;
     }
     let line = dp(f.dpi, 1).max(1);
-    let radius = w(r).min(h(r)) / 3;
+    let radius = w(r).min(h(r)) / 4;
     round(
         out,
         inset(r, -line),
@@ -184,10 +184,10 @@ pub(super) fn mark(
 ) {
     let r = colors.focus_ring(panel, slot);
     let line = dp(panel.dpi, 1).max(1);
-    let radius = if panel.style.layout == Layout::Dock && !panel.style.labels {
+    let radius = if panel.style.layout != Layout::List {
         // A pressed or selected cell takes over the same illuminated
         // silhouette when the moving lens centres over it.
-        w(r).min(h(r)) / 3
+        w(r).min(h(r)) / 4
     } else {
         design::radius(panel) + dp(panel.dpi, 4)
     };

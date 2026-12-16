@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::hash_map::Entry;
+use std::{collections::hash_map::Entry, sync::Arc};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, CreateFontIndirectW, DEFAULT_CHARSET, LOGFONTW,
 };
@@ -9,6 +9,7 @@ pub(super) struct Type {
     pub px: i32,
     pub ink: Option<u32>,
     pub strong: bool,
+    pub tail: bool,
     /// Horizontal alignment: 0 = flush left, 255 = centred.
     pub center: u32,
     pub alpha: u32,
@@ -20,6 +21,7 @@ impl Type {
             px,
             ink,
             strong: false,
+            tail: false,
             center: 255,
             alpha: 255,
         }
@@ -32,6 +34,7 @@ struct Key {
     px: i32,
     ink: Option<u32>,
     strong: bool,
+    tail: bool,
     limit: i32,
 }
 
@@ -68,6 +71,8 @@ pub(super) struct Cache {
     fonts: HashMap<(i32, bool), text::Font>,
     widths: HashMap<(String, i32, bool), i32>,
     glyphs: HashMap<Key, Image>,
+    // Only one pointer. Retain its run while the icon moves underneath.
+    tooltip: Option<(Key, Arc<Image>)>,
     bytes: usize,
 }
 
@@ -113,9 +118,35 @@ impl Cache {
     fn raster(&mut self, key: &Key) -> AppResult<Image> {
         let scale = key.scale();
         let font = self.font(key.px * scale, key.strong)?;
-        let (line, size) = text::caption(font, &key.name, key.limit)?;
+        let (line, size) = if key.tail {
+            text::shelf_name(font, &key.name, key.limit)?
+        } else {
+            text::caption(font, &key.name, key.limit)?
+        };
         let image = text::raster_width(font, size.cy, &[line], false, key.ink, size.cx + 4)?;
         Ok(if scale == 2 { resolve(image) } else { image })
+    }
+
+    pub fn tooltip(&mut self, name: &str, px: i32, limit: i32, ink: u32) -> AppResult<Arc<Image>> {
+        let key = Key {
+            name: name.to_owned(),
+            px,
+            limit,
+            ink: Some(ink),
+            strong: false,
+            tail: false,
+        };
+        if let Some((old, mask)) = &self.tooltip
+            && old == &key
+        {
+            return Ok(mask.clone());
+        }
+        let scale = key.scale();
+        let font = self.font(px * scale, false)?;
+        let image = text::shelf_tooltip(font, name, limit * scale, ink)?;
+        let mask = Arc::new(if scale == 2 { resolve(image) } else { image });
+        self.tooltip = Some((key, mask.clone()));
+        Ok(mask)
     }
 
     pub fn draw(&mut self, out: &mut Paint<'_>, r: Rect, name: &str, ty: Type) -> AppResult<()> {
@@ -132,6 +163,7 @@ impl Cache {
             px: ty.px.max(1),
             ink: ty.ink,
             strong: ty.strong,
+            tail: ty.tail,
             limit: 2048,
         };
         let scale = key.scale();

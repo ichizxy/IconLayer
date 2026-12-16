@@ -295,9 +295,19 @@ fn box_zoom_uses_the_full_range_without_reflowing_or_moving_text() {
             board.replace(ws.clone(), &rows);
             let rest = frame(&board, panel).clone();
             if zoom <= 8 {
-                assert_eq!(rest.slots.len(), capacity);
+                assert_eq!(
+                    rest.slots
+                        .iter()
+                        .filter(|s| rest.content.intersection(s.bounds) == Some(s.bounds))
+                        .count(),
+                    capacity
+                );
             }
-            for target in &rest.slots {
+            for target in rest
+                .slots
+                .iter()
+                .filter(|s| rest.content.contains(center(s.icon)))
+            {
                 let p = center(target.icon);
                 board.move_to(p);
                 assert_eq!(board.hit(p).unwrap().part, Part::Item(target.id));
@@ -409,9 +419,15 @@ fn box_zoom_reverses_from_current_pixels_and_keeps_the_drag_target() {
         assert_eq!(board.drop_target(p), insert);
         board.drop_feedback(Some(p));
         board.tick(Duration::from_millis(120));
-        assert_eq!(board.slot(0), Some(&start));
+        let yielding = board.slot(0).unwrap();
+        assert_eq!(yielding.bounds, start.bounds);
+        assert_eq!(w(yielding.icon), w(start.icon));
+        assert_ne!(yielding.icon, start.icon);
         assert_eq!(board.drop_target(p), insert);
         assert!(!board.animating());
+        board.drop_feedback(None);
+        board.tick(Duration::from_millis(120));
+        assert_eq!(board.slot(0), Some(&start));
     }
 }
 
@@ -428,14 +444,17 @@ fn saturated_wheel_and_last_partial_row_never_lose_an_item() {
         let (mut board, id, _) = populated(layout, edge, 137, false);
         let p = center(frame(&board, id).content);
         let mut seen = [false; 137];
-        for _ in 0..140 {
+        for _ in 0..300 {
             let f = frame(&board, id);
             assert!(f.scroll.is_some());
             for s in &f.slots {
-                seen[s.id] = true;
-                assert_eq!(board.hit(center(s.icon)).unwrap().part, Part::Item(s.id));
-                assert!(board.visible(s.id));
-                assert!(f.bounds.contains(center(s.icon)));
+                if let Some(target) = board.target(s.id) {
+                    seen[s.id] = true;
+                    assert_eq!(board.hit(target.anchor).unwrap().part, Part::Item(s.id));
+                    assert!(f.content.contains(target.anchor));
+                } else {
+                    assert!(!s.artwork().any(|r| r.overlaps(f.content)));
+                }
             }
             if seen[136] {
                 break;
@@ -480,7 +499,8 @@ fn dock_lens_uses_rest_centers_and_real_time() {
         a.move_to(p);
         assert!(!a.animating());
         let settled = frame(&a, id).clone();
-        assert_ne!(base, settled.bounds);
+        assert_eq!(base, settled.bounds);
+        assert_eq!(settled.slots[2].bounds, start.bounds);
         assert!(
             settled
                 .slots
@@ -629,30 +649,36 @@ fn guard_scroll_hits_the_visible_row_throughout_entry() {
     let p = center(board.slot(2).unwrap().icon);
     assert_eq!(p, Point { x: 192, y: 331 });
     assert!(board.wheel(p, -1));
-    let incoming = *board.slot(3).unwrap();
-    assert!(incoming.icon.contains(p));
-    assert_eq!(incoming.alpha, 0);
-    assert_eq!(board.hit(p).unwrap().part, Part::Item(2));
-    assert!(!board.visible(3));
-    let mut crossed = false;
+    let before = board.slot(3).unwrap().icon;
+    let mut last = before.top;
+    let mut count = 0;
     while board.animating() {
         board.tick(Duration::from_millis(2));
-        let old = board.slot(2).unwrap();
+        let f = frame(&board, panel);
         let new = board.slot(3).unwrap();
-        if old.icon.overlaps(new.icon) {
-            crossed = true;
-            // Both rows are drawn here; the faint entrant cannot own the
-            // opaque row. Test the shared text column as well as the image.
-            let y = new.icon.top.max(old.icon.top);
-            for x in [center(old.icon).x, center(old.label.unwrap()).x] {
-                assert_eq!(board.hit(Point { x, y }).unwrap().part, Part::Item(2));
-            }
+        let old = board.slot(2).unwrap();
+        assert_eq!(new.alpha, 255);
+        assert!(!old.bounds.overlaps(new.bounds));
+        assert!(new.icon.top <= last);
+        last = new.icon.top;
+        for id in [2, 3] {
+            let target = board.target(id).unwrap();
+            assert_eq!(board.hit(target.anchor).unwrap().part, Part::Item(id));
+            assert_eq!(target.bounds.intersection(f.content), Some(target.bounds));
         }
+        if f.paint.scrolling {
+            assert_eq!(f.hot, None);
+            assert!(f.paint.lens.is_none());
+        }
+        count += 1;
+        assert!(count < 200);
     }
-    assert!(crossed);
-    assert!(board.visible(3));
-    assert_eq!(board.hit(p).unwrap().part, Part::Item(3));
-    assert_eq!(frame(&board, panel).hot, Some(Part::Item(3)));
+    assert!(last < before.top);
+    assert_eq!(
+        board.slot(3).unwrap().bounds.bottom,
+        frame(&board, panel).content.bottom
+    );
+    assert_eq!(frame(&board, panel).hot, board.hit(p).map(|h| h.part));
 }
 
 #[test]
@@ -739,8 +765,15 @@ fn guard_reveal_scrolls_full_dock_and_restarts_only_the_idle_timer() {
         board.reveal(panel, Some(6));
         assert!(!frame(&board, panel).collapsed);
         board.tick(Duration::from_millis(230));
-        assert_eq!(frame(&board, panel).slots.len(), 6);
-        assert!(board.visible(6) && !board.visible(0));
+        let f = frame(&board, panel);
+        assert_eq!(f.slots.len(), 7);
+        assert_eq!(
+            f.content.intersection(f.slots[6].icon),
+            Some(f.slots[6].icon)
+        );
+        assert!(board.visible(6) && board.visible(0));
+        assert!(f.slots[0].icon.left < f.content.left);
+        assert_eq!(board.target(0).unwrap().bounds.left, f.content.left);
         assert_eq!(
             board.hit(center(board.slot(6).unwrap().icon)).unwrap().part,
             Part::Item(6)
@@ -754,5 +787,309 @@ fn guard_reveal_scrolls_full_dock_and_restarts_only_the_idle_timer() {
         assert!(!board.animating());
         assert_eq!(board.workspace(), &ws);
         assert_eq!(board.revision(), rev);
+    }
+}
+
+#[test]
+fn precision_and_detent_scroll_share_pixels_not_rows() {
+    for (layout, edge) in [
+        (Layout::Grid, Edge::Free),
+        (Layout::List, Edge::Free),
+        (Layout::Dock, Edge::Bottom),
+        (Layout::Dock, Edge::Right),
+    ] {
+        let (mut board, id, _) = populated(layout, edge, 80, true);
+        let initial = frame(&board, id).clone();
+        let point = center(initial.slots[1].icon);
+        let axis = |r: Rect| if initial.horizontal() { r.left } else { r.top };
+        let rest = axis(initial.slots[0].bounds);
+        board.move_to(point);
+        board.tick(Duration::from_secs(1));
+        assert!(board.wheel(point, -1));
+        board.tick(Duration::from_millis(14));
+        let intermediate = frame(&board, id);
+        assert!(intermediate.paint.scrolling);
+        assert!(intermediate.paint.lens.is_none());
+        assert_eq!(intermediate.hot, None);
+        assert!((1..66).contains(&(rest - axis(intermediate.slots[0].bounds))));
+        board.tick(Duration::from_secs(1));
+        let full = frame(&board, id).clone();
+        assert_eq!(axis(full.slots[0].bounds), rest - 66);
+        assert_ne!(66 % full.track.step, 0);
+        for _ in 0..120 {
+            board.wheel_delta(point, 1);
+        }
+        assert_eq!(frame(&board, id).slots, initial.slots);
+        for _ in 0..30 {
+            board.wheel_delta(point, -1);
+        }
+        let partial = frame(&board, id);
+        assert_eq!(rest - axis(partial.slots[0].bounds), 17);
+        assert!(partial.paint.scrolling);
+        let target = board.target(0).unwrap();
+        assert_eq!(board.hit(target.anchor).unwrap().part, Part::Item(0));
+        assert_eq!(
+            target.bounds.intersection(initial.content),
+            Some(target.bounds)
+        );
+        board.tick(Duration::from_secs(1));
+        board.tick(Duration::from_secs(1));
+        assert!(!board.animating());
+        assert_eq!(rest - axis(frame(&board, id).slots[0].bounds), 17);
+        assert_eq!(board.revision(), 0);
+    }
+}
+
+#[test]
+fn lifted_overlap_tracks_the_visible_winner_and_settles_on_the_resting_axis() {
+    for edge in [Edge::Bottom, Edge::Top, Edge::Right, Edge::Left] {
+        let (mut board, id, rows) = populated(Layout::Dock, edge, 7, false);
+        let mut ws = board.workspace().clone();
+        let s = &mut ws.panel_mut(id).unwrap().style;
+        s.zoom = 46;
+        s.gap = 7;
+        board.replace(ws, &rows);
+        let base = frame(&board, id).clone();
+        let rest = base.slots[2];
+        let point = center(rest.icon);
+        board.set_motion(true);
+        board.move_to(point);
+        board.tick(Duration::from_millis(100));
+        let f = frame(&board, id).clone();
+        assert_eq!((f.bounds, f.content), (base.bounds, base.content));
+        assert!(
+            f.slots
+                .iter()
+                .zip(&base.slots)
+                .all(|(a, b)| a.bounds == b.bounds)
+        );
+        let hot = f.slots[2];
+        assert_eq!(w(hot.icon), 105);
+        let lift = match edge {
+            Edge::Bottom => rest.icon.bottom - hot.icon.bottom,
+            Edge::Top => hot.icon.top - rest.icon.top,
+            Edge::Left => hot.icon.left - rest.icon.left,
+            Edge::Right => rest.icon.right - hot.icon.right,
+            _ => unreachable!(),
+        };
+        assert_eq!(lift, 6);
+        let overlap = hot.icon.intersection(f.slots[3].icon).unwrap();
+        assert_eq!(board.hit(center(overlap)).unwrap().part, Part::Item(hot.id));
+        for slot in &f.slots {
+            let target = board.target(slot.id).unwrap();
+            assert_eq!(board.hit(target.anchor).unwrap().part, Part::Item(slot.id));
+        }
+        for _ in 0..10 {
+            board.move_to(point);
+            assert!(!board.tick(Duration::from_millis(16)));
+        }
+        assert_eq!(frame(&board, id), &f);
+        assert!(!board.animating());
+    }
+}
+
+#[test]
+fn edge_scrolling_uses_live_drop_index_and_cancel_retires_the_gap() {
+    let (mut board, id, _) = populated(Layout::Dock, Edge::Bottom, 80, true);
+    let f = frame(&board, id);
+    let p = Point {
+        x: f.content.right - 5,
+        y: center(f.content).y,
+    };
+    let gap = board.drop_target(p).unwrap();
+    let snapshot = board.workspace().clone();
+    board.drop_feedback(Some(p));
+    assert_eq!(board.edge_drop_origin(p), None);
+    assert!(board.animating());
+    for _ in 0..12 {
+        board.tick(Duration::from_millis(40));
+    }
+    let latest = board.drop_target(p).unwrap();
+    assert!(latest.at > gap.at);
+    assert_eq!(board.edge_drop_origin(p), Some(gap));
+    assert_eq!(board.edge_drop_origin(Point { x: p.x - 1, ..p }), None);
+    board.drop_feedback(Some(p));
+    assert_eq!(board.edge_drop_origin(p), None);
+    board.tick(Duration::from_millis(40));
+    assert_eq!(board.edge_drop_origin(p), Some(latest));
+    assert_eq!(board.hint().unwrap().kind, HintKind::Insert);
+    board.cancel();
+    assert_eq!(board.edge_drop_origin(p), None);
+    assert!(board.hint().is_none() && !board.animating());
+    let after = frame(&board, id);
+    assert!(
+        after
+            .slots
+            .iter()
+            .all(|s| center(s.icon).x == center(s.bounds).x)
+    );
+    assert_eq!(board.workspace(), &snapshot);
+}
+
+#[test]
+fn small_dock_fits_and_manual_resize_returns_to_fixed_size() {
+    let (mut board, id, _) = populated(Layout::Dock, Edge::Bottom, 3, false);
+    let initial = frame(&board, id);
+    let r = initial.bounds;
+    assert_eq!(w(r), 3 * 72 + 2 * 15 + 24);
+    let handle = Point {
+        x: r.right - 2,
+        y: center(r).y,
+    };
+    assert!(board.down(handle));
+    board
+        .up(Point {
+            x: handle.x + 60,
+            ..handle
+        })
+        .unwrap();
+    assert!(!board.workspace().panel(id).unwrap().style.fit_content);
+    assert_eq!(w(frame(&board, id).bounds), w(r) + 60);
+}
+
+#[test]
+fn conversion_keeps_a_visible_member_even_between_rows() {
+    let (mut board, id, rows) = populated(Layout::Grid, Edge::Free, 90, false);
+    let p = center(frame(&board, id).content);
+    board.wheel_delta(p, -1381);
+    let f = frame(&board, id);
+    let anchor = f
+        .slots
+        .iter()
+        .find(|s| f.content.contains(center(s.icon)))
+        .unwrap()
+        .id;
+    assert!(anchor > 0);
+    let grid = board.workspace().clone();
+    let mut dock = grid.clone();
+    dock.convert(id, Layout::Dock).unwrap();
+    board.set_motion(true);
+    for workspace in [dock, grid] {
+        let prior = board.slot(anchor).unwrap().icon;
+        board.replace(workspace, &rows);
+        assert_eq!(board.slot(anchor).unwrap().icon, prior);
+        board.tick(Duration::from_secs(1));
+        let target = board.target(anchor).unwrap();
+        assert_eq!(board.hit(target.anchor).unwrap().part, Part::Item(anchor));
+        assert!(!board.animating());
+    }
+}
+
+#[test]
+fn scroll_on_lifted_dock_icon_keeps_its_content_target() {
+    let (mut board, id, rows) = populated(Layout::Dock, Edge::Bottom, 80, false);
+    let mut ws = board.workspace().clone();
+    let tab = ws.panel(id).unwrap().active;
+    let other = ws.add_tab(id, "Next").unwrap();
+    ws.activate(tab).unwrap();
+    board.replace(ws, &rows);
+    let mut p = center(board.slot(2).unwrap().icon);
+    board.move_to(p);
+    p.y = frame(&board, id).grip.bottom - 5;
+    board.move_to(p);
+    assert_eq!(board.hit(p).unwrap().part, Part::Item(2));
+    board.wheel_delta(p, -120);
+    let first = frame(&board, id).track.position;
+    assert!(first > 0);
+    board.wheel_delta(p, -120);
+    assert_eq!(frame(&board, id).active, tab);
+    assert_eq!(frame(&board, id).track.position, 2 * first);
+    board.wheel(center(frame(&board, id).grip), -1);
+    assert_eq!(frame(&board, id).active, other);
+}
+
+#[test]
+fn content_does_not_cycle_pages_and_a_label_has_its_own_measure() {
+    let (mut board, id, rows) = populated(Layout::Dock, Edge::Bottom, 3, false);
+    let mut ws = board.workspace().clone();
+    let tab = ws.panel(id).unwrap().active;
+    let other = ws.add_tab(id, "Next").unwrap();
+    ws.activate(tab).unwrap();
+    let style = &mut ws.panel_mut(id).unwrap().style;
+    style.labels = true;
+    style.hover_labels = false;
+    style.icon_size = 24;
+    board.replace(ws, &rows);
+    let rest = *board.slot(1).unwrap();
+    let label = rest.label.unwrap();
+    assert!(w(label) > 2 * w(rest.icon));
+    assert_eq!(label.top - rest.icon.bottom, 6);
+    let p = center(rest.icon);
+    board.move_to(p);
+    assert_eq!(board.slot(1).unwrap().label, Some(label));
+    board.wheel(p, -1);
+    assert_eq!(frame(&board, id).active, tab);
+    board.wheel(center(frame(&board, id).grip), -1);
+    assert_eq!(frame(&board, id).active, other);
+}
+
+#[test]
+fn vertical_dock_magnifies_inward_without_stealing_a_caption() {
+    for edge in [Edge::Left, Edge::Right] {
+        for (dpi, zoom, gap) in [(96, 40, 10), (144, 80, 0), (120, 60, 7)] {
+            let (mut board, id, rows) = populated(Layout::Dock, edge, 3, false);
+            let mut monitor = screens()[0].clone();
+            monitor.dpi = dpi;
+            board.reflow(&[monitor]);
+            let mut ws = board.workspace().clone();
+            let s = &mut ws.panel_mut(id).unwrap().style;
+            s.labels = true;
+            s.hover_labels = false;
+            s.zoom = zoom;
+            s.gap = gap;
+            board.replace(ws, &rows);
+            let rest = frame(&board, id).clone();
+            let second = rest.slots[1];
+            board.set_motion(true);
+            board.move_to(center(second.icon));
+            for _ in 0..9 {
+                board.tick(Duration::from_millis(9));
+                let f = frame(&board, id);
+                assert_eq!(f.bounds, rest.bounds);
+                for (a, b) in f.slots.iter().zip(&rest.slots) {
+                    let label = b.label.unwrap();
+                    assert_eq!((a.bounds, a.label), (b.bounds, b.label));
+                    assert!(f.slots.iter().all(|s| !s.icon.overlaps(label)));
+                    for y in label.top..label.bottom {
+                        let point = Point {
+                            x: center(label).x,
+                            y,
+                        };
+                        assert_eq!(board.hit(point).unwrap().part, Part::Item(a.id));
+                    }
+                }
+            }
+            let hot = board.slot(second.id).unwrap().icon;
+            assert_eq!(w(hot), (w(second.icon) * (100 + zoom) + 50) / 100);
+            assert_eq!(hot.bottom, second.icon.bottom);
+            assert!(if edge == Edge::Left {
+                hot.left > second.icon.left
+            } else {
+                hot.right < second.icon.right
+            });
+        }
+    }
+}
+
+#[test]
+fn vertical_undock_centers_actual_content_not_the_saved_limits() {
+    for edge in [Edge::Left, Edge::Right] {
+        for dpi in [96, 144] {
+            let (mut board, id, _) = populated(Layout::Dock, edge, 3, false);
+            let mut monitor = screens()[0].clone();
+            monitor.dpi = dpi;
+            board.reflow(&[monitor]);
+            let grip = center(frame(&board, id).grip);
+            let point = Point { x: 900, y: 500 };
+            assert!(board.down(grip));
+            board.up(point).unwrap();
+            let dock = frame(&board, id);
+            assert_eq!(dock.style.edge, Edge::Free);
+            assert_eq!(w(dock.bounds), geometry::px(dpi, 180));
+            assert!(center(dock.bounds).x.abs_diff(point.x) <= 1);
+            assert!(center(dock.bounds).y.abs_diff(point.y) <= 1);
+            assert!(dock.bounds.contains(point));
+            assert!(board.workspace().panel(id).unwrap().placement.width > 180);
+        }
     }
 }

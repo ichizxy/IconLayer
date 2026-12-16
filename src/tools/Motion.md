@@ -21,6 +21,8 @@
 
 预览主窗和沉浸式设置窗都可拖动窗顶空白处移动，点右上角 **×** 关闭。主窗还可点 **−** 最小化。
 
+**试切排列与滚动**：右键「常用」→「布局」，从横向 Dock 改成列表，再切回横向 Dock。选「适应内容」，把最大宽度改为 240，在「标题与图标」选「悬停显示」，点「确定」。在图标上滚动，确认内容沿长轴移动，停下后才恢复放大和名称；再切成纵向 Dock 试一次。拖图标靠近内容边缘可连续滚动。要换页，在有多个标签页的盒子标题上滚动。
+
 **正式桌面**：默认白天。原生跟随系统明暗，使用 Windows 原生右键菜单。在已运行的正式桌面上右键空白处 →「桌面管理」→「设置」→「主题」，选择后点「保存」。切换主题保留收纳盒内容、位置和局部设置；「冰川、松青、墨夜、素纸」只改当前对象的样式。右键菜单跟随全局主题，不单独设置颜色或材质。
 
 ## 壁纸试镜（仅白天）
@@ -94,8 +96,12 @@ $probe.metrics | Format-Table
 
 ```powershell
 .\src\tools\Measure-Glass.ps1
+.\src\tools\Measure-Glass.ps1 -Renderer CPU
+.\src\tools\Measure-Glass.ps1 -Renderer D3D11
 .\src\tools\Measure-Glass.ps1 -Layout Reference -Json
 ```
+
+默认 `-Renderer Auto` 会先交替试跑 CPU 和 GPU。用 `-Json` 查看 `cases[].gpu_patches`：它统计活动期间 GPU 完成合成并读回的区域数，包括试跑，不是帧数。
 
 沿用上面的布局条件：默认 Adaptive（34 项，单块工作区至少 864 × 480 DIP），Reference 需指定的双屏布局（91 项）。在非输入桌面用 release 版白天先测无源（`none`），再测 30 Hz 合成色带（`motion`），各用 3.2 秒扫过 40 个悬停目标。实际执行模糊、绘制和窗口提交，不含播放器、取帧、缩图或实屏呈现。
 
@@ -119,7 +125,7 @@ cargo test --manifest-path src/Cargo.toml --target-dir target --release --offlin
 
 - [主题定义](../src/ui_core/themes/definition.rs)里的 `background.panel` 和 `background.dock` 分别指定盒体和 Dock 的上下两端 RGB，`local_tint` 控制局部颜色的混入量。未指定渐变，或混色后任一端与面板明暗不符时，使用对应明暗的材质配方。局部实色不混入主题渐变，透明度与强调色仍由对象控制。`shadow` 决定外阴影和重绘范围，`panel_radius` 只在新建或重置时写入局部圆角。
 - `background.preview` 可将样本的暮色和晨光替换为一对 RGB；不会替换桌面壁纸，也不授予采样权限。高对比度使用系统色。实际采样还取决于已保存的用户授权、玻璃材质和宿主运行条件。
-- [运动参数](../src/ui_core/motion.rs)分两组：`control_motion` 调控件弹簧，`panel_motion` 调收纳盒折叠、换页、悬停和 Dock 放大。对比导出在同一份样本布局上换主题；单轨导出使用所选主题的新建默认值。
+- [运动参数](../src/ui_core/motion.rs)分两组：`control_motion` 调控件弹簧，`panel_motion` 调容器折叠、换页、悬停放大和滚动。对比导出在同一份样本布局上换主题；单轨导出使用所选主题的新建默认值。
 
 | 要改什么 | 入口与约束 |
 | --- | --- |
@@ -128,7 +134,9 @@ cargo test --manifest-path src/Cargo.toml --target-dir target --release --offlin
 | 快速样式 | 数值先写入[草稿](../src/settings/containers/palette.rs)，动画只追随它。[Frame::layout](../src/settings/containers/palette/frame.rs) 用同一 `QUICK` 节点展开和收起，[输入](../src/settings/containers/palette/input.rs)与[绘制](../src/settings/containers/palette/paint.rs)共用[当帧投影](../src/ui_core/scene.rs)。改变[输入序列](../src/settings/containers/palette/tests.rs)时同步 [Write-Viewer](Export-Motion.ps1) 的帧号。 |
 | 收纳盒和 Dock | [Board](../src/desktop_core/model/board/motion.rs) 从当前几何重定向，按折叠、预览和换页分别推进。[液态拖拽](../src/desktop_core/model/board/liquid.rs) 把黏连与实际抓点分开，[玻璃边缘](../src/ui_core/material/cpu/optics.rs) 只折射程序自有的不透明背景，不抓取其他窗口。调输入序列看[离线时间轴](../src/check/visual/motion/scene.rs)。 |
 
-Windows 的「动画效果」开关由 `SPI_GETCLIENTAREAANIMATION` 读取；关闭动画或启用高对比度时，预览和设置控件直接到位。收纳盒「动效」时长设为 0 也会停用该盒的快速样式过渡。无悬停时直接展开、点标签。
+[内容滚动](../src/desktop_core/model/board/scroll.rs)按标签页记住首项和不足一行的位移。正式窗口和预览都把滚轮原始增量交给 `Board::wheel_delta`，只有换页才累积整格。内容区每格（120）移动 44 DIP，小于一格的输入直接跟手；整格输入从当前画面向累计目标减速，时长为局部动效时长 × `scroll_duration`（默认 0.5），最长 140 ms。最后一次输入后至少 130 ms 且滚动结束才恢复悬停效果。
+
+Windows 的「动画效果」开关由 `SPI_GETCLIENTAREAANIMATION` 读取；关闭动画或启用高对比度时，预览和设置控件直接到位。容器「动效」时长设为 0 时，滚轮直接到位，快速样式也不做过渡。无悬停时直接展开、点标签。
 
 在项目根目录核对清单顺序，先测动效涉及的两个库，再运行 Windows 宿主的定向测试。改动跨库边界时，按[设计指南的验证入口](../../设计指南.md#验证入口)检查五个库及完整工作区。
 

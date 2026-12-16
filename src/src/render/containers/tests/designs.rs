@@ -225,7 +225,7 @@ fn frost_turn_keeps_a_single_seam_and_reverses_in_place() -> AppResult<()> {
 }
 
 #[test]
-fn glass_focus_borrows_the_gap_without_making_it_clickable() -> AppResult<()> {
+fn selection_surrounds_only_the_artwork_and_preserves_the_cell_target() -> AppResult<()> {
     let m = monitor(rect(0, 0, 960, 720), 144);
     let ms = [m];
     let d = sample(&ms, &["图标"])?;
@@ -246,10 +246,10 @@ fn glass_focus_borrows_the_gap_without_making_it_clickable() -> AppResult<()> {
             x: slot.bounds.middle().x,
             y: slot.bounds.bottom,
         };
-        assert_eq!(
-            ring.contains(gap),
-            colors.glass.is_some_and(|g| g.caption_bleed_dip > 0)
-        );
+        assert_eq!(w(ring), h(ring));
+        assert_eq!(ring.intersection(slot.icon), Some(slot.icon));
+        assert!(!ring.contains(gap));
+        assert!(ring.bottom <= slot.label.unwrap().top);
         assert_eq!(board.hit(gap).unwrap().part, Part::Body);
         assert_eq!(board.target(slot.id).unwrap().bounds, slot.bounds);
     }

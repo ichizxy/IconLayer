@@ -5,6 +5,9 @@ Compare Day Dock motion with no source and a synthetic 30 Hz texture.
 .EXAMPLE
 .\src\tools\Measure-Glass.ps1
 .EXAMPLE
+.\src\tools\Measure-Glass.ps1 -Renderer CPU
+.\src\tools\Measure-Glass.ps1 -Renderer D3D11
+.EXAMPLE
 $run = .\src\tools\Measure-Glass.ps1 -Layout Reference -Json | ConvertFrom-Json
 Import-Csv $run.cases[1].csv | Where-Object phase -eq active
 .DESCRIPTION
@@ -25,10 +28,13 @@ CSV: one row per successful upload. Times are microseconds from case start
 or durations. w0..w9 are physical Dock icon widths; colour is the DIB sample.
 bg_paint marks a texture in flight when WM_PAINT begins; bg_pixel marks
 a colour change. A READY message can defer the texture to a later paint.
+gpu_patches counts completed hardware readbacks in the active phase only.
+The renderer is a request; zero patches means no hardware work completed.
 #>
 [CmdletBinding(PositionalBinding=$false)]
 param(
     [ValidateSet('Adaptive','Reference')] [string] $Layout = 'Adaptive',
+    [ValidateSet('Auto','CPU','D3D11')] [string] $Renderer = 'Auto',
     [switch] $Json
 )
 $ErrorActionPreference = 'Stop'
@@ -70,7 +76,7 @@ function Measure-Case($Csv, $Status) {
         case = $Status.case; csv = $Csv
         inputs = [int]$Status.inputs; uploads = $rows.Count; moved = $moves.Count
         ready = [int]$Status.ready; background_paints = @($rows | Where-Object bg_paint -eq 1).Count
-        pixels = $pixels
+        pixels = $pixels; gpu_patches = [int]$Status.gpu_patches
         ticks = [int]$Status.ticks; fallback_ticks = [int]$Status.fallback
         same_input_gaps = $gaps.Count; same_input_gap_p95_ms = Get-P95 $gaps
         draw_ulw_p95_ms = Get-P95 $rows.total_us
@@ -82,8 +88,10 @@ function Measure-Case($Csv, $Status) {
 }
 
 $previous = $env:ICON_LAYER_GLASS_LAYOUT
+$previousGpu = $env:ICON_LAYER_GPU
 Push-Location -LiteralPath (Join-Path $PSScriptRoot '..\..')
 try {
+    $env:ICON_LAYER_GPU = @{ Auto = 'auto'; CPU = '0'; D3D11 = '1' }[$Renderer]
     $env:ICON_LAYER_GLASS_LAYOUT = $Layout.ToLowerInvariant()
     $test = 'check::perf::containers::glass::dock_sweep'
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
@@ -93,7 +101,7 @@ try {
     Write-Verbose ($log -join [Environment]::NewLine)
     $session = [ordered]@{
         scope = 'Private HWND UpdateLayeredWindow, not DWM'
-        layout = $Layout; profile = 'release'; active_ms = 3200; synthetic_hz = 30
+        layout = $Layout; profile = 'release'; renderer = $Renderer; active_ms = 3200; synthetic_hz = 30
     }
     $closed = $false
     $status = @{}
@@ -121,6 +129,7 @@ try {
     $dir = (Resolve-Path -LiteralPath $dir).ProviderPath
 } finally {
     $env:ICON_LAYER_GLASS_LAYOUT = $previous
+    $env:ICON_LAYER_GPU = $previousGpu
     Pop-Location
 }
 
@@ -132,9 +141,9 @@ $report = $session | ConvertTo-Json -Depth 4
 $report | Set-Content -LiteralPath (Join-Path $dir 'summary.json') -Encoding UTF8
 if ($Json) { $report; return }
 
-"$Layout | Day | $($session.surface) | $($session.target_dpi) DPI | $($session.items) items"
+"$Layout | Day | $Renderer | $($session.surface) | $($session.target_dpi) DPI | $($session.items) items"
 'P95 ms | same-input width gap, draw + ULW, input to first upload / width change'
-$session.cases | Format-Table case,uploads,moved,pixels,
+$session.cases | Format-Table case,uploads,moved,pixels,gpu_patches,
     @{L='Gap';E='same_input_gap_p95_ms';F='F3'},@{L='Draw+ULW';E='draw_ulw_p95_ms';F='F3'},
     @{L='First ULW';E='first_upload_p95_ms';F='F3'},@{L='First width';E='first_width_p95_ms';F='F3'} -AutoSize
 'Private HWND (not DWM) | motion: synthetic 30 Hz | both idle: 0 ticks, 0 uploads in 1.1 s'

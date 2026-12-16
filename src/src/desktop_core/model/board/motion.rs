@@ -547,14 +547,23 @@ impl Board {
             changed = true;
         }
         if let Some(id) = item
-            && self.slot(id).is_none()
+            && !self.live_slot(id).is_some_and(|(frame, s, _)| {
+                frame.viewport().and_then(|v| v.intersection(s.icon)) == Some(s.icon)
+            })
             && let Some(first) = self
                 .bindings
                 .indices(p.active)
                 .iter()
                 .position(|&i| i == id)
         {
-            self.offsets.insert(p.active, first);
+            self.glide = None;
+            self.offsets.insert(
+                p.active,
+                Offset {
+                    index: first,
+                    ..Offset::default()
+                },
+            );
             changed = true;
         }
         if changed {
@@ -565,13 +574,14 @@ impl Board {
     /// Zero requests the next display sample, even on a subpixel tail.
     /// Otherwise sleep until the first pending fold, or indefinitely.
     pub fn frame_delay(&self) -> Option<Duration> {
-        if !self.motion.is_empty() {
+        if !self.motion.is_empty() || self.edge_scroll().is_some() {
             return Some(Duration::ZERO);
         }
         self.away
             .iter()
             .filter_map(|(&id, timer)| self.workspace.panel(id).map(|p| timer.remaining(p)))
             .filter(|delay| !delay.is_zero())
+            .chain(self.glide.as_ref().map(|g| g.delay()))
             .min()
     }
 
@@ -603,7 +613,7 @@ impl Board {
                 expired |= timer.expired(panel);
             }
         }
-        if expired {
+        if self.scroll_tick(dt) || expired {
             self.refresh(false);
             return true;
         }
@@ -703,12 +713,33 @@ impl Board {
                 self.away.remove(&id);
                 panel.collapsed
             };
-            let first = *self.offsets.get(&panel.active).unwrap_or(&0);
+            let mut first = self.offsets.get(&panel.active).copied().unwrap_or_default();
+            let wheel_point = self
+                .glide
+                .as_ref()
+                .filter(|g| g.tab == panel.active)
+                .map(|g| g.point);
+            let scrolling = wheel_point.is_some();
             let items = self.bindings.indices(panel.active);
             let pointer = self
                 .pointer
-                .filter(|_| active && dragging.is_none() && !self.dropping);
+                .filter(|_| active && dragging.is_none() && !self.dropping && !scrolling);
             let old = previous.remove(&id);
+            // On conversion a remainder in the old row height has no meaning.
+            // Keep a real visible member in the first row of the new surface.
+            if let Some(frame) = old
+                .as_ref()
+                .filter(|f| f.active == panel.active && f.style.layout != panel.style.layout)
+                && let Some(slot) = frame
+                    .slots
+                    .iter()
+                    .find(|s| frame.content.contains(center(s.icon)))
+            {
+                first = Offset {
+                    index: slot.index,
+                    ..Offset::default()
+                };
+            }
             let mut target = if let Some(press) = self
                 .press
                 .as_ref()
@@ -721,6 +752,27 @@ impl Board {
                 geometry::project(panel, monitor, items, first, pointer, collapsed, None)
             };
             target.design = self.design();
+            target.paint.scrolling = scrolling;
+            target.track.wheel_point = wheel_point;
+            if target.style.layout == Layout::Dock
+                && let Some(point) = pointer
+                && (target.content.contains(point)
+                    || old.as_ref().is_some_and(|frame| {
+                        frame.bounds == target.bounds
+                            && frame
+                                .slots
+                                .iter()
+                                .any(|s| frame.lifted(s) && s.icon.contains(point))
+                    }))
+            {
+                target.magnify(point, monitor.work);
+            }
+            if self.dropping
+                && over == Some(id)
+                && let Some(p) = self.pointer
+            {
+                target.make_space(p);
+            }
             if target.design.panel_motion().magnetic
                 && target.style.layout == Layout::Dock
                 && let Some(point) = pointer
@@ -736,17 +788,24 @@ impl Board {
                     .as_ref()
                     .is_some_and(|f| f.collapsed && f.paint.closed == 255)
             {
-                target.peek(monitor, panel, items, first);
+                target.peek(monitor, panel, items, first.index);
             }
-            if dragging != Some(id)
-                && let Some(slot) = target.slots.first()
-            {
-                self.offsets.insert(target.active, slot.index);
+            if dragging != Some(id) && !target.collapsed {
+                self.offsets
+                    .insert(target.active, target.track.offset(target.track.position));
             }
+            let tracking = scrolling
+                || old.as_ref().is_some_and(|f| {
+                    (f.paint.scrolling || self.dropping)
+                        && f.active == target.active
+                        && f.style == target.style
+                        && f.bounds == target.bounds
+                        && f.track.position != target.track.position
+                });
             let next = self.transition(
                 old,
                 target,
-                immediate || dragging == Some(id),
+                immediate || tracking || dragging == Some(id),
                 release,
                 monitor.work,
             );

@@ -346,6 +346,7 @@ impl Preview {
                 | WM_MOUSEMOVE
                 | WM_MOUSELEAVE
                 | WM_MOUSEWHEEL
+                | WM_MOUSEHWHEEL
         ) {
             return Ok(None);
         }
@@ -453,12 +454,27 @@ impl Preview {
                     self.edit(panel)?;
                 }
             }
-            WM_MOUSEWHEEL => {
-                let delta = self.wheel.get() + (w.0 >> 16) as i16 as i32;
-                self.wheel.set(delta % WHEEL_DELTA as i32);
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let p = self.rail.local(local(self.hwnd, l)?);
                 let d = &mut self.stage.borrow_mut().desktop;
-                redraw = d.board.wheel(p, delta / WHEEL_DELTA as i32);
+                let mut delta = (w.0 >> 16) as i16 as i32;
+                if msg == WM_MOUSEHWHEEL {
+                    delta = -delta;
+                }
+                if d.board
+                    .frames()
+                    .iter()
+                    .rev()
+                    .find(|f| f.hit(p).is_some())
+                    .is_some_and(|f| f.page_strip(p))
+                {
+                    delta += self.wheel.get();
+                    self.wheel.set(delta % WHEEL_DELTA as i32);
+                    delta -= self.wheel.get();
+                } else {
+                    self.wheel.set(0);
+                }
+                redraw = d.board.wheel_delta(p, delta);
                 d.sync_board();
             }
             WM_CONTEXTMENU => {
@@ -493,7 +509,7 @@ impl Preview {
         }
         if matches!(
             msg,
-            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_MOUSEWHEEL
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
         ) {
             self.sync_target()?;
         }

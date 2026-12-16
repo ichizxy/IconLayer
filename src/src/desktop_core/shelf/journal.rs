@@ -1,6 +1,6 @@
 //! Commands and bounded history for one installed board. The host supplies
 //! storage, but only a successful write can advance either history stack.
-use super::{Checkpoint, Edge, Layout, Panel, PanelId, TabId, Workspace, placement};
+use super::{Checkpoint, Edge, Layout, Panel, PanelId, TabId, Workspace, edit::Choice, placement};
 use crate::{
     AppResult,
     model::{Desktop, LayoutAction, Point},
@@ -28,6 +28,10 @@ pub enum Command {
     Detach(TabId),
     RemoveTab(TabId),
     Convert(PanelId, Layout),
+    Dock {
+        id: PanelId,
+        vertical: bool,
+    },
     Lock(PanelId, bool),
     Collapse(PanelId, bool),
     Dissolve(PanelId),
@@ -125,7 +129,7 @@ impl Journal {
                     .find(|m| m.work.contains(at))
                     .or_else(|| monitors.first())
                     .ok_or("没有可用工作区")?;
-                let new = next.create_at(shape, monitor, at, desktop.board.design())?;
+                let new = next.create_at(shape, monitor, at, desktop.board.design(), ids.len())?;
                 let (id, active) = (new.id, new.active);
                 next.move_items(items, ids, Some(active), usize::MAX)?;
                 Some(id)
@@ -169,6 +173,10 @@ impl Journal {
             }
             Convert(id, shape) => {
                 next.convert(id, shape)?;
+                Some(id)
+            }
+            Dock { id, vertical } => {
+                Choice::Dock { vertical }.apply(&mut next, id)?;
                 Some(id)
             }
             Lock(id, locked) => {

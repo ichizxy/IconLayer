@@ -21,6 +21,8 @@ use crate::{
     shell::Images,
     text,
 };
+#[cfg(test)]
+pub(crate) use backend::GPU_PATCHES;
 use backend::SurfaceDriver;
 use std::{collections::HashMap, sync::Arc};
 use ui_core::budget::DESKTOP;
@@ -353,8 +355,7 @@ impl Scene {
             frame.checkbox = None;
             frame.layer = Layer::Front;
         }
-        let panels =
-            containers::Projection::capture(desktop, &mut frames, canvas.editing, canvas.contrast);
+        let panels = containers::Projection::capture(desktop, &mut frames, canvas)?;
         // Keep the lookup order local to the scene, independent of the
         // clipboard source. Window IDs normally arrive sorted already.
         let mut cut = canvas.cut.clone();
@@ -533,7 +534,7 @@ impl Canvas {
             editing: None,
             labels: Labels::default(),
             containers: containers::Cache::default(),
-            surfaces: SurfaceDriver::default(),
+            surfaces: SurfaceDriver::desktop(),
             previous: None,
             pending: None,
             sparse: None,

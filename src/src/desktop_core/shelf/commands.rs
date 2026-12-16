@@ -161,7 +161,11 @@ impl Workspace {
             let previous = (panel.placement.clone(), old);
             (panel.placement, panel.style) =
                 panel.alternate.replace(previous).unwrap_or_else(|| {
-                    let (width, height) = if dock { (480, 84) } else { (360, 260) };
+                    let (width, height) = if dock {
+                        placement::DOCK_LIMITS
+                    } else {
+                        (360, 260)
+                    };
                     (
                         Placement {
                             width,

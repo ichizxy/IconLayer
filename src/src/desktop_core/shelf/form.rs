@@ -92,6 +92,14 @@ pub struct Widget {
 }
 
 impl Widget {
+    pub fn caption(self, p: &Panel) -> &'static str {
+        match self.kind {
+            Kind::Text { target: WIDTH } if p.style.fit_content => "最大宽度",
+            Kind::Text { target: HEIGHT } if p.style.fit_content => "最大高度",
+            _ => self.label,
+        }
+    }
+
     pub fn visible(self, page: i32) -> bool {
         self.page == 0 || self.page == page
     }

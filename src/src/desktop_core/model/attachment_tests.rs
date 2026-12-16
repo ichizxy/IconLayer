@@ -293,7 +293,7 @@ fn viewport_changes_retire_focus_and_keep_real_slot_indices() -> AppResult<()> {
     assert!(
         visible
             .iter()
-            .all(|&id| d.hit(d.icon_frame(id).icon.middle()) == Some(id))
+            .all(|&id| d.hit(d.board.target(id).unwrap().anchor) == Some(id))
     );
     Ok(())
 }
@@ -689,15 +689,24 @@ fn guard_scroll_selection_and_accessibility_indices_track_paint() -> AppResult<(
     assert!(d.board.wheel(p, -1));
     d.sync_board();
     assert_eq!(d.hit(p), Some(2));
-    assert!(!d.visible_indices().contains(&3));
+    // The last row now enters through the viewport, rather than a
+    // crossfade over the preceding row. Its visible sliver is actionable.
+    let target = d.board.target(3).unwrap();
+    let view = d.board.frames()[0].viewport().unwrap();
+    assert_eq!(target.bounds.bottom, view.bottom);
+    assert!(target.bounds.bottom < d.icon_frame(3).bounds.bottom);
+    assert_eq!(d.hit(target.anchor), Some(3));
+    assert!(d.visible_indices().contains(&3));
     d.select_item(3);
-    assert!(d.selection().next().is_none());
+    assert!(d.selection().eq([3]));
     d.down(p, PLAIN);
     d.up(p);
     assert!(d.selection().eq([2]));
     d.board.tick(Duration::from_millis(200));
     d.sync_board();
     assert!(d.visible_indices().contains(&3));
-    assert_eq!(d.hit(p), Some(3));
+    let target = d.board.target(3).unwrap();
+    assert_eq!(d.hit(target.anchor), Some(3));
+    assert_eq!(target.bounds.bottom, d.icon_frame(3).bounds.bottom);
     Ok(())
 }

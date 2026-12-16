@@ -45,20 +45,14 @@ impl Palette {
 }
 
 impl Palette {
-    /// Paint-only glow may extend into a gap. It never enlarges the file target.
+    /// A cell is a hit target, not a selection plate. Only a list selects
+    /// the whole row; a taller Dock must never stretch the icon highlight.
     pub(super) fn focus_ring(self, panel: &PanelFrame, slot: &Slot) -> Rect {
-        let Some(glass) = self.glass else {
-            return slot.bounds;
-        };
-        if panel.style.layout == Layout::Dock && !panel.style.labels {
-            return panel.lens_footprint(slot);
+        if panel.style.layout == Layout::List {
+            slot.bounds
+        } else {
+            panel.lens_footprint(slot)
         }
-        let mut r = slot.bounds;
-        if panel.style.layout == Layout::Grid && slot.label.is_some() {
-            r.bottom +=
-                dp(panel.dpi, glass.caption_bleed_dip).min(dp(panel.dpi, panel.style.gap) / 2);
-        }
-        r
     }
 
     /// The theme supplies a base, not a rewrite of stored local overrides.

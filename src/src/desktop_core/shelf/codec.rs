@@ -3,7 +3,12 @@
 use super::*;
 use std::collections::HashSet;
 
-const MAGIC: &[u8] = b"IconLayer shelf 1\n";
+const V1: &[u8] = b"IconLayer shelf 1\n";
+const MAGIC: &[u8] = b"IconLayer shelf 2\n";
+// Extend the old label byte without reducing the snapshot capacity.
+const INLINE: u8 = 1;
+const HOVER: u8 = 2;
+const FIT: u8 = 4;
 pub const INVALID: &str = "收纳配置损坏或版本不兼容，未覆盖原文件";
 pub const LIMIT: usize = 16 << 20;
 const MAX_KEYS: usize = 100_000;
@@ -85,7 +90,7 @@ fn presentation(out: &mut Vec<u8>, p: &Placement, s: Style) -> AppResult<()> {
         s.material as u8,
         s.header as u8,
         s.dark as u8,
-        s.labels as u8,
+        (s.labels as u8 * INLINE) | (s.hover_labels as u8 * HOVER) | (s.fit_content as u8 * FIT),
         s.auto_collapse as u8,
     ]);
     out.extend(s.tint.to_le_bytes());
@@ -190,7 +195,7 @@ impl Reader<'_> {
         Ok(result)
     }
 
-    fn presentation(&mut self) -> AppResult<(Placement, Style)> {
+    fn presentation(&mut self, legacy: bool) -> AppResult<(Placement, Style)> {
         let p = Placement {
             screen: self.text()?,
             x: self.i32()?,
@@ -198,13 +203,26 @@ impl Reader<'_> {
             width: self.i32()?,
             height: self.i32()?,
         };
+        let layout = self.one_of(&[Layout::Grid, Layout::List, Layout::Dock])?;
+        let edge = self.one_of(&[Edge::Free, Edge::Top, Edge::Bottom, Edge::Left, Edge::Right])?;
+        let material = self.one_of(&[Material::Glass, Material::Mist, Material::Solid])?;
+        let header =
+            self.one_of(&[Header::Classic, Header::Pill, Header::Minimal, Header::None])?;
+        let dark = self.flag()?;
+        let [flags] = self.bytes()?;
+        let allowed = if legacy { INLINE } else { INLINE | HOVER | FIT };
+        if flags & !allowed != 0 {
+            return Err(INVALID.into());
+        }
         let s = Style {
-            layout: self.one_of(&[Layout::Grid, Layout::List, Layout::Dock])?,
-            edge: self.one_of(&[Edge::Free, Edge::Top, Edge::Bottom, Edge::Left, Edge::Right])?,
-            material: self.one_of(&[Material::Glass, Material::Mist, Material::Solid])?,
-            header: self.one_of(&[Header::Classic, Header::Pill, Header::Minimal, Header::None])?,
-            dark: self.flag()?,
-            labels: self.flag()?,
+            layout,
+            edge,
+            material,
+            header,
+            dark,
+            labels: flags & INLINE != 0,
+            hover_labels: flags & HOVER != 0,
+            fit_content: flags & FIT != 0,
             auto_collapse: self.flag()?,
             tint: u32::from_le_bytes(self.bytes()?),
             accent: u32::from_le_bytes(self.bytes()?),
@@ -228,7 +246,11 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
     if bytes.len() > LIMIT || crc32fast::hash(body) != u32::from_le_bytes(*checksum) {
         return Err(INVALID.into());
     }
-    let mut r = Reader(body.strip_prefix(MAGIC).ok_or(INVALID)?);
+    let legacy = body.starts_with(V1);
+    let mut r = Reader(
+        body.strip_prefix(if legacy { V1 } else { MAGIC })
+            .ok_or(INVALID)?,
+    );
     let mut ws = Workspace {
         last_id: r.id()?,
         ..Workspace::default()
@@ -240,8 +262,8 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
         let locked = r.flag()?;
         let collapsed = r.flag()?;
         let has_alternate = r.flag()?;
-        let (placement, style) = r.presentation()?;
-        let alternate = has_alternate.then(|| r.presentation()).transpose()?;
+        let (placement, style) = r.presentation(legacy)?;
+        let alternate = has_alternate.then(|| r.presentation(legacy)).transpose()?;
         let mut tabs = Vec::new();
         for _ in 0..r.count(&mut tabs_left)? {
             tabs.push(Tab {

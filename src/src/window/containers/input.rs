@@ -172,7 +172,7 @@ impl Surface {
         }) else {
             return false;
         };
-        let steps = {
+        let delta = {
             let mut s = self.state.borrow_mut();
             if !s.desktop.view().visible {
                 return false;
@@ -183,23 +183,34 @@ impl Surface {
             if s.press.is_some() {
                 return true;
             }
+            let strip = s
+                .desktop
+                .board
+                .frames()
+                .iter()
+                .any(|f| f.id == hit.panel && f.page_strip(point));
             let Ok(session) = session(&mut s.shelf) else {
                 return true;
             };
-            let total = session
-                .wheel
-                .filter(|(id, _)| *id == hit.panel)
-                .map_or(0, |(_, n)| n)
-                + delta;
-            session.wheel = Some((hit.panel, total % 120));
-            total / 120
+            if strip {
+                let total = session
+                    .wheel
+                    .filter(|(id, _)| *id == hit.panel)
+                    .map_or(0, |(_, n)| n)
+                    + delta;
+                session.wheel = Some((hit.panel, total % 120));
+                total / 120 * 120
+            } else {
+                session.wheel = None;
+                delta
+            }
         };
-        if steps != 0 {
+        if delta != 0 {
             let ctx = self.shelf_context();
             self.perform(Mode::Shelf, || {
                 self.check_shelf(ctx)?;
                 self.state.borrow_mut().board_action(|board| {
-                    board.wheel(point, steps);
+                    board.wheel_delta(point, delta);
                     Ok(())
                 })
             });

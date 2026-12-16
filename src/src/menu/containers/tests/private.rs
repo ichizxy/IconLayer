@@ -89,6 +89,7 @@ fn exercise(owner: HWND) -> AppResult<()> {
         };
         for (scope, name, path, want) in [
             (panel, "panel", [6, 1], Convert(id, Layout::List)),
+            (panel, "vertical", [6, 3], Dock { id, vertical: true }),
             (Scope::Manage, "manage", [1, 0], Activate(target)),
             (collect, "collect", [0, 0], Collect(first)),
         ] {

@@ -85,6 +85,7 @@ pub(super) struct Incoming {
     sources: Option<Rc<Sources>>,
     drag: Drag,
     hit: Hit,
+    hover_pos: Option<Point>,
     native: Option<Native>,
     external: Option<Vec<Bound>>,
     blank: Option<Blank>,
@@ -121,6 +122,7 @@ impl Incoming {
             },
             sources: outgoing.map(|s| s.sources.clone()),
             hit: Hit::Reject,
+            hover_pos: None,
             native: None,
             external: None,
             blank: None,
@@ -150,6 +152,7 @@ impl Incoming {
             return;
         };
         let pos = client(state.hwnd, event.pt);
+        self.hover_pos = pos;
         let mut hit = pos.map_or(Hit::Reject, |p| host.hit(p, self.drag.internal));
         // Binding, data extraction and hover can all pump messages. Pin
         // the original root only for this call, not between callbacks.
@@ -244,6 +247,33 @@ impl Incoming {
         }
     }
 
+    // OLE need not send DragOver while the pointer rests. Only an actual
+    // edge scroll may advance the pinned gap, and only before revalidation.
+    fn pin_release(&mut self, host: &dyn Host, pos: Point) -> bool {
+        let hit = host.hit(pos, self.drag.internal);
+        if hit == self.hit {
+            return true;
+        }
+        if self.drag.internal
+            && self.hover_pos == Some(pos)
+            && let Hit::Shelf {
+                revision,
+                target: Some(next),
+            } = hit
+            && let Hit::Shelf {
+                revision: old,
+                target: Some(prev),
+            } = self.hit
+            && revision == old
+            && (next.panel, next.tab) == (prev.panel, prev.tab)
+            && host.edge_drop_origin(pos) == Some(prev)
+        {
+            self.hit = hit;
+            return true;
+        }
+        false
+    }
+
     fn finish(
         &mut self,
         state: &Registration,
@@ -253,15 +283,15 @@ impl Incoming {
     ) -> Option<DROPEFFECT> {
         let host = self.host.upgrade()?;
         let pos = client(state.hwnd, event.pt)?;
-        let sources = self.sources.as_ref()?;
         let offer = self.offer(event)?;
         if !offer.accepts(self.keys, self.effect)
-            || host.hit(pos, self.drag.internal) != self.hit
+            || !self.pin_release(host.as_ref(), pos)
             || data.cast::<IUnknown>().ok()? != self.identity
             || !state.valid(epoch)
         {
             return None;
         }
+        let sources = self.sources.as_ref()?;
         let mut choice = self.blank;
         if self.drag.right
             && matches!(self.hit, Hit::Shelf { .. })

@@ -30,7 +30,7 @@ enum Landing {
 impl Press {
     fn resizing(&self, p: Point, panel: &Panel) -> Rect {
         let mut r = self.start.bounds;
-        let (width, height) = geometry::minimum(panel, self.start.dpi);
+        let (width, height) = geometry::minimum(panel, self.start.dpi, panel.style.edge);
         if let Part::Resize { x, y } = self.part {
             let dx = p.x - self.origin.x;
             let dy = p.y - self.origin.y;
@@ -56,7 +56,7 @@ impl Press {
         panel: &Panel,
         m: &Monitor,
         items: &[usize],
-        first: usize,
+        first: Offset,
     ) -> PanelFrame {
         if let Part::Resize { .. } = self.part {
             return geometry::project(
@@ -155,7 +155,7 @@ impl Press {
             y: dip(m.dpi, p.y - m.work.top) - dip(self.start.dpi, self.origin.y - grip.top),
             ..panel.placement.clone()
         };
-        let bounds = geometry::bounds(panel, &placement, m, self.start.collapsed);
+        let bounds = geometry::bounds(panel, &placement, m, self.start.collapsed, self.start.total);
         // A lateral nudge keeps the chosen edge. Pulling away from it is a
         // deliberate undock; don't spring back across the monitor on release.
         let edge = panel.style.edge;
@@ -172,8 +172,16 @@ impl Press {
             if away > px(m.dpi, 24) {
                 if edge.vertical() {
                     std::mem::swap(&mut placement.width, &mut placement.height);
-                    placement.x = dip(m.dpi, p.x - m.work.left) - placement.width / 2;
-                    placement.y = dip(m.dpi, p.y - m.work.top) - placement.height / 2;
+                    let (width, height) = geometry::projected_size(
+                        panel,
+                        Edge::Free,
+                        &placement,
+                        m,
+                        self.start.collapsed,
+                        self.start.total,
+                    );
+                    placement.x = dip(m.dpi, p.x - m.work.left - width / 2);
+                    placement.y = dip(m.dpi, p.y - m.work.top - height / 2);
                 }
                 return Landing::Place(placement, Edge::Free);
             }
@@ -194,6 +202,9 @@ impl Press {
                 workspace.place(source, place)?;
                 if let Some(panel) = workspace.panel_mut(source) {
                     panel.style.edge = edge;
+                    if matches!(self.part, Part::Resize { .. }) {
+                        panel.style.fit_content = false;
+                    }
                 }
                 source
             }
@@ -267,6 +278,7 @@ impl Board {
         let Some(frame) = self.frames.iter().find(|f| f.id == hit.panel) else {
             return false;
         };
+        self.glide = None;
         self.press = Some(Press {
             start: frame.clone(),
             origin: p,
@@ -294,6 +306,7 @@ impl Board {
             return;
         }
         let starts_drag = self.starts_drag(p);
+        self.edge_origin = None;
         let previous = self.pointer.replace(p);
         if let Some(press) = &mut self.press {
             if let Some(old) = previous {
@@ -389,6 +402,9 @@ impl Board {
 
     pub fn leave(&mut self) {
         if self.press.is_none() && self.pointer.take().is_some() {
+            if self.glide.as_ref().is_some_and(|g| g.settled()) {
+                self.glide = None;
+            }
             self.dropping = false;
             self.refresh(false);
         }
@@ -409,38 +425,9 @@ impl Board {
         };
         let next = (i as i64 + i64::from(steps)).rem_euclid(p.tabs.len() as i64) as usize;
         if i != next {
+            self.glide = None;
             p.active = p.tabs[next].id;
             self.revision = self.revision.wrapping_add(1);
-            self.refresh(false);
-        }
-        true
-    }
-
-    pub fn wheel(&mut self, p: Point, steps: i32) -> bool {
-        let Some(hit) = self.hit(p) else {
-            return false;
-        };
-        if self.capturing() || steps == 0 {
-            return true;
-        }
-        self.pointer = Some(p);
-        let f = self.frames.iter().find(|f| f.id == hit.panel).unwrap();
-        if f.grip.contains(p) || f.scroll.is_none() {
-            self.cycle(hit.panel, steps.saturating_neg());
-            return true;
-        }
-        if let Some(start) = f.slots.first() {
-            let stride = if f.style.layout == Layout::Grid {
-                f.slots
-                    .iter()
-                    .take_while(|s| s.bounds.top == start.bounds.top)
-                    .count()
-            } else {
-                1
-            };
-            let offset =
-                (start.index as i64 - i64::from(steps) * stride as i64).clamp(0, f.total as i64);
-            self.offsets.insert(f.active, offset as usize);
             self.refresh(false);
         }
         true
@@ -448,6 +435,38 @@ impl Board {
 }
 
 impl PanelFrame {
+    // Keep insertion addressing independent of the animated displacement.
+    pub(super) fn make_space(&mut self, p: Point) {
+        let (to, _) = self.insertion(p);
+        if to.at == usize::MAX {
+            return;
+        }
+        let horizontal = self.horizontal() || self.style.layout == Layout::Grid;
+        let d = px(self.dpi, 4).min((px(self.dpi, self.style.gap) / 2).max(1));
+        for slot in &mut self.slots {
+            let shift_by = if slot.index == to.at {
+                d
+            } else if slot.index + 1 == to.at {
+                -d
+            } else {
+                continue;
+            };
+            let (dx, dy) = if horizontal {
+                (shift_by, 0)
+            } else {
+                (0, shift_by)
+            };
+            let icon = shift(slot.icon, dx, dy);
+            if self.content.intersection(icon) != Some(icon) {
+                continue;
+            }
+            slot.icon = icon;
+            if self.style.layout == Layout::List {
+                slot.label = slot.label.map(|r| shift(r, dx, dy));
+            }
+        }
+    }
+
     fn insertion(&self, p: Point) -> (Insertion, Option<Rect>) {
         let mut to = Insertion {
             panel: self.id,
@@ -494,7 +513,7 @@ impl PanelFrame {
             (after, rect(r.left, y - d / 2, w(r), d))
         };
         to.at = slot.index + usize::from(after);
-        (to, Some(mark))
+        (to, self.viewport().and_then(|r| r.intersection(mark)))
     }
 }
 
@@ -513,9 +532,12 @@ impl Board {
         if !self.enabled || self.capturing() {
             return;
         }
+        // Every DragOver pins a fresh insertion, even at the same point.
+        self.edge_origin = None;
         if self.dropping == p.is_some() && self.pointer == p {
             return;
         }
+        self.glide = None;
         self.dropping = p.is_some();
         self.pointer = p;
         self.refresh(false);
@@ -561,7 +583,13 @@ impl Board {
     pub(super) fn feedback(&mut self) {
         let hot = self.pointer.and_then(|p| self.hit(p));
         for f in &mut self.frames {
-            f.hot = hot.filter(|hit| hit.panel == f.id).map(|hit| hit.part);
+            f.hot = hot
+                .filter(|hit| {
+                    hit.panel == f.id
+                        && !(matches!(hit.part, Part::Item(_))
+                            && (f.paint.scrolling || self.dropping || self.press.is_some()))
+                })
+                .map(|hit| hit.part);
         }
         self.hint = self.pointer.and_then(|p| {
             if self.dropping {

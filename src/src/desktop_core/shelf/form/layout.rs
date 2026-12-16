@@ -300,12 +300,17 @@ impl Row {
                         first: id,
                         last,
                     };
-                    add(
-                        id + n as i32,
-                        name,
-                        kind,
-                        control.segment(n, options.len(), 0),
-                    );
+                    // On narrow screens the two short box names share one
+                    // third so neither Dock direction runs into its neighbour.
+                    let area = if id == MODE && control.right - control.left < 336 {
+                        match n {
+                            0 | 1 => control.segment(0, 3, 0).segment(n, 2, 0),
+                            _ => control.segment(n - 1, 3, 0),
+                        }
+                    } else {
+                        control.segment(n, options.len(), 0)
+                    };
+                    add(id + n as i32, name, kind, area);
                 }
             }
             Input::Color(field) => {

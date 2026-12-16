@@ -89,7 +89,9 @@ pub(super) fn native_pair(app: &Window, origin: i32, grid: bool) -> AppResult<La
     let mut desktop = Desktop::listed_native(
         rows,
         NativeLayout {
-            points: [20, 135].map(|x| Some(point(origin + x, 7))).into(),
+            points: (0..s.items.len())
+                .map(|i| Some(point(origin + 20 + i as i32 * 115, 7)))
+                .collect(),
             icon: 74,
             step: point(115, 150),
             grid,

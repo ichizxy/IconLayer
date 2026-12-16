@@ -94,7 +94,15 @@ fn folding_projects_only_the_live_rail_and_complete_labels() {
                     }
                     let label = s.label.unwrap();
                     assert!(geometry::h(label) >= geometry::px(dpi, f.style.font_size + 6));
-                    assert!(label.top >= f.content.top && label.bottom <= f.content.bottom);
+                    let source = full.slots.iter().find(|a| a.id == s.id).unwrap();
+                    assert!(label.top >= f.content.top);
+                    if source.bounds.bottom <= full.content.bottom {
+                        assert!(label.bottom <= f.content.bottom);
+                    } else {
+                        assert!(s.icon.overlaps(f.content));
+                        let target = board.target(s.id).unwrap();
+                        assert!(target.bounds.bottom <= f.content.bottom);
+                    }
                     assert!(!s.icon.overlaps(label));
                 }
             }

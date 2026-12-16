@@ -61,7 +61,7 @@ impl NumberField {
                     && (s.layout != Layout::Dock || !matches!(s.edge, Edge::Top | Edge::Bottom))
             }
             Self::HeaderHeight => s.header != Header::None,
-            Self::FontSize => s.labels,
+            Self::FontSize => s.labels || s.hover_labels,
             Self::DelayMs => s.auto_collapse,
             _ => true,
         }
@@ -160,6 +160,7 @@ impl Style {
     pub fn reset(&mut self, design: Design) {
         *self = Self {
             edge: self.edge,
+            fit_content: self.fit_content,
             ..Self::new(self.layout)
         };
         if let Some(colors) = design.initial_panel_colors() {
@@ -173,17 +174,34 @@ impl Style {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelMode {
+    Always,
+    Hover,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
     Layout(Layout),
+    Dock { vertical: bool },
     Edge(Edge),
+    FitContent(bool),
     Dark(bool),
     Material(Material),
     Header(Header),
     Lock,
-    Labels,
+    Labels(LabelMode),
     Collapse,
     AutoCollapse,
 }
+
+/// Shared by the settings segments and both menu presenters.
+pub const ARRANGEMENTS: &[(Choice, &str)] = &[
+    (Choice::Layout(Layout::Grid), "网格"),
+    (Choice::Layout(Layout::List), "列表"),
+    (Choice::Dock { vertical: false }, "横向 Dock"),
+    (Choice::Dock { vertical: true }, "纵向 Dock"),
+];
 
 impl Choice {
     pub fn enabled(self, p: &Panel) -> bool {
@@ -191,6 +209,7 @@ impl Choice {
             Self::Layout(layout) => {
                 !p.locked || (layout == Layout::Dock) == (p.style.layout == Layout::Dock)
             }
+            Self::Dock { .. } | Self::FitContent(_) => !p.locked,
             Self::Edge(_) => !p.locked && p.style.layout == Layout::Dock,
             _ => true,
         }
@@ -199,12 +218,18 @@ impl Choice {
     pub fn checked(self, p: &Panel) -> bool {
         match self {
             Self::Layout(layout) => p.style.layout == layout,
+            Self::Dock { vertical } => {
+                p.style.layout == Layout::Dock && p.style.edge.vertical() == vertical
+            }
+            Self::FitContent(fit) => p.style.fit_content == fit,
             Self::Edge(edge) => p.style.edge == edge,
             Self::Dark(dark) => p.style.dark == dark,
             Self::Material(material) => p.style.material == material,
             Self::Header(header) => p.style.header == header,
             Self::Lock => p.locked,
-            Self::Labels => p.style.labels,
+            Self::Labels(LabelMode::Always) => p.style.labels,
+            Self::Labels(LabelMode::Hover) => p.style.hover_labels,
+            Self::Labels(LabelMode::Hidden) => !p.style.labels && !p.style.hover_labels,
             Self::Collapse => p.collapsed,
             Self::AutoCollapse => p.style.auto_collapse,
         }
@@ -214,6 +239,19 @@ impl Choice {
         let p = ws.panel_mut(panel).ok_or(PANEL_MISSING)?;
         match self {
             Self::Layout(layout) => return ws.convert(panel, layout),
+            Self::Dock { vertical } => {
+                p.unlocked()?;
+                ws.convert(panel, Layout::Dock)?;
+                // Keep the remembered edge when it suits the requested axis.
+                if !self.checked(ws.panel(panel).expect("converted panel")) {
+                    let edge = if vertical { Edge::Right } else { Edge::Bottom };
+                    return Self::Edge(edge).apply(ws, panel);
+                }
+            }
+            Self::FitContent(fit) => {
+                p.unlocked()?;
+                p.style.fit_content = fit;
+            }
             Self::Edge(edge) => {
                 p.unlocked()?;
                 if p.style.layout != Layout::Dock {
@@ -228,7 +266,10 @@ impl Choice {
             Self::Material(material) => p.style.material = material,
             Self::Header(header) => p.style.header = header,
             Self::Lock => p.locked = !p.locked,
-            Self::Labels => p.style.labels = !p.style.labels,
+            Self::Labels(mode) => {
+                p.style.labels = mode == LabelMode::Always;
+                p.style.hover_labels = mode == LabelMode::Hover;
+            }
             Self::Collapse => p.collapsed = !p.collapsed,
             Self::AutoCollapse => p.style.auto_collapse = !p.style.auto_collapse,
         }

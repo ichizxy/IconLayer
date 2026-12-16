@@ -128,6 +128,54 @@ fn release_and_undo_follow_relisted_members_instead_of_desktop_indices() -> AppR
 }
 
 #[test]
+fn dock_axis_is_one_undo_step_and_respects_the_position_lock() -> AppResult<()> {
+    let (ws, id, _) = start();
+    let mut d = desktop(vec![], ws.clone())?;
+    let mut j = Journal::default();
+    let vertical = Dock { id, vertical: true };
+    run(&mut j, &mut d, vertical, &[])?;
+    let upright = d.board.workspace().clone();
+    let side = upright.panel(id).unwrap();
+    assert_eq!(
+        (side.style.layout, side.style.edge),
+        (Layout::Dock, Edge::Right)
+    );
+    run(&mut j, &mut d, Undo, &[])?;
+    assert_eq!(d.board.workspace(), &ws);
+    run(&mut j, &mut d, Redo, &[])?;
+    assert_eq!(d.board.workspace(), &upright);
+    let horizontal = Dock {
+        id,
+        vertical: false,
+    };
+    run(&mut j, &mut d, Lock(id, true), &[])?;
+    assert!(run(&mut j, &mut d, horizontal, &[]).is_err());
+    run(&mut j, &mut d, Undo, &[])?;
+    run(&mut j, &mut d, horizontal, &[])?;
+    let wide = d.board.workspace().panel(id).unwrap();
+    assert_eq!(wide.placement.width, side.placement.height);
+    assert_eq!(wide.placement.height, side.placement.width);
+    assert_eq!(wide.style.edge, Edge::Bottom);
+    Ok(())
+}
+
+#[test]
+fn new_dock_centers_twelve_visible_items_instead_of_the_size_limit() -> AppResult<()> {
+    let rows = (0..12).map(|i| row(i, &format!("图标{i}"))).collect();
+    let mut d = desktop(rows, Workspace::default())?;
+    let mut j = Journal::default();
+    let ids = (0..12).collect::<Vec<_>>();
+    run(&mut j, &mut d, Create(Layout::Dock), &ids)?;
+    let frame = &d.board.frames()[0];
+    assert_eq!(frame.style.zoom, 40);
+    assert!(frame.style.fit_content && frame.style.hover_labels);
+    assert_eq!(frame.slots.len(), ids.len());
+    assert!(frame.scroll.is_none());
+    assert!(((frame.bounds.left + frame.bounds.right) / 2 - AT.x).abs() <= 1);
+    Ok(())
+}
+
+#[test]
 fn dock_creation_and_detach_respect_monitor_scale_and_active_page() -> AppResult<()> {
     let mut d = desktop(vec![], Workspace::default())?;
     let mut j = Journal::default();
@@ -136,7 +184,8 @@ fn dock_creation_and_detach_respect_monitor_scale_and_active_page() -> AppResult
     }
     let panels = &d.board.workspace().panels;
     assert_eq!(panels[0].placement.screen, "left");
-    assert_eq!(panels[0].placement.x + panels[0].placement.width / 2, 480);
+    let bounds = d.board.frames()[0].bounds;
+    assert!(((bounds.left + bounds.right) / 2 - AT.x).abs() <= 1);
     assert_eq!(panels[0].style.edge, Edge::Bottom);
     assert_eq!(panels[1].style.edge, Edge::Free);
     let (panel, old) = (panels[0].id, panels[0].active);

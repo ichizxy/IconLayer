@@ -1438,6 +1438,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                         | WM_IME_CHAR
                         | WM_UNICHAR
                         | WM_MOUSEWHEEL
+                        | WM_MOUSEHWHEEL
                         | WM_LBUTTONDOWN
                         | WM_LBUTTONDBLCLK
                         | WM_LBUTTONUP

@@ -46,6 +46,9 @@ pub trait Host {
         self.available()
     }
     fn hit(&self, client: Point, internal: bool) -> Hit;
+    fn edge_drop_origin(&self, _client: Point) -> Option<crate::model::board::Insertion> {
+        None
+    }
     fn feedback(&self, client: Option<Point>, internal: bool);
     fn commit(&self, client: Point, expected: &Hit, names: &[OsString]) -> bool;
     fn can_arrange(&self) -> bool {

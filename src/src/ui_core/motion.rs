@@ -73,6 +73,11 @@ pub struct PanelMotion {
     pub peek: f64,
     pub page: f64,
     pub lens: f64,
+    /// Gaussian radius and lift per unit of scale, in DIPs.
+    pub lens_radius_dip: i32,
+    pub lens_lift_dip: i32,
+    /// Fraction of the panel transition duration spent on a wheel impulse.
+    pub scroll_duration: f64,
     pub spread: f64,
 }
 
@@ -86,6 +91,9 @@ impl PanelMotion {
         peek: 6.6,
         page: 7.8,
         lens: 6.,
+        lens_radius_dip: 60,
+        lens_lift_dip: 8,
+        scroll_duration: 0.5,
         spread: 0.55,
     };
 

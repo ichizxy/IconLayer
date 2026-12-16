@@ -258,6 +258,63 @@ pub(crate) fn caption(font: &Font, name: &str, width: i32) -> AppResult<(String,
     Ok((text, measured))
 }
 
+/// A permanent shelf label reads from the beginning. Fit whole graphemes
+/// using the same font and full-run kerning as the final raster.
+pub(crate) fn shelf_name(font: &Font, name: &str, width: i32) -> AppResult<(String, SIZE)> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let dib = Dib::new(1, 1)?;
+    unsafe { SelectObject(dib.dc, font.0.into()) };
+    let full = size(dib.dc, name)?;
+    if full.cx <= width {
+        return Ok((name.to_owned(), full));
+    }
+    let ends: Vec<_> = name.grapheme_indices(true).map(|(i, _)| i).collect();
+    let prefix = |n: usize| format!("{}…", &name[..ends[n]]);
+    let (mut lo, mut hi) = (0, ends.len());
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if size(dib.dc, &prefix(mid))?.cx <= width {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let line = prefix(lo);
+    let measured = size(dib.dc, &line)?;
+    Ok((line, measured))
+}
+
+/// The floating label is not a compact desktop title. Wrap it instead
+/// of eliding the suffix or changing the selected font size.
+pub(crate) fn shelf_tooltip(font: &Font, name: &str, limit: i32, ink: u32) -> AppResult<Image> {
+    let dib = Dib::new(1, 1)?;
+    unsafe { SelectObject(dib.dc, font.0.into()) };
+    let full = size(dib.dc, name)?;
+    if full.cx <= limit {
+        return raster_width(
+            font,
+            full.cy,
+            &[name.to_owned()],
+            false,
+            Some(ink),
+            full.cx + 4,
+        );
+    }
+    let lines = wrap(measure_width(dib.dc), name, limit)?;
+    let mut width = 0;
+    for line in &lines {
+        width = width.max(size(dib.dc, line)?.cx);
+    }
+    raster_width(
+        font,
+        full.cy,
+        &lines,
+        false,
+        Some(ink),
+        width.min(limit) + 4,
+    )
+}
+
 pub fn raster(
     dpi: u32,
     line_px: i32,
@@ -617,6 +674,22 @@ mod tests {
             assert!(contrast.data.iter().any(|p| p >> 24 > 0));
             assert!(contrast.data.iter().all(|p| p >> 24 == p & 255));
         }
+    }
+
+    #[test]
+    fn shelf_titles_elide_at_the_tail_but_hover_wraps_the_full_name() -> AppResult<()> {
+        let font = Font::new(120)?;
+        let dib = Dib::new(1, 1)?;
+        unsafe { SelectObject(dib.dc, font.0.into()) };
+        let name = "Google Chrome";
+        let width = size(dib.dc, "Google…")?.cx;
+        let (short, measured) = shelf_name(&font, name, width)?;
+        assert_eq!(short, "Google…");
+        assert!(measured.cx <= width);
+        assert_eq!(shelf_name(&font, name, size(dib.dc, name)?.cx)?.0, name);
+        let full = shelf_tooltip(&font, name, width, 0xffffffff)?;
+        assert!(full.h >= 2 * measured.cy && full.w <= width + 4);
+        Ok(())
     }
 
     #[test]

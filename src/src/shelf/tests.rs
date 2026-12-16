@@ -142,9 +142,15 @@ fn busy_writer_corruption_unknown_schema_and_invalid_edits_do_not_overwrite() ->
     assert_eq!(fs::read(&lock).unwrap(), b"another writer");
     fs::remove_file(&lock).unwrap();
     assert_eq!(fs::read(&path).unwrap(), original);
-    let mut future = original.clone();
-    let version = future.iter().position(|b| *b == b'1').unwrap();
-    future[version] = b'2';
+    // Change only the schema line. Keep the body and a valid checksum so
+    // failure cannot be explained by a damaged payload.
+    let (header, body) = original.split_at(original.iter().position(|&b| b == b'\n').unwrap());
+    let version: u32 = std::str::from_utf8(header.strip_prefix(b"IconLayer shelf ").unwrap())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut future = format!("IconLayer shelf {}", version + 1).into_bytes();
+    future.extend_from_slice(body);
     let payload = future.len() - 4;
     let crc = crc32fast::hash(&future[..payload]);
     future[payload..].copy_from_slice(&crc.to_le_bytes());

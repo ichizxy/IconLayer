@@ -115,6 +115,7 @@ pub struct Patch<'s> {
 
 /// A sharp, tightly packed premultiplied ARGB plane, in canvas coordinates.
 /// Can be just the visible patch or an unchanged full-size cached layer.
+#[derive(Clone, Copy)]
 pub struct Foreground<'a> {
     pub bounds: Rect,
     pub pixels: &'a [u32],
@@ -122,6 +123,7 @@ pub struct Foreground<'a> {
 
 /// Draw shadow outside the contour. Inside, combine the optional background,
 /// tint and edge, then place the unfiltered foreground. Clip the result once.
+#[derive(Clone, Copy)]
 pub struct Draw<'a, B> {
     pub area: Rect,
     pub contour: Contour,

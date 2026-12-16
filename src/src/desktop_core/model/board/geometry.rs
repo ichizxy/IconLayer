@@ -127,8 +127,11 @@ impl BoxCell {
     }
 }
 
-pub(super) fn minimum(panel: &Panel, dpi: u32) -> (i32, i32) {
-    let s = panel.style;
+pub(super) fn minimum(panel: &Panel, dpi: u32, edge: Edge) -> (i32, i32) {
+    let s = Style {
+        edge,
+        ..panel.style
+    };
     let cell = s.icon_size + 16 + if s.labels { s.font_size + 10 } else { 0 };
     let strip = rail(panel, false);
     let (x, y) = match s.layout {
@@ -139,7 +142,11 @@ pub(super) fn minimum(panel: &Panel, dpi: u32) -> (i32, i32) {
     };
     let (width, height) = (px(dpi, x), px(dpi, y));
     if s.layout == Layout::Dock {
-        return (width, height);
+        let (cell_w, cell_h, _) = dock_cell(s, dpi);
+        return (
+            width.max(cell_w + 2 * px(dpi, 8)),
+            height.max(px(dpi, strip) + cell_h + px(dpi, 7)),
+        );
     }
     let cell = BoxCell::new(s, dpi);
     let (side, bottom) = cell.padding;
@@ -149,18 +156,73 @@ pub(super) fn minimum(panel: &Panel, dpi: u32) -> (i32, i32) {
     )
 }
 
-pub(super) fn bounds(panel: &Panel, p: &Placement, m: &Monitor, folded: bool) -> Rect {
+// A free Dock and its pinned vertical counterpart can have very different
+// extents even after swapping their size limits. Measure before anchoring.
+pub(super) fn projected_size(
+    panel: &Panel,
+    edge: Edge,
+    p: &Placement,
+    m: &Monitor,
+    folded: bool,
+    total: usize,
+) -> (i32, i32) {
     let dpi = m.dpi;
     let work = m.work;
-    let (min_w, min_h) = minimum(panel, dpi);
+    let (min_w, min_h) = minimum(panel, dpi, edge);
     let mut width = px(dpi, p.width).max(min_w);
     let mut height = px(dpi, p.height).max(min_h);
+    if panel.style.fit_content && !folded {
+        let s = Style {
+            edge,
+            ..panel.style
+        };
+        let dp = |n| px(dpi, n);
+        let gap = dp(s.gap);
+        let length = |size: i32, n: usize| (size + gap).saturating_mul(n.max(1) as i32) - gap;
+        let rail = dp(rail(panel, false));
+        if s.layout == Layout::Dock {
+            let (cw, ch, _) = dock_cell(s, dpi);
+            let vertical = s.edge.vertical();
+            let x = length(cw, if vertical { 1 } else { total });
+            let y = length(ch, if vertical { total } else { 1 });
+            width = width.min(x.saturating_add(2 * dp(8)).max(min_w));
+            height = height.min(y.saturating_add(rail + dp(7)).max(min_h));
+        } else {
+            let cell = BoxCell::new(s, dpi);
+            let (side, bottom) = cell.padding;
+            let columns = if s.layout == Layout::Grid {
+                let count = cell
+                    .columns(width.min(w(work)) - 2 * side, gap)
+                    .min(total.max(1));
+                width = width.min((length(cell.width, count) + 2 * side).max(min_w));
+                count
+            } else {
+                1
+            };
+            height = height.min(
+                length(cell.height, total.div_ceil(columns))
+                    .saturating_add(rail + bottom)
+                    .max(min_h),
+            );
+        }
+    }
     if folded {
         width = width.clamp(px(dpi, 142), px(dpi, 224));
         height = px(dpi, rail(panel, true));
     }
-    width = width.min(w(work));
-    height = height.min(h(work));
+    (width.min(w(work)), height.min(h(work)))
+}
+
+pub(super) fn bounds(
+    panel: &Panel,
+    p: &Placement,
+    m: &Monitor,
+    folded: bool,
+    total: usize,
+) -> Rect {
+    let dpi = m.dpi;
+    let work = m.work;
+    let (width, height) = projected_size(panel, panel.style.edge, p, m, folded, total);
     let mut left = work.left + px(dpi, p.x);
     let mut top = work.top + px(dpi, p.y);
     if panel.style.layout == Layout::Dock {
@@ -215,20 +277,27 @@ impl PanelFrame {
             .controls()
             .take_while(|(key, _)| *key != part)
             .filter_map(|(_, r)| r.intersection(rect))
+            .chain(
+                self.slots
+                    .iter()
+                    .filter(|s| self.lifted(s))
+                    .filter_map(|s| s.icon.intersection(rect)),
+            )
             .collect();
         self.region(rect.intersection(self.grip)?, above, &blocked)
     }
 
     pub(super) fn item_target(&self, slot: &Slot, above: &[Self], moving: bool) -> Option<Target> {
         let view = self.viewport()?;
+        let raised = self.lifted(slot);
         let mut blocked = Vec::new();
         let mut padding = Vec::new();
-        if self.grip.overlaps(view) {
+        if !raised && self.grip.overlaps(view) {
             blocked.push(self.grip);
         }
         // Resting cells are disjoint. During a scroll only competing artwork
         // can beat artwork; padding never does. Match part's tie-break order.
-        if moving {
+        if moving || self.paint.scrolling || self.style.layout == Layout::Dock {
             let area = slot.bounds.enclosing(slot.icon);
             for other in &self.slots {
                 if !other.interactive()
@@ -237,7 +306,7 @@ impl PanelFrame {
                 {
                     continue;
                 }
-                if other.priority() > slot.priority() {
+                if (self.lifted(other), other.priority()) > (raised, slot.priority()) {
                     blocked.extend(other.artwork().filter(|r| area.overlaps(*r)));
                     padding.push(other.bounds);
                 } else {
@@ -245,9 +314,13 @@ impl PanelFrame {
                 }
             }
         }
-        let mut regions = slot
-            .artwork()
-            .filter_map(|r| self.region(r.intersection(view)?, above, &blocked));
+        let mut regions = slot.artwork().filter_map(|r| {
+            if raised && r == slot.icon {
+                self.coverage(r, above, &blocked, true)
+            } else {
+                self.region(r.intersection(view)?, above, &blocked)
+            }
+        });
         // Padding alone is never a command target. Prefer the icon, then the
         // visible caption, even when the cell itself is only partly exposed.
         let mut target = regions.next()?;
@@ -270,11 +343,22 @@ impl PanelFrame {
     /// Keep a real command anchor as well as UIA's rectangular envelope.
     /// Only a corner, resize band or overlap requires looking at individual rows.
     fn region(&self, r: Rect, above: &[Self], blocked: &[Rect]) -> Option<Target> {
-        let face = self.contour();
-        let d = self.resize_inset();
-        let mut r = self.bounds.intersection(r)?;
-        r.top = r.top.max(self.bounds.top + d);
-        r.bottom = r.bottom.min(self.bounds.bottom - d);
+        self.coverage(r, above, blocked, false)
+    }
+
+    fn coverage(&self, r: Rect, above: &[Self], blocked: &[Rect], raised: bool) -> Option<Target> {
+        let face = if raised {
+            ui_core::Contour {
+                bounds: r,
+                radius: 0,
+            }
+        } else {
+            self.contour()
+        };
+        let d = if raised { 0 } else { self.resize_inset() };
+        let mut r = face.bounds.intersection(r)?;
+        r.top = r.top.max(face.bounds.top + d);
+        r.bottom = r.bottom.min(face.bounds.bottom - d);
         if r.top >= r.bottom {
             return None;
         }
@@ -286,7 +370,7 @@ impl PanelFrame {
         if fits(r.top)
             && fits(r.bottom - 1)
             && blocked.is_empty()
-            && above.iter().all(|p| !p.bounds.overlaps(r))
+            && above.iter().all(|p| !p.visual_bounds().overlaps(r))
         {
             return Some(Target {
                 bounds: r,
@@ -299,7 +383,7 @@ impl PanelFrame {
             let Some((l, h)) = face.span(y) else { continue };
             let mut x = r.left.max(l + d);
             let end = r.right.min(h - d);
-            let masks = above.iter().filter_map(|p| p.contour().span(y)).chain(
+            let masks = above.iter().flat_map(|p| p.masks(y)).chain(
                 blocked
                     .iter()
                     .filter_map(|b| (b.top..b.bottom).contains(&y).then_some((b.left, b.right))),
@@ -319,7 +403,28 @@ impl PanelFrame {
         target
     }
 
+    fn masks(&self, y: i32) -> impl Iterator<Item = (i32, i32)> + Clone + '_ {
+        self.contour().span(y).into_iter().chain(
+            self.slots
+                .iter()
+                .filter(move |s| self.lifted(s) && (s.icon.top..s.icon.bottom).contains(&y))
+                .map(|s| (s.icon.left, s.icon.right)),
+        )
+    }
+
     pub fn hit(&self, p: Point) -> Option<Hit> {
+        if self.style.layout == Layout::Dock
+            && let Some(s) = self
+                .slots
+                .iter()
+                .filter(|s| self.lifted(s) && s.icon.contains(p))
+                .max_by_key(|s| s.priority())
+        {
+            return Some(Hit {
+                panel: self.id,
+                part: Part::Item(s.id),
+            });
+        }
         let span = self.contour().span(p.y)?;
         if !(span.0..span.1).contains(&p.x) {
             return None;
@@ -448,18 +553,9 @@ impl PanelFrame {
         }
     }
 
-    fn thumb(&mut self, first: usize) {
-        let n = self.slots.len();
-        if n == 0 || self.total <= n {
-            return;
-        }
+    pub(super) fn thumb(&mut self, size: i32, offset: i32) {
         let r = self.content;
         let horizontal = self.horizontal();
-        let len = if horizontal { w(r) } else { h(r) };
-        let size = ((len as usize * n / self.total) as i32)
-            .max(px(self.dpi, 12))
-            .min(len);
-        let offset = ((len - size) as usize * first / (self.total - n)) as i32;
         let edge = px(self.dpi, 2).max(1);
         self.scroll = Some(if horizontal {
             rect(r.left + offset, self.bounds.bottom - 2 * edge, size, edge)
@@ -474,9 +570,9 @@ pub(super) fn exposed(icon: Rect, over: &[PanelFrame]) -> bool {
     if !icon.contains(centre) {
         return false;
     }
-    over.iter().all(|p| !p.contour().contains(centre))
+    over.iter().all(|p| p.hit(centre).is_none())
         || (icon.top..icon.bottom).any(|y| {
-            let masks = over.iter().filter_map(|p| p.contour().span(y));
+            let masks = over.iter().flat_map(|p| p.masks(y));
             let mut x = icon.left;
             next_run(&mut x, icon.right, masks).is_some()
         })
@@ -510,7 +606,7 @@ pub(super) fn project(
     panel: &Panel,
     m: &Monitor,
     items: &[usize],
-    first: usize,
+    first: Offset,
     pointer: Option<Point>,
     collapsed: bool,
     resize: Option<Rect>,
@@ -518,7 +614,7 @@ pub(super) fn project(
     let s = panel.style;
     let dpi = m.dpi;
     let dp = |v| px(dpi, v);
-    let r = resize.unwrap_or_else(|| bounds(panel, &panel.placement, m, collapsed));
+    let r = resize.unwrap_or_else(|| bounds(panel, &panel.placement, m, collapsed, items.len()));
     let grip = rect(r.left, r.top, w(r), dp(rail(panel, collapsed)).min(h(r)));
     let cell = (s.layout != Layout::Dock).then(|| BoxCell::new(s, dpi));
     let (side, bottom) = cell.as_ref().map_or((dp(8), dp(7)), |c| c.padding);
@@ -549,6 +645,7 @@ pub(super) fn project(
         content,
         slots: Vec::new(),
         scroll: None,
+        track: Track::default(),
         total: items.len(),
         hot: None,
         heat: if pointer.is_some() { 255 } else { 0 },
@@ -566,10 +663,7 @@ pub(super) fn project(
         if let Some(cell) = cell {
             frame.box_items(items, first, pointer, cell);
         } else {
-            frame.dock_items(items, first, pointer, m.work);
-        }
-        if let Some(slot) = frame.slots.first() {
-            frame.thumb(slot.index);
+            frame.dock_items(items, first);
         }
     }
     let cap = w(frame.bounds).min(h(frame.bounds)) / 2;
@@ -618,7 +712,8 @@ impl PanelFrame {
             // Share the first row only: a fifth thumbnail travelling to the
             // next row's first column would cross its neighbours on open.
             let cell = BoxCell::new(self.style, self.dpi);
-            let width = w(bounds(panel, &panel.placement, m, false)) - 2 * cell.padding.0;
+            let width =
+                w(bounds(panel, &panel.placement, m, false, items.len())) - 2 * cell.padding.0;
             count = count.min(cell.columns(width, dp(self.style.gap)));
         }
         let x = self.content.left + (w(self.content) + gap - count as i32 * stride) / 2;
@@ -651,7 +746,7 @@ impl PanelFrame {
     fn box_items(
         &mut self,
         items: &[usize],
-        first: usize,
+        first: Offset,
         pointer: Option<Point>,
         metrics: BoxCell,
     ) {
@@ -660,9 +755,8 @@ impl PanelFrame {
         let r = self.content;
         let gap = px(self.dpi, s.gap);
         let columns = if list { 1 } else { metrics.columns(w(r), gap) };
-        let rows = ((h(r) + gap) / (metrics.height + gap).max(1)).max(1) as usize;
-        let row = (first / columns).min(items.len().div_ceil(columns).saturating_sub(rows));
-        let first = row * columns;
+        self.track(first, columns, metrics.height + gap, gap);
+        let (first, delta, count) = self.track.window(h(r));
         let cell_w = (w(r) + gap) / columns as i32 - gap;
         let cell_h = metrics.height.min(h(r));
         let caption = if metrics.caption < cell_h {
@@ -676,14 +770,17 @@ impl PanelFrame {
         } else {
             cell_w
         };
-        for (local, &id) in items.iter().skip(first).take(columns * rows).enumerate() {
+        for (local, &id) in items.iter().skip(first).take(count).enumerate() {
             let cell = rect(
                 r.left + (local % columns) as i32 * (cell_w + gap),
-                r.top + (local / columns) as i32 * (cell_h + gap),
+                r.top - delta + (local / columns) as i32 * (cell_h + gap),
                 cell_w,
                 cell_h,
             );
-            let hot = pointer.is_some_and(|p| cell.contains(p));
+            if !r.overlaps(cell) {
+                continue;
+            }
+            let hot = pointer.is_some_and(|p| r.contains(p) && cell.contains(p));
             let size = if hot { metrics.zoomed } else { metrics.nominal };
             let size = size.min(image_w).min(zone).max(1);
             let x = cell.left + image_w / 2 - size / 2;
@@ -707,14 +804,10 @@ impl PanelFrame {
     }
 
     pub fn lens_footprint(&self, s: &Slot) -> Rect {
-        let pad = px(self.dpi, self.style.gap.min(10)) / 2;
-        let inner = px(self.dpi, 1).max(1);
-        let cross = if self.horizontal() {
-            h(self.content)
-        } else {
-            w(self.content)
-        };
-        let pad = pad.min((cross - w(s.icon)) / 2 - inner).max(0);
+        let pad = px(
+            self.dpi,
+            self.style.gap.min(if self.style.labels { 8 } else { 10 }),
+        ) / 2;
         inset(s.icon, -pad, -pad)
     }
 
@@ -750,84 +843,142 @@ impl PanelFrame {
         Some(pick(last))
     }
 
-    fn dock_items(&mut self, items: &[usize], first: usize, pointer: Option<Point>, work: Rect) {
-        let s = self.style;
-        let vertical = s.edge.vertical();
-        let dp = |n| px(self.dpi, n);
-        let gap = dp(s.gap);
-        let line = if s.labels { dp(s.font_size + 8) } else { 0 };
-        let r = self.content;
-        let axis = if vertical { h(r) } else { w(r) };
-        let base = dp(s.icon_size).min(w(r)).min(h(r) - line).max(1);
-        let step = base + gap + if vertical { line } else { 0 };
-        let zoom = base * s.zoom / 100;
-        // Allocate enough space for the lens before calculating capacity.
-        // Evaluate it against *resting* centres, never animated ones: the
-        // pointer cannot move its own target and cause oscillation.
-        let capacity = ((axis + gap - 2 * zoom) / step).max(1) as usize;
-        let count = items.len().min(capacity);
-        let first = first.min(items.len() - count);
-        let start = if vertical { r.top } else { r.left };
-        let rest = step * count as i32 - gap;
-        let origin = start + (axis - rest) / 2;
-        let pointer = pointer
-            .filter(|p| p.y >= r.top)
-            .map(|p| if vertical { p.y } else { p.x });
-        let mut sizes = Vec::with_capacity(count);
-        let mut spare = (axis - rest).max(0);
-        let mut growth = 0;
-        for i in 0..count {
-            let center = origin + i as i32 * step + base / 2;
-            let distance = pointer.map_or(2., |v| f64::from(v - center) / (1.72 * f64::from(step)));
-            let weight = (1. - distance * distance).max(0.).powi(2);
-            let extra = ((f64::from(zoom) * weight).round() as i32).min(spare);
-            spare -= extra;
-            growth = growth.max(extra);
-            sizes.push(base + extra);
-        }
-        // Open inward when pinned to an edge. Keep the far edge anchored
-        // and keep a free dock inside its work area.
-        let left_or_top = matches!(s.edge, Edge::Top | Edge::Left);
-        let (near, far) = if vertical {
-            (self.bounds.left - work.left, work.right - self.bounds.right)
-        } else {
-            (self.bounds.top - work.top, work.bottom - self.bounds.bottom)
-        };
-        let growth = growth.min((near + far).max(0));
-        let before =
-            (if left_or_top { 0 } else { growth }).clamp((growth - far).max(0), near.max(0));
-        if vertical {
-            self.bounds.left -= before;
-            self.bounds.right += growth - before;
-            self.grip.left = self.bounds.left;
-            self.grip.right = self.bounds.right;
-            self.content.left -= before;
-            self.content.right += growth - before;
-        } else {
-            self.bounds.top -= before;
-            self.bounds.bottom += growth - before;
-            self.grip = shift(self.grip, 0, -before);
-            self.content.top -= before;
-            self.content.bottom += growth - before;
-        }
-        let r = self.content;
-        let used = sizes.iter().sum::<i32>()
-            + gap * (count as i32 - 1)
-            + if vertical { line * count as i32 } else { 0 };
-        let mut pos = start + (axis - used) / 2;
-        for (local, size) in sizes.into_iter().enumerate() {
-            let (x, y, cell) = if vertical {
-                let x = r.left + (w(r) - size) / 2;
-                (x, pos, rect(r.left, pos, w(r), size + line))
+    /// Magnify artwork only. A partially scrolled item must never reappear
+    /// outside the clipping plane just because the pointer is near an end.
+    pub fn lifted(&self, s: &Slot) -> bool {
+        !self.collapsed
+            && !self.paint.scrolling
+            && self.style.layout == Layout::Dock
+            && w(s.icon) > px(self.dpi, self.style.icon_size)
+            && s.interactive()
+            && self.paint.closed == 0
+    }
+
+    pub fn visual_bounds(&self) -> Rect {
+        let area = self
+            .paint
+            .lens
+            .map_or(self.bounds, |(r, _)| self.bounds.enclosing(r));
+        self.slots
+            .iter()
+            .filter(|s| self.lifted(s))
+            .fold(area, |area, s| area.enclosing(self.lens_footprint(s)))
+    }
+
+    pub(super) fn magnify(&mut self, pointer: Point, work: Rect) {
+        let vertical = self.style.edge.vertical();
+        let motion = self.design.panel_motion();
+        for slot in &mut self.slots {
+            let rest = slot.icon;
+            if self.content.intersection(rest) != Some(rest) {
+                continue;
+            }
+            let c = center(rest);
+            let distance = if vertical {
+                pointer.y - c.y
             } else {
-                let y = r.top + (h(r) - size - line) / 2;
-                (pos, y, rect(pos, r.top, size, h(r)))
+                pointer.x - c.x
             };
-            let icon = rect(x, y, size, size);
-            let label = (line > 0).then(|| rect(cell.left, cell.bottom - line, w(cell), line));
-            let index = first + local;
-            self.add(items[index], index, cell, icon, label);
-            pos += if vertical { h(cell) } else { w(cell) } + gap;
+            slot.icon = lifted_icon(rest, distance, self.style, self.dpi, work, motion);
         }
     }
+
+    fn dock_items(&mut self, items: &[usize], first: Offset) {
+        let s = self.style;
+        let vertical = s.edge.vertical();
+        let dpi = self.dpi;
+        let dp = |n| px(dpi, n);
+        let gap = dp(s.gap);
+        let r = self.content;
+        let axis = if vertical { h(r) } else { w(r) };
+        let (width, height, line) = dock_cell(s, self.dpi);
+        let base = dp(s.icon_size).min(w(r)).min(h(r) - line).max(1);
+        let step = if vertical { height } else { width } + gap;
+        let margin = self.track(first, 1, step, gap);
+        let (first, delta, count) = self.track.window(axis);
+        let start = (if vertical { r.top } else { r.left }) + margin - delta;
+        for (local, &id) in items.iter().skip(first).take(count).enumerate() {
+            let pos = start + local as i32 * step;
+            let cell = if vertical {
+                rect(r.left, pos, w(r), height)
+            } else {
+                rect(pos, r.top, width, h(r))
+            };
+            if !r.overlaps(cell) {
+                continue;
+            }
+            let x = center(cell).x;
+            let top = if vertical && s.labels {
+                cell.bottom - line - base
+            } else {
+                cell.top + (h(cell) - line) / 2 - base / 2
+            };
+            let rest = rect(x - base / 2, top, base, base);
+            let label =
+                (line > 0).then(|| rect(cell.left, rest.bottom + dp(4), w(cell), line - dp(4)));
+            self.add(id, first + local, cell, rest, label);
+        }
+    }
+}
+
+// The name column is a typographic measure. Neither zoom nor the current
+// string participates in capacity, image centres or the label baseline.
+fn dock_cell(s: Style, dpi: u32) -> (i32, i32, i32) {
+    let dp = |v| px(dpi, v);
+    let base = dp(s.icon_size);
+    let line = if s.labels { dp(s.font_size + 10) } else { 0 };
+    let width = if s.labels {
+        base.max(dp(6 * s.font_size))
+    } else {
+        base
+    };
+    // In a column the preceding name occupies the very space borrowed
+    // by a growing icon. Keep a permanent headroom above the image.
+    let headroom = if s.labels && s.edge.vertical() {
+        (base * s.zoom + 50) / 100
+    } else {
+        0
+    };
+    (width, base + headroom + line, line)
+}
+
+// Motion lab #14. Distance is always measured on the resting axis.
+// Reflect the bottom anchor for a dock pinned to another monitor edge.
+fn lifted_icon(
+    rest: Rect,
+    distance: i32,
+    s: Style,
+    dpi: u32,
+    work: Rect,
+    motion: ui_core::PanelMotion,
+) -> Rect {
+    let d = f64::from(distance) / f64::from(px(dpi, motion.lens_radius_dip).max(1));
+    let gain = f64::from(s.zoom) * (-d * d).exp() / 100.;
+    let size = (f64::from(w(rest)) * (1. + gain)).round() as i32;
+    let size = size.min(w(work)).min(h(work));
+    let size = if s.labels {
+        size.min(rest.bottom - work.top)
+    } else {
+        size
+    };
+    if size <= w(rest) {
+        return rest;
+    }
+    let lift = (f64::from(px(dpi, motion.lens_lift_dip)) * gain).round() as i32;
+    let c = center(rest);
+    let (x, y) = match s.edge {
+        Edge::Left if s.labels => (rest.left + lift, rest.bottom - size),
+        Edge::Right if s.labels => (rest.right - lift - size, rest.bottom - size),
+        _ if s.labels => (c.x - size / 2, rest.bottom - lift - size),
+        Edge::Top => (c.x - size / 2, rest.top + lift),
+        Edge::Left => (rest.left + lift, c.y - size / 2),
+        Edge::Right => (rest.right - lift - size, c.y - size / 2),
+        Edge::Bottom | Edge::Free => (c.x - size / 2, rest.bottom - lift - size),
+    };
+    rect(
+        x.clamp(work.left, work.right - size),
+        y.clamp(work.top, work.bottom - size),
+        size,
+        size,
+    )
 }

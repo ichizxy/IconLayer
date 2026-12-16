@@ -2,7 +2,10 @@
 //! line; consecutive parameters with the same index
 //! share the available width. No second list of controls for wide layouts.
 use super::{Choice, ColorField, NumberField};
-use crate::shelf::{Edge, Header, Layout, Material};
+use crate::shelf::{
+    Edge, Header, Material,
+    edit::{ARRANGEMENTS, LabelMode},
+};
 
 /// Stable identities shared by native controls, keyboard and animation.
 /// Option groups use consecutive IDs beginning at their parameter's ID.
@@ -17,6 +20,7 @@ pub mod ids {
     pub const LAST_PAGE: i32 = PAGE + PAGE_COUNT as i32 - 1;
     pub const NAME: i32 = 20;
     pub const MODE: i32 = 30;
+    pub const SIZING: i32 = 35;
     pub const LOCK: i32 = 40;
     pub const SCREEN: i32 = 41;
     pub const EDGE: i32 = 50;
@@ -35,8 +39,8 @@ pub mod ids {
     pub const HEAD_SIZE: i32 = 140;
     pub const ICON: i32 = 141;
     pub const GAP: i32 = 142;
-    pub const LABELS: i32 = 143;
     pub const FONT: i32 = 144;
+    pub const LABELS: i32 = 145;
     pub const ZOOM: i32 = 150;
     pub const DURATION: i32 = 151;
     pub const COLLAPSED: i32 = 152;
@@ -80,10 +84,14 @@ pub(super) struct Page {
     pub rows: &'static [Row],
 }
 
-const MODES: Input = Input::Options(&[
-    (Choice::Layout(Layout::Grid), "网格"),
-    (Choice::Layout(Layout::List), "列表"),
-    (Choice::Layout(Layout::Dock), "Dock"),
+const SIZES: Input = Input::Options(&[
+    (Choice::FitContent(false), "固定尺寸"),
+    (Choice::FitContent(true), "适应内容"),
+]);
+const LABEL_MODES: Input = Input::Options(&[
+    (Choice::Labels(LabelMode::Always), "常显"),
+    (Choice::Labels(LabelMode::Hover), "悬停显示"),
+    (Choice::Labels(LabelMode::Hidden), "隐藏"),
 ]);
 const EDGES: Input = Input::Options(&[
     (Choice::Edge(Edge::Free), "自由"),
@@ -110,17 +118,18 @@ use Input::*;
 pub(super) const PAGES: &[Page] = &[
     Page {
         label: "布局",
-        split: 2,
+        split: 3,
         rows: &[
             row(0, NAME, "标签页名称", Name),
-            row(1, MODE, "排列方式", MODES),
-            row(2, LOCK, "锁定位置与大小", Toggle(Choice::Lock)),
-            row(3, SCREEN, "显示器", Screen),
-            row(4, EDGE, "Dock 贴边", EDGES),
-            row(5, WIDTH, "宽度", Number(NumberField::Width)),
-            row(5, HEIGHT, "高度", Number(NumberField::Height)),
-            row(6, X, "横坐标", Number(NumberField::X)),
-            row(6, Y, "纵坐标", Number(NumberField::Y)),
+            row(1, MODE, "排列", Options(ARRANGEMENTS)),
+            row(2, SIZING, "尺寸", SIZES),
+            row(3, LOCK, "锁定位置与大小", Toggle(Choice::Lock)),
+            row(4, SCREEN, "显示器", Screen),
+            row(5, EDGE, "Dock 贴边", EDGES),
+            row(6, WIDTH, "宽度", Number(NumberField::Width)),
+            row(6, HEIGHT, "高度", Number(NumberField::Height)),
+            row(7, X, "横坐标", Number(NumberField::X)),
+            row(7, Y, "纵坐标", Number(NumberField::Y)),
         ],
     },
     Page {
@@ -149,7 +158,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
             row(2, ICON, "图标尺寸", Number(NumberField::IconSize)),
             row(3, GAP, "图标间距", Number(NumberField::Gap)),
-            row(4, LABELS, "显示图标文字", Toggle(Choice::Labels)),
+            row(4, LABELS, "图标名称", LABEL_MODES),
             row(5, FONT, "文字大小", Number(NumberField::FontSize)),
         ],
     },

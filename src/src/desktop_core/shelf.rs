@@ -75,7 +75,11 @@ pub struct Style {
     pub transparency: i32,
     pub header_height: i32,
     pub icon_size: i32,
+    /// Inline labels and hover-only labels are mutually exclusive.
     pub labels: bool,
+    pub hover_labels: bool,
+    /// Placement dimensions are upper bounds rather than fixed dimensions.
+    pub fit_content: bool,
     pub font_size: i32,
     pub gap: i32,
     pub radius: i32,
@@ -103,11 +107,13 @@ impl Style {
             header_height: 36,
             icon_size: if dock { 48 } else { 40 },
             labels: !dock,
+            hover_labels: dock,
+            fit_content: dock,
             font_size: 12,
             gap: 10,
             radius: if dock { 28 } else { 20 },
             border: 1,
-            zoom: if dock { 28 } else { 8 },
+            zoom: if dock { 40 } else { 8 },
             duration_ms: 200,
             auto_collapse: false,
             delay_ms: 650,
@@ -116,7 +122,8 @@ impl Style {
 
     fn valid(self) -> bool {
         use edit::NumberField::*;
-        edit::ColorField::valid(self.tint)
+        !(self.labels && self.hover_labels)
+            && edit::ColorField::valid(self.tint)
             && edit::ColorField::valid(self.accent)
             && Transparency.accepts(self.transparency)
             && HeaderHeight.accepts(self.header_height)

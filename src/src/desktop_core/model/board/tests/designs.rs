@@ -226,7 +226,8 @@ fn all_designs_keep_active_viewports_hits_and_pending_folds() {
             assert_eq!(f.slots, original.slots);
             assert!(f.title.is_none() && f.fold.is_none() && f.more.is_none());
             for s in &f.slots {
-                assert_eq!(b.hit(center(s.icon)).unwrap().part, Part::Item(s.id));
+                let target = b.target(s.id).unwrap();
+                assert_eq!(b.hit(target.anchor).unwrap().part, Part::Item(s.id));
             }
             assert_eq!(b.frame_delay(), delay);
             assert_eq!(b.revision(), revision);
@@ -244,7 +245,11 @@ fn all_designs_keep_active_viewports_hits_and_pending_folds() {
 fn frost_magnet_stops_at_outer_cells_but_blends_across_gaps() {
     for edge in [Edge::Bottom, Edge::Left] {
         for count in [1, 2] {
-            let (mut b, id, _) = populated(Layout::Dock, edge, count, true);
+            let (mut b, id, rows) = populated(Layout::Dock, edge, count, false);
+            let mut workspace = b.workspace().clone();
+            workspace.panel_mut(id).unwrap().style.fit_content = false;
+            b.replace(workspace, &rows);
+            b.set_motion(true);
             b.set_design(Design::Day);
             let idle = frame(&b, id).clone();
             assert_eq!(idle.slots.len(), count);
@@ -286,7 +291,13 @@ fn frost_magnet_stops_at_outer_cells_but_blends_across_gaps() {
                 b.set_motion(false);
                 b.move_to(mid);
                 let f = frame(&b, id);
-                assert_eq!(b.hit(mid).unwrap().part, Part::Body);
+                let winner = f
+                    .slots
+                    .iter()
+                    .filter(|s| s.icon.contains(mid))
+                    .max_by_key(|s| s.priority())
+                    .map_or(Part::Body, |s| Part::Item(s.id));
+                assert_eq!(b.hit(mid).unwrap().part, winner);
                 let (lens, alpha) = f.paint.lens.unwrap();
                 assert_eq!(alpha, 255);
                 assert!(!f.slots.iter().any(|s| s.bounds.contains(center(lens))));
@@ -308,7 +319,7 @@ fn magnetic_reversals(design: Design) {
         b.set_design(design);
         let idle = frame(&b, id).clone();
         let left = center(idle.slots.first().unwrap().icon);
-        let right = center(idle.slots.last().unwrap().icon);
+        let right = b.target(idle.slots.last().unwrap().id).unwrap().anchor;
         let sample = Duration::from_micros(6944);
         b.move_to(left);
         b.tick(SETTLE);
@@ -322,7 +333,8 @@ fn magnetic_reversals(design: Design) {
                 b.tick(sample);
                 let f = frame(&b, id);
                 for slot in &f.slots {
-                    assert_eq!(b.hit(center(slot.icon)).unwrap().part, Part::Item(slot.id));
+                    let target = b.target(slot.id).unwrap();
+                    assert_eq!(b.hit(target.anchor).unwrap().part, Part::Item(slot.id));
                 }
             }
         }
@@ -335,9 +347,12 @@ fn magnetic_reversals(design: Design) {
         b.set_motion(false);
         assert_eq!(frame(&b, id).paint.lens.unwrap().1, 255);
         assert!(b.wheel(left, -2));
-        let slot = frame(&b, id).slots[0];
-        assert_eq!(slot.index, 2);
-        assert_eq!(b.hit(center(slot.icon)).unwrap().part, Part::Item(slot.id));
+        let f = frame(&b, id);
+        let slot = f.slots[0];
+        let travel = geometry::px(f.dpi, 88);
+        assert_eq!(slot.index, (travel / f.track.step) as usize);
+        let target = b.target(slot.id).unwrap();
+        assert_eq!(b.hit(target.anchor).unwrap().part, Part::Item(slot.id));
         b.leave();
         assert!(frame(&b, id).paint.lens.is_none());
         assert!(!b.animating());

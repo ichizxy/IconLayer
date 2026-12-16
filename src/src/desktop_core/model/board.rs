@@ -13,6 +13,8 @@ mod geometry;
 mod gesture;
 mod liquid;
 mod motion;
+mod scroll;
+use scroll::{Offset, Track};
 
 use gesture::Press;
 use liquid::Release;
@@ -45,6 +47,7 @@ pub struct PanelFrame {
     pub slots: Vec<Slot>,
     /// Thumb; vertical except in a horizontal Dock.
     pub scroll: Option<Rect>,
+    track: Track,
     pub total: usize,
     pub hot: Option<Part>,
     /// 0..=255, for hover affordances, not panel transparency.
@@ -56,6 +59,8 @@ pub struct PanelFrame {
 /// At most one previous viewport, even when cycling rapidly across pages.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransitionPaint {
+    /// Wheel or edge-scroll owns the viewport; no lens or name bubble.
+    pub scrolling: bool,
     /// A captured surface joining its new tab. Never a live second panel.
     pub transfer: Option<Transfer>,
     /// Magnification footprint and strength, never an extra hit target.
@@ -149,8 +154,8 @@ impl Slot {
         std::iter::once(self.icon).chain(self.label.and_then(|r| self.bounds.intersection(r)))
     }
 
-    fn priority(&self) -> (u8, usize) {
-        (self.alpha, self.index)
+    pub fn priority(&self) -> (u8, i32, usize) {
+        (self.alpha, geometry::w(self.icon), self.index)
     }
 }
 
@@ -218,14 +223,20 @@ pub struct Board {
     frames: Vec<PanelFrame>,
     motion: HashMap<PanelId, Motion>,
     away: HashMap<PanelId, motion::FoldTimer>,
-    offsets: HashMap<TabId, usize>,
+    offsets: HashMap<TabId, Offset>,
+    glide: Option<scroll::Glide>,
     pointer: Option<Point>,
     press: Option<Press>,
     dropping: bool,
+    edge_origin: Option<Insertion>,
     hint: Option<Hint>,
 }
 
 impl Board {
+    pub(crate) fn initial_bounds(panel: &Panel, m: &Monitor, total: usize) -> Rect {
+        geometry::bounds(panel, &panel.placement, m, false, total)
+    }
+
     pub fn new(
         mut workspace: Workspace,
         items: &[LayoutItem],
@@ -343,12 +354,14 @@ impl Board {
         if self.animate != animate {
             self.animate = animate;
             if !animate {
+                self.finish_scroll();
                 self.refresh(true);
             }
         }
     }
 
     fn publish(&mut self, workspace: Workspace, release: Option<Release>) {
+        self.glide = None;
         self.press = None;
         self.dropping = false;
         if self.workspace != workspace {
@@ -365,6 +378,7 @@ impl Board {
     }
 
     fn reset_input(&mut self) {
+        self.glide = None;
         self.pointer = None;
         self.press = None;
         self.dropping = false;

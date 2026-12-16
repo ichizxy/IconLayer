@@ -311,6 +311,12 @@ fn scenarios(owner: HWND) -> AppResult<()> {
         let enabled = |id| unsafe { IsWindowEnabled(d.child(id)).as_bool() };
         capture(&d, "layout-144")?;
         assert!(!enabled(EDGE));
+        assert!(!panel().style.fit_content);
+        click(SIZING + 1);
+        assert!(panel().style.fit_content && enabled(WIDTH));
+        assert_eq!(read(d.child(WIDTH + LABEL)), "最大宽度");
+        click(SIZING);
+        assert_eq!(read(d.child(HEIGHT + LABEL)), "高度");
         write(d.child(NAME), "设计 · 灵感")?;
         write(d.child(WIDTH), "512")?;
         write(d.child(Y), "-12")?;
@@ -326,7 +332,7 @@ fn scenarios(owner: HWND) -> AppResult<()> {
         );
         assert_eq!(panel().placement.screen, "second");
         click(LOCK);
-        assert!(panel().locked && !enabled(WIDTH) && !enabled(MODE + 2));
+        assert!(panel().locked && !enabled(WIDTH) && !enabled(MODE + 2) && !enabled(SIZING + 1));
         send(d.hwnd, WM_COMMAND, (MODE + 2) as usize, 0);
         assert_eq!(panel().style.layout, Layout::Grid);
         click(LOCK);
@@ -334,9 +340,13 @@ fn scenarios(owner: HWND) -> AppResult<()> {
         assert_eq!(panel().style.layout, Layout::List);
         click(MODE + 2);
         assert_eq!(panel().style.layout, Layout::Dock);
+        assert!(panel().style.fit_content);
+        assert_eq!(read(d.child(HEIGHT + LABEL)), "最大高度");
         let wide = panel().placement;
         assert!(!enabled(Y) && enabled(X));
-        click(EDGE + 4);
+        click(MODE + 3);
+        assert_eq!(panel().style.edge, Edge::Right);
+        assert_eq!(send(d.child(EDGE + 4), BM_GETCHECK, 0, 0), 1);
         assert_eq!(panel().placement.height, wide.width);
         assert_eq!(panel().placement.width, wide.height);
         assert!(enabled(Y) && !enabled(X));
@@ -345,6 +355,7 @@ fn scenarios(owner: HWND) -> AppResult<()> {
         capture(&d, "dock-vertical-144")?;
         click(EDGE + 1);
         assert_eq!(panel().placement, wide);
+        assert_eq!(send(d.child(MODE + 2), BM_GETCHECK, 0, 0), 1);
         click(EDGE + 3);
         click(PAGE + 1);
         click(MATERIAL + 1);
@@ -394,9 +405,15 @@ fn scenarios(owner: HWND) -> AppResult<()> {
         assert_eq!(panel().placement.height, wide.width);
         click(THEME + 1);
         click(PAGE + 2);
-        assert!(!enabled(HEAD_SIZE) && !enabled(FONT));
+        assert!(!enabled(HEAD_SIZE) && enabled(FONT));
+        assert!(panel().style.hover_labels && !panel().style.labels);
+        click(LABELS + 2);
+        assert!(!enabled(FONT) && !panel().style.hover_labels && !panel().style.labels);
+        click(LABELS + 1);
+        assert!(enabled(FONT) && panel().style.hover_labels);
         click(HEADER + 2);
         click(LABELS);
+        assert!(panel().style.labels && !panel().style.hover_labels);
         assert!(enabled(HEAD_SIZE) && enabled(FONT));
         write(d.child(FONT), "16")?;
         capture(&d, "icons-144")?;
@@ -412,7 +429,7 @@ fn scenarios(owner: HWND) -> AppResult<()> {
         click(MODE + 1);
         assert_eq!(panel().placement.width, 512);
         assert_eq!(panel().style, Style::new(Layout::List));
-        click(MODE + 2);
+        click(MODE + 3);
         assert_eq!(panel(), dock);
         post(d.child(WIDTH), WM_KEYDOWN, VK_UP.0 as _, 0)?;
         post(d.child(WIDTH), WM_KEYDOWN, VK_RETURN.0 as _, 0)?;
@@ -457,6 +474,8 @@ fn scenarios(owner: HWND) -> AppResult<()> {
     {
         let d = open(owner, &w, id, false)?;
         write(d.child(NAME), "取消")?;
+        send(d.child(MODE + 3), BM_CLICK, 0, 0);
+        assert_eq!(d.current().panel(id).unwrap().style.layout, Layout::Dock);
         send(d.child(CANCEL), BM_CLICK, 0, 0);
         assert!(
             d.run(owner, &mut |_| Err("不应预览已取消的编辑".into()))?

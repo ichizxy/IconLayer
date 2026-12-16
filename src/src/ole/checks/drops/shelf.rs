@@ -16,6 +16,7 @@ fn client(p: Point) -> Point {
 #[derive(Debug)]
 enum End {
     Move,
+    EdgeScroll,
     DifferentGap(Point),
     DifferentKeys,
     DifferentSource,
@@ -43,7 +44,8 @@ fn drag(app: &SurfaceWindow, to: Point, keys: MODIFIERKEYS_FLAGS, end: End) -> A
     };
     let hit = app.state.hit(client(to), true);
     let Hit::Shelf {
-        target: insertion, ..
+        target: mut insertion,
+        ..
     } = hit
     else {
         return Err(format!(
@@ -72,6 +74,17 @@ fn drag(app: &SurfaceWindow, to: Point, keys: MODIFIERKEYS_FLAGS, end: End) -> A
             let d = &app.state.borrow().desktop;
             assert_eq!(d.board.hint().is_some(), insertion.is_some());
             assert!(d.frames().iter().any(|f| f.ghost && f.id == 0));
+        }
+        if matches!(end, End::EdgeScroll) {
+            // While the pointer rests, OLE need not send another DragOver.
+            let board = &mut app.state.borrow_mut().desktop.board;
+            for _ in 0..12 {
+                board.tick(std::time::Duration::from_millis(40));
+            }
+            let latest = board.drop_target(to).unwrap();
+            assert!(latest.at > insertion.unwrap().at);
+            assert!(board.hint().is_some());
+            insertion = Some(latest);
         }
         let release = if matches!(end, End::DifferentKeys) {
             MK_CONTROL
@@ -113,14 +126,68 @@ fn drag(app: &SurfaceWindow, to: Point, keys: MODIFIERKEYS_FLAGS, end: End) -> A
     assert!(!app.controller.active() && !app.controller.0.layout.get());
     assert!(!d.dragging() && d.board.hint().is_none());
     assert!(app.files.paste_targets().is_empty());
-    if matches!(end, End::Move) {
+    if matches!(end, End::Move | End::EdgeScroll) {
         assert_eq!(effect, DROPEFFECT_MOVE);
         assert_eq!(d.board.owner(0), insertion.map(|i| i.tab));
+        if matches!(end, End::EdgeScroll) {
+            let gap = insertion.unwrap();
+            let bound = d.board.workspace().bind(d.layout_items());
+            assert_eq!(bound.indices(gap.tab)[gap.at], 0);
+        }
     } else {
         assert_eq!(effect, DROPEFFECT_NONE);
         assert_eq!(*d.board.workspace(), before);
     }
     Ok(())
+}
+
+#[test]
+fn shelf_drop_follows_stationary_edge_scroll() -> AppResult<()> {
+    crate::check::menus::process::private_test(|| {
+        fixture::project_target()?;
+        let root = fixture::fresh_dir("shelf-edge-ole")?;
+        let _pin = Bound::directory(&root)?.lock_directory()?;
+        let dir = folder(&root, "primary")?;
+        let mut items = Vec::new();
+        for i in 0..24 {
+            let name = format!("{i:02}.txt");
+            let source = dir.join(&name);
+            fs::write(&source, b"stay here").map_err(io)?;
+            items.push(crate::Item {
+                name,
+                source: source.into(),
+            });
+        }
+        let app = SurfaceWindow::new(items, false)?;
+        stock_images(&app)?;
+        let layout = seam::native_pair(&app, LEFT, true)?;
+        let mut workspace = Workspace::default();
+        let dock = workspace.create(
+            Layout::Dock,
+            "Dock",
+            Placement {
+                screen: layout.monitors[0].id.clone(),
+                x: 320,
+                y: 210,
+                width: 380,
+                height: 260,
+            },
+        )?;
+        let tab = workspace.panel(dock).unwrap().active;
+        let edge = {
+            let mut s = app.state.borrow_mut();
+            let ids = (1..s.items.len()).collect::<Vec<_>>();
+            workspace.move_items(s.desktop.layout_items(), &ids, Some(tab), 0)?;
+            s.install_test_shelf(&root, workspace, false)?;
+            let content = s.desktop.board.frames()[0].content;
+            Point {
+                x: content.right - 5,
+                y: center(content).y,
+            }
+        };
+        drag(&app, edge, NONE, End::EdgeScroll)?;
+        app.check_error()
+    })
 }
 
 #[test]

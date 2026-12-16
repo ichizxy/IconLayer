@@ -1,7 +1,10 @@
 //! A single tree for the native and drawn menus. User labels are display
 //! text only, never shortcuts, command keys, or lookup paths.
 use super::{AppResult, Command, History, Layout, Scope, Workspace, manager, presenter::Row};
-use crate::shelf::Panel;
+use crate::shelf::{
+    Panel,
+    edit::{ARRANGEMENTS, Choice},
+};
 use std::collections::HashSet;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -118,7 +121,7 @@ impl Builder {
             };
             rows.push(self.item(title, "", Activate(active), true));
         }
-        rows.push(self.item("名称与外观…", "\u{e713}", Edit(id), true));
+        rows.push(self.item("容器设置…", "\u{e713}", Edit(id), true));
         rows.push(self.item("新建标签页", "\u{e710}", NewTab(id), self.room_for_tab));
         if panel.tabs.len() > 1 {
             rows.push(branch("切换标签页", self.tabs(panel, false)));
@@ -131,23 +134,22 @@ impl Builder {
             rows.push(self.item("移除当前页", "", RemoveTab(active), true));
         }
         rows.push(Row::default());
-        let layouts = [
-            (Layout::Grid, "网格"),
-            (Layout::List, "列表"),
-            (Layout::Dock, "Dock"),
-        ]
-        .into_iter()
-        .map(|(layout, name)| {
-            let checked = panel.style.layout == layout;
-            // Grid/List keep the same frame. Dock swaps frames and therefore
-            // cannot be entered or left while position is locked.
-            let enabled = !checked && (!locked || dock == (layout == Layout::Dock));
-            Row {
-                checked,
-                ..self.item(name, "", Convert(id, layout), enabled)
-            }
-        })
-        .collect();
+        let layouts = ARRANGEMENTS
+            .iter()
+            .map(|&(choice, name)| {
+                let checked = choice.checked(panel);
+                let enabled = !checked && choice.enabled(panel);
+                let command = match choice {
+                    Choice::Layout(layout) => Convert(id, layout),
+                    Choice::Dock { vertical } => Dock { id, vertical },
+                    _ => unreachable!("not an arrangement"),
+                };
+                Row {
+                    checked,
+                    ..self.item(name, "", command, enabled)
+                }
+            })
+            .collect();
         rows.push(branch("布局", layouts));
         let (title, glyph) = if locked {
             ("解锁位置", "\u{e785}")

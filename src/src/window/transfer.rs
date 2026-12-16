@@ -183,6 +183,11 @@ impl Host for RefCell<State> {
         }
     }
 
+    fn edge_drop_origin(&self, client: Point) -> Option<crate::model::board::Insertion> {
+        let s = self.try_borrow().ok()?;
+        s.desktop.board.edge_drop_origin(s.point(client))
+    }
+
     fn feedback(&self, client: Option<Point>, internal: bool) {
         if let Ok(mut s) = self.try_borrow_mut() {
             let point = client.map(|p| s.point(p));

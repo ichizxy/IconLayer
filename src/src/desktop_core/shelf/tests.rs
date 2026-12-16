@@ -117,6 +117,8 @@ fn switching_dock_preserves_both_presentations_across_reopen() -> AppResult<()> 
         header_height: 64,
         icon_size: 96,
         labels: false,
+        hover_labels: false,
+        fit_content: false,
         font_size: 24,
         gap: 32,
         radius: 48,
@@ -158,6 +160,87 @@ fn switching_dock_preserves_both_presentations_across_reopen() -> AppResult<()> 
     assert_eq!(panel.placement, side);
     assert_eq!(panel.style, dock.style);
     assert!(panel.collapsed);
+    Ok(())
+}
+
+#[test]
+fn v1_dock_and_alternate_keep_fixed_dimensions_and_boolean_labels() -> AppResult<()> {
+    // Frozen v1 record: a Grid with inline labels converted to a label-free Dock.
+    let hex = concat!(
+        "49636f6e4c61796572207368656c6620310a02000000000000000100000001000000000000000200000000000000000001",
+        "04006c656674080000000c000000e00100005400000002020003000000fff2e900e86b32001000000024000000",
+        "300000000c0000000a0000001c000000010000001c000000c80000008a020000",
+        "04006c656674080000000c0000007c010000f000000000000001000100fff2e900e86b32001000000024000000",
+        "280000000c0000000a000000140000000100000008000000c80000008a020000",
+        "0100000002000000000000000600e8b584e696990000000000000000c067c25a",
+    );
+    let bytes: Vec<_> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    let migrated = codec::decode(&bytes)?;
+    let (mut expected, id, _) = start();
+    expected.convert(id, Layout::Dock)?;
+    let dock = expected.panel_mut(id).unwrap();
+    dock.placement.width = 480;
+    dock.placement.height = 84;
+    dock.style.zoom = 28;
+    dock.style.fit_content = false;
+    dock.style.hover_labels = false;
+    assert_eq!(migrated, expected);
+    let encoded = codec::encode(&migrated)?;
+    assert_eq!(bytes.len(), encoded.len());
+    let mut reopened = codec::decode(&encoded)?;
+    reopened.convert(id, Layout::Grid)?;
+    let panel = reopened.panel(id).unwrap();
+    assert_eq!(panel.style, Style::new(Layout::Grid));
+    assert_eq!(panel.placement, pos("left", 8));
+    Ok(())
+}
+
+#[test]
+fn one_hundred_conversions_retain_ownership_tabs_and_distinct_frames() -> AppResult<()> {
+    use edit::{Choice, LabelMode};
+    let (mut ws, id, first) = start();
+    let second = ws.add_tab(id, "常用")?;
+    let rows = [row(1, "甲"), row(2, "乙"), row(3, "丙"), row(4, "丁")];
+    ws.move_items(&rows, &[3, 0], Some(first), 0)?;
+    ws.move_items(&rows, &[2, 1], Some(second), 0)?;
+    ws.activate(first)?;
+    ws.convert(id, Layout::List)?;
+    Choice::Labels(LabelMode::Hidden).apply(&mut ws, id)?;
+    let list = ws.panel(id).unwrap().clone();
+    let vertical = Choice::Dock { vertical: true };
+    vertical.apply(&mut ws, id)?;
+    Choice::Edge(Edge::Left).apply(&mut ws, id)?;
+    ws.place(
+        id,
+        Placement {
+            width: 110,
+            height: 580,
+            y: 44,
+            ..pos("right", 12)
+        },
+    )?;
+    let dock = ws.panel(id).unwrap().clone();
+    assert!(dock.style.fit_content && dock.style.hover_labels && !dock.style.labels);
+    for _ in 0..50 {
+        for (choice, expected) in [(Choice::Layout(Layout::List), &list), (vertical, &dock)] {
+            choice.apply(&mut ws, id)?;
+            ws = codec::decode(&codec::encode(&ws)?)?;
+            let p = ws.panel(id).unwrap();
+            assert_eq!(
+                (&p.placement, p.style),
+                (&expected.placement, expected.style)
+            );
+            assert_eq!(p.tabs, list.tabs);
+            assert_eq!(p.active, first);
+            let bindings = ws.bind(&rows);
+            assert_eq!(bindings.indices(first), [3, 0]);
+            assert_eq!(bindings.indices(second), [2, 1]);
+            assert_eq!(bindings.owner(1), Some(second));
+        }
+    }
     Ok(())
 }
 

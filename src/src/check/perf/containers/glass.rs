@@ -100,6 +100,7 @@ fn trial(
     let mut idle_ticks = 0;
     let mut idle_uploads = 0;
     let mut idle_us = 0;
+    let mut gpu_patches = 0;
     let mut sent = origin;
     for (phase, length) in [
         ("warm", 600),
@@ -108,6 +109,7 @@ fn trial(
         ("idle", 1100),
     ] {
         let start = Instant::now();
+        let gpu_start = crate::render::GPU_PATCHES.get();
         let until = start + Duration::from_millis(length);
         let mut step = 0;
         if phase == "settle" {
@@ -202,13 +204,16 @@ fn trial(
             csv.push('\n');
             glass = pixel;
         }
+        if phase == "active" {
+            gpu_patches = crate::render::GPU_PATCHES.get() - gpu_start;
+        }
         if phase == "idle" {
             idle_us = us(start.elapsed());
         }
     }
     fs::write(p.dir.join(format!("{name}.csv")), csv).map_err(|e| e.to_string())?;
     println!(
-        "case={name} inputs={inputs} ticks={active_ticks} fallback={fallback_ticks} moved={movement} ready={ready} pixels={changes} idle_us={idle_us} idle_ticks={idle_ticks} idle_uploads={idle_uploads}"
+        "case={name} inputs={inputs} ticks={active_ticks} fallback={fallback_ticks} moved={movement} ready={ready} pixels={changes} gpu_patches={gpu_patches} idle_us={idle_us} idle_ticks={idle_ticks} idle_uploads={idle_uploads}"
     );
     verify!(
         inputs == 40

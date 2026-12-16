@@ -9,6 +9,7 @@ use std::time::Duration;
 
 mod backend;
 mod designs;
+mod dock;
 mod gestures;
 mod wallpaper;
 
@@ -125,7 +126,8 @@ fn night_keeps_caption_in_its_slot_and_art_full_bleed_through_zoom() -> AppResul
                 d.sync_board();
                 canvas.draw(&d, &mut images, true)?;
                 let slot = d.board.slot(1).unwrap();
-                let r = slot.bounds;
+                // Magnification changes the art, not the resting cell.
+                let r = slot.icon;
                 let strip = rect(r.left, center(r).y, w(r), 1);
                 canvas.check_patches(&d, &images, true, &[area, strip])?;
                 let start = (strip.top * w(area) + r.left) as usize;
@@ -138,7 +140,8 @@ fn night_keeps_caption_in_its_slot_and_art_full_bleed_through_zoom() -> AppResul
             }
             assert!(peak > w(rest.icon));
             assert_eq!(w(rest.icon), dp(dpi, 48));
-            assert_eq!(peak, w(rest.icon) + w(rest.icon) * 28 / 100);
+            let zoom = d.board.workspace().panel(dock).unwrap().style.zoom;
+            assert_eq!(peak, w(rest.icon) + (w(rest.icon) * zoom + 50) / 100);
 
             // High contrast and transparent panels also keep full artwork.
             let mut ws = d.board.workspace().clone();
@@ -223,7 +226,7 @@ fn night_full_bleed_art_never_shrinks_as_the_dock_size_increases() -> AppResult<
                             canvas.check_patches(&d, &images, true, &[area, strip])?;
                         }
                     }
-                    assert_eq!(previous[1] - previous[0], w(rest.icon) * zoom / 100);
+                    assert_eq!(previous[1] - previous[0], (w(rest.icon) * zoom + 50) / 100);
                 }
             }
         }
