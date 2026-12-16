@@ -9,6 +9,7 @@ use std::{
 use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::PWSTR};
 
 static PARSING: LazyLock<OsString> = LazyLock::new(|| format!("::{{{CLSID_RecycleBin:?}}}").into());
+const REVIEW_OCCUPANCY_INTERVAL: Duration = Duration::from_millis(2500);
 
 pub(crate) fn is_bin(item: &Bound) -> bool {
     item.version.is_none() && item.source.eq_ignore_ascii_case(&*PARSING) && item.valid()
@@ -181,11 +182,11 @@ impl Images {
                 watch.pending = true;
                 watch.retry = false;
                 if let Some(next) = &mut watch.next {
-                    *next = Instant::now() + Duration::from_millis(2500);
+                    *next = Instant::now() + REVIEW_OCCUPANCY_INTERVAL;
                 }
             }
             Err(TrySendError::Full(_)) => watch.retry = true,
-            Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Disconnected(_)) => self.disconnected(Instant::now()),
         }
     }
 
@@ -206,6 +207,9 @@ impl Images {
                     changed = true;
                 }
             }
+        }
+        if state.is_some() {
+            self.accepted_read();
         }
         changed
     }

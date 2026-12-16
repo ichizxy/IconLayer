@@ -6,9 +6,31 @@ use ui_core::delivery::STALLED;
 
 const LIMIT: Duration = Duration::from_secs(3);
 
+fn message_window() -> AppResult<HWND> {
+    use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
+
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            None,
+            WINDOW_STYLE::default(),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+    }
+    .map_err(crate::shell::error)
+}
+
 #[test]
 fn blocked_stream_cannot_hold_close_or_revive_retired_requests() -> AppResult<()> {
-    use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
+    use windows::Win32::UI::WindowsAndMessaging::*;
 
     check::menus::process::private_test(|| {
         let b = Rect {
@@ -28,23 +50,7 @@ fn blocked_stream_cannot_hold_close_or_revive_retired_requests() -> AppResult<()
         ));
         let (tx, rx) = channel();
         let (release, wait) = channel();
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("STATIC"),
-                None,
-                WINDOW_STYLE::default(),
-                0,
-                0,
-                0,
-                0,
-                Some(HWND_MESSAGE),
-                None,
-                None,
-                None,
-            )
-        }
-        .map_err(crate::shell::error)?;
+        let hwnd = message_window()?;
         let feed = Feed::new(hwnd);
         assert!(!feed.sync(None));
         assert!(!feed.active());
@@ -138,6 +144,103 @@ fn blocked_stream_cannot_hold_close_or_revive_retired_requests() -> AppResult<()
         }
         assert!(link.slot.lock().unwrap().mailbox.request().is_none());
         assert!(!pop());
+        unsafe { DestroyWindow(hwnd) }.map_err(crate::shell::error)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn recovery_restarts_only_an_exited_authorized_producer() -> AppResult<()> {
+    use std::cell::Cell;
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    check::menus::process::private_test(|| {
+        let hwnd = message_window()?;
+        let feed = Feed::new(hwnd);
+        let bounds = Rect {
+            right: 64,
+            bottom: 64,
+            ..Default::default()
+        };
+        let frame = Arc::new(Wallpaper::new(bounds, 8, 8, vec![0xff263651; 64]).unwrap());
+        let (seen, starts) = channel();
+        let (release, wait) = channel();
+        let calls = Cell::new(0);
+        let offer = frame.clone();
+        let fail_spawn = |_: Arc<Link>, _: Stream| Err(io::ErrorKind::WouldBlock.into());
+        let now = Instant::now();
+        feed.configure_with(
+            Some(bounds),
+            move |link, request| {
+                let attempt = calls.replace(calls.get() + 1);
+                if attempt > 0 {
+                    link.publish(request, Some(offer.clone()));
+                }
+                seen.send((request, thread::current().id())).unwrap();
+                if attempt < 2 {
+                    std::panic::resume_unwind(Box::new("injected capture failure"));
+                }
+                wait.recv_timeout(LIMIT).unwrap();
+                false
+            },
+            fail_spawn,
+        );
+        assert!(feed.active() && !feed.sync(Some(bounds)));
+        feed.retry_at(now);
+        assert!(feed.0.slot.lock().unwrap().worker.is_none());
+        let tick = Duration::from_secs(1);
+        let first = Instant::now() + tick;
+        let crash = |at| {
+            feed.retry_at(at);
+            let event = starts.recv_timeout(LIMIT).unwrap();
+            let end = Instant::now() + LIMIT;
+            while !feed
+                .0
+                .slot
+                .lock()
+                .unwrap()
+                .worker
+                .as_ref()
+                .unwrap()
+                .is_finished()
+            {
+                assert!(Instant::now() < end);
+                thread::yield_now();
+            }
+            event
+        };
+        let (old, worker) = crash(first);
+        feed.retry_at(first);
+        assert!(feed.take(true).unwrap().is_none());
+        feed.painted();
+        feed.retry_at(first + tick);
+        assert!(feed.0.slot.lock().unwrap().worker.is_none());
+        let second = first + tick * 2;
+        let (new, replacement) = crash(second);
+        assert_ne!(old, new);
+        assert_ne!(worker, replacement);
+        feed.0.publish(old, None);
+        assert!(Arc::ptr_eq(&feed.take(true).unwrap().unwrap(), &frame));
+        feed.painted();
+        feed.retry_at(second);
+        assert!(feed.take(true).unwrap().is_none());
+        feed.painted();
+        // A useful frame reset the delay; a mere successful spawn did not.
+        feed.retry_at(second + tick);
+        let (live, _) = starts.recv_timeout(LIMIT).unwrap();
+        assert_ne!(new, live);
+        assert!(Arc::ptr_eq(&feed.take(true).unwrap().unwrap(), &frame));
+        assert!(feed.sync(None));
+        release.send(()).unwrap();
+        let end = Instant::now() + LIMIT;
+        while feed.0.slot.lock().unwrap().worker.is_some() {
+            assert!(Instant::now() < end);
+            thread::yield_now();
+        }
+        feed.configure_with(Some(bounds), |_, _| unreachable!(), fail_spawn);
+        assert!(feed.sync(None));
+        feed.retry_at(second + LIMIT);
+        assert!(!feed.active() && feed.0.slot.lock().unwrap().worker.is_none());
         unsafe { DestroyWindow(hwnd) }.map_err(crate::shell::error)?;
         Ok(())
     })

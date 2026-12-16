@@ -72,6 +72,13 @@ impl Buffer {
         // alone does not prove the player filled its entire surface.
         let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, self.len) };
         let result = if !printed || !complete(pixels) {
+            #[cfg(test)]
+            eprintln!(
+                "PrintWindow rejected: printed={printed}, unwritten={}/{}, uniform_rgb={}",
+                pixels.iter().filter(|&&p| p == UNWRITTEN).count(),
+                pixels.len(),
+                pixels.iter().all(|&p| (p ^ pixels[0]) & 0x00ff_ffff == 0)
+            );
             Err(E_FAIL.into())
         } else {
             Ok(reduce(pixels))

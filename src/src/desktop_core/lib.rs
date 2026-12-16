@@ -9,6 +9,7 @@ pub mod image_schedule;
 pub mod model;
 pub mod screens;
 pub mod shelf;
+pub mod supervision;
 pub mod text;
 
 type AppResult<T> = Result<T, String>;

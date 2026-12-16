@@ -4,6 +4,7 @@ mod access;
 mod appearance;
 mod commands;
 mod containers;
+mod event;
 mod heartbeat;
 mod native;
 mod preferences;
@@ -37,7 +38,8 @@ use crate::{
     shell::{self, Images, error},
     snapshot::{self, Bound, Entry, Source, Stamp, Watch},
 };
-use desktop_core::refresh::{Hint, Kind, Ticket};
+use desktop_core::refresh::{Kind, Ticket};
+use icon_kernel::event::Event;
 use icon_kernel::session::{Activity, Finish, Mode, Quiet, lifecycle::Pause};
 use windows::{
     Win32::{
@@ -585,12 +587,10 @@ impl Surface {
         s.generation = s.generation.wrapping_add(1);
         let generation = s.generation;
         drop(s);
-        self.access.remap(generation, plan.layout());
-        self.typing.take();
-        self.refresh_cut();
-        self.redraw();
-        self.sync_access();
-        Ok(())
+        self.publish(Event::CatalogInstalled {
+            generation,
+            mapping: plan.layout(),
+        })
     }
 
     fn perform(&self, mode: Mode, operation: impl FnOnce() -> AppResult<()>) {
@@ -844,13 +844,9 @@ impl Surface {
                 WM_PRINTCLIENT => self.paint(Some(HDC(w.0 as _)))?,
                 snapshot::CHANGED => {
                     snapshot::acknowledge(w, l);
-                    self.state.borrow_mut().notify(Hint::Shell);
+                    self.publish(Event::ShellChanged)?;
                 }
-                WM_CLIPBOARDUPDATE if !self.activity.closed() => {
-                    // Clipboard notifications can re-enter a Shell modal loop.
-                    // Do not inspect ownership or borrow the model in that stack.
-                    self.activity.clipboard_changed();
-                }
+                WM_CLIPBOARDUPDATE => self.publish(Event::ClipboardChanged)?,
                 SHELF_WAKE if w.0 == containers::FRAME_TIMER => {
                     if self.shelf_pulse.take() {
                         self.advance_shelf();
@@ -858,26 +854,14 @@ impl Surface {
                 }
                 WM_TIMER if w.0 == containers::FRAME_TIMER => self.advance_shelf(),
                 WM_TIMER if w.0 == heartbeat::TIMER => self.heartbeat()?,
-                WM_SYSCOLORCHANGE
-                | WM_SETTINGCHANGE
-                | WM_FONTCHANGE
-                | WM_THEMECHANGED
-                | tray::SYSTEM_CHANGE => {
-                    let contrast = crate::render::Contrast::detect();
-                    {
-                        // Broadcasts can arrive in a Shell modal loop. Coalesce
-                        // them and apply the new metrics once input is idle.
-                        let mut s = self.state.borrow_mut();
-                        s.canvas.contrast = contrast;
-                        s.notify(Hint::Refresh);
-                    }
-                    self.revoke_wallpaper_if_needed();
-                    if matches!(msg, WM_SETTINGCHANGE | tray::SYSTEM_CHANGE) {
-                        return self.settings_changed(WM_SETTINGCHANGE, LPARAM(0));
-                    }
+                WM_SYSCOLORCHANGE | WM_FONTCHANGE | WM_THEMECHANGED => {
+                    self.publish(Event::AppearanceChanged)?;
+                }
+                WM_SETTINGCHANGE | tray::SYSTEM_CHANGE => {
+                    self.publish(Event::SettingsChanged)?;
                 }
                 WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                    return self.settings_changed(msg, l);
+                    self.geometry_changed(msg, l)?;
                 }
                 _ => return self.input(msg, w, l),
             }
@@ -885,7 +869,7 @@ impl Surface {
         Ok(Some(LRESULT(0)))
     }
 
-    fn settings_changed(&self, msg: u32, l: LPARAM) -> AppResult<Option<LRESULT>> {
+    fn geometry_changed(&self, msg: u32, l: LPARAM) -> AppResult<()> {
         unsafe {
             // A monitor can disappear while the preview keeps the
             // same client rectangle. Never reuse its menu session.
@@ -901,11 +885,6 @@ impl Surface {
                 self.invalidate_operation();
             }
             let layer = self.state.borrow().layered;
-            if msg == WM_SETTINGCHANGE && !crate::check::isolated() {
-                let single_click = shell::single_click();
-                self.state.borrow_mut().single_click = single_click;
-                self.update_shelf_motion();
-            }
             if msg == WM_DPICHANGED && !layer && l.0 != 0 {
                 let r = *(l.0 as *const RECT);
                 SetWindowPos(
@@ -919,27 +898,31 @@ impl Surface {
                 )
                 .map_err(error)?;
             }
-            if layer {
-                // UpdateLayeredWindow itself can synchronously send WM_SIZE.
-                if !self.activity.closed() && !self.activity.displaying() {
-                    let mounted = {
-                        let s = self.state.borrow();
-                        self.trial.is_none() && s.source.layer && s.session.is_some()
-                    };
-                    if mounted {
-                        self.observe_session()?;
-                    } else {
-                        self.resize(Layout::physical()?)?;
-                    }
-                }
-            } else if !IsIconic(self.hwnd).as_bool() {
-                let layout = Layout::preview(self.hwnd)?;
-                if layout.bounds.right > 0 && layout.bounds.bottom > 0 {
-                    self.resize(layout)?;
+            self.reframe(layer)
+        }
+    }
+
+    fn reframe(&self, layer: bool) -> AppResult<()> {
+        if layer {
+            // UpdateLayeredWindow itself can synchronously send WM_SIZE.
+            if !self.activity.closed() && !self.activity.displaying() {
+                let mounted = {
+                    let s = self.state.borrow();
+                    self.trial.is_none() && s.source.layer && s.session.is_some()
+                };
+                if mounted {
+                    self.observe_session()?;
+                } else {
+                    self.resize(Layout::physical()?)?;
                 }
             }
+        } else if !unsafe { IsIconic(self.hwnd) }.as_bool() {
+            let layout = Layout::preview(self.hwnd)?;
+            if layout.bounds.right > 0 && layout.bounds.bottom > 0 {
+                self.resize(layout)?;
+            }
         }
-        Ok(Some(LRESULT(0)))
+        Ok(())
     }
 }
 

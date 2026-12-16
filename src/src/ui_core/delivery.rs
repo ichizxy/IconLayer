@@ -150,17 +150,25 @@ impl<T> Mailbox<T> {
     }
 
     pub fn retry(&mut self, now: Instant, post: impl FnOnce() -> bool) {
-        if let Some(request) = self.request
-            && self
-                .heartbeat
-                .is_some_and(|last| now.duration_since(last) >= STALLED)
+        if self
+            .heartbeat
+            .is_some_and(|last| now.duration_since(last) >= STALLED)
         {
-            // Retire a stalled generation once. Unlike a host target change,
-            // this must respect an in-flight paint until the host releases it.
+            self.disconnected(post);
+        } else {
+            self.notify(post);
+        }
+    }
+
+    /// Retire the producer, not the host's authorization. A replacement
+    /// gets a new generation even at identical bounds. Respect a paint
+    /// already in flight until the host releases it.
+    pub fn disconnected(&mut self, post: impl FnOnce() -> bool) {
+        if let Some(request) = self.request {
             self.retarget(Some(request.bounds));
             self.pending = Some(None);
+            self.notify(post);
         }
-        self.notify(post);
     }
 }
 

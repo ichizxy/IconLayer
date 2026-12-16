@@ -79,10 +79,9 @@ impl Surface {
     }
 
     fn receive_wallpaper(&self, feed: &Feed) {
-        if self.shelf_pulse.on_cadence() && feed.defer() {
-            return;
+        if ui_core::budget::admit_wallpaper(self.shelf_pulse.on_cadence(), || feed.defer()) {
+            self.apply_wallpaper(feed);
         }
-        self.apply_wallpaper(feed);
     }
 
     pub(super) fn resume_wallpaper(&self) {

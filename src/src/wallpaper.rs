@@ -6,7 +6,9 @@ mod source;
 pub(crate) mod tests;
 
 use crate::{model::Rect, render::Wallpaper};
+use desktop_core::supervision::Recovery;
 use std::{
+    io,
     sync::{Arc, Mutex},
     thread,
     time::Instant,
@@ -22,10 +24,16 @@ use windows::Win32::{
 
 pub(crate) const READY: u32 = WM_APP + 0x5a7;
 
+// Only the producer thread touches the callback. Keep the original source
+// across retries, including isolated feeds that must never discover a desktop.
+type Stream = Arc<Mutex<dyn Fn(&Link, Request) -> bool + Send>>;
+
 #[derive(Default)]
 struct Slot {
     mailbox: Mailbox<Arc<Wallpaper>>,
-    worker: Option<thread::Thread>,
+    worker: Option<thread::JoinHandle<()>>,
+    stream: Option<Stream>,
+    recovery: Recovery,
 }
 
 struct Link {
@@ -45,11 +53,20 @@ impl Link {
 
     fn publish(&self, request: Request, frame: Option<Arc<Wallpaper>>) {
         let mut s = self.slot.lock().unwrap();
+        if frame.is_some() && s.mailbox.request() == Some(request) {
+            s.recovery.healthy();
+        }
         s.mailbox
             .publish(request, frame, Instant::now(), || self.post());
     }
 
-    fn run(&self, stream: impl Fn(&Self, Request) -> bool) {
+    fn spawn(link: Arc<Self>, stream: Stream) -> io::Result<thread::JoinHandle<()>> {
+        thread::Builder::new()
+            .name("wallpaper".into())
+            .spawn(move || link.run(stream))
+    }
+
+    fn run(&self, stream: Stream) {
         let pmv2 = unsafe {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             AreDpiAwarenessContextsEqual(
@@ -58,8 +75,13 @@ impl Link {
             )
             .as_bool()
         };
+        if !pmv2 {
+            eprintln!("service=wallpaper error=dpi-context");
+            return;
+        }
+        let stream = stream.lock().unwrap_or_else(|err| err.into_inner());
         let mut s = self.slot.lock().unwrap();
-        while let Some(request) = s.mailbox.request().filter(|_| pmv2) {
+        while let Some(request) = s.mailbox.request() {
             let mut backoff = Backoff::default();
             while s.mailbox.request() == Some(request) {
                 drop(s); // never hold the mailbox across discovery, capture or convolution
@@ -73,7 +95,7 @@ impl Link {
                 s = self.slot.lock().unwrap();
             }
         }
-        s.mailbox.sync(None);
+        s.stream = None;
         s.worker = None;
     }
 }
@@ -103,24 +125,53 @@ impl Feed {
         bounds: Option<Rect>,
         stream: impl Fn(&Link, Request) -> bool + Send + 'static,
     ) -> bool {
+        self.configure_with(bounds, stream, Link::spawn)
+    }
+
+    fn configure_with(
+        &self,
+        bounds: Option<Rect>,
+        stream: impl Fn(&Link, Request) -> bool + Send + 'static,
+        spawn: impl FnOnce(Arc<Link>, Stream) -> io::Result<thread::JoinHandle<()>>,
+    ) -> bool {
         let mut s = self.0.slot.lock().unwrap();
         if !s.mailbox.sync(bounds) {
             return false;
         }
-        if let Some(worker) = &s.worker {
-            worker.unpark();
-        } else if bounds.is_some() {
-            let link = self.0.clone();
-            s.worker = thread::Builder::new()
-                .name("wallpaper".into())
-                .spawn(move || link.run(stream))
-                .ok()
-                .map(|join| join.thread().clone());
+        if bounds.is_none() {
+            s.recovery = Recovery::default();
             if s.worker.is_none() {
-                s.mailbox.sync(None);
+                s.stream = None;
             }
         }
+        if let Some(worker) = &s.worker {
+            worker.thread().unpark();
+        } else if bounds.is_some() {
+            s.stream = Some(Arc::new(Mutex::new(stream)));
+            self.start(&mut s, Instant::now(), spawn);
+        }
         true
+    }
+
+    fn start(
+        &self,
+        s: &mut Slot,
+        now: Instant,
+        spawn: impl FnOnce(Arc<Link>, Stream) -> io::Result<thread::JoinHandle<()>>,
+    ) {
+        if s.mailbox.request().is_some()
+            && s.worker.is_none()
+            && s.recovery.ready(now)
+            && let Some(stream) = &s.stream
+        {
+            match spawn(self.0.clone(), stream.clone()) {
+                Ok(worker) => s.worker = Some(worker),
+                Err(error) => {
+                    let delay = s.recovery.failed(now);
+                    eprintln!("service=wallpaper error=spawn retry={delay:?} cause={error}");
+                }
+            }
+        }
     }
 
     pub(crate) fn defer(&self) -> bool {
@@ -146,7 +197,24 @@ impl Feed {
 
     fn retry_at(&self, now: Instant) {
         let mut s = self.0.slot.lock().unwrap();
+        // A stalled producer can still be inside a blocking capture. Only
+        // a confirmed exit permits another thread to take over the stream.
+        if s.worker
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+        {
+            s.worker = None;
+            if s.mailbox.request().is_some() {
+                s.mailbox.disconnected(|| self.0.post());
+                let delay = s.recovery.failed(now);
+                eprintln!("service=wallpaper error=worker-exit retry={delay:?}");
+            } else {
+                s.stream = None;
+            }
+            return;
+        }
         s.mailbox.retry(now, || self.0.post());
+        self.start(&mut s, now, Link::spawn);
     }
 }
 
@@ -181,10 +249,8 @@ fn offer(link: &Link, request: Request, last: &mut Option<Vec<u32>>, frame: capt
         return;
     }
     let b = request.bounds;
-    let w = (i64::from(b.right) - i64::from(b.left)) / 8;
-    let h = (i64::from(b.bottom) - i64::from(b.top)) / 8;
-    if (w, h) != (frame.width as i64, frame.height as i64)
-        || frame.pixels.len() != frame.width.saturating_mul(frame.height)
+    if ui_core::budget::DESKTOP.capture_grid(b) != Some((frame.width, frame.height))
+        || frame.pixels.len() != frame.width * frame.height
     {
         if last.take().is_some() {
             link.publish(request, None);

@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn a_small_budget_limits_dispatch_retry_and_replacement_together() {
+    let mut limits = *DESKTOP.limits();
+    limits.images.bytes = 8;
+    limits.images.entries = 2;
+    limits.image_jobs = 1;
+    let budget = Budget::reserve((60 << 20) + 8, limits).unwrap();
+    let mut schedule = Schedule::with_budget(&budget);
+    let now = Instant::now();
+    let a = (0, 48);
+    let b = (1, 48);
+    schedule.show([a, b]);
+    let retry = schedule.missed(now - Duration::from_millis(300), None);
+    assert!(schedule.request(a, 1, None));
+    schedule.submitted(a);
+    assert!(schedule.at_capacity(usize::MAX));
+    assert!(!schedule.request(b, 1, Some(Reload::Now)));
+    assert!(
+        schedule
+            .retries(now, std::iter::once((b, retry)))
+            .is_empty()
+    );
+    let pressure = schedule.begin_poll();
+    assert!(schedule.finish(a));
+    assert_eq!(schedule.retries(now, std::iter::once((b, retry))), [b]);
+    schedule.submitted(b);
+    assert!(!schedule.needs_refill(pressure, 2));
+    assert!(schedule.finish(b));
+    assert!(!schedule.request(a, 2, None));
+    assert!(schedule.request(a, 2, Some(Reload::Now)));
+    let place = |used, old, cost| placement_with(&budget, used, old, cost);
+    assert_eq!(place(8, Some(4), 4), Placement::Install { bytes: 8 });
+    assert_eq!(place(8, Some(4), 5), Placement::Keep);
+    assert_eq!(place(0, Some(4), 1), Placement::Keep);
+    assert_eq!(place(4, None, usize::MAX), Placement::Fallback);
+}
+
+#[test]
 fn a_pending_size_reserves_a_slot_but_a_refresh_can_reuse_its_own() {
     let mut schedule = Schedule::default();
     let cached = MAX_IMAGES - 1;

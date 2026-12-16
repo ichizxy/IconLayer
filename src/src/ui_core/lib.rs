@@ -2,6 +2,7 @@
 //! renderers consume physical geometry without laying out a second scene.
 #![forbid(unsafe_code)]
 
+pub mod budget;
 mod cadence;
 mod colors;
 pub mod crop;

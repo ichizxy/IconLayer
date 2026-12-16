@@ -4,6 +4,7 @@ use windows::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::*,
         System::{Com::CoCreateGuid, LibraryLoader::GetModuleHandleW, StationsAndDesktops::*},
+        UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
     },
     core::{HSTRING, w},
 };
@@ -144,6 +145,13 @@ fn grid_rejects_invalid_sizes_and_handles_largest_single_bin() {
 
 // A test-owned child draws two bands on request. No shell, selector,
 // interactive desktop, screen DC or global input is involved.
+const SIDE: i32 = 17;
+const SPLIT: i32 = (SIDE + 1) / 2;
+
+thread_local! {
+    static PAINTED: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
+}
+
 unsafe extern "system" fn paint(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if matches!(msg, WM_PRINT | WM_PAINT)
@@ -158,14 +166,52 @@ unsafe extern "system" fn paint(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let mode = GetWindowLongPtrW(h, GWLP_USERDATA);
             let upper = if mode == 1 { BLACKNESS } else { WHITENESS };
             let lower = if mode == 0 { BLACKNESS } else { WHITENESS };
-            let _ = PatBlt(dc, 0, 0, 17, 9, upper);
-            let _ = PatBlt(dc, 0, 9, 17, 8, lower);
+            let top = PatBlt(dc, 0, 0, SIDE, SPLIT, upper).as_bool();
+            let bottom = PatBlt(dc, 0, SPLIT, SIDE, SIDE - SPLIT, lower).as_bool();
             if msg == WM_PAINT {
-                let _ = EndPaint(h, &ps);
+                let ended = EndPaint(h, &ps).as_bool();
+                PAINTED.set((top && bottom && ended).then_some(mode));
             }
             return LRESULT(0);
         }
         DefWindowProcW(h, msg, wp, lp)
+    }
+}
+
+fn paint_player(leaf: HWND, mode: isize) {
+    unsafe {
+        PAINTED.set(None);
+        SetWindowLongPtrW(leaf, GWLP_USERDATA, mode);
+        assert!(RedrawWindow(Some(leaf), None, None, RDW_UPDATENOW | RDW_INVALIDATE).as_bool());
+        assert_eq!(
+            PAINTED.take(),
+            Some(mode),
+            "player did not paint both bands"
+        );
+        assert!(GdiFlush().as_bool());
+        windows::Win32::Graphics::Dwm::DwmFlush().expect("flush player surface");
+    }
+}
+
+// A newly created surface may still print as a solid color after WM_PAINT
+// and DwmFlush. Probe the inverted bands before allocating any sample state.
+fn wait_for_player(leaf: HWND, bounds: RECT) -> Result<()> {
+    let mut probe = dib::Buffer::new(leaf, bounds)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        paint_player(leaf, 1);
+        let ready = probe.read(|pixels| {
+            let (top, bottom) = pixels.split_at((SIDE * SPLIT) as usize);
+            top.iter().all(|p| p & 0x00ff_ffff == 0)
+                && bottom.iter().all(|p| p & 0x00ff_ffff == 0x00ff_ffff)
+        });
+        assert!(
+            Instant::now() < deadline,
+            "private player surface not ready: {ready:?}"
+        );
+        if matches!(ready, Ok(true)) {
+            return Ok(());
+        }
     }
 }
 
@@ -187,8 +233,8 @@ fn exercise() -> Result<()> {
             WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
             0,
             0,
-            17,
-            17,
+            SIDE,
+            SIDE,
             None,
             None,
             Some(instance),
@@ -203,15 +249,15 @@ fn exercise() -> Result<()> {
             WS_CHILD | WS_VISIBLE,
             0,
             0,
-            17,
-            17,
+            SIDE,
+            SIDE,
             Some(parent),
             None,
             Some(instance),
             None,
         )?
     };
-    let b = rect(-13, -12, 4, 5);
+    let b = rect(-13, -12, -13 + SIDE, -12 + SIDE);
     unsafe {
         assert!(
             RedrawWindow(
@@ -223,36 +269,35 @@ fn exercise() -> Result<()> {
             .as_bool()
         );
     }
+    wait_for_player(leaf, b)?;
     let mut desktop = area::Desktop::new(b)?;
     let mut t = Tile {
-        buffer: dib::Buffer::new(leaf, b)?,
+        buffer: dib::Buffer::new(leaf, b).expect("create player capture DIB"),
         area: area::Tile::new(b, b),
         due: Instant::now(),
         cadence: Cadence::default(),
     };
     let mut sample = |t: &mut Tile, mode| -> Result<(bool, u32)> {
-        unsafe {
-            SetWindowLongPtrW(leaf, GWLP_USERDATA, mode);
-            assert!(RedrawWindow(Some(leaf), None, None, RDW_UPDATENOW | RDW_INVALIDATE).as_bool());
-            assert!(GdiFlush().as_bool());
-            // Full-content printing may use the composed surface rather
-            // than WM_PRINT. Wait for our test's own WM_PAINT to land.
-            let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-        }
+        paint_player(leaf, mode);
         let changed = t.buffer.read(|p| t.area.update(p, &mut desktop))?;
         // Advance along the scheduled deadlines without sleeping the test.
         t.schedule(t.due, changed);
-        Ok((changed, desktop.frame()?.pixels[0]))
+        let frame = desktop.frame().expect("reduce full player grid");
+        assert_eq!(frame.pixels[2], frame.pixels[0] ^ 0x00ff_ffff);
+        Ok((changed, frame.pixels[0]))
     };
-    assert_eq!(sample(&mut t, 0)?, (true, u32::MAX));
+    assert_eq!(sample(&mut t, 0).expect("initial print"), (true, u32::MAX));
     for _ in 0..4 {
-        assert_eq!(sample(&mut t, 0)?, (false, u32::MAX));
+        assert_eq!(sample(&mut t, 0).expect("still print"), (false, u32::MAX));
     }
     let fifth = t.due;
-    assert_eq!(sample(&mut t, 0)?, (false, u32::MAX));
+    assert_eq!(sample(&mut t, 0).expect("idle print"), (false, u32::MAX));
     assert_eq!(t.due - fifth, IDLE);
     let resume = t.due;
-    assert_eq!(sample(&mut t, 1)?, (true, 0xff000000));
+    assert_eq!(
+        sample(&mut t, 1).expect("resumed print"),
+        (true, 0xff000000)
+    );
     assert_eq!(t.due - resume, ACTIVE);
     assert!(sample(&mut t, 2).is_err()); // Solid white.
     unsafe {
@@ -272,6 +317,11 @@ fn private_player_print_changes_then_backs_off_and_rejects_stale_content() -> Re
     let handle = desktop.0 as usize;
     let result = thread::spawn(move || {
         unsafe { SetThreadDesktop(HDESK(handle as _))? };
+        // Keep the private player's bands and the capture DIB in physical
+        // pixels. A virtualized 17px surface blends the band boundary.
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        assert!(!previous.0.is_null());
         exercise()
     })
     .join();

@@ -1,6 +1,7 @@
 //! What a receipt means depends on where the command ran. Publishing a cut
 //! can complete every item without changing a single directory entry.
 use icon_kernel::command::{Command, Outcome};
+pub use icon_kernel::event::Rescan;
 
 #[cfg(test)]
 mod tests;
@@ -12,14 +13,6 @@ pub enum Completion {
     Paste,
     /// An incoming recycle already scheduled its listing at drop time.
     ExternalReport,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Rescan {
-    None,
-    Check,
-    /// Retire layout undo before checking the new listing.
-    AfterChange,
 }
 
 impl Completion {

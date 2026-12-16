@@ -7,7 +7,7 @@ use crate::{
     command::{Action, Request},
     operations::{Command, Outcome, cut_ids},
 };
-use file_policy::completion::{Completion, Rescan};
+use file_policy::completion::Completion;
 use std::path::Path;
 
 pub(super) struct PendingRename {
@@ -51,14 +51,20 @@ impl Surface {
     }
 
     pub(super) fn refresh_cut(&self) {
+        if self.sync_cut() {
+            self.redraw();
+        }
+    }
+
+    pub(super) fn sync_cut(&self) -> bool {
         let staged = self.files.cut_items();
         let mut s = self.state.borrow_mut();
         let ids = cut_ids(&staged, &s.items, &s.stamps);
         if s.canvas.cut != ids {
             s.canvas.cut = ids;
-            drop(s);
-            self.redraw();
+            return true;
         }
+        false
     }
 
     fn edit_created(&self, created: &Bound, revision: u64) -> AppResult<()> {
@@ -210,14 +216,10 @@ impl Surface {
         result: AppResult<Outcome>,
     ) -> AppResult<()> {
         let receipt = result.as_ref().ok();
-        let rescan = completion.rescan(receipt);
-        if rescan == Rescan::AfterChange {
-            self.state.borrow_mut().desktop.clear_history();
-        }
-        self.refresh_cut();
-        if rescan != Rescan::None && !self.activity.closed() {
-            self.rescan_after(receipt)?;
-        }
+        self.publish(Event::FileFinished {
+            rescan: completion.rescan(receipt),
+            receipt,
+        })?;
         if let Some(outcome) = completion.summary(result?, !self.activity.closed(), |out| {
             self.files.show_paste_report(out)
         })? {

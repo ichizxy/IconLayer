@@ -7,6 +7,7 @@ use crate::{
 };
 use std::time::Duration;
 
+mod backend;
 mod designs;
 mod gestures;
 mod wallpaper;

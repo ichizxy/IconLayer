@@ -111,3 +111,23 @@ fn discovery_delay_is_bounded_and_resets_on_stream_loss() {
     assert_eq!(backoff.delay(true), Duration::from_secs(1));
     assert_eq!(backoff.delay(false), Duration::from_secs(2));
 }
+
+#[test]
+fn lost_producer_withdraws_deferred_pixels_but_never_revives_consent() {
+    let (mut slot, old) = active();
+    let now = Instant::now();
+    slot.publish(old, Some(1), now, || true);
+    assert!(slot.defer());
+    slot.disconnected(|| true);
+    assert!(!slot.resume());
+    let new = slot.request().unwrap();
+    assert_ne!(new, old);
+    slot.publish(old, Some(2), now, no_wake);
+    assert_eq!(slot.take(true), Some(None));
+    slot.painted(no_wake);
+    slot.publish(new, Some(3), now, || true);
+    assert_eq!(slot.take(true), Some(Some(3)));
+    assert!(slot.sync(None));
+    slot.disconnected(no_wake);
+    assert!(slot.request().is_none());
+}

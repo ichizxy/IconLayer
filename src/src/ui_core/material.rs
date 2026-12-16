@@ -152,6 +152,74 @@ pub trait Renderer<B> {
     fn draw_surface(&mut self, draw: Draw<'_, B>);
 }
 
+/// Borrow the current composite and the immutable, original backdrop.
+/// Both are tightly packed premultiplied ARGB planes covering `bounds`.
+pub struct Target<'a> {
+    pub bounds: Rect,
+    pub pixels: &'a mut [u32],
+    pub backdrop: &'a [u32],
+}
+
+impl<'a> Target<'a> {
+    pub fn cpu(self, scratch: &'a mut Vec<u64>) -> Cpu<'a> {
+        Cpu {
+            bounds: self.bounds,
+            pixels: self.pixels,
+            backdrop: self.backdrop,
+            scratch,
+        }
+    }
+
+    /// Read filtered light for a nonempty, in-bounds patch into tightly
+    /// packed rows. Match the CPU's sampling phase, without applying the
+    /// foreground or previous layers.
+    pub fn read_light(
+        &self,
+        source: Background<'_>,
+        area: Rect,
+        out: &mut [u32],
+        scratch: &mut Vec<u64>,
+    ) {
+        assert_eq!(self.bounds.intersection(area), Some(area));
+        let width = (area.right - area.left) as usize;
+        assert_eq!(out.len(), width * (area.bottom - area.top) as usize);
+        for (y, row) in (area.top..area.bottom).zip(out.chunks_exact_mut(width)) {
+            match source {
+                Background::Fog(fog) => {
+                    let v = (y - self.bounds.top) as usize;
+                    for (x, dst) in (area.left..area.right).zip(row) {
+                        *dst = fog.sample((x - self.bounds.left) as usize, v);
+                    }
+                }
+                Background::Underlay { texture, .. } => {
+                    let light = texture.row(y, area, scratch);
+                    for (x, dst) in (area.left..area.right).zip(row) {
+                        *dst = light.sample(x);
+                    }
+                }
+            }
+        }
+        scratch.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackendError {
+    Unavailable,
+    Lost,
+}
+
+/// A per-canvas compositor. Complete writes within `draw.area` synchronously.
+/// On error even a partial write is allowed: the host drops the backend and
+/// replays the entire scene from its backdrop, not over the damaged target.
+pub trait Backend {
+    fn draw(
+        &mut self,
+        target: Target<'_>,
+        draw: Draw<'_, Background<'_>>,
+    ) -> Result<(), BackendError>;
+}
+
 impl Patch<'_> {
     pub fn draw<B>(
         self,

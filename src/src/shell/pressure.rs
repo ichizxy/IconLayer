@@ -1,4 +1,5 @@
 //! In-memory images only. No Shell provider, input desktop or user files.
+mod recovery;
 mod retry;
 
 use super::*;
@@ -32,6 +33,7 @@ fn cache(n: usize) -> (Images, Requests, Replies) {
         ready: HashMap::new(),
         bytes: 0,
         serial: 0,
+        service: None,
         tx: Some(tx),
         rx,
         generation: Arc::new(AtomicU64::new(0)),

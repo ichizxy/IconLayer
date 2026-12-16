@@ -136,6 +136,10 @@ fn sunrise(dusk: &[u32], w: usize, h: usize) -> Vec<u32> {
 }
 
 impl Preview {
+    pub(super) fn discard_exposures(&mut self) {
+        self.exposures = None;
+    }
+
     pub(super) fn set_light(&mut self, pixels: &mut [u32], w: i32, h: i32, light: u8) -> bool {
         if self.daylight == light {
             return false;

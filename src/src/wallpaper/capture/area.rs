@@ -3,12 +3,14 @@
 //! players therefore includes the right number of pixels from each.
 use super::Frame;
 use std::ops::Range;
+use ui_core::{
+    Rect,
+    budget::{DESKTOP, SCALE},
+};
 use windows::{
     Win32::Foundation::{E_FAIL, E_INVALIDARG, RECT},
     core::Result,
 };
-
-const SCALE: usize = 8;
 
 pub(super) struct Desktop {
     width: usize,
@@ -18,16 +20,18 @@ pub(super) struct Desktop {
 
 impl Desktop {
     pub(super) fn new(bounds: RECT) -> Result<Self> {
-        let w = bounds.right.checked_sub(bounds.left).ok_or(E_INVALIDARG)?;
-        let h = bounds.bottom.checked_sub(bounds.top).ok_or(E_INVALIDARG)?;
-        if !(8..=32768).contains(&w) || !(8..=32768).contains(&h) || w * h > 1 << 27 {
-            return Err(E_INVALIDARG.into());
-        }
-        let width = w as usize / SCALE;
+        let (width, height) = DESKTOP
+            .capture_grid(Rect {
+                left: bounds.left,
+                top: bounds.top,
+                right: bounds.right,
+                bottom: bounds.bottom,
+            })
+            .ok_or(E_INVALIDARG)?;
         Ok(Self {
             width,
-            expected: (w * h) as usize,
-            sums: vec![0; width * (h as usize / SCALE)],
+            expected: ((bounds.right - bounds.left) * (bounds.bottom - bounds.top)) as usize,
+            sums: vec![0; width * height],
         })
     }
 

@@ -1,7 +1,6 @@
 //! Animation deadlines, independent of texture arrival or timer resolution.
+use crate::budget::RATE_RECHECK;
 use std::time::{Duration, Instant};
-
-const RATE_RECHECK: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 pub struct Cadence {

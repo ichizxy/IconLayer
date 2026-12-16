@@ -1,6 +1,7 @@
 //! A filtered, opaque texture with fixed physical sampling phase.
 use super::filter::blur;
 use crate::Rect;
+use crate::budget::{DESKTOP, physical_size};
 use crate::raster::{mix, over};
 use std::sync::Arc;
 
@@ -48,14 +49,8 @@ impl Texture {
     /// Reject invalid dimensions, non-opaque pixels and oversized planes
     /// before allocating tap tables or applying the spatial filter.
     pub fn new(bounds: Rect, width: usize, height: usize, mut pixels: Vec<u32>) -> Option<Self> {
-        let w = usize::try_from(bounds.right.checked_sub(bounds.left)?).ok()?;
-        let h = usize::try_from(bounds.bottom.checked_sub(bounds.top)?).ok()?;
-        if w > 32768
-            || h > 32768
-            || w * h > 1 << 27
-            || !(1..=w.min(4096)).contains(&width)
-            || !(1..=h.min(4096)).contains(&height)
-            || width * height > 1 << 21
+        let (w, h) = physical_size(bounds)?;
+        if !DESKTOP.accepts_plane(w, h, width, height)
             || pixels.len() != width * height
             || pixels.iter().any(|p| p >> 24 != 255)
         {
@@ -89,11 +84,8 @@ impl Texture {
                 })
                 .collect()
         };
-        let w = screen.right.checked_sub(screen.left)?;
-        let h = screen.bottom.checked_sub(screen.top)?;
-        if w > 32768 || h > 32768 || w * h > 1 << 27 {
-            return None;
-        }
+        let (w, h) = physical_size(screen)?;
+        let (w, h) = (w as i32, h as i32);
         Some(Arc::new(Self {
             bounds: Rect {
                 right: w,

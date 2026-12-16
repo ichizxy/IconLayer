@@ -84,12 +84,7 @@ pub(crate) fn animation_hz(hwnd: HWND) -> u32 {
             );
         }
     }
-    // Bound the work a driver can request, even on virtual displays.
-    if fastest == 0 {
-        60
-    } else {
-        fastest.clamp(24, 480)
-    }
+    ui_core::budget::DESKTOP.animation_hz(fastest)
 }
 
 // A GDI display number can move to another panel after hotplug.

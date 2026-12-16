@@ -14,6 +14,7 @@ use crate::{
 use std::{cell::Cell, ops::Range};
 #[cfg(test)]
 use ui_core::Design;
+use ui_core::budget::DESKTOP;
 use ui_core::material::{Foreground, Surface};
 
 mod chrome;
@@ -49,8 +50,6 @@ impl Panel {
             .map_or(body, |s| super::enclosing(body, s.bounds))
     }
 }
-
-const FOREGROUND_PIXELS: usize = 2 << 20; // 8 MiB per live canvas.
 
 #[derive(Default)]
 pub(super) struct Projection {
@@ -196,7 +195,7 @@ pub(super) fn damage(old: &Scene, new: &Scene, include: &mut impl FnMut(Rect)) {
     let mut hint_changed = a.hint != b.hint;
     // Scene::damage has already checked global inputs (font, cut, contrast).
     // Move the pixels only across the exact same match that skips UI damage.
-    let budget = Cell::new(FOREGROUND_PIXELS);
+    let retained = Cell::new(0);
     let unchanged = |x: &Panel, y: &Panel| {
         let same = x.frame == y.frame
             && (a.pressed == b.pressed
@@ -208,14 +207,14 @@ pub(super) fn damage(old: &Scene, new: &Scene, include: &mut impl FnMut(Rect)) {
             && old.textures[x.items.clone()] == new.textures[y.items.clone()]
             && (old.focused == new.focused
                 || !old.frames[x.items.clone()].iter().any(|f| f.focused));
-        if same && new.wallpaper.is_some() {
-            let f = &y.frame;
-            let pixels = (w(f.bounds) as usize).saturating_mul(h(f.bounds) as usize);
-            if pixels <= budget.get() && y.surface.filter_bounds().is_some() {
-                budget.set(budget.get() - pixels);
-                y.foreground
-                    .set(Some(x.foreground.take().unwrap_or_default()));
-            }
+        if same
+            && new.wallpaper.is_some()
+            && let Some(pixels) = DESKTOP.retain_foreground(retained.get(), y.frame.bounds)
+            && y.surface.filter_bounds().is_some()
+        {
+            retained.set(pixels);
+            y.foreground
+                .set(Some(x.foreground.take().unwrap_or_default()));
         }
         same
     };

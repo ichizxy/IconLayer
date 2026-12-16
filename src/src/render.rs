@@ -21,7 +21,9 @@ use crate::{
     text,
 };
 use std::{collections::HashMap, sync::Arc};
+use ui_core::budget::DESKTOP;
 use ui_core::damage::{Band, Damage, Sparse};
+use ui_core::material::Backend;
 use ui_core::raster::{Paint, mix};
 use windows::Win32::{
     Graphics::Gdi::*,
@@ -78,7 +80,6 @@ type Label = (
     Option<u32>,
     Option<labels::Plate>,
 );
-const LABEL_BYTES: usize = 32 << 20;
 
 /// All cached images share one font choice. Switching families invalidates
 /// the entire bank even when glyph runs, point size and line height match.
@@ -157,6 +158,12 @@ fn wallpaper(w: i32, h: i32) -> Vec<u32> {
     result
 }
 
+enum SurfaceDriver {
+    Cpu,
+    Backend(Box<dyn Backend>),
+    Failed,
+}
+
 pub struct Canvas {
     pub bounds: Rect,
     pub dib: Dib,
@@ -168,6 +175,7 @@ pub struct Canvas {
     desktop_theme: Option<HashMap<u32, selection::Theme>>,
     labels: Labels,
     containers: containers::Cache,
+    surfaces: SurfaceDriver,
     previous: Option<Scene>,
     pending: Option<Rect>,
     sparse: Option<Sparse>,
@@ -529,6 +537,7 @@ impl Canvas {
             editing: None,
             labels: Labels::default(),
             containers: containers::Cache::default(),
+            surfaces: SurfaceDriver::Cpu,
             previous: None,
             pending: None,
             sparse: None,
@@ -536,6 +545,16 @@ impl Canvas {
             contrast: None,
             label_style: LabelStyle::Native,
         })
+    }
+
+    /// Install a compositor for this canvas, or restore direct CPU rendering.
+    /// An unchanged scene must still be redrawn with the new compositor.
+    pub(crate) fn set_surface_backend(&mut self, backend: Option<Box<dyn Backend>>) {
+        self.surfaces = backend.map_or(SurfaceDriver::Cpu, SurfaceDriver::Backend);
+        self.previous = None;
+        if let Some(preview) = &mut self.preview {
+            preview.discard_exposures();
+        }
     }
 
     /// Crossfade two owned skies, 0 = dusk, 255 = dawn. The host drives
@@ -574,10 +593,10 @@ impl Canvas {
             patches
         });
         self.relight(&scene, images, daylight, &mut damage)?;
-        if let Some(patches) = damage {
+        if let Some(patches) = &damage {
             // Each patch restores the backdrop first, so overlaps never
             // double-blend translucent selection or ghost pixels.
-            for clip in patches {
+            for &clip in patches {
                 self.paint(&scene, images, clip)?;
             }
             if sparse.is_some() {
@@ -585,6 +604,16 @@ impl Canvas {
             }
         } else {
             self.paint(&scene, images, self.bounds)?;
+        }
+        if matches!(self.surfaces, SurfaceDriver::Failed) {
+            // Earlier patches (even from previous frames) may still contain
+            // backend pixels. Restore from the backdrop once, including all
+            // overlapping layers, without taking a full-frame backup.
+            self.set_surface_backend(None);
+            self.paint(&scene, images, self.bounds)?;
+            // A loss while building a preview exposure invalidates both
+            // endpoints. Rebuild the same transition on the CPU.
+            self.relight(&scene, images, daylight, &mut damage)?;
         }
         if scene.wallpaper.is_none() {
             self.wallpaper = None;
@@ -790,19 +819,19 @@ impl Canvas {
                     } else {
                         mask
                     };
-                    let bytes = mask.data.len() * 4;
-                    if bytes > LABEL_BYTES {
+                    if let Some(slot) = DESKTOP.limits().labels.insert_mask(
+                        self.labels.bytes,
+                        self.labels.masks.len(),
+                        mask.data.len(),
+                    ) {
+                        if slot.clear {
+                            self.labels.masks.clear();
+                        }
+                        self.labels.bytes = slot.bytes;
+                        self.labels.masks.entry(key).or_insert(mask)
+                    } else {
                         temporary = mask;
                         &temporary
-                    } else {
-                        if self.labels.masks.len() >= 8192
-                            || self.labels.bytes + bytes > LABEL_BYTES
-                        {
-                            self.labels.masks.clear();
-                            self.labels.bytes = 0;
-                        }
-                        self.labels.bytes += bytes;
-                        self.labels.masks.entry(key).or_insert(mask)
                     }
                 };
                 let height = f.label.bottom - f.label.top + 4;

@@ -142,7 +142,7 @@ impl Ports for Surface {
 
     fn poll_sources(&self) -> AppResult<()> {
         if self.watch.borrow_mut().as_mut().is_some_and(Watch::changed) {
-            self.state.borrow_mut().schedule();
+            self.publish(Event::DirectoryChanged)?;
         }
         let (images, due) = {
             let mut state = self.state.borrow_mut();

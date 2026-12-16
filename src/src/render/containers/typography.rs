@@ -105,19 +105,12 @@ impl Cache {
         })
     }
 
-    fn raster(&mut self, key: Key) -> AppResult<&Image> {
+    fn raster(&mut self, key: &Key) -> AppResult<Image> {
         let scale = key.scale();
         let font = self.font(key.px * scale, key.strong)?;
         let (line, size) = text::caption(font, &key.name, key.limit)?;
         let image = text::raster_width(font, size.cy, &[line], false, key.ink, size.cx + 4)?;
-        let image = if scale == 2 { resolve(image) } else { image };
-        let bytes = image.data.len() * 4;
-        if self.glyphs.len() >= 4096 || self.bytes + bytes > 12 << 20 {
-            self.glyphs.clear();
-            self.bytes = 0;
-        }
-        self.bytes += bytes;
-        Ok(self.glyphs.entry(key).or_insert(image))
+        Ok(if scale == 2 { resolve(image) } else { image })
     }
 
     pub fn draw(&mut self, out: &mut Paint<'_>, r: Rect, name: &str, ty: Type) -> AppResult<()> {
@@ -144,7 +137,7 @@ impl Cache {
         } else {
             let font = self.font(key.px * scale, key.strong)?;
             let (_, size) = text::caption(font, name, key.limit)?;
-            if self.widths.len() >= 4096 {
+            if self.widths.len() >= DESKTOP.limits().glyphs.entries {
                 self.widths.clear();
             }
             self.widths.insert(measure, size.cx);
@@ -153,10 +146,26 @@ impl Cache {
         if full > (w(r) - 4) * scale {
             key.limit = ((w(r) - 4) / 4 * 4).max(1) * scale;
         }
+        let temporary;
         let mask = if let Some(img) = self.glyphs.get(&key) {
             img
         } else {
-            self.raster(key)?
+            let image = self.raster(&key)?;
+            if let Some(slot) =
+                DESKTOP
+                    .limits()
+                    .glyphs
+                    .insert_mask(self.bytes, self.glyphs.len(), image.data.len())
+            {
+                if slot.clear {
+                    self.glyphs.clear();
+                }
+                self.bytes = slot.bytes;
+                self.glyphs.entry(key).or_insert(image)
+            } else {
+                temporary = image;
+                &temporary
+            }
         };
         let x = r.left + (w(r) - mask.w) * ty.center as i32 / 510;
         let y = r.top + (h(r) - mask.h) / 2 + i32::from(scale == 1);

@@ -5,6 +5,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(test)]
+use ui_core::budget::{ACTIVE, IDLE};
+use ui_core::budget::{DESKTOP, capture_rest};
 use windows::{
     Win32::{
         Foundation::{
@@ -60,9 +63,6 @@ struct Tile {
     cadence: Cadence,
 }
 
-const ACTIVE: Duration = Duration::from_millis(33);
-const IDLE: Duration = Duration::from_millis(500);
-
 #[derive(Default)]
 struct Cadence {
     last_change: Option<Instant>,
@@ -74,29 +74,9 @@ impl Cadence {
         if changed {
             // The first image establishes a baseline, not motion.
             self.seen_motion = self.last_change.replace(start).is_some();
-            return ACTIVE;
         }
-        let quiet_ms = start
-            .duration_since(*self.last_change.get_or_insert(start))
-            .as_millis();
-        if quiet_ms < 100 {
-            // A 15 fps player normally repeats at a 30 Hz sample rate.
-            return ACTIVE;
-        }
-        if !self.seen_motion {
-            return if quiet_ms < 300 {
-                Duration::from_millis(200)
-            } else {
-                IDLE
-            };
-        }
-        // Keep a short pause responsive, but leave a stopped player at 2 Hz.
-        match quiet_ms {
-            ..300 => ACTIVE * 2,
-            300..1400 => Duration::from_millis(100),
-            1400..2500 => IDLE / 2,
-            _ => IDLE,
-        }
+        let quiet = start.duration_since(*self.last_change.get_or_insert(start));
+        DESKTOP.capture_interval(quiet, self.seen_motion)
     }
 }
 
@@ -174,10 +154,9 @@ pub(super) fn stream(
             }
         }
 
-        // Budget at least a third of every slow cycle for the player. Missed
-        // deadlines are skipped, never replayed in a burst.
         let due = tiles.iter().map(|t| t.due).min().ok_or(E_INVALIDARG)?;
-        let wake = due.max(Instant::now() + start.elapsed() / 2);
+        let now = Instant::now();
+        let wake = now + capture_rest(now - start, due.saturating_duration_since(now));
         while !cancelled() && Instant::now() < wake {
             thread::park_timeout(
                 wake.saturating_duration_since(Instant::now())

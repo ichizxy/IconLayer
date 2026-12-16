@@ -1,6 +1,7 @@
 //! Shell namespace + UI STA. Resolve icons and previews on a separate STA.
 //! Requests belong to an immutable snapshot and size, not a grid location.
 mod custom;
+mod image_worker;
 pub(crate) mod invoke;
 pub(crate) mod native;
 mod objects;
@@ -24,7 +25,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender, TrySendError},
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread,
     time::Instant,
@@ -150,6 +151,7 @@ pub struct Images {
     generation: Arc<AtomicU64>,
     thumbnails: Arc<AtomicBool>,
     bin: Option<recycle::Watch>,
+    service: Option<image_worker::Service>,
     tx: Option<SyncSender<(u64, Request)>>,
     worker: Option<thread::JoinHandle<()>>,
     rx: Receiver<(u64, Reply)>,
@@ -246,6 +248,7 @@ impl Images {
             bin: None,
             generation: Arc::new(AtomicU64::new(0)),
             thumbnails: Arc::new(AtomicBool::new(false)),
+            service: None,
             tx: None,
             worker: None,
             rx: mpsc::channel().1,
@@ -260,19 +263,41 @@ impl Images {
     // keys. Never let a sample mask a real listing or a pending Shell reply.
     pub(crate) fn cache_sample(&mut self, id: usize, px: i32, image: &Image) {
         let key = (id, px);
-        if self.tx.is_some() || !self.sources.is_empty() || self.ready.contains_key(&key) {
+        if self.service.is_some()
+            || self.tx.is_some()
+            || !self.sources.is_empty()
+            || self.ready.contains_key(&key)
+        {
             return;
         }
-        if self.bytes >= IMAGE_BYTES {
-            self.reclaim();
+        // Samples have no badge. Check the payload before cloning it and
+        // never evict live artwork for one that cannot fit even on its own.
+        let cost = std::mem::size_of_val(image.data.as_slice());
+        if cost > IMAGE_BYTES {
+            return;
         }
+        let fits = |cache: &Self| {
+            if cache.schedule.at_capacity(cache.ready.len()) {
+                return None;
+            }
+            match placement(cache.bytes, None, cost) {
+                Placement::Install { bytes } => Some(bytes),
+                _ => None,
+            }
+        };
+        let Some(bytes) = fits(self).or_else(|| {
+            self.reclaim();
+            fits(self)
+        }) else {
+            return;
+        };
         let value = Loaded {
             key,
             image: Some(image.clone()),
             badge: Default::default(),
             kind: Kind::Icon,
         };
-        self.bytes += value.bytes();
+        self.bytes = bytes;
         self.serial += 1;
         self.ready.insert(
             key,
@@ -288,22 +313,7 @@ impl Images {
     // thumbnail worker or personal icon cache is needed for this view.
     pub(crate) fn copy_sample_folder(id: usize, px: i32) -> AppResult<Self> {
         let mut images = Self::stock()?;
-        let value = Loaded {
-            key: (id, px),
-            image: Some(stock_icon(SIID_FOLDER)?),
-            badge: Default::default(),
-            kind: Kind::Icon,
-        };
-        images.bytes = value.bytes();
-        images.serial = 1;
-        images.ready.insert(
-            value.key,
-            Cached {
-                value,
-                serial: 1,
-                reload: Reload::Idle,
-            },
-        );
+        images.cache_sample(id, px, &stock_icon(SIID_FOLDER)?);
         Ok(images)
     }
 
@@ -343,62 +353,22 @@ impl Images {
         previews: impl Fn(&Bound) -> bool + Send + 'static,
         occupancy: impl Fn() -> Option<bool> + Send + 'static,
     ) -> AppResult<Self> {
-        let generation = Arc::new(AtomicU64::new(0));
-        let current = generation.clone();
-        let thumbnails = Arc::new(AtomicBool::new(true));
-        let enabled = thumbnails.clone();
-        let (tx, jobs) = mpsc::sync_channel::<(u64, Request)>(MAX_JOBS);
-        let (send, rx) = mpsc::channel();
-        let (started, init) = mpsc::channel();
-        let worker = thread::Builder::new()
-            .name("shell-images".into())
-            .spawn(move || {
-                let apartment = Apartment::enter();
-                let _ = started.send(apartment.as_ref().map(|_| ()).map_err(Clone::clone));
-                let Ok(_com) = apartment else { return };
-                let allow = |item: &Bound| enabled.load(Ordering::Acquire) && previews(item);
-                for (epoch, request) in jobs {
-                    if epoch != current.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    let result = match request {
-                        Request::Image(key, target) => Reply::Image(decode(&target, key, |name| {
-                            load(name, key, allow(&target))
-                        })),
-                        Request::Custom(key, target, full, art) => {
-                            custom::load(key, &target, full, art, allow(&target))
-                        }
-                        Request::BinIcon(key, full) => {
-                            Reply::BinIcon(recycle::icon(key, full), full)
-                        }
-                        Request::BinState => Reply::BinState(occupancy()),
-                    };
-                    if send.send((epoch, result)).is_err() {
-                        break;
-                    }
-                }
-                crate::check::sync_stage("image_jobs_closed");
-                drop(_com);
-                crate::check::sync_stage("image_apartment_left");
-            })
-            .map_err(|e| e.to_string())?;
-        init.recv().map_err(|e| e.to_string())??;
-        Ok(Self {
-            fallback: fallback()?,
-            custom: None,
-            badges: true,
-            sources,
-            bin: None,
-            generation,
-            thumbnails,
-            tx: Some(tx),
-            worker: Some(worker),
-            rx,
-            schedule: Schedule::default(),
-            ready: HashMap::new(),
-            bytes: 0,
-            serial: 0,
-        })
+        let mut images = Self::stock()?;
+        images.sources = sources;
+        images.thumbnails.store(true, Ordering::Release);
+        let enabled = images.thumbnails.clone();
+        let allow = move |item: &Bound| enabled.load(Ordering::Acquire) && previews(item);
+        images.start_images(move |request| match request {
+            Request::Image(key, target) => {
+                Reply::Image(decode(&target, key, |name| load(name, key, allow(&target))))
+            }
+            Request::Custom(key, target, full, art) => {
+                custom::load(key, &target, full, art, allow(&target))
+            }
+            Request::BinIcon(key, full) => Reply::BinIcon(recycle::icon(key, full), full),
+            Request::BinState => Reply::BinState(occupancy()),
+        })?;
+        Ok(images)
     }
 
     // One STA per surface. Revision checks both before decoding and
@@ -411,7 +381,7 @@ impl Images {
     // A fresh Shell read invalidates jobs, not the pixels currently on screen.
     // Keep the configured artwork, badges and every DPI variant until replaced.
     pub(crate) fn refresh(&mut self, thumbnails: Option<bool>) {
-        if self.tx.is_none() {
+        if self.tx.is_none() && self.service.is_none() {
             return;
         }
         self.cancel_requests(Invalidation::Refresh);
@@ -491,7 +461,7 @@ impl Images {
             match tx.try_send((generation, request)) {
                 Ok(()) => self.schedule.submitted(key),
                 Err(TrySendError::Full(_)) => self.schedule.blocked(),
-                Err(TrySendError::Disconnected(_)) => {}
+                Err(TrySendError::Disconnected(_)) => self.disconnected(Instant::now()),
             }
         }
     }
@@ -568,9 +538,20 @@ impl Images {
     }
 
     fn poll_at(&mut self, now: Instant) -> bool {
+        let mut changed = self.restart_images(now);
+        if self.service.is_some() && self.tx.is_none() {
+            return false;
+        }
         let pressure = self.schedule.begin_poll();
-        let mut changed = false;
-        while let Ok((epoch, reply)) = self.rx.try_recv() {
+        loop {
+            let (epoch, reply) = match self.rx.try_recv() {
+                Ok(reply) => reply,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.disconnected(now);
+                    break;
+                }
+            };
             if epoch != self.generation.load(Ordering::Relaxed) {
                 continue;
             }
@@ -621,6 +602,9 @@ impl Images {
                 }
                 Placement::Install { bytes } => {
                     self.bytes = bytes;
+                    if entry.image.is_some() {
+                        self.accepted_read();
+                    }
                     // Use the current setting, not the one at dispatch.
                     if !self.badges {
                         entry.toggle_badge();
@@ -650,7 +634,8 @@ impl Images {
     // the model borrow before waiting, and the STA must leave before the
     // owner HWND is destroyed (Shell can send synchronous window messages).
     pub fn stop(&mut self) -> Option<thread::JoinHandle<()>> {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.cancel_requests(Invalidation::Refresh);
+        self.service = None;
         self.tx.take();
         self.worker.take()
     }
@@ -697,6 +682,7 @@ fn a_late_thumbnail_cannot_clear_a_new_request_or_overwrite_new_pixels() {
         ready: HashMap::new(),
         bytes: 0,
         serial: 0,
+        service: None,
         tx: Some(tx),
         rx,
         generation: Arc::new(AtomicU64::new(0)),

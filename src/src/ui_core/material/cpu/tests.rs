@@ -1,6 +1,6 @@
 use super::*;
 use crate::damage::{Damage, GlassChange};
-use crate::material::{Bevel, Blur, Contour, Edge, Foreground, Shadow, Surface, Wash};
+use crate::material::{Bevel, Blur, Contour, Edge, Foreground, Shadow, Surface, Target, Wash};
 
 fn plane(r: Rect, pixel: impl Fn(i32, i32) -> u32) -> Vec<u32> {
     (r.top..r.bottom)
@@ -174,6 +174,55 @@ fn underlay_respects_clear_pixel_layer_order_and_partial_transmission() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn backend_light_reads_match_a_fully_transmitting_cpu_face_on_an_offset_clip() {
+    let bounds = rect(-45, -19, 117, 65);
+    let clip = rect(-10, 2, 40, 9);
+    let mut s = panel();
+    s.blur.as_mut().unwrap().tint_opacity = 0;
+    let sky = plane(bounds, |x, y| {
+        0xff000000 | ((x as u32 & 255) << 16) | (y as u32 & 255)
+    });
+    let fog = Fog::new(&sky, w(bounds) as usize);
+    let clear = 0x01000000;
+    let blank = vec![clear; sky.len()];
+    let data = (0..31 * 17).map(|i| 0xff000000 | (i * 17077)).collect();
+    let texture = Texture::new(bounds, 31, 17, data).unwrap();
+    let mut scratch = Vec::new();
+    for (source, backdrop) in [
+        (Background::Fog(&fog), &sky),
+        (
+            Background::Underlay {
+                texture: &texture,
+                clear,
+            },
+            &blank,
+        ),
+    ] {
+        let mut pixels = backdrop.clone();
+        let target = Target {
+            bounds,
+            pixels: &mut pixels,
+            backdrop,
+        };
+        let mut light = plane(clip, |_, _| 0);
+        target.read_light(source, clip, &mut light, &mut scratch);
+        assert!(light.iter().any(|&p| p != light[0]));
+        s.clip(clip).unwrap().draw(
+            &mut target.cpu(&mut scratch),
+            Some(source),
+            Foreground {
+                bounds: clip,
+                pixels: &vec![0; light.len()],
+            },
+        );
+        let cpu = plane(clip, |x, y| {
+            pixels[((y - bounds.top) * w(bounds) + x - bounds.left) as usize]
+        });
+        assert_eq!(light, cpu);
     }
 }
 
