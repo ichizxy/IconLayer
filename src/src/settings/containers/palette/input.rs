@@ -4,13 +4,6 @@ use super::*;
 use windows::Win32::System::SystemServices::{MK_CONTROL, SS_NOTIFY};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 
-fn point(l: LPARAM) -> POINT {
-    POINT {
-        x: l.0 as i16 as i32,
-        y: (l.0 >> 16) as i16 as i32,
-    }
-}
-
 pub(super) fn contains(r: RECT, p: POINT) -> bool {
     p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
 }
@@ -199,7 +192,7 @@ impl Dialog {
     pub(in super::super) fn palette_host(&self, msg: u32, w: WPARAM, l: LPARAM) -> AppResult<()> {
         let p = &self.palette;
         match msg {
-            WM_SETTINGCHANGE => p.enabled.set(motion_enabled()),
+            WM_SETTINGCHANGE => {}
             WM_SHOWWINDOW if w.0 == 0 => {}
             WM_SIZE if w.0 == SIZE_MINIMIZED as usize => {}
             WM_ACTIVATE if (w.0 & 0xffff) == WA_INACTIVE as usize => {}

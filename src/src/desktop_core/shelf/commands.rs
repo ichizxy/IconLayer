@@ -180,6 +180,12 @@ impl Workspace {
                             transparency: old.transparency,
                             duration_ms: old.duration_ms,
                             delay_ms: old.delay_ms,
+                            lens_radius: old.lens_radius,
+                            lens_lift: old.lens_lift,
+                            wheel_distance: old.wheel_distance,
+                            scroll_ms: old.scroll_ms,
+                            edge_speed: old.edge_speed,
+                            hover_ms: old.hover_ms,
                             auto_collapse: old.auto_collapse,
                             ..Style::new(layout)
                         },

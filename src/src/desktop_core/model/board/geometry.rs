@@ -51,6 +51,11 @@ pub(super) fn nearest(monitors: &[Monitor], p: Point) -> Option<&Monitor> {
 
 const HIDDEN_RAIL: i32 = 13;
 
+// At larger em sizes a fixed six DIP allowance cuts into the descenders.
+pub(super) fn label_height(s: Style) -> i32 {
+    s.font_size + (s.font_size / 4).max(6)
+}
+
 fn resize_band(dpi: u32) -> i32 {
     px(dpi, 5).max(2)
 }
@@ -89,7 +94,7 @@ impl BoxCell {
         let dp = |v| px(dpi, v);
         let nominal = dp(s.icon_size);
         let zoomed = (nominal * (100 + s.zoom) + 50) / 100;
-        let line = if s.labels { dp(s.font_size + 6) } else { 0 };
+        let line = if s.labels { dp(label_height(s)) } else { 0 };
         let caption = if s.layout == Layout::Grid && s.labels {
             line + dp(2)
         } else {
@@ -105,7 +110,11 @@ impl BoxCell {
             };
             (image_column + text, (nominal.max(line) + dp(6)).max(zoomed))
         } else {
-            let text = if s.labels { dp(72) + dp(8) } else { 0 };
+            let text = if s.labels {
+                dp(72.max(3 * s.font_size)) + dp(8)
+            } else {
+                0
+            };
             (image_column.max(text), image_column + caption)
         };
         // Keep even the top and bottom outer corners of a full-size square
@@ -132,7 +141,7 @@ pub(super) fn minimum(panel: &Panel, dpi: u32, edge: Edge) -> (i32, i32) {
         edge,
         ..panel.style
     };
-    let cell = s.icon_size + 16 + if s.labels { s.font_size + 10 } else { 0 };
+    let cell = s.icon_size + 16 + if s.labels { label_height(s) + 4 } else { 0 };
     let strip = rail(panel, false);
     let (x, y) = match s.layout {
         Layout::Dock if s.edge.vertical() => ((s.icon_size + 20).max(68), strip + cell.max(94)),
@@ -496,7 +505,11 @@ impl PanelFrame {
         let dp = |n| px(self.dpi, n);
         let controls = s.header != Header::None || self.collapsed;
         let size = (h(r) - dp(4)).clamp(1, dp(28).max(1));
-        let margin = (self.radius / 2).max(dp(9)).min(w(r) / 5);
+        let arc = corner_inset(self.radius, (h(r) - 1).max(0) / 2) + self.resize_inset();
+        let margin = (self.radius / 2)
+            .max(dp(9))
+            .min(w(r) / 5)
+            .max(arc - size / 2 + 1);
         let mut right = r.right - margin;
         if controls && w(r) > dp(58) {
             let y = r.top + (h(r) - size) / 2;
@@ -731,15 +744,18 @@ impl PanelFrame {
             tab: self.active,
             index,
             dpi: self.dpi,
+            // Custom artwork's decoder accepts at most 1024 physical pixels.
+            // Only bound the cached source; the painted lens keeps its size.
             image_size: px(
                 self.dpi,
                 (self.style.icon_size * (100 + self.style.zoom) + 99) / 100,
             )
-            .max(1),
+            .clamp(1, 1024),
             bounds: cell,
             icon,
             label,
             alpha: 255,
+            lens_rank: u32::MAX,
         });
     }
 
@@ -753,12 +769,19 @@ impl PanelFrame {
         let s = self.style;
         let list = s.layout == Layout::List;
         let r = self.content;
-        let gap = px(self.dpi, s.gap);
-        let columns = if list { 1 } else { metrics.columns(w(r), gap) };
-        self.track(first, columns, metrics.height + gap, gap);
-        let (first, delta, count) = self.track.window(h(r));
-        let cell_w = (w(r) + gap) / columns as i32 - gap;
+        let column_gap = px(self.dpi, s.gap);
+        let columns = if list {
+            1
+        } else {
+            metrics.columns(w(r), column_gap)
+        };
         let cell_h = metrics.height.min(h(r));
+        let gap = scroll_gap(column_gap, h(r), cell_h, metrics.nominal);
+        // A full zoomed row may exceed the monitor. The track and the
+        // visible cells must still agree, especially at the final detent.
+        self.track(first, columns, cell_h + gap, gap);
+        let (first, delta, count) = self.track.window(h(r));
+        let cell_w = (w(r) + column_gap) / columns as i32 - column_gap;
         let caption = if metrics.caption < cell_h {
             metrics.caption
         } else {
@@ -766,13 +789,19 @@ impl PanelFrame {
         };
         let zone = cell_h - caption;
         let image_w = if list {
-            metrics.image_column.min(cell_w)
+            // The screen can be narrower than the requested zoom. Preserve
+            // the name column before spending spare width on magnification.
+            let text = metrics.width - metrics.image_column;
+            metrics
+                .image_column
+                .min((cell_w - text).max(metrics.nominal))
+                .min(cell_w)
         } else {
             cell_w
         };
         for (local, &id) in items.iter().skip(first).take(count).enumerate() {
             let cell = rect(
-                r.left + (local % columns) as i32 * (cell_w + gap),
+                r.left + (local % columns) as i32 * (cell_w + column_gap),
                 r.top - delta + (local / columns) as i32 * (cell_h + gap),
                 cell_w,
                 cell_h,
@@ -879,7 +908,14 @@ impl PanelFrame {
             } else {
                 pointer.x - c.x
             };
-            slot.icon = lifted_icon(rest, distance, self.style, self.dpi, work, motion);
+            let mut area = work;
+            if vertical && slot.label.is_some() {
+                area.top = area.top.max(slot.bounds.top);
+            }
+            slot.icon = lifted_icon(rest, distance, self.style, self.dpi, area, motion);
+            if slot.icon != rest {
+                slot.lens_rank = distance.unsigned_abs() * 2 / self.track.step as u32;
+            }
         }
     }
 
@@ -888,12 +924,16 @@ impl PanelFrame {
         let vertical = s.edge.vertical();
         let dpi = self.dpi;
         let dp = |n| px(dpi, n);
-        let gap = dp(s.gap);
         let r = self.content;
         let axis = if vertical { h(r) } else { w(r) };
         let (width, height, line) = dock_cell(s, self.dpi);
+        let width = width.min(w(r));
+        let height = height.min(h(r));
+        let line = if line < height { line } else { 0 };
         let base = dp(s.icon_size).min(w(r)).min(h(r) - line).max(1);
-        let step = if vertical { height } else { width } + gap;
+        let cell = if vertical { height } else { width };
+        let gap = scroll_gap(dp(s.gap), axis, cell, base);
+        let step = cell + gap;
         let margin = self.track(first, 1, step, gap);
         let (first, delta, count) = self.track.window(axis);
         let start = (if vertical { r.top } else { r.left }) + margin - delta;
@@ -908,7 +948,7 @@ impl PanelFrame {
                 continue;
             }
             let x = center(cell).x;
-            let top = if vertical && s.labels {
+            let top = if vertical && line != 0 {
                 cell.bottom - line - base
             } else {
                 cell.top + (h(cell) - line) / 2 - base / 2
@@ -921,12 +961,18 @@ impl PanelFrame {
     }
 }
 
+// Do not let a scroll stop in a completely empty viewport. Even if the
+// gap and both cells' unused zoom margins align, keep artwork in reach.
+fn scroll_gap(requested: i32, viewport: i32, cell: i32, icon: i32) -> i32 {
+    requested.min(viewport - cell + (icon.min(cell) / 2))
+}
+
 // The name column is a typographic measure. Neither zoom nor the current
 // string participates in capacity, image centres or the label baseline.
 fn dock_cell(s: Style, dpi: u32) -> (i32, i32, i32) {
     let dp = |v| px(dpi, v);
     let base = dp(s.icon_size);
-    let line = if s.labels { dp(s.font_size + 10) } else { 0 };
+    let line = if s.labels { dp(label_height(s) + 4) } else { 0 };
     let width = if s.labels {
         base.max(dp(6 * s.font_size))
     } else {
@@ -952,8 +998,14 @@ fn lifted_icon(
     work: Rect,
     motion: ui_core::PanelMotion,
 ) -> Rect {
-    let d = f64::from(distance) / f64::from(px(dpi, motion.lens_radius_dip).max(1));
-    let gain = f64::from(s.zoom) * (-d * d).exp() / 100.;
+    let radius = if s.lens_radius > 0 {
+        s.lens_radius
+    } else {
+        motion.lens_radius_dip
+    };
+    let d = f64::from(distance) / f64::from(px(dpi, radius).max(1));
+    let focus = (-d * d).exp();
+    let gain = f64::from(s.zoom) * focus / 100.;
     let size = (f64::from(w(rest)) * (1. + gain)).round() as i32;
     let size = size.min(w(work)).min(h(work));
     let size = if s.labels {
@@ -964,7 +1016,12 @@ fn lifted_icon(
     if size <= w(rest) {
         return rest;
     }
-    let lift = (f64::from(px(dpi, motion.lens_lift_dip)) * gain).round() as i32;
+    let lift = if s.lens_lift >= 0 {
+        f64::from(px(dpi, s.lens_lift)) * focus
+    } else {
+        f64::from(px(dpi, motion.lens_lift_dip)) * gain
+    }
+    .round() as i32;
     let c = center(rest);
     let (x, y) = match s.edge {
         Edge::Left if s.labels => (rest.left + lift, rest.bottom - size),

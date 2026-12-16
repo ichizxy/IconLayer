@@ -8,6 +8,8 @@ pub(super) struct Spring {
     launch: f64,
     residual: f64,
     slope: f64,
+    brake: Option<(f64, f64)>,
+    offset: f64,
 }
 
 impl Spring {
@@ -18,7 +20,17 @@ impl Spring {
             launch,
             residual: (1. + omega - launch) * end,
             slope: (launch + omega * (omega - launch)) * end,
+            brake: None,
+            offset: 0.,
         }
+    }
+
+    /// Keep the original trajectory and deadline. The replacement frame
+    /// already contains everything up to this absolute phase.
+    pub(super) fn remaining(mut self, phase: f64) -> Self {
+        self.offset = 0.;
+        self.offset = self.sample(phase).0;
+        self
     }
 
     /// Solve x'' + 2ωx' + ω²(x − 1) = 0 in units of one user duration.
@@ -27,12 +39,22 @@ impl Spring {
     pub(super) fn sample(self, t: f64) -> (f64, f64) {
         let delta = (self.omega - self.launch) * t;
         let decay = (-self.omega * t).exp();
-        let position =
+        let mut position =
             1. - (1. + delta) * decay + self.residual * smooth(t) + self.slope * t * t * (1. - t);
-        let velocity = (self.launch + self.omega * delta) * decay
+        let mut velocity = (self.launch + self.omega * delta) * decay
             + self.residual * 6. * t * (1. - t)
             + self.slope * t * (2. - 3. * t);
-        (position, velocity)
+        if let Some((speed, end)) = self.brake
+            && t < end
+        {
+            // Hermite impulse: retain incoming velocity at the handoff, then
+            // return to the new stroke with zero residual position and speed.
+            let u = t / end;
+            position += speed * t * (1. - u).powi(2);
+            velocity += speed * (1. - u) * (1. - 3. * u);
+        }
+        let span = (1. - self.offset).max(f64::EPSILON);
+        ((position - self.offset) / span, velocity / span)
     }
 
     pub(super) fn retarget(
@@ -61,7 +83,15 @@ impl Spring {
             // remaining distance. Bound that quantization impulse.
             launch = (speed * scale).clamp(-omega, omega);
         }
-        Some(Self::new(omega, launch))
+        if launch < 0. && matches!(pace, Pace::Fold | Pace::Peek) {
+            // A short hover must not keep expanding after the pointer leaves.
+            // Limit the braking interval to 4% of a stroke, at most 8 ms.
+            let mut spring = Self::new(omega, 0.);
+            spring.brake = Some((launch, (0.008 / duration.as_secs_f64()).min(0.04)));
+            Some(spring)
+        } else {
+            Some(Self::new(omega, launch))
+        }
     }
 }
 

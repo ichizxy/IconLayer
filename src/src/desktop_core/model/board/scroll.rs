@@ -4,7 +4,6 @@ use super::*;
 use geometry::{h, px, w};
 
 const UNIT: i64 = 120; // fixed-point units per pixel; one per wheel tick at unit gain
-const DETENT_DIP: i32 = 44;
 const QUIET: Duration = Duration::from_millis(130);
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -125,14 +124,22 @@ impl Board {
             .filter(|s| s.tab == tab)
             .map_or(track.position, |s| s.goal);
         // Wheel travel is independent of icon size, label height and layout.
-        let goal =
-            (start - i64::from(delta) * i64::from(px(f.dpi, DETENT_DIP))).clamp(0, track.limit);
-        let ms = if self.animate && delta.unsigned_abs() >= 120 {
+        let distance = px(f.dpi, f.style.wheel_distance).max(1);
+        let goal = (start - i64::from(delta) * i64::from(distance)).clamp(0, track.limit);
+        if start == goal && self.glide.as_ref().is_none_or(|g| g.tab == tab) {
+            // Repeated detents against an end must not restart the spring
+            // or keep suppressing hover after the last actual movement.
+            return true;
+        }
+        let ms = if !self.animate || delta.unsigned_abs() < 120 || goal == track.position {
+            0
+        } else if f.style.scroll_ms >= 0 {
+            f.style.scroll_ms
+        } else {
+            // Only the inherited impulse has the original short deadline.
             (f64::from(f.style.duration_ms) * f.design.panel_motion().scroll_duration)
                 .round()
                 .clamp(0., 140.) as i32
-        } else {
-            0
         };
         self.glide = Some(Glide {
             tab,
@@ -170,7 +177,7 @@ impl Board {
         let id = self.hit(point)?.panel;
         let f = self.frames.iter().find(|f| f.id == id)?;
         let r = f.viewport()?;
-        if f.track.limit == 0 || !r.contains(point) {
+        if f.style.edge_speed == 0 || f.track.limit == 0 || !r.contains(point) {
             return None;
         }
         let (before, after) = if f.horizontal() {
@@ -186,14 +193,13 @@ impl Board {
         } else {
             return None;
         };
-        Some((f.active, f.track, direction))
+        Some((f.active, f.track, direction * f.style.edge_speed))
     }
 
     pub(super) fn scroll_tick(&mut self, dt: Duration) -> bool {
-        if let Some((tab, track, direction)) = self.edge_scroll() {
-            let delta =
-                (f64::from(direction * track.step) * 4. * dt.as_secs_f64().min(0.1) * UNIT as f64)
-                    .round() as i64;
+        if let Some((tab, track, speed)) = self.edge_scroll() {
+            let delta = (f64::from(speed * track.step) * dt.as_secs_f64().min(0.1) * UNIT as f64)
+                .round() as i64;
             let pos = (track.position + delta).clamp(0, track.limit);
             if self.edge_origin.is_none() && pos != track.position {
                 self.edge_origin = self.pointer.and_then(|p| self.drop_target(p));

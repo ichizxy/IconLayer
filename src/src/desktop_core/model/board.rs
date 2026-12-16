@@ -134,6 +134,9 @@ pub struct Slot {
     pub icon: Rect,
     pub label: Option<Rect>,
     pub alpha: u8,
+    /// Distance from the Dock focus in half-cell steps. Equally sized
+    /// neighbouring icons can tie after rounding a broad lens to pixels.
+    lens_rank: u32,
 }
 
 pub struct Target {
@@ -154,8 +157,13 @@ impl Slot {
         std::iter::once(self.icon).chain(self.label.and_then(|r| self.bounds.intersection(r)))
     }
 
-    pub fn priority(&self) -> (u8, i32, usize) {
-        (self.alpha, geometry::w(self.icon), self.index)
+    pub fn priority(&self) -> (u8, i32, std::cmp::Reverse<u32>, usize) {
+        (
+            self.alpha,
+            geometry::w(self.icon),
+            std::cmp::Reverse(self.lens_rank),
+            self.index,
+        )
     }
 }
 

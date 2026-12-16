@@ -7,9 +7,11 @@ use ui_core::{Design, Interaction, Rect, Role};
 
 const MIN_CLIENT: i32 = 390;
 const COMPACT_WIDTH: i32 = 455;
-const COMPACT_HEIGHT: i32 = 468;
+const COMPACT_HEIGHT: i32 = 504;
 const EDIT_INSET: i32 = 8;
 const READOUT: i32 = 68;
+const PREVIEW_HEIGHT: i32 = 156;
+const PREVIEW_GAP: i32 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Metrics {
@@ -78,7 +80,7 @@ impl Metrics {
             design,
             dpi,
             w,
-            h: (height * 96 / dpi).min(max_h),
+            h: (height * 96 / dpi).min(max_h + PREVIEW_HEIGHT + PREVIEW_GAP),
             header,
             side: glass && w >= 560,
         }
@@ -132,15 +134,57 @@ impl Metrics {
             let y = self.header + 6 + 42 * n;
             dip(10, y, self.rail() - 10, y + 42)
         } else {
-            let x = |i| m + (self.w - 2 * m) * i / PAGE_COUNT as i32;
+            // Reserve the caption first; share spare space equally. In
+            // particular 标题与图标 must fit even in a 390 DIP client.
+            let captions = |i: i32| {
+                PAGES[..i as usize]
+                    .iter()
+                    .map(|page| 16 * page.label.chars().count() as i32)
+                    .sum::<i32>()
+            };
+            let count = PAGE_COUNT as i32;
+            let spare = self.w - 2 * m - captions(count);
+            let x = |i| m + captions(i) + spare * i / count;
             dip(x(n), self.header, x(n + 1), self.tabs())
         }
     }
 
-    fn sections(self, rows: i32, split: i32) -> [(Dip, i32); 2] {
-        let gap = if self.h < COMPACT_HEIGHT { 6 } else { 10 };
+    fn spacing(self) -> (i32, i32) {
+        if self.h < COMPACT_HEIGHT {
+            (6, 2)
+        } else {
+            (10, 6)
+        }
+    }
+
+    /// Reserve the controls before allocating a sample. Less dense pages
+    /// can keep it even when Layout needs the entire client height.
+    fn sample(self, rows: i32) -> Option<Dip> {
+        let top = self.tabs()
+            + if self.h < COMPACT_HEIGHT {
+                10
+            } else {
+                PREVIEW_GAP
+            };
+        // Three section gaps, two padded groups and room for the edit rings.
+        let (gap, pad) = self.spacing();
+        let row = if self.h < COMPACT_HEIGHT { 32 } else { 35 };
+        let available = self.footer() - top - 3 * gap - 4 * pad - rows * row;
         let m = self.margin();
-        let top = self.tabs() + gap;
+        (available >= 68).then(|| {
+            dip(
+                self.rail() + m,
+                top,
+                self.w - m,
+                top + available.min(PREVIEW_HEIGHT),
+            )
+        })
+    }
+
+    fn sections(self, rows: i32, split: i32) -> [(Dip, i32); 2] {
+        let (gap, _) = self.spacing();
+        let m = self.margin();
+        let top = self.sample(rows).map_or(self.tabs(), |r| r.bottom) + gap;
         let end = self.footer() - gap;
         let mid = top + (end - top - gap) * split / rows;
         [
@@ -159,7 +203,7 @@ impl Metrics {
         } else {
             (second, row.line - first.1)
         };
-        let pad = if self.h < COMPACT_HEIGHT { 2 } else { 6 };
+        let (_, pad) = self.spacing();
         let top = section.top + pad;
         let height = section.bottom - top - pad;
         let y = top + height * (2 * i + 1) / (2 * count);
@@ -169,7 +213,11 @@ impl Metrics {
         let inset = if compact { 8 } else { 14 };
         let m = section.left + inset;
         let end = section.right - inset;
-        let input = m + if compact { 88 } else { 110 };
+        let input = m + match row.input {
+            Input::Number(field) if !field.is_placement() => 112,
+            _ if compact => 88,
+            _ => 110,
+        };
         let mid = (input + end) / 2;
         // Paired placement values retain a shorter label in the second column.
         let (left, input, end) = match (column, columns) {
@@ -195,6 +243,7 @@ impl Metrics {
         let mut form = Form {
             widgets: Vec::new(),
             dividers: Vec::new(),
+            samples: [None; PAGE_COUNT],
             title: self.scale(dip(24, 0, self.w - 52, self.header)),
             error: self.scale(dip(
                 margin,
@@ -243,7 +292,9 @@ impl Metrics {
             let mut append = |row: &Row, slot| {
                 row.expand(slot, |key, label, kind, r| add(id, key, label, kind, r))
             };
-            let sections = self.sections(last.line + 1, page.split);
+            let rows = last.line + 1;
+            form.samples[i] = self.sample(rows).map(|r| self.scale(r));
+            let sections = self.sections(rows, page.split);
             let [(first, _), (second, _)] = sections;
             let y = self.px((first.bottom + second.top) / 2);
             form.dividers.push((

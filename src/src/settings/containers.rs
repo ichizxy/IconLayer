@@ -28,8 +28,10 @@ use windows::{
 };
 
 mod form;
+mod live;
 mod paint;
 mod palette;
+mod preview;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -40,6 +42,13 @@ use theme::rect;
 
 // TBM_GETPOS is WM_USER in commctrl.h and omitted by windows-rs.
 const GET_POS: u32 = WM_USER;
+
+fn point(l: LPARAM) -> POINT {
+    POINT {
+        x: l.0 as i16 as i32,
+        y: (l.0 >> 16) as i16 as i32,
+    }
+}
 
 fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(LPARAM(l))).0 }
@@ -140,6 +149,9 @@ struct Dialog {
     page: Cell<i32>,
     look: RefCell<Look>,
     motion: theme::Controls,
+    animate: Cell<bool>,
+    live: RefCell<live::Preview>,
+    over_sample: Cell<bool>,
     zero_duration: Cell<bool>,
     palette: palette::Quick,
     syncing: Cell<bool>,
@@ -215,6 +227,9 @@ impl Dialog {
             draft: RefCell::new(Rc::new(workspace.clone())),
             page: Cell::new(PAGE),
             motion: theme::Controls::new(hwnd, look.contrast),
+            animate: Cell::new(crate::animation::motion_enabled()),
+            live: RefCell::default(),
+            over_sample: Cell::default(),
             zero_duration: Cell::default(),
             palette: palette::Quick::new(pos.scale.design),
             look: RefCell::new(look),
@@ -439,6 +454,7 @@ impl Dialog {
         }
         frame::arrange(self.hwnd, next.dpi)?;
         self.select();
+        self.sync_sample()?;
         invalidate(self.hwnd);
         Ok(())
     }
@@ -599,6 +615,7 @@ impl Dialog {
         }
         self.select();
         self.syncing.set(false);
+        self.sync_sample()?;
         invalidate(self.hwnd);
         Ok(())
     }
@@ -638,13 +655,16 @@ impl Dialog {
                     }
                     let h = self.child(track);
                     let v = field.get(p);
-                    if send(h, GET_POS, 0, 0) != v as isize {
+                    if send(h, GET_POS, 0, 0) as i32 != v {
                         send(h, TBM_SETPOS, 1, v as _);
                     }
                 } else if let Some(ids) = c.swatches() {
                     for id in ids {
                         invalidate(self.child(id));
                     }
+                }
+                if !matches!(c.kind, Kind::Edit(Field::Number(field)) if field.is_placement()) {
+                    self.sync_sample()?;
                 }
                 self.changed();
             }
@@ -661,8 +681,8 @@ impl Dialog {
             }
             invalidate(self.child(SAVE));
         }
-        // While scrubbing a slider, the edit and trackbar already repaint
-        // themselves. Only validation changes the surrounding chrome.
+        // The sample and native controls already repaint locally.
+        // Only validation changes the surrounding chrome.
         if !valid || !self.issues.borrow().is_empty() {
             invalidate(self.hwnd);
         }
@@ -681,7 +701,24 @@ impl Dialog {
         }
         match (c.kind, code) {
             (Kind::Edit(_), EN_CHANGE) => return self.input(c),
-            (Kind::Edit(_), EN_KILLFOCUS | EN_SETFOCUS) => {
+            (Kind::Edit(field), EN_KILLFOCUS | EN_SETFOCUS) => {
+                if let Field::Number(number) = field {
+                    let h = self.child(id);
+                    if code == EN_SETFOCUS {
+                        send(h, EM_SETSEL, 0, -1);
+                    } else {
+                        // A typed inheritance stop should read just like a
+                        // slider stop. Never rewrite an incomplete draft.
+                        let text = read(h);
+                        let lo = number.limits().0;
+                        if number.parse(&text) == Some(lo) && text != number.display(lo) {
+                            self.syncing.set(true);
+                            let result = write(h, &number.display(lo));
+                            self.syncing.set(false);
+                            result?;
+                        }
+                    }
+                }
                 invalidate(self.hwnd);
                 return Ok(());
             }
@@ -800,11 +837,11 @@ impl Dialog {
             }
             VK_UP | VK_DOWN if let Some(Kind::Edit(Field::Number(field))) = kind => {
                 let (lo, hi) = field.limits();
-                if let Ok(v) = read(msg.hwnd).trim().parse::<i32>() {
+                if let Some(v) = field.parse(&read(msg.hwnd)) {
                     let next = v
                         .saturating_add(if key == VK_UP { 1 } else { -1 })
                         .clamp(lo, hi);
-                    write(msg.hwnd, &next.to_string())?;
+                    write(msg.hwnd, &field.display(next))?;
                     if let Some(c) = self.widget(id) {
                         self.motion.step(id, native(c.focus), v, next);
                     }
@@ -863,6 +900,8 @@ impl Dialog {
                 }
                 if (msg.hwnd == self.hwnd || IsChild(self.hwnd, msg.hwnd).as_bool())
                     && (self.caption.filter(self.hwnd, &msg)
+                        || (msg.message == WM_MOUSEWHEEL
+                            && self.sample_wheel(msg.wParam, msg.lParam))
                         || (msg.message == WM_KEYDOWN && self.key(&msg)?)
                         || IsDialogMessageW(self.hwnd, &msg).as_bool())
                 {
@@ -902,10 +941,15 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         if let Some(d) = ptr.as_ref() {
             if d.motion.message(msg, w) {
                 d.caption.frame(hwnd, &d.motion);
-                if let Err(e) = d.palette_frame(std::time::Instant::now()) {
+                let now = std::time::Instant::now();
+                d.sample_frame(now);
+                if let Err(e) = d.palette_frame(now) {
                     d.failed(e);
                 }
                 return LRESULT(0);
+            }
+            if msg == WM_SETTINGCHANGE {
+                d.animate.set(crate::animation::motion_enabled());
             }
             if let Err(e) = d.palette_host(msg, w, l) {
                 d.failed(e);
@@ -922,6 +966,9 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     d.motion.preferences(contrast || d.zero_duration.get());
                     d.caption.request_frame(hwnd, &d.motion);
                     d.look.borrow_mut().contrast = contrast;
+                    if let Err(e) = d.sync_sample() {
+                        d.failed(e);
+                    }
                     invalidate(d.child(frame::CLOSE));
                     invalidate(hwnd);
                     for c in d.look.borrow().form.widgets() {
@@ -929,6 +976,9 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     }
                 }
                 WM_NCHITTEST => return frame::hit(hwnd, l, d.look.borrow().scale.dpi),
+                WM_MOUSEMOVE => d.sample_hover(Some(point(l))),
+                WM_MOUSELEAVE | WM_CANCELMODE => d.sample_hover(None),
+                WM_MOUSEWHEEL if d.sample_wheel(w, l) => return LRESULT(0),
                 WM_COMMAND if w.0 == frame::CLOSE as usize => {
                     d.finish(false);
                     return LRESULT(0);
@@ -950,14 +1000,14 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 WM_HSCROLL if l.0 != 0 && !d.syncing.get() => {
                     let h = HWND(l.0 as _);
                     let id = GetDlgCtrlID(h);
-                    if let Some(Kind::Track { edit, .. }) = d.widget(id).map(|c| c.kind) {
+                    if let Some(Kind::Track { edit, field }) = d.widget(id).map(|c| c.kind) {
                         if w.0 & 0xffff == TB_ENDTRACK as usize {
                             // Capture is released after the notification on
                             // some versions of comctl32. Sample it on paint.
                             invalidate(h);
                         }
                         let edit = d.child(edit);
-                        let n = send(h, GET_POS, 0, 0).to_string();
+                        let n = field.display(send(h, GET_POS, 0, 0) as i32);
                         if read(edit) != n
                             && let Err(e) = write(edit, &n)
                         {

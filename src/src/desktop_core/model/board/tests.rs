@@ -5,6 +5,7 @@ use geometry::{center, rect, w};
 mod designs;
 mod liquid;
 mod transitions;
+mod tuning;
 
 fn items(n: usize) -> Vec<LayoutItem> {
     (0..n)
@@ -289,7 +290,7 @@ fn box_zoom_uses_the_full_range_without_reflowing_or_moving_text() {
         let (mut board, panel, rows) = populated(layout, Edge::Free, 17, false);
         board.reflow(&screens()[1..]); // 96 dpi, negative screen coordinates
         let mut ws = board.workspace().clone();
-        for zoom in 0..=80 {
+        for zoom in 0..=200 {
             board.leave();
             ws.panel_mut(panel).unwrap().style.zoom = zoom;
             board.replace(ws.clone(), &rows);

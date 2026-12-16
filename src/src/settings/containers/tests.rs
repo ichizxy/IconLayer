@@ -283,7 +283,7 @@ fn private_motion() -> AppResult<()> {
         click(MATERIAL + 2);
         d.motion.test_elapsed(60);
         capture(&d, "dark-slide-060")?;
-        click(PAGE + 3);
+        click(PAGE + 4);
         d.motion.test_elapsed(48);
         capture(&d, "dock-tabs-048")?;
         d.motion.test_clock(false, true);
@@ -369,13 +369,15 @@ fn scenarios(owner: HWND) -> AppResult<()> {
         send(track, WM_LBUTTONUP, 0, start + 36);
         assert!(panel().style.transparency > Style::new(Layout::Grid).transparency);
         for n in [0, 50, 100] {
-            // A valid slide repaints the number and slider, not the whole dialog.
+            // The sample is the only part of the parent that needs repaint.
             unsafe {
                 ValidateRect(Some(d.hwnd), None).ok().map_err(error)?;
             }
             send(track, TBM_SETPOS, 1, n);
             send(d.hwnd, WM_HSCROLL, 0, track.0 as _);
-            assert!(!unsafe { GetUpdateRect(d.hwnd, None, false) }.as_bool());
+            let mut update = RECT::default();
+            assert!(unsafe { GetUpdateRect(d.hwnd, Some(&mut update), false) }.as_bool());
+            assert_eq!(Some(update), d.sample_area());
             assert_eq!(panel().style.transparency, n as i32);
             assert_eq!(read(d.child(ALPHA)), n.to_string());
         }
@@ -418,11 +420,17 @@ fn scenarios(owner: HWND) -> AppResult<()> {
         write(d.child(FONT), "16")?;
         capture(&d, "icons-144")?;
         click(PAGE + 3);
+        assert_eq!(read(d.child(LENS_LIFT)), "随主题");
+        assert_eq!(read(d.child(HOVER)), "默认");
+        write(d.child(LENS_RADIUS), "400")?;
+        write(d.child(HOVER), "2000")?;
+        capture(&d, "motion-144")?;
+        click(PAGE + 4);
         assert!(!enabled(DELAY));
         click(AUTO);
         write(d.child(DELAY), "1279")?;
         click(COLLAPSED);
-        capture(&d, "motion-144")?;
+        capture(&d, "behavior-144")?;
         let dock = panel();
         click(PAGE);
         capture(&d, "dark-layout-144")?;
@@ -642,6 +650,190 @@ fn caption_drag() -> AppResult<()> {
         })?;
         assert_eq!(d.current(), draft);
         assert_eq!(read(edit), "555");
+        Ok(())
+    })
+}
+
+#[test]
+fn tuning_native_endpoints_and_cancel() -> AppResult<()> {
+    isolated(|owner| {
+        let (w, id) = fixture()?;
+        let d = open(owner, &w, id, true)?;
+        let h = |key| d.child(key);
+        let click = |key| {
+            send(h(key), BM_CLICK, 0, 0);
+        };
+        let slide = |key, value| {
+            let slider = h(key + TRACK);
+            send(slider, TBM_SETPOS, 1, value);
+            send(d.hwnd, WM_HSCROLL, 0, slider.0 as _);
+            read(h(key))
+        };
+        click(PAGE + 3);
+        assert!(!unsafe { IsWindowEnabled(h(LENS_RADIUS)) }.as_bool());
+        click(PAGE);
+        click(MODE + 2);
+        click(PAGE + 3);
+        assert_eq!(slide(LENS_RADIUS, 400), "400");
+        assert_eq!(slide(LENS_RADIUS, 0), "随主题");
+        assert_eq!(slide(LENS_LIFT, 0), "0");
+        assert_eq!(slide(HOVER, 0), "0");
+        assert_eq!(slide(HOVER, -1), "默认");
+        unsafe { SetFocus(Some(h(LENS_RADIUS))) }.map_err(error)?;
+        capture(&d, "tuning-motion")?;
+        write(h(LENS_RADIUS), "0")?;
+        unsafe { SetFocus(Some(h(LENS_LIFT))) }.map_err(error)?;
+        assert_eq!(read(h(LENS_RADIUS)), "随主题");
+        click(PAGE + 4);
+        click(AUTO);
+        assert_eq!(slide(DELAY, 60_000), "60000");
+        assert_eq!(slide(WHEEL, 400), "400");
+        assert_eq!(slide(EDGE_SPEED, 0), "0");
+        assert_eq!(slide(SCROLL, -1), "默认");
+        unsafe { SetFocus(Some(h(SCROLL))) }.map_err(error)?;
+        capture(&d, "tuning-behavior")?;
+        write(h(SCROLL), "2001")?;
+        assert!(!unsafe { IsWindowEnabled(h(SAVE)) }.as_bool());
+        assert_eq!(slide(SCROLL, 0), "0");
+        assert!(unsafe { IsWindowEnabled(h(SAVE)) }.as_bool());
+        click(RESET);
+        assert_eq!(read(h(SCROLL)), "默认");
+        assert_eq!(read(h(WHEEL)), "44");
+        assert_eq!(read(h(EDGE_SPEED)), "4");
+        post(h(SCROLL), WM_KEYDOWN, VK_UP.0 as _, 0)?;
+        post(h(SCROLL), WM_KEYDOWN, VK_DOWN.0 as _, 0)?;
+        post(h(SCROLL), WM_KEYDOWN, VK_ESCAPE.0 as _, 0)?;
+        post(d.hwnd, WM_CLOSE, 0, 0)?;
+        let mut seen = vec![];
+        assert!(
+            d.run(owner, &mut |preview| {
+                seen.push(preview.panel(id).unwrap().style.scroll_ms);
+                Ok(())
+            })?
+            .is_none()
+        );
+        assert_eq!(seen, [-1, 0, -1]);
+        assert_eq!(w, fixture()?.0);
+        Ok(())
+    })
+}
+
+#[test]
+fn interactive_sample_never_edits_or_takes_focus() -> AppResult<()> {
+    isolated(|owner| {
+        let (mut w, id) = fixture()?;
+        w.convert(id, Layout::Dock)?;
+        let d = Dialog::open(
+            owner,
+            Position::on(
+                Design::Day,
+                120,
+                rect(0, 0, 500, 800),
+                POINT::default(),
+                None,
+            )?,
+            &w,
+            id,
+            vec![],
+        )?;
+        d.animate.set(false);
+        d.motion.test_clock(false, true);
+        d.sync_page(PAGE + 3)?;
+        let area = d.sample_area().ok_or("缺少窄窗样片")?;
+        let track = d.child(ZOOM + TRACK);
+        unsafe { SetFocus(Some(track)) }.map_err(error)?;
+        let snapshot = || -> AppResult<Vec<u32>> {
+            let s = d.look.borrow().scale;
+            let mut dib = Dib::new(s.px(s.w), s.px(s.h))?;
+            send(d.hwnd, WM_PRINTCLIENT, dib.dc.0 as _, PRF_CLIENT as _);
+            let stride = dib.w as usize;
+            Ok(dib
+                .pixels()
+                .chunks_exact(stride)
+                .take(area.bottom as usize)
+                .skip(area.top as usize)
+                .flat_map(|row| row[area.left as usize..area.right as usize].iter().copied())
+                .collect())
+        };
+        let center = {
+            let live = d.live.borrow();
+            let slots = &live.frame().slots;
+            slots[slots.len() / 2]
+        };
+        let mut at = POINT {
+            x: area.left + center.icon.middle().x,
+            y: area.top + center.icon.middle().y,
+        };
+        let packed = |p: POINT| ((p.y << 16) | (p.x & 0xffff)) as isize;
+        let initial = snapshot()?;
+        capture(&d, "sample-motion-120")?;
+        send(d.hwnd, WM_MOUSEMOVE, 0, packed(at));
+        assert!(d.over_sample.get());
+        {
+            let live = d.live.borrow();
+            let f = live.frame();
+            assert_eq!(f.hot, Some(crate::model::board::Part::Item(center.id)));
+            assert!(f.style.hover_labels && !f.style.labels);
+            assert!(f.slots.iter().any(|slot| slot.id == center.id
+                && slot.icon.right - slot.icon.left > center.icon.right - center.icon.left));
+        }
+        assert!(initial != snapshot()?);
+        capture(&d, "sample-hover-120")?;
+        send(d.hwnd, WM_MOUSELEAVE, 0, 0);
+        assert!(!d.over_sample.get());
+        assert!(initial == snapshot()?);
+        assert_eq!(unsafe { GetFocus() }, track);
+        assert!(!d.live.borrow().active());
+        unsafe { ClientToScreen(d.hwnd, &mut at).ok() }.map_err(error)?;
+        post(track, WM_MOUSEWHEEL, (-120i32 << 16) as _, packed(at))?;
+        post(track, WM_KEYDOWN, VK_ESCAPE.0 as _, 0)?;
+        assert!(
+            d.run(owner, &mut |_| Err("样片滚动不应改写草稿".into()))?
+                .is_none()
+        );
+        assert!(initial != snapshot()?);
+        assert_eq!(*d.current(), w);
+        assert!(!d.live.borrow().active());
+        Ok(())
+    })
+}
+
+#[test]
+fn short_window_keeps_preview_and_finishes_animation() -> AppResult<()> {
+    isolated(|owner| {
+        let (mut w, id) = fixture()?;
+        w.convert(id, Layout::Dock)?;
+        let d = Dialog::open(
+            owner,
+            Position::on(
+                Design::Day,
+                96,
+                rect(0, 0, 410, 450),
+                POINT::default(),
+                None,
+            )?,
+            &w,
+            id,
+            vec![],
+        )?;
+        d.motion.test_clock(false, true);
+        d.animate.set(true);
+        assert!(d.sample_area().is_none());
+        d.sync_page(PAGE + 3)?;
+        write(d.child(ZOOM), "65")?;
+        assert_eq!(d.live.borrow().frame().style.zoom, 65);
+        let now = std::time::Instant::now();
+        d.sample_frame(now + std::time::Duration::from_millis(320));
+        capture(&d, "sample-short-motion")?;
+        for sec in 1..=3 {
+            d.sample_frame(now + std::time::Duration::from_secs(sec));
+        }
+        assert!(!d.live.borrow().active());
+        d.sync_page(PAGE + 4)?;
+        assert!(d.sample_area().is_some());
+        capture(&d, "sample-short-behavior")?;
+        d.sync_page(PAGE)?;
+        assert!(d.sample_area().is_none());
         Ok(())
     })
 }

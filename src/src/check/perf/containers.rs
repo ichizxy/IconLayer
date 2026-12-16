@@ -4,10 +4,11 @@
 //! Timings end at successful UpdateLayeredWindow, not DWM presentation.
 //! Measure-Motion.ps1 also offers a single-work-area layout ("adaptive").
 mod glass;
+mod reopen;
 
 use super::{
     AppResult, Bound, File, Probe, fixture, fs,
-    measure::{event, frame, pump_timer, us, wait},
+    measure::{Event, Frame, event, frame, pump_timer, us, wait},
     process,
 };
 use crate::{
@@ -41,6 +42,7 @@ const FRAME_TIMER: usize = 0x5348; // window::containers::FRAME_TIMER
 enum Study {
     Motion,
     Glass,
+    Reopen,
 }
 
 #[test]
@@ -282,7 +284,7 @@ impl Trace {
         msg: u32,
         at: Point,
         flags: usize,
-    ) -> AppResult<()> {
+    ) -> AppResult<Event> {
         let origin = p.window.state.borrow().canvas.bounds;
         let packed = (at.x - origin.left) | ((at.y - origin.top) << 16);
         let e = event(p, msg, flags, packed as isize)?;
@@ -294,13 +296,24 @@ impl Trace {
             us(e.frame.at - self.origin)
         )
         .unwrap();
-        Ok(())
+        Ok(e)
     }
 
     // Pump the real queue for a fixed wall-time window. Record even timer
     // wakes without a subsequent paint (e.g. a subpixel animation tail).
     fn observe(&mut self, p: &Probe, scene: &str, run: usize, ms: u64) -> AppResult<usize> {
         let deadline = Instant::now() + Duration::from_millis(ms);
+        self.observe_until(p, scene, run, deadline, |_| {})
+    }
+
+    fn observe_until(
+        &mut self,
+        p: &Probe,
+        scene: &str,
+        run: usize,
+        deadline: Instant,
+        mut submitted: impl FnMut(Frame),
+    ) -> AppResult<usize> {
         let mut last = frame()?;
         let mut pending = None;
         let mut ticks = 0;
@@ -321,6 +334,7 @@ impl Trace {
                 continue;
             }
             verify!(f.id == last.id + 1);
+            submitted(f);
             let (source, start) = match pending.take() {
                 Some(at) if at <= f.draw => ("timer", at),
                 _ => ("other", f.draw),
@@ -473,6 +487,7 @@ fn exercise(adaptive: bool, study: Study) -> AppResult<()> {
     let root = fixture::fresh_dir(match study {
         Study::Motion => "sync-shelf-frames",
         Study::Glass => "sync-motion-glass",
+        Study::Reopen => "sync-motion-reopen",
     })?;
     println!("fixture={}", fixture::evidence(&root));
     // All 34 panel items; omit only the reference layout's loose desktop items.
@@ -483,7 +498,7 @@ fn exercise(adaptive: bool, study: Study) -> AppResult<()> {
         dir: &root,
     };
     let design = match study {
-        Study::Motion => crate::check::motion_design()?,
+        Study::Motion | Study::Reopen => crate::check::motion_design()?,
         Study::Glass => {
             p.window.test_frost()?;
             ui_core::Design::Day
@@ -517,6 +532,9 @@ fn exercise(adaptive: bool, study: Study) -> AppResult<()> {
     };
     trace.hover(&p, "warm", 0, center(panel(&p, a).grip))?;
     trace.observe(&p, "warm", 0, 300)?;
+    if let Study::Reopen = study {
+        return reopen::repeat(&p, &mut trace, a);
+    }
     let bounds = p.window.state.borrow().canvas.bounds;
     capture(&p, "ready", bounds)?;
     let result = (|| {

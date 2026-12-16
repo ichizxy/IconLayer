@@ -91,6 +91,44 @@ pub struct Widget {
     pub focus: Rect,
 }
 
+impl NumberField {
+    /// The left stop can mean inheritance; a typed zero is still an
+    /// explicit zero for lift and duration.
+    fn automatic(self) -> Option<&'static str> {
+        match self {
+            Self::LensRadius | Self::LensLift => Some("随主题"),
+            Self::ScrollMs | Self::HoverMs => Some("默认"),
+            _ => None,
+        }
+    }
+
+    pub fn display(self, value: i32) -> String {
+        if value == self.limits().0
+            && let Some(label) = self.automatic()
+        {
+            return label.into();
+        }
+        value.to_string()
+    }
+
+    pub fn parse(self, text: &str) -> Option<i32> {
+        let text = text.trim();
+        if self.automatic() == Some(text) {
+            Some(self.limits().0)
+        } else {
+            text.parse().ok()
+        }
+    }
+
+    pub fn range_hint(self) -> String {
+        let (lo, hi) = self.limits();
+        match self.automatic() {
+            Some(label) => format!("{label} 或 {}–{hi}", lo + 1),
+            None => format!("{lo} 至 {hi}"),
+        }
+    }
+}
+
 impl Widget {
     pub fn caption(self, p: &Panel) -> &'static str {
         match self.kind {
@@ -142,7 +180,7 @@ impl Widget {
         match self.kind {
             Kind::Edit(Field::Name) => p.active_tab().name.clone(),
             Kind::Edit(Field::Color(field)) => format!("#{:06X}", field.get(p.style)),
-            Kind::Edit(Field::Number(field)) => field.get(p).to_string(),
+            Kind::Edit(Field::Number(field)) => field.display(field.get(p)),
             _ => unreachable!("not an edit"),
         }
     }
@@ -161,15 +199,10 @@ impl Widget {
                 field.input(&mut p.style, text)
             }
             Kind::Edit(Field::Number(field)) => {
-                let value = text
-                    .trim()
-                    .parse::<i32>()
-                    .ok()
+                let value = field
+                    .parse(text)
                     .filter(|&value| field.accepts(value))
-                    .ok_or_else(|| {
-                        let (lo, hi) = field.limits();
-                        format!("{}：{lo} 至 {hi}", self.label)
-                    })?;
+                    .ok_or_else(|| format!("{}：{}", self.label, field.range_hint()))?;
                 field.set(w, panel, value)
             }
             _ => Err("非数值项".into()),
@@ -188,11 +221,17 @@ impl Widget {
 pub struct Form {
     widgets: Vec<Widget>,
     dividers: Vec<(i32, Rect)>,
+    samples: [Option<Rect>; PAGE_COUNT],
     pub title: Rect,
     pub error: Rect,
 }
 
 impl Form {
+    /// Non-focusable, painted by the host in client coordinates.
+    pub fn sample(&self, page: i32) -> Option<Rect> {
+        self.samples.get((page - PAGE) as usize).copied().flatten()
+    }
+
     /// Creation and tab order, including inactive pages.
     pub fn widgets(&self) -> &[Widget] {
         &self.widgets

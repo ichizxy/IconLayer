@@ -4,14 +4,28 @@ use super::*;
 use std::collections::HashSet;
 
 const V1: &[u8] = b"IconLayer shelf 1\n";
-const MAGIC: &[u8] = b"IconLayer shelf 2\n";
+const V2: &[u8] = b"IconLayer shelf 2\n";
+const MAGIC: &[u8] = b"IconLayer shelf 3\n";
 // Extend the old label byte without reducing the snapshot capacity.
 const INLINE: u8 = 1;
 const HOVER: u8 = 2;
 const FIT: u8 = 4;
+const TUNING: u8 = 8;
 pub const INVALID: &str = "收纳配置损坏或版本不兼容，未覆盖原文件";
 pub const LIMIT: usize = 16 << 20;
 const MAX_KEYS: usize = 100_000;
+
+// Only custom values add bytes, so even a full v1/v2 file can still be saved.
+fn tuning(s: Style) -> [i32; 6] {
+    [
+        s.lens_radius,
+        s.lens_lift,
+        s.wheel_distance,
+        s.scroll_ms,
+        s.edge_speed,
+        s.hover_ms,
+    ]
+}
 
 fn validate(ws: &Workspace) -> AppResult<()> {
     if !ws.has_room(0, 0) {
@@ -84,13 +98,17 @@ fn presentation(out: &mut Vec<u8>, p: &Placement, s: Style) -> AppResult<()> {
     for i in [p.x, p.y, p.width, p.height] {
         out.extend(i.to_le_bytes());
     }
+    let custom = tuning(s) != tuning(Style::new(s.layout));
     out.extend([
         s.layout as u8,
         s.edge as u8,
         s.material as u8,
         s.header as u8,
         s.dark as u8,
-        (s.labels as u8 * INLINE) | (s.hover_labels as u8 * HOVER) | (s.fit_content as u8 * FIT),
+        (s.labels as u8 * INLINE)
+            | (s.hover_labels as u8 * HOVER)
+            | (s.fit_content as u8 * FIT)
+            | (custom as u8 * TUNING),
         s.auto_collapse as u8,
     ]);
     out.extend(s.tint.to_le_bytes());
@@ -108,6 +126,11 @@ fn presentation(out: &mut Vec<u8>, p: &Placement, s: Style) -> AppResult<()> {
         s.delay_ms,
     ] {
         out.extend(i.to_le_bytes());
+    }
+    if custom {
+        for i in tuning(s) {
+            out.extend(i.to_le_bytes());
+        }
     }
     Ok(())
 }
@@ -195,7 +218,7 @@ impl Reader<'_> {
         Ok(result)
     }
 
-    fn presentation(&mut self, legacy: bool) -> AppResult<(Placement, Style)> {
+    fn presentation(&mut self, allowed: u8) -> AppResult<(Placement, Style)> {
         let p = Placement {
             screen: self.text()?,
             x: self.i32()?,
@@ -210,11 +233,10 @@ impl Reader<'_> {
             self.one_of(&[Header::Classic, Header::Pill, Header::Minimal, Header::None])?;
         let dark = self.flag()?;
         let [flags] = self.bytes()?;
-        let allowed = if legacy { INLINE } else { INLINE | HOVER | FIT };
         if flags & !allowed != 0 {
             return Err(INVALID.into());
         }
-        let s = Style {
+        let mut s = Style {
             layout,
             edge,
             material,
@@ -236,7 +258,16 @@ impl Reader<'_> {
             zoom: self.i32()?,
             duration_ms: self.i32()?,
             delay_ms: self.i32()?,
+            ..Style::new(layout)
         };
+        if flags & TUNING != 0 {
+            s.lens_radius = self.i32()?;
+            s.lens_lift = self.i32()?;
+            s.wheel_distance = self.i32()?;
+            s.scroll_ms = self.i32()?;
+            s.edge_speed = self.i32()?;
+            s.hover_ms = self.i32()?;
+        }
         Ok((p, s))
     }
 }
@@ -246,11 +277,13 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
     if bytes.len() > LIMIT || crc32fast::hash(body) != u32::from_le_bytes(*checksum) {
         return Err(INVALID.into());
     }
-    let legacy = body.starts_with(V1);
-    let mut r = Reader(
-        body.strip_prefix(if legacy { V1 } else { MAGIC })
-            .ok_or(INVALID)?,
-    );
+    let (mut r, allowed) = if let Some(data) = body.strip_prefix(MAGIC) {
+        (Reader(data), INLINE | HOVER | FIT | TUNING)
+    } else if let Some(data) = body.strip_prefix(V2) {
+        (Reader(data), INLINE | HOVER | FIT)
+    } else {
+        (Reader(body.strip_prefix(V1).ok_or(INVALID)?), INLINE)
+    };
     let mut ws = Workspace {
         last_id: r.id()?,
         ..Workspace::default()
@@ -262,8 +295,8 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
         let locked = r.flag()?;
         let collapsed = r.flag()?;
         let has_alternate = r.flag()?;
-        let (placement, style) = r.presentation(legacy)?;
-        let alternate = has_alternate.then(|| r.presentation(legacy)).transpose()?;
+        let (placement, style) = r.presentation(allowed)?;
+        let alternate = has_alternate.then(|| r.presentation(allowed)).transpose()?;
         let mut tabs = Vec::new();
         for _ in 0..r.count(&mut tabs_left)? {
             tabs.push(Tab {

@@ -21,6 +21,12 @@ pub enum NumberField {
     Zoom,
     DurationMs,
     DelayMs,
+    LensRadius,
+    LensLift,
+    WheelDistance,
+    ScrollMs,
+    EdgeSpeed,
+    HoverMs,
 }
 
 impl NumberField {
@@ -30,15 +36,21 @@ impl NumberField {
             Self::Width | Self::Height => (1, 65_535),
             Self::X | Self::Y => (-1_000_000, 1_000_000),
             Self::Transparency => (0, 100),
-            Self::Radius => (0, 48),
-            Self::Border => (0, 4),
-            Self::HeaderHeight => (24, 64),
-            Self::IconSize => (16, 96),
-            Self::Gap => (0, 32),
-            Self::FontSize => (9, 24),
-            Self::Zoom => (0, 80),
-            Self::DurationMs => (0, 600),
-            Self::DelayMs => (0, 5000),
+            Self::Radius => (0, 128),
+            Self::Border => (0, 12),
+            Self::HeaderHeight => (20, 128),
+            Self::IconSize => (16, 192),
+            Self::Gap => (0, 128),
+            Self::FontSize => (8, 48),
+            Self::Zoom => (0, 200),
+            Self::DurationMs => (0, 3000),
+            Self::DelayMs => (0, 60_000),
+            Self::LensRadius => (0, 400),
+            Self::LensLift => (-1, 120),
+            Self::WheelDistance => (1, 400),
+            Self::ScrollMs => (-1, 2000),
+            Self::EdgeSpeed => (0, 40),
+            Self::HoverMs => (-1, 2000),
         }
     }
 
@@ -63,6 +75,7 @@ impl NumberField {
             Self::HeaderHeight => s.header != Header::None,
             Self::FontSize => s.labels || s.hover_labels,
             Self::DelayMs => s.auto_collapse,
+            Self::LensRadius | Self::LensLift => s.layout == Layout::Dock,
             _ => true,
         }
     }
@@ -84,6 +97,12 @@ impl NumberField {
             Self::Zoom => s.zoom,
             Self::DurationMs => s.duration_ms,
             Self::DelayMs => s.delay_ms,
+            Self::LensRadius => s.lens_radius,
+            Self::LensLift => s.lens_lift,
+            Self::WheelDistance => s.wheel_distance,
+            Self::ScrollMs => s.scroll_ms,
+            Self::EdgeSpeed => s.edge_speed,
+            Self::HoverMs => s.hover_ms,
         }
     }
 
@@ -116,6 +135,12 @@ impl NumberField {
             Self::Zoom => s.zoom = value,
             Self::DurationMs => s.duration_ms = value,
             Self::DelayMs => s.delay_ms = value,
+            Self::LensRadius => s.lens_radius = value,
+            Self::LensLift => s.lens_lift = value,
+            Self::WheelDistance => s.wheel_distance = value,
+            Self::ScrollMs => s.scroll_ms = value,
+            Self::EdgeSpeed => s.edge_speed = value,
+            Self::HoverMs => s.hover_ms = value,
         }
         Ok(())
     }

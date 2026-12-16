@@ -3,10 +3,7 @@
 //! No second edit session: all changes go straight into Dialog's draft.
 use super::*;
 use crate::shelf::edit::RECIPES;
-use crate::{
-    animation::{Spring, motion_enabled},
-    pixels::Dib,
-};
+use crate::{animation::Spring, pixels::Dib};
 use std::time::Instant;
 use ui_core::PaletteAxis;
 
@@ -125,7 +122,6 @@ impl Drag {
 
 pub(super) struct Quick {
     lifted: Cell<bool>,
-    enabled: Cell<bool>,
     hot: Cell<i32>,
     hover_source: Cell<i32>,
     pressed: Cell<i32>,
@@ -150,7 +146,6 @@ impl Quick {
     pub(super) fn new(design: Design) -> Self {
         Self {
             lifted: Cell::default(),
-            enabled: Cell::new(motion_enabled()),
             hot: Cell::default(),
             hover_source: Cell::default(),
             pressed: Cell::default(),
@@ -475,7 +470,7 @@ impl Dialog {
     }
 
     fn can_move(&self) -> bool {
-        self.palette.enabled.get()
+        self.animate.get()
             && !self.look.borrow().contrast
             && self.palette_style().duration_ms > 0
             && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
@@ -658,6 +653,7 @@ impl Dialog {
             return Ok(());
         }
         NumberField::Transparency.set(Rc::make_mut(&mut self.draft.borrow_mut()), self.panel, n)?;
+        self.sync_sample()?;
         self.changed();
         send(self.quick(RAIL), TBM_SETPOS, 1, n as isize);
         self.animate(|m, t, on| m.value.retarget(n as f64, t, on))

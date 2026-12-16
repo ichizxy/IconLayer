@@ -1,5 +1,176 @@
 use super::*;
 
+fn click_fold(b: &mut Board, id: PanelId) {
+    let point = center(frame(b, id).fold.unwrap());
+    assert!(b.down(point));
+    b.up(point).unwrap();
+}
+
+#[test]
+fn pointer_exit_during_a_fold_keeps_the_same_path_and_deadline() {
+    let ms = Duration::from_millis;
+    let (mut b, id, _) = populated(Layout::Grid, Edge::Free, 12, true);
+    click_fold(&mut b, id);
+    b.tick(ms(120));
+    let mut reference = b.clone();
+    b.leave();
+    for _ in 0..19 {
+        b.tick(ms(4));
+        reference.tick(ms(4));
+        let (f, expected) = (frame(&b, id), frame(&reference, id));
+        assert!(f.bounds.bottom.abs_diff(expected.bounds.bottom) <= 1);
+        assert!(f.paint.closed.abs_diff(expected.paint.closed) <= 1);
+        assert!(b.animating());
+    }
+    b.tick(ms(4));
+    assert!(frame(&b, id).collapsed);
+    assert_eq!(frame(&b, id).heat, 0);
+    assert_eq!(b.frame_delay(), None);
+}
+
+#[test]
+fn opposite_clicks_before_the_next_frame_leave_no_pending_tick() {
+    let (mut b, id, _) = populated(Layout::Grid, Edge::Free, 12, true);
+    b.move_to(center(frame(&b, id).fold.unwrap()));
+    b.tick(Duration::from_secs(1));
+    let rest = frame(&b, id).clone();
+    click_fold(&mut b, id);
+    click_fold(&mut b, id);
+    assert_eq!(frame(&b, id), &rest);
+    assert_eq!(b.frame_delay(), None);
+}
+
+#[test]
+fn icon_hover_at_the_end_of_an_open_keeps_its_own_duration() {
+    let ms = Duration::from_millis;
+    for layout in [Layout::Grid, Layout::Dock] {
+        let (mut b, id, rows) = populated(layout, Edge::Free, 12, false);
+        let mut ws = b.workspace().clone();
+        let panel = ws.panel_mut(id).unwrap();
+        panel.style.zoom = 100;
+        panel.style.hover_ms = 120;
+        panel.style.header = Header::Classic;
+        panel.collapsed = true;
+        b.replace(ws, &rows);
+        b.set_motion(true);
+        click_fold(&mut b, id);
+        b.tick(ms(199));
+        let icon = b.slot(0).unwrap().icon;
+        assert_eq!(frame(&b, id).paint.closed, 0);
+        b.move_to(center(icon));
+        b.tick(ms(1));
+        assert!(w(b.slot(0).unwrap().icon) < 2 * w(icon), "{layout:?}");
+        assert!(b.animating());
+        b.tick(ms(59));
+        assert!((w(icon) + 1..2 * w(icon)).contains(&w(b.slot(0).unwrap().icon)));
+        b.tick(ms(60));
+        assert_eq!(w(b.slot(0).unwrap().icon), 2 * w(icon));
+        assert_eq!(b.frame_delay(), None);
+    }
+}
+
+#[test]
+fn double_click_from_a_visible_peek_retracts_like_pointer_exit() {
+    let ms = Duration::from_millis;
+    for (layout, edge) in [(Layout::Grid, Edge::Free), (Layout::Dock, Edge::Bottom)] {
+        let (mut b, id, rows) = populated(layout, edge, 12, false);
+        let mut ws = b.workspace().clone();
+        let panel = ws.panel_mut(id).unwrap();
+        panel.collapsed = true;
+        panel.style.header = Header::Classic;
+        b.replace(ws, &rows);
+        b.set_motion(true);
+        let compact = frame(&b, id).clone();
+        b.move_to(center(compact.fold.unwrap()));
+        b.tick(Duration::from_secs(1));
+        let peek = frame(&b, id).clone();
+        assert!(!peek.paint.peek.is_empty());
+        let mut reference = b.clone();
+        reference.leave();
+        click_fold(&mut b, id);
+        assert!(!frame(&b, id).collapsed);
+        click_fold(&mut b, id);
+        let returning = frame(&b, id);
+        assert!(returning.collapsed && returning.slots.is_empty());
+        assert_eq!(returning.bounds, peek.bounds);
+        assert!(
+            returning
+                .artwork()
+                .filter(|s| s.alpha > 0)
+                .eq(&peek.paint.peek)
+        );
+        for step in [1, 7, 8, 32, 64, 38] {
+            b.tick(ms(step));
+            reference.tick(ms(step));
+            let f = frame(&b, id);
+            let expected = frame(&reference, id);
+            assert_eq!(f.bounds, expected.bounds);
+            assert!(
+                f.artwork()
+                    .filter(|s| s.alpha > 0)
+                    .eq(expected.artwork().filter(|s| s.alpha > 0))
+            );
+        }
+        assert_eq!(frame(&b, id).bounds, compact.bounds);
+        assert_eq!(b.frame_delay(), None);
+    }
+}
+
+#[test]
+fn rapid_fold_clicks_handoff_the_current_pixels_then_move_towards_the_new_goal() {
+    let ms = Duration::from_millis;
+    for interval in [16, 48, 64] {
+        let (mut b, id, _) = populated(Layout::Grid, Edge::Free, 12, true);
+        let rest = frame(&b, id).clone();
+        for closing in [true, false].into_iter().cycle().take(12) {
+            let before = frame(&b, id).clone();
+            click_fold(&mut b, id);
+            let start = frame(&b, id);
+            assert_eq!(start.collapsed, closing);
+            assert_eq!(start.bounds, before.bounds);
+            assert!(start.artwork().eq(before.artwork()));
+            let mut split = b.clone();
+            split.tick(ms(interval));
+            for _ in 0..interval / 8 {
+                let old = frame(&b, id).bounds.bottom;
+                b.tick(ms(8));
+                let now = frame(&b, id).bounds.bottom;
+                assert!(
+                    if closing { now < old } else { now > old },
+                    "{interval} ms: {old} -> {now}"
+                );
+            }
+            assert_eq!(b.frames(), split.frames());
+        }
+        b.tick(ms(rest.style.duration_ms as u64));
+        assert_eq!(frame(&b, id).slots, rest.slots);
+        assert_eq!(b.frame_delay(), None);
+    }
+}
+
+#[test]
+fn leaving_a_short_peek_retracts_the_rail_and_fades_the_art_together() {
+    let ms = Duration::from_millis;
+    let (mut b, id, rows) = populated(Layout::Grid, Edge::Free, 12, false);
+    let mut ws = b.workspace().clone();
+    ws.panel_mut(id).unwrap().collapsed = true;
+    b.replace(ws, &rows);
+    b.set_motion(true);
+    let compact = frame(&b, id).clone();
+    b.move_to(center(compact.grip));
+    b.tick(ms(24));
+    let peek = frame(&b, id).clone();
+    b.leave();
+    assert_eq!(frame(&b, id).paint.slots, peek.paint.peek);
+    b.tick(ms(8));
+    let f = frame(&b, id);
+    assert!(f.bounds.bottom < peek.bounds.bottom);
+    assert!(f.paint.slots[0].alpha < peek.paint.peek[0].alpha);
+    b.tick(ms(92));
+    assert_eq!(frame(&b, id), &compact);
+    assert_eq!(b.frame_delay(), None);
+}
+
 #[test]
 fn page_reversal_keeps_pixels_but_not_old_hit_targets() {
     let (mut b, id, rows) = populated(Layout::Grid, Edge::Free, 6, false);

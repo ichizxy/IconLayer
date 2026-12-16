@@ -59,6 +59,26 @@ impl Look {
 }
 
 impl Dialog {
+    fn paint_sample(&self, dc: HDC, r: RECT) -> AppResult<()> {
+        let d = self.look.borrow().scale.px(20);
+        unsafe {
+            let clip = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, d, d);
+            if clip.is_invalid() {
+                return self.live.borrow_mut().paint(dc);
+            }
+            let saved = SaveDC(dc);
+            if saved != 0 {
+                ExtSelectClipRgn(dc, Some(clip), RGN_AND);
+            }
+            let _ = DeleteObject(clip.into());
+            let result = self.live.borrow_mut().paint(dc);
+            if saved != 0 {
+                let _ = RestoreDC(dc, saved);
+            }
+            result
+        }
+    }
+
     pub(super) fn colors(&self) -> Palette {
         let look = self.look.borrow();
         Palette::styled(look.scale.design, theme::system_dark(), look.contrast)
@@ -145,7 +165,16 @@ impl Dialog {
         // Do not rerasterize the entire dialog for that clipped invalidation.
         let mut clip = RECT::default();
         unsafe { GetClipBox(dc, &mut clip) };
+        let sample = self.sample_area();
         if clip.right > clip.left && clip.bottom > clip.top {
+            if let Some(r) = sample
+                && clip.left >= r.left
+                && clip.top >= r.top
+                && clip.right <= r.right
+                && clip.bottom <= r.bottom
+            {
+                return self.paint_sample(dc, r);
+            }
             for &c in fields() {
                 let r = native(c.focus);
                 if clip.left >= r.left
@@ -166,6 +195,7 @@ impl Dialog {
                 }
             }
         }
+        let mut result = Ok(());
         look.buffer.paint(dc, client, |image| {
             let mut b = Canvas {
                 image,
@@ -173,6 +203,9 @@ impl Dialog {
                 colors: a,
             };
             look.surface(&mut b, client, self.page.get());
+            if let Some(r) = sample {
+                result = self.paint_sample(b.image.dc, r);
+            }
             let dock = self
                 .current()
                 .panel(self.panel)
@@ -185,12 +218,28 @@ impl Dialog {
                 DT_LEFT,
             );
             for &c in fields() {
+                if let Kind::Edit(Field::Number(field)) = c.kind
+                    && focus == self.child(c.id)
+                {
+                    let r = native(look.form.title);
+                    b.text(
+                        RECT {
+                            left: s.px(126),
+                            ..r
+                        },
+                        &field.range_hint(),
+                        &look.font,
+                        a.muted,
+                        DT_RIGHT,
+                    );
+                }
                 field(&mut b, c, native(c.focus));
             }
             if let Some(error) = issues.values().next() {
                 b.text(native(look.form.error), error, &look.font, a.error, DT_LEFT);
             }
-        })
+        })?;
+        result
     }
 
     pub(super) fn custom(&self, d: &NMCUSTOMDRAW) -> bool {
@@ -264,7 +313,7 @@ impl Dialog {
                         let (kind, font) = match c.kind {
                             Kind::Tab => {
                                 let glyphs: [&str; PAGE_COUNT] =
-                                    ["\u{e80a}", "\u{e790}", "\u{e8d2}", "\u{e768}"];
+                                    ["\u{e80a}", "\u{e790}", "\u{e8d2}", "\u{e768}", "\u{e962}"];
                                 let glyph = if s.w >= 480 {
                                     glyphs[(c.id - PAGE) as usize]
                                 } else {

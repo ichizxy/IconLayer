@@ -127,6 +127,12 @@ fn switching_dock_preserves_both_presentations_across_reopen() -> AppResult<()> 
         duration_ms: 600,
         auto_collapse: true,
         delay_ms: 5000,
+        lens_radius: 400,
+        lens_lift: 120,
+        wheel_distance: 400,
+        scroll_ms: 2000,
+        edge_speed: 40,
+        hover_ms: 2000,
         edge: Edge::Free,
     };
     let original = q.style;
@@ -141,6 +147,8 @@ fn switching_dock_preserves_both_presentations_across_reopen() -> AppResult<()> 
     q.style.edge = Edge::Left;
     q.style.material = Material::Solid;
     q.style.transparency = 0;
+    assert_eq!(q.style.scroll_ms, original.scroll_ms);
+    q.style.scroll_ms = 0;
     q.style.duration_ms = 0;
     q.style.zoom = 0;
     q.collapsed = true;
@@ -164,7 +172,7 @@ fn switching_dock_preserves_both_presentations_across_reopen() -> AppResult<()> 
 }
 
 #[test]
-fn v1_dock_and_alternate_keep_fixed_dimensions_and_boolean_labels() -> AppResult<()> {
+fn v1_and_v2_keep_both_presentations_and_initialize_tuning() -> AppResult<()> {
     // Frozen v1 record: a Grid with inline labels converted to a label-free Dock.
     let hex = concat!(
         "49636f6e4c61796572207368656c6620310a02000000000000000100000001000000000000000200000000000000000001",
@@ -178,23 +186,35 @@ fn v1_dock_and_alternate_keep_fixed_dimensions_and_boolean_labels() -> AppResult
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect();
-    let migrated = codec::decode(&bytes)?;
-    let (mut expected, id, _) = start();
-    expected.convert(id, Layout::Dock)?;
-    let dock = expected.panel_mut(id).unwrap();
-    dock.placement.width = 480;
-    dock.placement.height = 84;
-    dock.style.zoom = 28;
-    dock.style.fit_content = false;
-    dock.style.hover_labels = false;
-    assert_eq!(migrated, expected);
-    let encoded = codec::encode(&migrated)?;
-    assert_eq!(bytes.len(), encoded.len());
-    let mut reopened = codec::decode(&encoded)?;
-    reopened.convert(id, Layout::Grid)?;
-    let panel = reopened.panel(id).unwrap();
-    assert_eq!(panel.style, Style::new(Layout::Grid));
-    assert_eq!(panel.placement, pos("left", 8));
+    // V2 extends the same byte with hover-only labels and content fitting.
+    let mut v2 = bytes.clone();
+    v2[b"IconLayer shelf ".len()] = b'2';
+    let flags = 49 + 2 + "left".len() + 16 + 5;
+    v2[flags] = 2 | 4;
+    let payload = v2.len() - 4;
+    let crc = crc32fast::hash(&v2[..payload]);
+    v2[payload..].copy_from_slice(&crc.to_le_bytes());
+    for (bytes, modern) in [(bytes, false), (v2, true)] {
+        let migrated = codec::decode(&bytes)?;
+        let (mut expected, id, _) = start();
+        expected.convert(id, Layout::Dock)?;
+        let dock = expected.panel_mut(id).unwrap();
+        dock.placement.width = 480;
+        dock.placement.height = 84;
+        dock.style.zoom = 28;
+        dock.style.fit_content = modern;
+        dock.style.hover_labels = modern;
+        assert_eq!(migrated, expected);
+        let encoded = codec::encode(&migrated)?;
+        assert_eq!(bytes.len(), encoded.len());
+        assert!(encoded.starts_with(b"IconLayer shelf 3\n"));
+        let mut reopened = codec::decode(&encoded)?;
+        assert_eq!(migrated, reopened);
+        reopened.convert(id, Layout::Grid)?;
+        let panel = reopened.panel(id).unwrap();
+        assert_eq!(panel.style, Style::new(Layout::Grid));
+        assert_eq!(panel.placement, pos("left", 8));
+    }
     Ok(())
 }
 

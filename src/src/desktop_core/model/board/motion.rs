@@ -69,7 +69,7 @@ fn fold_slot(slot: &mut Slot, natural: &Slot, style: Style) {
     if let (Some(label), Some(line)) = (&mut slot.label, natural.label) {
         let list = style.layout == Layout::List;
         let line_height = if list {
-            geometry::px(slot.dpi, style.font_size + 6)
+            geometry::px(slot.dpi, geometry::label_height(style))
         } else {
             h(line)
         };
@@ -303,6 +303,7 @@ fn sample(start: &PanelFrame, target: &PanelFrame, frame: &mut PanelFrame, pace:
         (&mut frame.slots, &target.slots)
     };
     for ((slot, a), b) in slots.iter_mut().zip(&start.slots).zip(incoming) {
+        slot.lens_rank = if t == 0. { a.lens_rank } else { b.lens_rank };
         slot.bounds = mix(a.bounds, b.bounds);
         slot.icon = mix(a.icon, b.icon);
         slot.label =
@@ -343,6 +344,7 @@ impl Motion {
         bindings: &Bindings,
         previous: Option<&Self>,
         coast: Option<(Point, Rect)>,
+        hover_ms: Option<u64>,
     ) -> Self {
         let mut start = old.unwrap_or_else(|| {
             let mut seed = target.clone();
@@ -364,18 +366,39 @@ impl Motion {
         let hover = start.active == target.active
             && start.style == target.style
             && start.collapsed == target.collapsed;
-        let pace = if start.paint.closed != target.paint.closed {
-            Pace::Fold
-        } else if start.collapsed
+        // Leaving a moving panel changes its heat, not its destination.
+        // Continue the same clock even if the last pixel has rounded home.
+        let continuing = previous.filter(|m| {
+            matches!(m.pace, Pace::Fold | Pace::Peek)
+                && m.target.bounds == target.bounds
+                && m.target.collapsed == target.collapsed
+                && m.target.style == target.style
+                && m.target.active == target.active
+                // Once the body is open, a new icon zoom needs its own
+                // hover clock, not whatever fraction of a fold remains.
+                && (start.paint.closed != target.paint.closed
+                    || (m.target.slots == target.slots && m.target.paint.lens == target.paint.lens))
+                && m.coast.is_none()
+                && coast.is_none()
+                && start.paint.transfer.is_none()
+        });
+        let pace = if let Some(old) = continuing {
+            old.pace
+        } else if start.paint.closed == 255
             && target.collapsed
             && start.active == target.active
-            && h(start.content) != h(target.content)
+            && (h(start.content) != h(target.content)
+                || start.paint.peek.is_empty() != target.paint.peek.is_empty())
         {
+            // Two clicks before the next sample restore the semantic fold
+            // state, but a visible preview still has its own distance to travel.
             if h(start.content) == 0 && target.content.bottom <= target.grip.top {
                 start.content.top = start.grip.top;
                 start.content.bottom = start.grip.top;
             }
             Pace::Peek
+        } else if start.collapsed != target.collapsed || start.paint.closed != target.paint.closed {
+            Pace::Fold
         } else if start.active != target.active || !start.paint.slots.is_empty() {
             Pace::Page
         } else if hover
@@ -391,19 +414,41 @@ impl Motion {
             Pace::Standard
         };
         let ms = target.style.duration_ms as u64;
+        // For a short return, keep the acceleration scale (distance/time²)
+        // of a full stroke instead of squeezing the whole spring into a tick.
+        let partial = |ms: u64, distance: i32, full: i32| {
+            (ms as f64 * (f64::from(distance) / f64::from(full.max(1))).sqrt()).round() as u64
+        };
         let duration = match pace {
             _ if coast.is_some() || start.paint.transfer.is_some() => ms,
-            Pace::Lens => ms / 3,
-            Pace::Peek => ms * 3 / 4,
-            Pace::Fold => ms * u64::from(start.paint.closed.abs_diff(target.paint.closed)) / 255,
-            Pace::Standard if hover => ms / 2,
+            Pace::Lens => hover_ms.unwrap_or(ms / 3),
+            Pace::Peek => {
+                let (from, to) = (h(start.content), h(target.content));
+                let full = previous
+                    .filter(|m| m.pace == Pace::Peek)
+                    .map_or(0, |m| h(m.target.content))
+                    .max(from.max(to));
+                partial(ms * 3 / 4, (from - to).abs(), full)
+            }
+            Pace::Fold => partial(
+                ms,
+                start.paint.closed.abs_diff(target.paint.closed).into(),
+                255,
+            ),
+            Pace::Standard if hover => hover_ms.unwrap_or(ms / 2),
             _ => ms,
         };
         let duration = Duration::from_millis(duration.max(1));
-        let spring = if coast.is_some() {
-            Some(Spring::new(6.4, 0.))
+        let (spring, elapsed, duration) = if let Some(m) = continuing {
+            let phase = m.elapsed.as_secs_f64() / m.duration.as_secs_f64();
+            (m.spring.map(|s| s.remaining(phase)), m.elapsed, m.duration)
         } else {
-            Spring::retarget(pace, previous, &start, &target, duration)
+            let spring = if coast.is_some() {
+                Some(Spring::new(6.4, 0.))
+            } else {
+                Spring::retarget(pace, previous, &start, &target, duration)
+            };
+            (spring, Duration::ZERO, duration)
         };
         if start.tabs.is_empty() {
             start.tabs = std::mem::take(&mut start.paint.tabs);
@@ -446,7 +491,7 @@ impl Motion {
             pace,
             spring,
             coast,
-            elapsed: Duration::ZERO,
+            elapsed,
             duration,
         }
     }
@@ -632,7 +677,26 @@ impl Board {
         work: Rect,
     ) -> PanelFrame {
         let id = target.id;
-        if immediate || !self.animate || target.style.duration_ms == 0 {
+        // Hover can run without structural transitions and vice versa.
+        // A reveal, page change or layout edit is not a hover retarget.
+        let hover_ms = (target.style.hover_ms >= 0
+            && release.is_none()
+            && !self.dropping
+            && old.as_ref().is_some_and(|f| {
+                f.active == target.active
+                    && f.style == target.style
+                    && f.bounds == target.bounds
+                    && f.content == target.content
+                    && f.paint.closed == target.paint.closed
+                    && f.paint.slots.is_empty()
+                    && f.paint.transfer.is_none()
+                    && f.slots
+                        .iter()
+                        .map(|s| (s.id, s.bounds))
+                        .eq(target.slots.iter().map(|s| (s.id, s.bounds)))
+            }))
+        .then_some(target.style.hover_ms as u64);
+        if immediate || !self.animate || hover_ms.unwrap_or(target.style.duration_ms as u64) == 0 {
             self.motion.remove(&id);
             return target;
         }
@@ -662,7 +726,13 @@ impl Board {
         if !launch && previous.is_some_and(|m| m.target == target) {
             return old.unwrap_or(target);
         }
-        let m = Motion::begin(old, target, &self.bindings, previous, coast);
+        let m = Motion::begin(old, target, &self.bindings, previous, coast, hover_ms);
+        // Two clicks can cancel before even one display sample. The live
+        // viewport is back in place; don't wake up to repaint identical pixels.
+        if !launch && matches!(m.pace, Pace::Fold | Pace::Peek) && m.next == m.target {
+            self.motion.remove(&id);
+            return m.target;
+        }
         let frame = m.next.clone();
         self.motion.insert(id, m);
         frame

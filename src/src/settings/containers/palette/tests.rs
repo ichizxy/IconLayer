@@ -11,7 +11,7 @@ mod trigger;
 
 fn manual(d: &Dialog, enabled: bool) {
     d.motion.test_clock(enabled, true);
-    d.palette.enabled.set(enabled);
+    d.animate.set(enabled);
     d.look.borrow_mut().contrast = false;
     d.palette.now.set(Some(Instant::now()));
 }
@@ -128,7 +128,8 @@ fn design_session(owner: HWND, design: Design) -> AppResult<()> {
     }
     for (page, suffix) in [
         (PAGE + 2, "icons"),
-        (LAST_PAGE, "motion"),
+        (PAGE + 3, "motion"),
+        (LAST_PAGE, "behavior"),
         (PAGE + 1, "appearance"),
     ] {
         send(d.child(page), BM_CLICK, 0, 0);
@@ -210,7 +211,7 @@ fn design_session(owner: HWND, design: Design) -> AppResult<()> {
         d.widget(PAGE).unwrap().area.right,
         d.widget(PAGE + 1).unwrap().area.left
     );
-    send(d.child(LAST_PAGE), BM_CLICK, 0, 0);
+    send(d.child(PAGE + 3), BM_CLICK, 0, 0);
     write(d.child(DURATION), "0")?;
     send(d.child(PAGE + 1), BM_CLICK, 0, 0);
     assert!(!d.motion.running());
@@ -566,7 +567,7 @@ fn palette_live_clock() -> AppResult<()> {
         let (w, id) = fixture()?;
         let d = open(owner, &w, id, false)?;
         d.motion.test_clock(true, false);
-        d.palette.enabled.set(true);
+        d.animate.set(true);
         d.look.borrow_mut().contrast = false;
         click(&d, TRIGGER);
         let deadline = Instant::now() + Duration::from_secs(3);

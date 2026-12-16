@@ -4,10 +4,43 @@ use crate::shelf::{Edge, Layout, Placement};
 const HEADER_HEIGHT: i32 = 48;
 
 #[test]
+fn live_sample_keeps_every_native_control_and_focus_ring_clear() {
+    for design in Design::ALL {
+        for dpi in [96, 120, 144, 192] {
+            for width in [390, 560, 672] {
+                for height in (390..=710).step_by(5) {
+                    let fit = Metrics::fit(
+                        design,
+                        dpi,
+                        width * dpi / 96,
+                        height * dpi / 96,
+                        HEADER_HEIGHT,
+                    );
+                    let form = fit.project();
+                    for page in PAGE..=LAST_PAGE {
+                        let Some(sample) = form.sample(page) else {
+                            assert!(height < 610, "{fit:?} {page}");
+                            assert!(height < 450 || page < PAGE + 3, "{fit:?} {page}");
+                            continue;
+                        };
+                        assert!(sample.bottom - sample.top >= fit.px(68) - 1);
+                        assert!(sample.top >= fit.px(fit.tabs()));
+                        assert!(sample.bottom < fit.px(fit.footer()));
+                        for c in form.widgets().iter().filter(|c| c.visible(page)) {
+                            assert!(!sample.overlaps(c.focus), "{fit:?} {sample:?} {c:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn identities_and_tab_order_are_independent_of_presentation() {
     // Public child IDs in the original native creation order, excluding
     // static labels. A new geometry must never change the keyboard order.
-    let pages: [&[i32]; 4] = [
+    let pages: [&[i32]; 5] = [
         &[
             20, 30, 31, 32, 33, 35, 36, 40, 41, 50, 51, 52, 53, 54, 60, 61, 62, 63,
         ],
@@ -18,7 +51,8 @@ fn identities_and_tab_order_are_independent_of_presentation() {
         &[
             130, 131, 132, 133, 340, 140, 341, 141, 342, 142, 145, 146, 147, 344, 144,
         ],
-        &[350, 150, 351, 151, 152, 153, 354, 154],
+        &[350, 150, 355, 155, 356, 156, 360, 160, 351, 151],
+        &[357, 157, 358, 158, 359, 159, 152, 153, 354, 154],
     ];
     for design in Design::ALL {
         for (dpi, w, h) in [
@@ -42,7 +76,7 @@ fn identities_and_tab_order_are_independent_of_presentation() {
                     .collect();
                 assert_eq!(
                     order,
-                    [&[10, 11, 12, 13], *expected, &[3, 4, 1, 2]].concat()
+                    [&[10, 11, 12, 13, 14], *expected, &[3, 4, 1, 2]].concat()
                 );
                 for (i, c) in widgets.iter().enumerate() {
                     assert_eq!(c.focus.intersection(c.area), Some(c.area), "{m:?} {c:?}");

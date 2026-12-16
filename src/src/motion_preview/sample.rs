@@ -98,7 +98,7 @@ pub(crate) fn desktop(
     Ok(desktop)
 }
 
-pub(super) struct Stage {
+pub(crate) struct Stage {
     pub desktop: Desktop,
     pub canvas: Canvas,
     pub dpi: u32,

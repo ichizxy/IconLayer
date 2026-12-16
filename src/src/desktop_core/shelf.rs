@@ -86,10 +86,18 @@ pub struct Style {
     pub border: i32,
     /// Additional hover scale in percent.
     pub zoom: i32,
-    /// Zero disables animation.
+    /// Structural transitions. Zero disables these and their inherited timings.
     pub duration_ms: i32,
     pub auto_collapse: bool,
     pub delay_ms: i32,
+    /// Zero radius and negative lift/times follow the current theme or host.
+    pub lens_radius: i32,
+    pub lens_lift: i32,
+    pub wheel_distance: i32,
+    pub scroll_ms: i32,
+    /// Auto-scroll while dragging, in rows per second. Zero disables it.
+    pub edge_speed: i32,
+    pub hover_ms: i32,
 }
 
 impl Style {
@@ -117,6 +125,12 @@ impl Style {
             duration_ms: 200,
             auto_collapse: false,
             delay_ms: 650,
+            lens_radius: 0,
+            lens_lift: -1,
+            wheel_distance: 44,
+            scroll_ms: -1,
+            edge_speed: 4,
+            hover_ms: -1,
         }
     }
 
@@ -135,6 +149,12 @@ impl Style {
             && Zoom.accepts(self.zoom)
             && DurationMs.accepts(self.duration_ms)
             && DelayMs.accepts(self.delay_ms)
+            && LensRadius.accepts(self.lens_radius)
+            && LensLift.accepts(self.lens_lift)
+            && WheelDistance.accepts(self.wheel_distance)
+            && ScrollMs.accepts(self.scroll_ms)
+            && EdgeSpeed.accepts(self.edge_speed)
+            && HoverMs.accepts(self.hover_ms)
     }
 }
 

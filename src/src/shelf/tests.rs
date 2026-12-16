@@ -74,6 +74,12 @@ fn store_distinguishes_first_run_cancel_empty_and_conflict() -> AppResult<()> {
     let dir = root.join("IconLayer");
     assert!(writer.record().is_none() && !dir.exists());
     let (mut ws, p, t) = start();
+    ws.panel_mut(p).unwrap().style.wheel_distance = 400;
+    ws.convert(p, Layout::Dock)?;
+    let dock = &mut ws.panel_mut(p).unwrap().style;
+    dock.wheel_distance = 1;
+    dock.lens_lift = 120;
+    dock.scroll_ms = 0;
     writer.save(&ws)?;
     let prefs = dir.join("settings.txt");
     let layout = dir.join("layout-a.bin");

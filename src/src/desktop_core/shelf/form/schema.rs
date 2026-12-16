@@ -46,6 +46,12 @@ pub mod ids {
     pub const COLLAPSED: i32 = 152;
     pub const AUTO: i32 = 153;
     pub const DELAY: i32 = 154;
+    pub const LENS_RADIUS: i32 = 155;
+    pub const LENS_LIFT: i32 = 156;
+    pub const WHEEL: i32 = 157;
+    pub const SCROLL: i32 = 158;
+    pub const EDGE_SPEED: i32 = 159;
+    pub const HOVER: i32 = 160;
     pub const TRACK: i32 = 200;
     pub const ALPHA_TRACK: i32 = ALPHA + TRACK;
     pub const LABEL: i32 = 400;
@@ -141,8 +147,8 @@ pub(super) const PAGES: &[Page] = &[
             row(2, ALPHA, "透明度 %", Number(NumberField::Transparency)),
             row(3, TINT, "底色", Color(ColorField::Tint)),
             row(4, ACCENT, "强调色", Color(ColorField::Accent)),
-            row(5, RADIUS, "圆角", Number(NumberField::Radius)),
-            row(6, BORDER, "描边", Number(NumberField::Border)),
+            row(5, RADIUS, "圆角 DIP", Number(NumberField::Radius)),
+            row(6, BORDER, "描边 DIP", Number(NumberField::Border)),
         ],
     },
     Page {
@@ -153,24 +159,46 @@ pub(super) const PAGES: &[Page] = &[
             row(
                 1,
                 HEAD_SIZE,
-                "标题栏高度",
+                "标题高度 DIP",
                 Number(NumberField::HeaderHeight),
             ),
-            row(2, ICON, "图标尺寸", Number(NumberField::IconSize)),
-            row(3, GAP, "图标间距", Number(NumberField::Gap)),
+            row(2, ICON, "图标尺寸 DIP", Number(NumberField::IconSize)),
+            row(3, GAP, "图标间距 DIP", Number(NumberField::Gap)),
             row(4, LABELS, "图标名称", LABEL_MODES),
-            row(5, FONT, "文字大小", Number(NumberField::FontSize)),
+            row(5, FONT, "文字大小 DIP", Number(NumberField::FontSize)),
         ],
     },
     Page {
         label: "动效",
-        split: 2,
+        split: 3,
         rows: &[
             row(0, ZOOM, "悬停放大 %", Number(NumberField::Zoom)),
-            row(1, DURATION, "时长 (毫秒)", Number(NumberField::DurationMs)),
-            row(2, COLLAPSED, "折叠", Toggle(Choice::Collapse)),
-            row(3, AUTO, "自动收起", Toggle(Choice::AutoCollapse)),
-            row(4, DELAY, "延迟 (毫秒)", Number(NumberField::DelayMs)),
+            row(
+                1,
+                LENS_RADIUS,
+                "放大半径 DIP",
+                Number(NumberField::LensRadius),
+            ),
+            row(2, LENS_LIFT, "抬升高度 DIP", Number(NumberField::LensLift)),
+            row(3, HOVER, "悬停时长 ms", Number(NumberField::HoverMs)),
+            row(4, DURATION, "过渡时长 ms", Number(NumberField::DurationMs)),
+        ],
+    },
+    Page {
+        label: "行为",
+        split: 3,
+        rows: &[
+            row(0, WHEEL, "滚轮步长 DIP", Number(NumberField::WheelDistance)),
+            row(1, SCROLL, "滚动时长 ms", Number(NumberField::ScrollMs)),
+            row(
+                2,
+                EDGE_SPEED,
+                "边缘滚动 行/秒",
+                Number(NumberField::EdgeSpeed),
+            ),
+            row(3, COLLAPSED, "折叠", Toggle(Choice::Collapse)),
+            row(4, AUTO, "自动收起", Toggle(Choice::AutoCollapse)),
+            row(5, DELAY, "收起延迟 ms", Number(NumberField::DelayMs)),
         ],
     },
 ];
