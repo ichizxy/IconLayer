@@ -19,7 +19,10 @@ fn private_filtered_move_reveals_the_destination_and_keeps_the_caret() -> AppRes
     edit_session(|owner| {
         let d = dialog(
             owner,
-            &Preferences::default(),
+            &Preferences {
+                menu_organization: true,
+                ..Default::default()
+            },
             layout::rect(0, 0, 1440, 1000),
         )?;
         let tree = child(d.hwnd, TREE);
@@ -120,7 +123,10 @@ fn private_collect_native_leaf() -> AppResult<()> {
         leaf.origin = MenuOrigin::Leaf(vec!["archive".into()]);
         let d = super::super::open(
             owner,
-            &Preferences::default(),
+            &Preferences {
+                menu_organization: true,
+                ..Default::default()
+            },
             Directory {
                 initial: Some(Folder),
                 entries: vec![
@@ -171,7 +177,13 @@ fn private_collect_native_leaf() -> AppResult<()> {
         assert_eq!(parent(&d, "unpack"), handle(&d, "archive"));
         assert_eq!(send(tree, TVM_GETCOUNT, 0, 0), 4);
         click(ctrl(SAVE));
-        assert_eq!(d.run(owner)?, Some(Preferences::default()));
+        assert_eq!(
+            d.run(owner)?,
+            Some(Preferences {
+                menu_organization: true,
+                ..Default::default()
+            })
+        );
         println!(
             "leaf: drag in/back, toggle, Move to in/back, move out, reset; fixed sibling retained"
         );
@@ -390,7 +402,10 @@ fn choose(d: &Dialog, id: i32, keys: &[VIRTUAL_KEY]) {
 
 fn organize(owner: HWND) -> AppResult<()> {
     let work = layout::rect(0, 0, 1440, 1000);
-    let current = Preferences::default();
+    let current = Preferences {
+        menu_organization: true,
+        ..Default::default()
+    };
     let d = dialog(owner, &current, work)?;
     let ctrl = |id| child(d.hwnd, id);
     let tree = ctrl(TREE);

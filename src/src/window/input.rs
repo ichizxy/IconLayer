@@ -12,6 +12,16 @@ use crate::{
 };
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
 
+// Alt+right-click reaches the existing management group without injecting
+// anything into a Shell-owned menu. Never reroute preview or keyboard popups.
+fn popup_mode(mode: menu::Mode, daily: bool, alt_click: bool, organized: bool) -> menu::Mode {
+    if daily && alt_click && !organized && mode == menu::Mode::Native {
+        menu::Mode::Builtin
+    } else {
+        mode
+    }
+}
+
 fn mods() -> Mods {
     unsafe {
         Mods {
@@ -108,7 +118,12 @@ impl Surface {
                 layer: preview.1,
                 at,
                 keys,
-                mode: self.settings.mode(),
+                mode: popup_mode(
+                    self.settings.menu_mode(),
+                    preview.1 && self.files.live() && !crate::check::isolated(),
+                    pos.is_some() && unsafe { GetKeyState(VK_MENU.0 as i32) } < 0,
+                    self.settings.menu_organization_enabled(),
+                ),
             };
             self.redraw();
             let arrangement = menu::Arrangement::read(&self.state.borrow().desktop);
@@ -817,4 +832,22 @@ fn review_layout_drag_in_private_window() -> AppResult<()> {
         );
         app.check_error()
     })
+}
+
+#[test]
+fn only_alt_click_on_the_daily_unorganized_native_menu_uses_management() {
+    for mode in menu::Mode::ALL {
+        for daily in [false, true] {
+            for alt_click in [false, true] {
+                for organized in [false, true] {
+                    let actual = popup_mode(mode, daily, alt_click, organized);
+                    if mode == menu::Mode::Native && daily && alt_click && !organized {
+                        assert_eq!(actual, menu::Mode::Builtin);
+                    } else {
+                        assert_eq!(actual, mode);
+                    }
+                }
+            }
+        }
+    }
 }

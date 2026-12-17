@@ -60,7 +60,9 @@ const PROBE_ACTIONS: [(u32, Action); 4] = [
     binding(VISIBLE),
 ];
 
+#[derive(Default)]
 pub(crate) struct Arrangement {
+    pub(super) current: View,
     pub(super) entries: Vec<OptionRow>,
     pub(super) undo: bool,
     pub(super) redo: bool,
@@ -68,13 +70,14 @@ pub(crate) struct Arrangement {
 
 impl Arrangement {
     pub(crate) fn read(desktop: &Desktop) -> Self {
+        let current = desktop.view();
         let View {
             size,
             auto,
             grid,
             visible,
             sort,
-        } = desktop.view();
+        } = current;
         let entries = rows()
             .map(|spec @ (id, title, option)| OptionRow {
                 id,
@@ -82,7 +85,7 @@ impl Arrangement {
                 action: binding(spec).1,
                 split: matches!(option, L::Size(IconSize::Large) | L::Auto | L::Reset),
                 checked: match option {
-                    L::Sort(by) => sort == Some(by),
+                    L::Sort(by) => sort.map(Sort::default_order) == Some(by),
                     L::Size(icon) => size == icon,
                     L::Auto => auto,
                     L::Grid => grid,
@@ -93,6 +96,7 @@ impl Arrangement {
             })
             .collect();
         Self {
+            current,
             entries,
             undo: desktop.can_apply(L::Undo),
             redo: desktop.can_apply(L::Redo),
@@ -211,6 +215,56 @@ impl Tree {
         let i = self.unique(id)?;
         require(i.leaf() && i.enabled)?;
         Ok(i)
+    }
+}
+
+// Read only existing handles. Never send initialization messages to a
+// branch just to prove a command from a different branch.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Lineage {
+    pub parent: HMENU,
+    pub id: u32,
+    ancestors: Vec<(HMENU, u32)>,
+}
+
+impl Lineage {
+    pub fn branch(&self) -> Option<u32> {
+        self.ancestors.last().map(|&(_, id)| id)
+    }
+
+    fn read(tree: &Tree, root: HMENU, parent: HMENU, id: u32) -> AppResult<Self> {
+        let mut next = parent;
+        let mut ancestors = Vec::new();
+        while next != root {
+            let item = tree
+                .items
+                .iter()
+                .find(|i| i.child == next && i.enabled)
+                .ok_or("菜单父项已失效")?;
+            ancestors.push((next, item.id));
+            next = item.parent;
+        }
+        Ok(Self {
+            parent,
+            id,
+            ancestors,
+        })
+    }
+
+    pub fn current(root: HMENU, id: u32) -> AppResult<Self> {
+        let tree = Tree::read(root)?;
+        let item = tree.available(id)?;
+        Self::read(&tree, root, item.parent, id)
+    }
+
+    pub fn verify(&self, root: HMENU, withdrawn: bool) -> AppResult<()> {
+        let tree = Tree::read(root)?;
+        if tree.items.iter().any(|i| i.id == self.id) {
+            require(tree.available(self.id)?.parent == self.parent)?;
+        } else {
+            require(withdrawn && self.parent != root)?;
+        }
+        require(&Self::read(&tree, root, self.parent, self.id)? == self)
     }
 }
 

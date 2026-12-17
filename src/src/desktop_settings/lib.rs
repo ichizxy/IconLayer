@@ -11,7 +11,7 @@ pub mod organization;
 pub mod tree;
 
 pub use icon_kernel::command::IconSize;
-pub use mode::{ColorScheme, Mode};
+pub use mode::{ColorScheme, MenuRenderer, Mode};
 pub use organization::{MenuNode, Organization};
 use std::collections::BTreeSet;
 pub use ui_core::{Design, Theme, text::LabelFont};
@@ -80,6 +80,8 @@ pub enum MenuOrigin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preferences {
     pub mode: Mode,
+    pub menu_renderer: MenuRenderer,
+    pub menu_organization: bool,
     pub wallpaper_blur: bool,
     pub size: Option<IconSize>,
     pub label_style: LabelStyle,
@@ -95,6 +97,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             mode: Mode::Builtin,
+            menu_renderer: MenuRenderer::Native,
+            menu_organization: false,
             wallpaper_blur: false,
             size: None,
             label_style: LabelStyle::Native,
@@ -126,6 +130,12 @@ impl Preferences {
         let mut next = self.clone();
         if self.mode == current.mode {
             next.mode = saved.mode;
+        }
+        if self.menu_renderer == current.menu_renderer {
+            next.menu_renderer = saved.menu_renderer;
+        }
+        if self.menu_organization == current.menu_organization {
+            next.menu_organization = saved.menu_organization;
         }
         if self.size == current.size {
             next.size = saved.size;

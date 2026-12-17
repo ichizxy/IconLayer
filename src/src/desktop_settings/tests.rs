@@ -37,6 +37,8 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
         ] {
             let prefs = Preferences {
                 mode,
+                menu_renderer: MenuRenderer::Native,
+                menu_organization: false,
                 wallpaper_blur: size.is_some(),
                 size,
                 label_style: LabelStyle::Native,
@@ -63,7 +65,10 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
         .insert((MenuScope::File, r"C:\personal\private.txt".into()));
     assert!(codec::encode(&prefs).is_err());
     for corrupt in [
-        valid.replace("IconLayer 1", "IconLayer 2"),
+        valid.replace("IconLayer 2", "IconLayer 3"),
+        valid.replace("native off", "unknown off"),
+        valid.replace("native off", "native yes"),
+        valid.replace("native off", "native off\npopup custom on"),
         valid.replace("day", "unknown"),
         valid.replace("system", "tiny"),
         valid.replace("true", "yes"),
@@ -121,7 +126,7 @@ fn v1_label_overrides_are_independent_and_preserve_menu_rules() -> AppResult<()>
                 p.wallpaper_blur = false;
                 p.show_labels = true;
                 p.label_font = LabelFont::default();
-                assert_eq!(codec::encode(&p)?, v1);
+                assert_eq!(codec::encode(&p)?, migrated(&v1));
             }
         }
     }
@@ -142,7 +147,52 @@ fn existing_hidden_items_survive_style_changes_and_return_to_native() -> AppResu
     let mut reopened = codec::decode(&codec::encode(&prefs)?)?;
     assert_eq!(reopened, prefs);
     reopened.label_style = LabelStyle::Native;
-    assert_eq!(codec::encode(&reopened)?, v1);
+    assert_eq!(codec::encode(&reopened)?, migrated(&v1));
+    Ok(())
+}
+
+fn migrated(old: &str) -> String {
+    let renderer = if old.contains("\nmode native\n") {
+        "native"
+    } else {
+        "custom"
+    };
+    let organize = if old.contains("\nhide ") || old.contains("\nmenu ") {
+        "on"
+    } else {
+        "off"
+    };
+    old.replace("IconLayer 1", "IconLayer 2")
+        .replace("\nsize ", &format!("\npopup {renderer} {organize}\nsize "))
+}
+
+#[test]
+fn popup_choices_roundtrip_independently_from_rules_and_theme() -> AppResult<()> {
+    let hide = format!("hide file {KEY}\n");
+    let tree = format!("menu file\n{KEY}\nend\n");
+    for mode in Mode::ALL {
+        for commands in ["", &hide, &tree, &format!("{hide}{tree}")] {
+            let source = format!("{}{commands}", V1.replace("day", mode.id()));
+            let mut prefs = codec::decode(&source)?;
+            assert_eq!(codec::encode(&prefs)?, migrated(&source));
+            assert_eq!(prefs.menu_organization, !commands.is_empty());
+            assert_eq!(prefs.menu_renderer.resolve(mode, false), mode);
+            for renderer in [MenuRenderer::Native, MenuRenderer::Custom] {
+                for enabled in [false, true] {
+                    prefs.menu_renderer = renderer;
+                    prefs.menu_organization = enabled;
+                    assert_eq!(codec::decode(&codec::encode(&prefs)?)?, prefs);
+                    for dark in [false, true] {
+                        let effective = prefs.menu_renderer.resolve(mode, dark);
+                        assert_eq!(effective == Mode::Native, renderer == MenuRenderer::Native);
+                        if renderer == MenuRenderer::Custom {
+                            assert_eq!(effective.design().dark(dark), mode.design().dark(dark));
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -171,7 +221,7 @@ fn legacy_pickers_are_read_only_and_never_override_mode() -> AppResult<()> {
                 let old = format!("{base}{material}{design}{rest}");
                 let read = codec::decode(&old)?;
                 assert_eq!(read.mode, mode);
-                assert_eq!(codec::encode(&read)?, current);
+                assert_eq!(codec::encode(&read)?, migrated(&current));
             }
         }
     }
@@ -182,8 +232,16 @@ fn legacy_pickers_are_read_only_and_never_override_mode() -> AppResult<()> {
 fn first_run_uses_v1_mode_and_cli_aliases_are_not_file_ids() -> AppResult<()> {
     let initial = Preferences::initial(None, true);
     let legacy = codec::decode(V1)?;
-    assert_eq!(legacy, initial);
-    assert_eq!(codec::encode(&legacy)?.as_bytes(), V1.as_bytes());
+    assert_eq!(initial.menu_renderer, MenuRenderer::Native);
+    assert!(!initial.menu_organization);
+    assert_eq!(
+        legacy,
+        Preferences {
+            menu_renderer: MenuRenderer::Custom,
+            ..initial
+        }
+    );
+    assert_eq!(codec::encode(&legacy)?, migrated(V1));
     assert_eq!(codec::decode(&V1.replace('\n', "\r\n"))?, legacy);
     assert_eq!(codec::decode(V1.trim_end())?, legacy);
     for alias in ["builtin", "custom", "beautified", "DAY", "day ", " day"] {
@@ -207,7 +265,7 @@ fn inclusive_capacity_counts_utf8_bytes_in_both_directions() -> AppResult<()> {
     // Fill a valid v1 record exactly. The remaining bytes are a multibyte face
     // name, so one more ASCII byte still fits the UTF-16 face-name limit.
     let header = format!("{V1}font \n");
-    let available = codec::LIMIT as usize - header.len();
+    let available = codec::V1_LIMIT as usize - header.len();
     let hide_len = format!("hide file {KEY}\n").len();
     let name = format!("中{}", "a".repeat(available % hide_len - "中".len()));
     let mut text = format!("{V1}font {name}\n");
@@ -216,7 +274,9 @@ fn inclusive_capacity_counts_utf8_bytes_in_both_directions() -> AppResult<()> {
     }
     assert_eq!(text.len(), 256 * 1024);
     let mut prefs = codec::decode(&text)?;
-    assert_eq!(codec::encode(&prefs)?.as_bytes(), text.as_bytes());
+    assert_eq!(codec::encode(&prefs)?, migrated(&text));
+    prefs.menu_organization = false;
+    assert_eq!(codec::encode(&prefs)?.len(), codec::LIMIT as usize);
     let oversized = text.replace(&name, &format!("{name}a"));
     assert_eq!(oversized.len(), text.len() + 1);
     assert!(oversized.chars().count() < text.len());
@@ -241,7 +301,7 @@ fn a_native_leaf_needs_a_distinct_bounded_route_inside_a_folder() -> AppResult<(
     };
     for depth in [1, 11] {
         let valid = record(depth);
-        assert_eq!(codec::encode(&codec::decode(&valid)?)?, valid);
+        assert_eq!(codec::encode(&codec::decode(&valid)?)?, migrated(&valid));
     }
     for invalid in [
         record(0),
@@ -316,9 +376,9 @@ fn history_split_keeps_placement_and_never_steals_an_existing_command() -> AppRe
         let expected = format!(
             "{V1}hide desktop {file}\nhide desktop {layout}\nmenu desktop\ng0001 历史\n{placed}\nend\n{sibling}end\n"
         );
-        assert_eq!(codec::encode(&prefs)?, expected);
+        assert_eq!(codec::encode(&prefs)?, migrated(&expected));
         prefs.split_history(keys());
-        assert_eq!(codec::encode(&prefs)?, expected);
+        assert_eq!(codec::encode(&prefs)?, migrated(&expected));
     }
     Ok(())
 }

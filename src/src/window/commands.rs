@@ -47,7 +47,21 @@ impl Surface {
         } else {
             Vec::new()
         };
-        self.dispatch(Request::bind(action, root, &items, revision), None)
+        let request = Request::bind(action, root, &items, revision);
+        // Only fresh key commands can take this route. A popup, drag or
+        // explicit app operation has already chosen its command owner.
+        if let Action::File(cmd @ (Command::Copy | Command::Cut | Command::Paste)) = action
+            && self.controls == Controls::Interactive
+            && self.trial.is_none()
+            && self.state.borrow().source.layer
+            && self.files.live()
+            && !crate::check::isolated()
+            && self.settings.menu_mode() == menu::Mode::Native
+            && !self.settings.menu_organization_enabled()
+        {
+            return self.shell_shortcut(request, cmd);
+        }
+        self.dispatch(request, None)
     }
 
     pub(super) fn refresh_cut(&self) {

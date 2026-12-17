@@ -159,6 +159,7 @@ fn private_designs() -> AppResult<()> {
         let draft = d.draft.borrow().clone();
         assert!(draft.label_font.points.is_some());
         click(h(MENUS));
+        click(h(ORGANIZE));
         let tree = h(TREE);
         unsafe { SetWindowTextW(h(SEARCH), w!("小图")) }.map_err(error)?;
         let first = send(tree, TVM_GETNEXTITEM, TVGN_ROOT as _, 0);
@@ -168,6 +169,7 @@ fn private_designs() -> AppResult<()> {
         send(tree, WM_KEYDOWN, VK_SPACE.0 as _, 0);
         send(tree, WM_KEYUP, VK_SPACE.0 as _, 0);
         let mut expected = draft;
+        expected.menu_organization = true;
         expected.hidden.insert((MenuScope::Desktop, "small".into()));
         for (id, mode) in [
             (NATIVE, Mode::Native),
@@ -358,6 +360,7 @@ fn private_design_layouts() -> AppResult<()> {
             }
             choose(Design::Day);
             click(ctrl(MENUS));
+            click(ctrl(ORGANIZE));
             let tree = ctrl(TREE);
             let root = send(tree, TVM_GETNEXTITEM, TVGN_ROOT as _, 0);
             send(tree, TVM_EXPAND, TVE_EXPAND.0 as _, root);

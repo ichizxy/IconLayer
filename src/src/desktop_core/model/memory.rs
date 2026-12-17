@@ -324,14 +324,19 @@ impl Desktop {
         order.sort_by(|&l, &r| {
             let (a, b) = (&self.items[l], &self.items[r]);
             match sort {
-                Sort::Name => std::cmp::Ordering::Equal,
-                Sort::Type => a.kind.cmp(&b.kind),
-                Sort::Size => (a.size.is_none(), a.size).cmp(&(b.size.is_none(), b.size)),
-                Sort::Modified => b.modified.cmp(&a.modified),
+                Sort::Name | Sort::NameDescending => std::cmp::Ordering::Equal,
+                Sort::Type | Sort::TypeDescending => a.kind.cmp(&b.kind),
+                Sort::Size | Sort::SizeDescending => {
+                    (a.size.is_none(), a.size).cmp(&(b.size.is_none(), b.size))
+                }
+                Sort::Modified | Sort::ModifiedAscending => b.modified.cmp(&a.modified),
             }
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.key.cmp(&b.key))
         });
+        if sort != sort.default_order() {
+            order.reverse();
+        }
         order
     }
 

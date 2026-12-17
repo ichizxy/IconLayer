@@ -6,7 +6,7 @@ use std::{ffi::OsString, os::windows::ffi::OsStringExt};
 use windows::{
     Win32::{
         Foundation::{E_INVALIDARG, HWND, POINT, S_FALSE},
-        System::{Com::*, Variant::VARIANT},
+        System::Com::*,
         UI::{
             Accessibility::{AccessibleObjectFromWindow, IAccessible},
             HiDpi::GetDpiForWindow,
@@ -37,17 +37,7 @@ fn error(what: &'static str) -> impl FnOnce(windows::core::Error) -> String {
 
 fn desktop() -> windows::core::Result<(HWND, IFolderView2)> {
     unsafe {
-        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
-        let desktop = windows.FindWindowSW(
-            &VARIANT::from(CSIDL_DESKTOP as i32),
-            &VARIANT::default(),
-            SWC_DESKTOP,
-            &mut 0,
-            SWFO_NEEDDISPATCH,
-        )?;
-        let services: IServiceProvider = desktop.cast()?;
-        let browser: IShellBrowser = services.QueryService(&SID_STopLevelBrowser)?;
-        let view = browser.QueryActiveShellView()?;
+        let view = super::desktop_view()?;
         let list = FindWindowExW(Some(view.GetWindow()?), None, w!("SysListView32"), None)?;
         Ok((list, view.cast()?))
     }

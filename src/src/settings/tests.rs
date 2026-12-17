@@ -126,6 +126,7 @@ fn settings_are_lazy_private_atomic_and_reopened_without_paths() -> AppResult<()
         badges: false,
         ..first.current()
     };
+    prefs.menu_organization = true;
     prefs.hidden.insert((item.scope, item.key.clone()));
     first.commit(prefs.clone())?;
     let disk = fs::read_to_string(&path).unwrap();
@@ -287,5 +288,96 @@ fn temporary_mode_and_fallback_size_never_leak_into_unrelated_saves() -> AppResu
         "{} CLI and fallback isolated; explicit edits persisted",
         crate::fixture::evidence(&root)
     );
+    Ok(())
+}
+
+#[test]
+fn popup_snapshot_gates_all_rules_and_survives_nested_edits() -> AppResult<()> {
+    use desktop_settings::MenuRenderer;
+    let session = Session::new(false, true);
+    let mut prefs = session.current();
+    for scope in MenuScope::ALL {
+        prefs.hidden.insert((scope, KEY.to_owned()));
+        prefs.create_folder(scope, &[KEY.to_owned()], None, "工具")?;
+    }
+    for renderer in [MenuRenderer::Native, MenuRenderer::Custom] {
+        prefs.menu_renderer = renderer;
+        prefs.menu_organization = true;
+        session.commit(prefs.clone())?;
+        assert_eq!(
+            session.menu_mode() == menu::Mode::Native,
+            renderer == MenuRenderer::Native
+        );
+        session.in_menu(|| -> AppResult<()> {
+            prefs.menu_organization = false;
+            session.commit(prefs.clone())?;
+            assert!(!session.menu_organization_enabled());
+            session.in_menu(|| {
+                assert!(!menu_organization_enabled());
+                for scope in MenuScope::ALL {
+                    assert!(!hidden(scope, KEY) && !organized(scope));
+                    assert!(arrangement(scope, &[KEY.into()]).is_none());
+                }
+            });
+            assert!(menu_organization_enabled());
+            for scope in MenuScope::ALL {
+                assert!(hidden(scope, KEY) && organized(scope));
+                assert!(arrangement(scope, &[KEY.into()]).is_some());
+            }
+            Ok(())
+        })?;
+        assert_eq!(session.current(), prefs);
+        assert!(!menu_organization_enabled());
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_is_lazy_recoverable_and_does_not_store_cli_overrides() -> AppResult<()> {
+    crate::check::isolate();
+    let root = crate::fixture::fresh_dir("settings-migrate")?;
+    let dir = root.join("IconLayer");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("settings.txt");
+    let backup = dir.join("settings-v1.txt");
+    let original = format!(
+        "IconLayer 1\r\nmode night\r\nsize small\r\nbadges false\r\ncheckboxes true\r\nhide file {KEY}\r\n"
+    );
+    fs::write(&path, &original).unwrap();
+    let open = || Session::fixture(root.clone());
+    let s = open();
+    let saved = s.current();
+    assert!(s.needs_migration() && saved.menu_organization);
+    assert_eq!(s.menu_mode(), menu::Mode::Custom);
+    s.in_menu(|| assert!(hidden(MenuScope::File, KEY)));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert!(!backup.exists());
+    s.start_menu(menu::mode::Overrides {
+        renderer: Some(desktop_settings::MenuRenderer::Native),
+        organize: Some(false),
+    });
+    assert_eq!(s.menu_mode(), menu::Mode::Native);
+    s.in_menu(|| assert!(!hidden(MenuScope::File, KEY)));
+    fs::write(&backup, "existing").unwrap();
+    assert!(s.commit(s.current()).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(fs::read_to_string(&backup).unwrap(), "existing");
+    fs::remove_file(&backup).unwrap();
+    s.commit(s.current())?;
+    assert!(!s.needs_migration());
+    assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+    assert_eq!(open().current(), saved);
+    s.commit(Preferences {
+        mode: menu::Mode::Builtin,
+        ..s.current()
+    })?;
+    assert_eq!(
+        open().current(),
+        Preferences {
+            mode: menu::Mode::Builtin,
+            ..saved
+        }
+    );
+    assert_eq!(s.menu_mode(), menu::Mode::Native);
     Ok(())
 }

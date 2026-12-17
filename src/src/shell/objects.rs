@@ -154,15 +154,22 @@ pub fn desktop_folder_menu(owner: HWND) -> AppResult<IContextMenu> {
 }
 
 pub fn desktop_background() -> windows::core::Result<IContextMenu> {
+    unsafe { desktop_view()?.GetItemObject(SVGIO_BACKGROUND) }
+}
+
+pub(crate) fn desktop_view() -> windows::core::Result<IShellView> {
     unsafe {
         let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
-        let empty = VARIANT::default();
-        let desktop =
-            windows.FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut 0, SWFO_NEEDDISPATCH)?;
+        let desktop = windows.FindWindowSW(
+            &VARIANT::from(CSIDL_DESKTOP as i32),
+            &VARIANT::default(),
+            SWC_DESKTOP,
+            &mut 0,
+            SWFO_NEEDDISPATCH,
+        )?;
         let services: IServiceProvider = desktop.cast()?;
         let browser: IShellBrowser = services.QueryService(&SID_STopLevelBrowser)?;
-        let view = browser.QueryActiveShellView()?;
-        view.GetItemObject(SVGIO_BACKGROUND)
+        browser.QueryActiveShellView()
     }
 }
 

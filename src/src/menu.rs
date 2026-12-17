@@ -7,7 +7,10 @@ mod files;
 mod layout;
 mod manager;
 mod mirror;
-mod mode;
+pub(crate) mod mode;
+mod original;
+mod shortcut;
+pub(crate) use shortcut::clipboard_verb;
 pub(crate) mod shortcuts;
 pub(crate) use catalog::{default_entries, history_keys};
 pub mod probe;
@@ -86,13 +89,39 @@ impl Provider {
 struct Routing {
     owner: HWND,
     provider: Provider,
-    group: manager::Group,
+    group: Option<manager::Group>,
+    original: Option<original::Selection>,
     layout: Option<Rc<layout::Layout>>,
     filter: RefCell<Option<catalog::Filter>>,
     failure: RefCell<Option<String>>,
 }
 thread_local! {
     static ROUTE: RefCell<Option<Rc<Routing>>> = const { RefCell::new(None) };
+}
+
+struct RestoreRoute(Option<Rc<Routing>>);
+
+impl Drop for RestoreRoute {
+    fn drop(&mut self) {
+        drop(ROUTE.replace(self.0.take()));
+    }
+}
+
+impl Routing {
+    fn track(self: &Rc<Self>, menu: HMENU, at: POINT) -> u32 {
+        let _restore = RestoreRoute(ROUTE.replace(Some(self.clone())));
+        unsafe {
+            TrackPopupMenuEx(
+                menu,
+                (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+                at.x,
+                at.y,
+                self.owner,
+                None,
+            )
+        }
+        .0 as u32
+    }
 }
 
 pub fn forward(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
@@ -104,15 +133,14 @@ pub fn forward(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         if crate::check::isolated() {
             probe::integration::selected(owner, w, l);
         }
-        ROUTE.with_borrow(|route| {
-            if let Some(layout) = route
-                .as_ref()
-                .filter(|r| r.owner == owner)
-                .and_then(|r| r.layout.as_ref())
-            {
+        if let Some(route) = ROUTE.with_borrow(Clone::clone).filter(|r| r.owner == owner) {
+            if let Some(layout) = &route.layout {
                 layout.selected(w, l);
             }
-        });
+            if let Some(selection) = &route.original {
+                selection.selected(w, l);
+            }
+        }
     }
     if !matches!(
         msg,
@@ -126,20 +154,22 @@ pub fn forward(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         .with_borrow(Clone::clone)
         .filter(|r| r.owner == owner)?;
     let ours = |h: usize| {
-        active
-            .group
-            .shelf
-            .is_some_and(|(menu, _)| menu.0 as usize == h)
-            || h == active.group.menu.0 as usize
-            || active
-                .layout
-                .as_ref()
-                .is_some_and(|a| a.arrange.0 as usize == h)
+        active.group.is_some_and(|g| {
+            g.shelf.is_some_and(|(menu, _)| menu.0 as usize == h) || h == g.menu.0 as usize
+        }) || active
+            .layout
+            .as_ref()
+            .is_some_and(|a| a.arrange.0 as usize == h)
     };
     if (matches!(msg, WM_INITMENUPOPUP | WM_UNINITMENUPOPUP) && ours(w.0))
         || (msg == WM_MENUCHAR && ours(l.0 as usize))
     {
         return None;
+    }
+    if msg == WM_UNINITMENUPOPUP
+        && let Some(selection) = &active.original
+    {
+        selection.closing(HMENU(w.0 as _));
     }
     let result = active.provider.message(msg, w, l);
     if msg == WM_INITMENUPOPUP
@@ -175,6 +205,8 @@ struct Native {
     empty: Option<catalog::EmptyBin>,
     layout: Option<Rc<layout::Layout>>,
     context: IContextMenu,
+    // Drop the popup and provider before destroying their in-process view.
+    desktop: Option<original::Desktop>,
     preview: Option<HWND>,
     count: u32,
     flags: u32,
@@ -276,12 +308,23 @@ impl Native {
         Ok(native)
     }
     fn query(req: &Request<'_>, context: IContextMenu) -> AppResult<Self> {
+        Self::query_with_rename(req, context, false)
+    }
+    fn query_with_rename(
+        req: &Request<'_>,
+        context: IContextMenu,
+        rename: bool,
+    ) -> AppResult<Self> {
         let popup = Popup(unsafe { CreatePopupMenu() }.map_err(error)?);
+
         let mut flags = if req.items.is_empty() {
             CMF_NORMAL
         } else {
             CMF_ITEMMENU
         };
+        if rename && req.items.len() == 1 {
+            flags |= CMF_CANRENAME;
+        }
         if req.keys.shift {
             flags |= CMF_EXTENDEDVERBS;
         }
@@ -296,6 +339,7 @@ impl Native {
             empty: None,
             layout: None,
             context,
+            desktop: None,
             preview: None,
             count,
             flags,
@@ -355,7 +399,8 @@ impl Native {
         let route = Rc::new(Routing {
             owner,
             provider: Provider::new(&self.context),
-            group,
+            group: Some(group),
+            original: None,
             layout: self.layout.clone(),
             filter: RefCell::new(filter),
             failure: RefCell::default(),
@@ -376,19 +421,7 @@ impl Native {
                 self.layout.as_ref().map_or(&[][..], |l| l.actions()),
             )?;
         }
-        let previous = ROUTE.replace(Some(route.clone()));
-        let id = unsafe {
-            TrackPopupMenuEx(
-                self.popup.0,
-                (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
-                req.at.x,
-                req.at.y,
-                owner,
-                None,
-            )
-        }
-        .0 as u32;
-        drop(ROUTE.replace(previous));
+        let id = route.track(self.popup.0, req.at);
         probe::finish(owner, id)?;
         if req.items.is_empty()
             && crate::check::isolated()
@@ -450,6 +483,10 @@ impl Native {
 
 #[derive(Default)]
 struct Report {
+    original: bool,
+    organize: bool,
+    dispatch_owner: &'static str,
+    stage: &'static str,
     source: &'static str,
     source_reason: &'static str,
     fallback: bool,
@@ -505,6 +542,9 @@ impl Request<'_> {
     ) -> AppResult<()> {
         crate::settings::menu_scope(catalog::scope(self.items));
         let mut report = Report {
+            organize: crate::settings::menu_organization_enabled(),
+            dispatch_owner: "none",
+            stage: "host",
             source: "none",
             source_reason: "none",
             provider: "none",
@@ -528,8 +568,18 @@ impl Request<'_> {
         let status = if result.is_ok() { "pass" } else { "fail" };
         let outcome = report.outcome(result.is_ok());
         let requested = self.mode.name();
+        let renderer = if report.provider == "system_classic" {
+            "native"
+        } else {
+            report.provider
+        };
+        let rejected = if result.is_err() {
+            report.stage
+        } else {
+            "none"
+        };
         println!(
-            r#"{{"mode":"{requested}","requested":"{}","provider":"{}","context":"{context}","source":"{}","fallback":{},"source_reason":"{}","extended":{},"reason":"{}","rows":{},"command":"{}","commands":{},"status":"{status}","outcome":"{outcome}","evidence":"{evidence}"}}"#,
+            r#"{{"mode":"{requested}","requested":"{}","provider":"{}","context":"{context}","source":"{}","fallback":{},"source_reason":"{}","extended":{},"reason":"{}","rows":{},"command":"{}","commands":{},"status":"{status}","outcome":"{outcome}","evidence":"{evidence}","renderer":"{renderer}","organize":{},"original":{},"dispatch_owner":"{}","refusal_stage":"{rejected}"}}"#,
             self.mode.name(),
             report.provider,
             report.source,
@@ -539,7 +589,10 @@ impl Request<'_> {
             report.reason,
             report.rows,
             report.command,
-            report.count
+            report.count,
+            report.organize,
+            report.original,
+            report.dispatch_owner
         );
         result
     }
@@ -648,6 +701,21 @@ impl Request<'_> {
         }
     }
 
+    // Explicit navigation bypasses organization and renderer preferences,
+    // never the desktop authority check.
+    fn use_original(
+        &self,
+        live: bool,
+        isolated: bool,
+        organize: bool,
+        explicit: bool,
+    ) -> AppResult<bool> {
+        if self.layer && (!live || isolated) {
+            return Err("受限窗口不能访问真实桌面菜单".into());
+        }
+        Ok(self.layer && (explicit || (self.mode == Mode::Native && !organize)))
+    }
+
     fn dispatch(
         &self,
         host: Host<'_>,
@@ -675,6 +743,7 @@ impl Request<'_> {
                 return Err("离线命令不支持文件操作".into());
             };
             report.command = choice.tag();
+            report.dispatch_owner = "host";
             report.count = 1;
             execute(action, self.dir)?;
             return Ok(());
@@ -690,6 +759,26 @@ impl Request<'_> {
         } else {
             Some(self.dir.lock_directory()?)
         };
+        let organize = report.organize;
+        let original = |explicit| {
+            self.use_original(
+                operations.live(),
+                crate::check::isolated(),
+                organize,
+                explicit,
+            )
+        };
+        if original(false)? {
+            return self.original(
+                dialog_owner,
+                operations,
+                &arrangement,
+                &validate,
+                execute,
+                report,
+            );
+        }
+        report.stage = "legacy";
         let mut shell = Native::bind(self, preview, &validate, report)?;
         catalog::census(&shell, self)?;
         files::prepare_bin(&mut shell, self, operations, shell::recycle::occupied)?;
@@ -798,6 +887,16 @@ impl Request<'_> {
             validate()?;
             report.provider = "system_classic";
             report.reason = "explicit_system";
+            if original(true)? {
+                return self.original(
+                    dialog_owner,
+                    operations,
+                    &policy.view,
+                    &validate,
+                    execute,
+                    report,
+                );
+            }
             shell = Native::bind(self, preview, &validate, report)?;
             child.set(shell.preview);
             files::prepare_bin(&mut shell, self, operations, shell::recycle::occupied)?;
@@ -815,6 +914,11 @@ impl Request<'_> {
             return Ok(());
         };
         report.command = choice.tag();
+        report.dispatch_owner = if matches!(choice, Choice::Application(_)) {
+            "host"
+        } else {
+            "shell"
+        };
         validate()?;
         if crate::check::isolated() {
             probe::permit(choice)?;

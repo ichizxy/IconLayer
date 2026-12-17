@@ -1,14 +1,15 @@
 //! During a popup, Shell's nested callbacks observe the owning surface's
 //! catalog only. Labels (which may contain file names) live in memory only.
 use super::*;
-use desktop_settings::catalog::MenuVisit;
 pub(super) use desktop_settings::catalog::{Catalog, Directory};
+use desktop_settings::catalog::{MenuRules, MenuVisit};
 
 // A popup's context expires with its command. A tray open must not inherit
 // the last object, and a nested shell callback can have another owner.
 struct Visit {
     catalog: Rc<RefCell<Catalog>>,
     popup: MenuVisit,
+    rules: Option<MenuRules>,
 }
 
 type Active = Option<Visit>;
@@ -24,6 +25,7 @@ pub(super) fn with<R>(catalog: &Rc<RefCell<Catalog>>, f: impl FnOnce() -> R) -> 
     let _restore = Restore(ACTIVE.replace(Some(Visit {
         catalog: catalog.clone(),
         popup: MenuVisit::default(),
+        rules: catalog.borrow().popup_rules(),
     })));
     f()
 }
@@ -51,31 +53,44 @@ pub(crate) fn hidden(scope: MenuScope, key: &str) -> bool {
     ACTIVE.with_borrow(|active| {
         active
             .as_ref()
-            .is_some_and(|v| v.catalog.borrow().hidden(scope, key))
+            .and_then(|v| v.rules.as_ref())
+            .is_some_and(|rules| rules.hidden(scope, key))
     })
 }
 
 // Upgrade an unambiguous v1 presentation preference in the session.
 // Opening a menu never writes settings; the next explicit save persists it.
 pub(crate) fn migrate_key(scope: MenuScope, old: &str, new: &str) {
-    ACTIVE.with_borrow(|active| {
+    ACTIVE.with_borrow_mut(|active| {
         let Some(visit) = active else { return };
-        visit.catalog.borrow_mut().migrate_key(scope, old, new);
+        visit
+            .catalog
+            .borrow_mut()
+            .migrate_popup(scope, old, new, visit.rules.as_mut());
     });
+}
+
+pub(crate) fn menu_organization_enabled() -> bool {
+    ACTIVE.with_borrow(|active| active.as_ref().is_some_and(|v| v.rules.is_some()))
 }
 
 pub(crate) fn organized(scope: MenuScope) -> bool {
     ACTIVE.with_borrow(|active| {
         active
             .as_ref()
-            .is_some_and(|v| v.catalog.borrow().current().has_tree(scope))
+            .and_then(|v| v.rules.as_ref())
+            .is_some_and(|rules| rules.current().has_tree(scope))
     })
 }
 
 pub(crate) fn arrangement(scope: MenuScope, keys: &[String]) -> Option<Vec<MenuNode>> {
     ACTIVE.with_borrow(|active| {
-        let catalog = active.as_ref()?.catalog.borrow();
-        catalog.current().arrangement(scope, keys)
+        active
+            .as_ref()?
+            .rules
+            .as_ref()?
+            .current()
+            .arrangement(scope, keys)
     })
 }
 

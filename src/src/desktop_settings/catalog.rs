@@ -21,9 +21,37 @@ impl MenuVisit {
     }
 }
 
-pub struct Catalog {
+#[derive(Clone)]
+pub struct MenuRules {
     current: Preferences,
     masked: BTreeSet<(MenuScope, String)>,
+}
+
+impl MenuRules {
+    fn new(current: Preferences) -> Self {
+        Self {
+            masked: current.masked(),
+            current,
+        }
+    }
+
+    pub fn current(&self) -> &Preferences {
+        &self.current
+    }
+
+    pub fn hidden(&self, scope: MenuScope, key: &str) -> bool {
+        self.masked.contains(&(scope, key.into()))
+    }
+
+    pub fn migrate_key(&mut self, scope: MenuScope, old: &str, new: &str) {
+        if self.current.migrate_key(scope, old, new) {
+            self.masked = self.current.masked();
+        }
+    }
+}
+
+pub struct Catalog {
+    rules: MenuRules,
     observed: Vec<MenuEntry>,
     index: BTreeMap<(MenuScope, String), usize>,
 }
@@ -31,38 +59,51 @@ pub struct Catalog {
 impl Catalog {
     pub fn new(current: Preferences) -> Self {
         Self {
-            masked: current.masked(),
-            current,
+            rules: MenuRules::new(current),
             observed: Vec::new(),
             index: BTreeMap::new(),
         }
     }
 
     pub fn apply(&mut self, current: Preferences) {
-        self.masked = current.masked();
-        self.current = current;
+        self.rules = MenuRules::new(current);
     }
 
     pub fn current(&self) -> &Preferences {
-        &self.current
+        self.rules.current()
+    }
+
+    pub fn popup_rules(&self) -> Option<MenuRules> {
+        self.current().menu_organization.then(|| self.rules.clone())
     }
 
     /// A launch option or a capacity fallback affects this session only.
     pub fn start_view(&mut self, mode: Mode, size: Option<IconSize>) {
-        self.current.mode = mode;
-        self.current.size = size;
+        self.rules.current.mode = mode;
+        self.rules.current.size = size;
     }
 
     pub fn hidden(&self, scope: MenuScope, key: &str) -> bool {
-        self.masked.contains(&(scope, key.into()))
+        self.rules.hidden(scope, key)
     }
 
     /// An already observed old key may still represent a different command.
     pub fn migrate_key(&mut self, scope: MenuScope, old: &str, new: &str) {
-        if !self.index.contains_key(&(scope, old.into()))
-            && self.current.migrate_key(scope, old, new)
-        {
-            self.masked = self.current.masked();
+        self.migrate_popup(scope, old, new, None);
+    }
+
+    pub fn migrate_popup(
+        &mut self,
+        scope: MenuScope,
+        old: &str,
+        new: &str,
+        popup: Option<&mut MenuRules>,
+    ) {
+        if !self.index.contains_key(&(scope, old.into())) {
+            self.rules.migrate_key(scope, old, new);
+            if let Some(rules) = popup {
+                rules.migrate_key(scope, old, new);
+            }
         }
     }
 
@@ -72,7 +113,7 @@ impl Catalog {
             if let Some(&i) = self.index.get(&key) {
                 self.observed[i].clone_from(entry);
                 visit.order.push(i);
-            } else if self.observed.len() < MAX_OBSERVED || self.masked.contains(&key) {
+            } else if self.observed.len() < MAX_OBSERVED || self.rules.masked.contains(&key) {
                 visit.order.push(self.observed.len());
                 self.index.insert(key, self.observed.len());
                 self.observed.push(entry.clone());
@@ -108,7 +149,7 @@ impl Catalog {
                 entries.push(self.observed[i].clone());
             }
         }
-        let mut unknown = self.current.hidden.clone();
+        let mut unknown = self.current().hidden.clone();
         unknown.retain(|key| !self.index.contains_key(key) && !organization::folder_key(&key.1));
         for entry in defaults {
             let hidden = unknown.remove(&(entry.scope, entry.key.clone()));

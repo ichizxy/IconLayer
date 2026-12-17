@@ -22,11 +22,7 @@ fn request(item: &Bound) -> Request<'_> {
 }
 
 fn view() -> Arrangement {
-    Arrangement {
-        entries: vec![],
-        undo: false,
-        redo: false,
-    }
+    Arrangement::default()
 }
 
 #[test]
@@ -95,6 +91,7 @@ fn popup(verb: &'static str) -> (Native, Rc<Cell<&'static str>>) {
         empty: None,
         layout: None,
         context: Verbs(verb.clone()).into(),
+        desktop: None,
         preview: None,
         count: 2,
         flags: CMF_ITEMMENU,

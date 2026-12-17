@@ -62,3 +62,29 @@ impl Mode {
         self.0.label()
     }
 }
+
+/// Only the renderer follows the legacy mode on migration or explicit CLI use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuRenderer {
+    Native,
+    Custom,
+}
+
+impl MenuRenderer {
+    pub fn legacy(mode: Mode) -> Self {
+        if mode == Mode::Native {
+            Self::Native
+        } else {
+            Self::Custom
+        }
+    }
+
+    pub fn resolve(self, theme: Mode, system_dark: bool) -> Mode {
+        match self {
+            Self::Native => Mode::Native,
+            Self::Custom if theme != Mode::Native => theme,
+            Self::Custom if system_dark => Mode::Custom,
+            Self::Custom => Mode::Builtin,
+        }
+    }
+}

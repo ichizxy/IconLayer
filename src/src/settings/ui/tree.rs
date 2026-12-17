@@ -262,7 +262,7 @@ impl Dialog {
     // A structural edit reveals its result even when the previous search
     // excluded the destination. Keep expanded native branches intact.
     pub(super) fn rebuild(&self, focus: Option<&str>) -> AppResult<()> {
-        if self.page.get() != MENUS || self.rebuilding.replace(true) {
+        if !self.editing_tree() || self.rebuilding.replace(true) {
             return Ok(());
         }
         self.cancel_drag();

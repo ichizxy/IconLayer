@@ -16,6 +16,41 @@ struct Native<'a, F> {
 }
 
 impl Surface {
+    pub(super) fn shell_shortcut(&self, request: Request<'_>, cmd: Command) -> AppResult<()> {
+        let validate = || {
+            self.check_operation(request.revision)?;
+            request.dir.validate()?;
+            request.items.iter().try_for_each(Bound::validate)?;
+            self.check_operation(request.revision)?;
+            if unsafe { GetFocus() } != self.hwnd
+                || !unsafe { IsWindowEnabled(self.hwnd) }.as_bool()
+            {
+                return Err("桌面已失去焦点".into());
+            }
+            let s = self.state.borrow();
+            if s.root() != *request.dir || (cmd != Command::Paste && s.targets() != request.items) {
+                return Err("桌面或选择已改变".into());
+            }
+            Ok(())
+        };
+        let result = menu::clipboard_verb(
+            self.hwnd,
+            self.dialog_owner(),
+            &self.files,
+            request.dir,
+            request.items,
+            cmd,
+            &validate,
+        );
+        self.refresh_cut();
+        if cmd == Command::Paste {
+            // A provider can return before the files arrive, even on error.
+            // Schedule an observation, not an invented local file receipt.
+            self.publish(Event::ShellChanged)?;
+        }
+        result
+    }
+
     pub(in crate::window) fn dispatch(
         &self,
         request: Request<'_>,

@@ -237,7 +237,7 @@ impl Surface {
         let answer = self.with_editor(|| self.settings.edit(self.dialog_owner(), &current));
         if !self.activity.closed()
             && let Some(next) = answer?
-            && next != current
+            && (next != current || self.settings.needs_migration())
         {
             self.check_operation(revision)?;
             self.apply_settings(&current, next)?;

@@ -238,6 +238,47 @@ fn zoom_keeps_local_capacity_before_spilling_to_the_other_display() -> Result<()
 }
 
 #[test]
+fn native_sort_direction_survives_undo_redo_and_auto_relist() -> Result<(), String> {
+    let mut d = import(native(vec![None; 3], true, true), vec![panel(3)]);
+    let mut rows = items(3);
+    for (id, row) in rows.iter_mut().enumerate() {
+        row.kind = row.name.clone();
+        d.items[id].kind = row.kind.clone();
+    }
+    let order = |d: &Desktop| {
+        let mut ids = [0, 1, 2];
+        ids.sort_by_key(|&id| d.cells[id]);
+        ids
+    };
+    for (asc, desc) in [
+        (Sort::Name, Sort::NameDescending),
+        (Sort::Type, Sort::TypeDescending),
+        (Sort::Size, Sort::SizeDescending),
+        (Sort::ModifiedAscending, Sort::Modified),
+    ] {
+        assert!(d.apply(LayoutAction::Sort(asc))?);
+        assert_eq!(order(&d), [0, 1, 2]);
+        assert!(d.apply(LayoutAction::Sort(desc))?);
+        assert_eq!(order(&d), [2, 1, 0]);
+        assert!(!d.apply(LayoutAction::Sort(desc))?);
+        d.apply(Undo)?;
+        assert_eq!(d.view().sort, Some(asc));
+        assert_eq!(order(&d), [0, 1, 2]);
+        d.apply(Redo)?;
+        assert_eq!(d.view().sort, Some(desc));
+        assert_eq!(order(&d), [2, 1, 0]);
+    }
+    d.apply(LayoutAction::Sort(Sort::ModifiedAscending))?;
+    rows[0].modified = Some(9);
+    let mapping = [Some(0), Some(1), Some(2)];
+    let mut next = d.relisted(rows, &mapping)?;
+    next.reflow(vec![panel(3)])?;
+    d.replace(next, &mapping)?;
+    assert_eq!(order(&d), [1, 2, 0]);
+    Ok(())
+}
+
+#[test]
 fn native_gaps_preserve_auto_order_even_across_relisting() {
     let z = point(250, 457);
     let a = point(20, 7);

@@ -1,12 +1,12 @@
 use super::*;
 use crate::{ole, shell};
 use file_policy::clipboard::{self as policy, AccessError};
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, ffi::OsString, os::windows::ffi::OsStringExt, rc::Rc};
 use windows::{
     Win32::{
         Foundation::*,
-        System::{Com::*, DataExchange::*, Memory::*, Ole::*},
-        UI::Shell::*,
+        System::{Com::*, DataExchange::*, Memory::*, Ole::*, Threading::GetCurrentThreadId},
+        UI::{Shell::*, WindowsAndMessaging::GetWindowThreadProcessId},
     },
     core::{HRESULT, Interface, PCWSTR},
 };
@@ -21,6 +21,221 @@ unsafe extern "system" {
 pub(super) type Clipboard = policy::Clipboard<Bound, IDataObject>;
 pub(super) type Offer = Rc<policy::Offer<Bound, IDataObject>>;
 pub(super) const UNKNOWN_EFFECT: &str = "无法确认剪贴板传输意图";
+
+pub(super) struct ShellCut {
+    sequence: Cell<u32>,
+    owner: Option<HWND>,
+    items: Vec<Bound>,
+}
+
+// OleIsCurrentClipboard requires the publishing pointer, not the consumer
+// proxy returned by OleGetClipboard. Only trust a publisher on our own STA.
+fn local_owner() -> Option<HWND> {
+    unsafe {
+        let owner = GetClipboardOwner().ok()?;
+        (GetWindowThreadProcessId(owner, None) == GetCurrentThreadId()).then_some(owner)
+    }
+}
+
+trait LockedClipboard {
+    fn owner(&self) -> Option<HWND>;
+    fn sequence(&self) -> u32;
+    fn move_effect(&self) -> AppResult<bool>;
+    fn files(&self, count: usize) -> AppResult<Vec<OsString>>;
+    fn empty(&self) -> AppResult<()>;
+}
+
+struct OpenBoard(HWND);
+
+impl OpenBoard {
+    fn open(hwnd: HWND) -> AppResult<Self> {
+        unsafe { OpenClipboard(Some(hwnd)) }.map_err(shell::error)?;
+        Ok(Self(hwnd))
+    }
+}
+
+impl Drop for OpenBoard {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+impl LockedClipboard for OpenBoard {
+    fn owner(&self) -> Option<HWND> {
+        (unsafe { GetOpenClipboardWindow() }.ok()? == self.0).then(local_owner)?
+    }
+
+    fn sequence(&self) -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    fn move_effect(&self) -> AppResult<bool> {
+        let id = format(CFSTR_PREFERREDDROPEFFECT)?.cfFormat;
+        let handle = unsafe { GetClipboardData(id.into()) }.map_err(shell::error)?;
+        Ok(effect(HGLOBAL(handle.0)) == DROPEFFECT_MOVE.0)
+    }
+
+    fn files(&self, count: usize) -> AppResult<Vec<OsString>> {
+        let handle = unsafe { GetClipboardData(CF_HDROP.0.into()) }.map_err(shell::error)?;
+        let drop = HDROP(handle.0);
+        if unsafe { DragQueryFileW(drop, u32::MAX, None) } as usize != count {
+            return Err(CUT_CHANGED.into());
+        }
+        (0..count as u32)
+            .map(|index| {
+                let len = unsafe { DragQueryFileW(drop, index, None) };
+                if !(1..32768).contains(&len) {
+                    return Err(CUT_CHANGED.into());
+                }
+                let mut buf = vec![0; len as usize + 1];
+                if unsafe { DragQueryFileW(drop, index, Some(&mut buf)) } != len {
+                    return Err(CUT_CHANGED.into());
+                }
+                Ok(OsString::from_wide(&buf[..len as usize]))
+            })
+            .collect()
+    }
+
+    fn empty(&self) -> AppResult<()> {
+        unsafe { EmptyClipboard() }.map_err(shell::error)
+    }
+}
+
+const CUT_CHANGED: &str = "无法核实原剪切内容，未取消剪切";
+
+#[test]
+fn shell_cut_marks_are_scoped_to_one_publication_without_owning_the_data() -> AppResult<()> {
+    let ops = Operations::new(HWND::default(), false)?;
+    let items = [Bound::item("fixture".into(), None)];
+    ops.observe_publication(true, &items, 4, 4, None);
+    assert!(ops.cut_items().is_empty());
+    ops.observe_publication(true, &items, 4, 5, None);
+    ops.reconcile_shell_cut(5);
+    assert_eq!(ops.cut_items(), items);
+    assert!(ops.clip.owned().is_none());
+    ops.reconcile_shell_cut(6);
+    assert!(ops.cut_items().is_empty());
+    ops.observe_publication(true, &items, 6, 7, None);
+    ops.observe_publication(false, &items, 7, 8, None);
+    assert!(ops.cut_items().is_empty());
+    ops.observe_publication(true, &items, 8, 9, None);
+    assert!(ops.cancel_cut().is_err());
+    assert_eq!(ops.cut_items(), items);
+    Ok(())
+}
+
+#[test]
+fn escape_cancels_only_the_verified_move_under_the_clipboard_lock() -> AppResult<()> {
+    struct Board<'a> {
+        owner: Cell<HWND>,
+        sequence: Cell<u32>,
+        effect: Option<bool>,
+        files: Vec<OsString>,
+        after_files: &'a dyn Fn(),
+        failed_empty_advance: Option<u32>,
+        reads: Cell<usize>,
+        can_move: Cell<bool>,
+    }
+
+    impl LockedClipboard for &Board<'_> {
+        fn owner(&self) -> Option<HWND> {
+            Some(self.owner.get())
+        }
+
+        fn sequence(&self) -> u32 {
+            self.sequence.get()
+        }
+
+        fn move_effect(&self) -> AppResult<bool> {
+            self.reads.set(self.reads.get() + 1);
+            self.sequence.set(self.sequence.get() + 1); // delayed rendering
+            self.effect.ok_or_else(|| UNKNOWN_EFFECT.into())
+        }
+
+        fn files(&self, _: usize) -> AppResult<Vec<OsString>> {
+            (self.after_files)();
+            Ok(self.files.clone())
+        }
+
+        fn empty(&self) -> AppResult<()> {
+            if let Some(advance) = self.failed_empty_advance {
+                self.sequence.set(self.sequence.get() + advance);
+                return Err("busy".into());
+            }
+            self.can_move.set(false);
+            Ok(())
+        }
+    }
+
+    let ops = Operations::new(HWND::default(), false)?;
+    let items = ["a", "中文 b"].map(|path| Bound::item(path.into(), None));
+    let owner = HWND(1 as _);
+    let replacement = || ops.observe_publication(true, &items[..1], 5, 6, Some(owner));
+    let mut board = Board {
+        owner: Cell::new(owner),
+        sequence: Cell::new(5),
+        effect: Some(true),
+        files: vec!["中文 b".into(), "a".into()],
+        after_files: &|| {},
+        failed_empty_advance: None,
+        reads: Cell::new(0),
+        can_move: Cell::new(true),
+    };
+    ops.observe_publication(true, &items, 4, 5, None);
+    assert!(
+        ops.cancel_with::<&Board>(|| panic!("foreign publisher"))
+            .is_err()
+    );
+    ops.observe_publication(true, &items, 4, 5, Some(owner));
+    assert!(ops.cancel_cut().is_err()); // isolation
+    assert!(ops.cancel_with::<&Board>(|| Err("busy".into())).is_err());
+    board.owner.set(HWND(2 as _));
+    assert!(ops.cancel_with(|| Ok(&board)).is_err());
+    board.owner.set(owner);
+    board.sequence.set(6);
+    assert!(ops.cancel_with(|| Ok(&board)).is_err());
+    assert_eq!(board.reads.get(), 0);
+    for effect in [None, Some(false)] {
+        board.sequence.set(5);
+        board.effect = effect;
+        assert!(ops.cancel_with(|| Ok(&board)).is_err());
+    }
+    board.effect = Some(true);
+    for path in ["other", "a"] {
+        board.sequence.set(5);
+        board.files[0] = path.into();
+        assert!(ops.cancel_with(|| Ok(&board)).is_err());
+    }
+    board.files[0] = "中文 b".into();
+    board.sequence.set(5);
+    board.after_files = &replacement;
+    assert!(ops.cancel_with(|| Ok(&board)).is_err());
+    assert_eq!(ops.cut_items(), &items[..1]);
+    assert!(board.can_move.get());
+
+    ops.observe_publication(true, &items, 4, 5, Some(owner));
+    board.after_files = &|| {};
+    board.sequence.set(5);
+    board.failed_empty_advance = Some(1); // changed after rendering, not ours
+    assert!(ops.cancel_with(|| Ok(&board)).is_err());
+    ops.reconcile_shell_cut(board.sequence.get());
+    assert!(ops.cut_items().is_empty());
+    assert!(board.can_move.get());
+
+    ops.observe_publication(true, &items, 4, 5, Some(owner));
+    board.sequence.set(5);
+    board.failed_empty_advance = Some(0); // only rendering changed the sequence
+    assert!(ops.cancel_with(|| Ok(&board)).is_err());
+    assert!(board.can_move.get());
+    assert_eq!(board.sequence.get(), 6);
+    ops.reconcile_shell_cut(board.sequence.get());
+    assert_eq!(ops.cut_items(), items);
+    board.failed_empty_advance = None;
+    ops.cancel_with(|| Ok(&board))?;
+    assert!(!board.can_move.get());
+    assert!(ops.cut_items().is_empty());
+    Ok(())
+}
 
 fn access_error(error: AccessError<String>) -> String {
     match error {
@@ -159,6 +374,21 @@ fn recycle_acknowledges_none_only_on_the_supplied_object() -> AppResult<()> {
     Ok(())
 }
 
+fn effect(memory: HGLOBAL) -> u32 {
+    unsafe {
+        if GlobalSize(memory) < 4 {
+            return 0;
+        }
+        let p = GlobalLock(memory).cast::<u32>();
+        if p.is_null() {
+            return 0;
+        }
+        let value = p.read_unaligned();
+        let _ = GlobalUnlock(memory);
+        value
+    }
+}
+
 pub(super) fn preferred(data: &IDataObject) -> AppResult<bool> {
     let fmt = format(CFSTR_PREFERREDDROPEFFECT)?;
     unsafe {
@@ -166,17 +396,11 @@ pub(super) fn preferred(data: &IDataObject) -> AppResult<bool> {
             return Ok(false);
         }
         let mut medium = data.GetData(&fmt).map_err(shell::error)?;
-        let mut value = 0;
-        if medium.tymed == fmt.tymed {
-            let memory = medium.u.hGlobal;
-            if GlobalSize(memory) >= 4 {
-                let p = GlobalLock(memory).cast::<u32>();
-                if !p.is_null() {
-                    value = p.read_unaligned();
-                    let _ = GlobalUnlock(memory);
-                }
-            }
-        }
+        let value = if medium.tymed == fmt.tymed {
+            effect(medium.u.hGlobal)
+        } else {
+            0
+        };
         ReleaseStgMedium(&mut medium);
         if value == DROPEFFECT_MOVE.0 {
             Ok(true)
@@ -236,6 +460,7 @@ impl Operations {
         if !self.live {
             return;
         }
+        self.reconcile_shell_cut(unsafe { GetClipboardSequenceNumber() });
         if let Some(c) = self.clip.owned()
             && unsafe { current_clipboard(c.data.as_raw()) } != S_OK
         {
@@ -243,13 +468,128 @@ impl Operations {
         }
     }
 
+    fn reconcile_shell_cut(&self, sequence: u32) {
+        let mut cut = self.shell_cut.borrow_mut();
+        if cut
+            .as_ref()
+            .is_some_and(|mark| mark.sequence.get() != sequence)
+        {
+            cut.take();
+        }
+    }
+
+    /// A dispatch is not a file receipt. Never infer which files moved or
+    /// replace the Shell's offer. Watch will reconcile actual changes.
+    pub(crate) fn observe_shell(
+        &self,
+        verb: Option<&str>,
+        items: &[Bound],
+        before: u32,
+        dispatched: bool,
+    ) {
+        if !self.live {
+            return;
+        }
+        // Do not offer an unrelated app undo while a Shell transfer may
+        // still be running. Copy and cut do not change file history.
+        if dispatched
+            && matches!(
+                verb,
+                Some("paste" | "pastelink" | "delete" | "undo" | "redo")
+            )
+        {
+            self.clear_history();
+        }
+        if matches!(verb, Some("copy" | "cut")) {
+            let cut = dispatched && verb == Some("cut");
+            let after = unsafe { GetClipboardSequenceNumber() };
+            let owner = if cut { local_owner() } else { None };
+            self.observe_publication(cut, items, before, after, owner);
+        }
+    }
+
+    fn observe_publication(
+        &self,
+        cut: bool,
+        items: &[Bound],
+        before: u32,
+        after: u32,
+        owner: Option<HWND>,
+    ) {
+        self.reconcile_shell_cut(after);
+        if before != 0 && after != 0 && before != after {
+            if let Some(offer) = self.clip.owned() {
+                offer.revoke();
+            }
+            if cut && !items.is_empty() {
+                self.shell_cut.replace(Some(Rc::new(ShellCut {
+                    sequence: Cell::new(after),
+                    owner,
+                    items: items.to_vec(),
+                })));
+            }
+        }
+    }
+
     pub fn cut_items(&self) -> Vec<Bound> {
+        if let Some(mark) = self.shell_cut.borrow().as_ref() {
+            return mark.items.clone();
+        }
         self.clip.cut_items(unique)
     }
 
     pub fn cancel_cut(&self) -> AppResult<()> {
+        self.cancel_with(|| {
+            if !self.live {
+                return Err("隔离窗口不能接入系统剪贴板".into());
+            }
+            OpenBoard::open(self.hwnd)
+        })
+    }
+
+    fn cancel_with<C: LockedClipboard>(
+        &self,
+        open: impl FnOnce() -> AppResult<C>,
+    ) -> AppResult<()> {
         let _running = self.enter()?;
-        self.clip.cancel_cut();
+        let pending = self.shell_cut.borrow().clone();
+        let Some(mark) = pending else {
+            self.clip.cancel_cut();
+            return Ok(());
+        };
+        let owner = mark.owner.ok_or(CUT_CHANGED)?;
+        let board = open()?;
+        let same = |current: &Rc<ShellCut>| Rc::ptr_eq(&mark, current);
+        let ours =
+            || board.owner() == Some(owner) && self.shell_cut.borrow().as_ref().is_some_and(same);
+        // The lock spans verification and removal. Rendering a delayed
+        // format can advance the sequence and reenter the STA. Recheck
+        // the lock, publisher and live mark after each provider call.
+        if board.sequence() != mark.sequence.get() || !ours() || !board.move_effect()? || !ours() {
+            return Err(CUT_CHANGED.into());
+        }
+        let files = board.files(mark.items.len())?;
+        let mut expected = mark
+            .items
+            .iter()
+            .map(|item| &item.source)
+            .collect::<HashSet<_>>();
+        if files.len() != mark.items.len()
+            || !files.iter().all(|path| expected.remove(path))
+            || !ours()
+        {
+            return Err(CUT_CHANGED.into());
+        }
+        // Keep a retry bound to the fully rendered selection, never to
+        // a change made during EmptyClipboard or by a reentrant publisher.
+        let rendered = board.sequence();
+        if let Err(error) = board.empty() {
+            if rendered != 0 && board.sequence() == rendered && ours() {
+                mark.sequence.set(rendered);
+            }
+            return Err(error);
+        }
+        self.shell_cut.borrow_mut().take_if(|current| same(current));
         Ok(())
     }
 
@@ -286,6 +626,7 @@ impl Operations {
                 Ok(data)
             })
             .map_err(access_error)?;
+        self.shell_cut.take();
         Ok(Outcome::done(items.len()))
     }
 

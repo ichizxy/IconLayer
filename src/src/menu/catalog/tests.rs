@@ -102,6 +102,7 @@ fn menu() -> AppResult<(Native, Rc<Counts>)> {
             context: context.cast().map_err(error)?,
             empty: None,
             layout: None,
+            desktop: None,
             preview: None,
             count: 5,
             flags: CMF_ITEMMENU,
@@ -127,11 +128,7 @@ fn policy(req: &Request<'_>) -> AppResult<files::Policy> {
     Ok(files::Policy::new(
         req,
         &ops,
-        Arrangement {
-            entries: vec![],
-            undo: false,
-            redo: false,
-        },
+        Arrangement::default(),
     ))
 }
 
@@ -239,6 +236,7 @@ fn root_and_child_visibility_match_across_styles_and_native() -> AppResult<()> {
     let policy = policy(&req)?;
     let (shell, counts) = menu()?;
     let mut prefs = session.current();
+    prefs.menu_organization = true;
     let scope = visibility::scope(req.items);
     let root = entries(&shell)?;
     let descriptions = visibility::identify(scope, &visibility::Path::default(), &root);
@@ -297,6 +295,74 @@ fn root_and_child_visibility_match_across_styles_and_native() -> AppResult<()> {
         let _ = manager::Group::attach(&complete, &req, Some(&policy), true)?;
         assert!(entries(&complete)?.iter().any(|entry| entry.id == 2));
         assert_eq!(counts.calls.get(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn untouched_native_popup_on_private_desktop() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let dir = crate::fixture::fresh_dir("original-popup")?;
+        shellcheck::with_owner("OriginalPopup", |owner| probe::untouched(owner, &dir))
+    })
+}
+
+#[test]
+fn organization_switch_covers_every_scope_without_elevating_previews() -> AppResult<()> {
+    use crate::settings::{self, MenuScope};
+    crate::check::menus::private(|| {
+        let dir = Bound::directory(&crate::fixture::fresh_dir("menu-routing")?)?;
+        let file = create::in_directory(create::Kind::Text("txt"), &dir)?;
+        let multiple = [file.clone(), dir.clone()];
+        let bin = Bound::item(format!("::{{{CLSID_RecycleBin:?}}}").into(), None);
+        let other = Bound::item("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".into(), None);
+        let groups = [
+            &[][..],
+            std::slice::from_ref(&file),
+            std::slice::from_ref(&dir),
+            &multiple,
+            std::slice::from_ref(&bin),
+            std::slice::from_ref(&other),
+        ];
+        let session = Session::new(false, false);
+        let mut prefs = session.current();
+        let key = |scope| visibility::standard(scope, "copy", "复制").key;
+        for scope in MenuScope::ALL {
+            prefs.hidden.insert((scope, key(scope)));
+        }
+        for organize in [true, false] {
+            prefs.menu_organization = organize;
+            session.commit(prefs.clone())?;
+            session.in_menu(|| -> AppResult<()> {
+                let enabled = settings::menu_organization_enabled();
+                assert_eq!(enabled, organize);
+                for (scope, items) in MenuScope::ALL.into_iter().zip(groups) {
+                    assert_eq!(visibility::scope(items), scope);
+                    settings::menu_scope(scope);
+                    assert_eq!(settings::hidden(scope, &key(scope)), organize);
+                    for mode in Mode::ALL {
+                        let mut req = Request {
+                            mode,
+                            items,
+                            ..request(&dir)
+                        };
+                        assert_eq!(
+                            req.use_original(true, false, enabled, false)?,
+                            mode == Mode::Native && !organize
+                        );
+                        assert!(req.use_original(true, false, enabled, true)?);
+                        for explicit in [true, false] {
+                            assert!(req.use_original(false, false, enabled, explicit).is_err());
+                            assert!(req.use_original(true, true, enabled, explicit).is_err());
+                        }
+                        req.layer = false;
+                        assert!(!req.use_original(true, false, enabled, true)?);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        assert_eq!(session.current().hidden, prefs.hidden);
         Ok(())
     })
 }

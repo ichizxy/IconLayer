@@ -305,6 +305,7 @@ fn old_ansi_placements_upgrade_only_for_unambiguous_rows() -> AppResult<()> {
                 let root = crate::fixture::fresh_dir("ansi-v1")?;
                 let session = Session::fixture(root.clone());
                 let mut prefs = session.current();
+                prefs.menu_organization = true;
                 let roots = std::slice::from_ref(&key);
                 let group = prefs.create_folder(scope, roots, None, "工具")?;
                 prefs.move_node(scope, roots, &key, Some(&group), None)?;
@@ -379,6 +380,7 @@ fn file_placement_and_management_visibility_survive_either_history_order() -> Ap
             for hidden in [None, Some(&file_key), Some(&layout_key)] {
                 let session = Session::new(false, false);
                 let mut prefs = session.current();
+                prefs.menu_organization = true;
                 let dest = prefs.create_folder(scope, roots, None, "工具")?;
                 prefs.move_node(scope, roots, &old, Some(&dest), None)?;
                 if let Some(key) = hidden {
@@ -432,6 +434,7 @@ fn layout_and_file_history_have_distinct_owners_and_keep_visibility_keys() -> Ap
         let session = Session::new(false, false);
         for hidden in [false, true] {
             let mut prefs = session.current();
+            prefs.menu_organization = true;
             if hidden {
                 prefs.hidden.insert((scope, key("undo")));
                 prefs.hidden.insert((scope, key("vendor.search-2")));
@@ -547,6 +550,7 @@ fn private_background_menus() -> AppResult<()> {
         let scope = MenuScope::Desktop;
         let session = Session::new(false, false);
         let mut prefs = session.current();
+        prefs.menu_organization = true;
         let roots =
             ["vendor.search-2", "undo"].map(|verb| visibility::standard(scope, verb, "").key);
         let folder = prefs.create_folder(scope, &roots, None, "常用")?;

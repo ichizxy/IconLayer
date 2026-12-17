@@ -47,6 +47,10 @@ pub fn encode(record: &LayoutRecord, generation: u64) -> Result<Vec<u8>> {
         Some(Sort::Type) => 2,
         Some(Sort::Size) => 3,
         Some(Sort::Modified) => 4,
+        Some(Sort::NameDescending) => 5,
+        Some(Sort::TypeDescending) => 6,
+        Some(Sort::SizeDescending) => 7,
+        Some(Sort::ModifiedAscending) => 8,
     });
     let count = record.rows.len() as u32;
     let focus = record
@@ -137,6 +141,10 @@ pub fn decode(bytes: &[u8]) -> Result<(u64, LayoutRecord)> {
             2 => Some(Sort::Type),
             3 => Some(Sort::Size),
             4 => Some(Sort::Modified),
+            5 => Some(Sort::NameDescending),
+            6 => Some(Sort::TypeDescending),
+            7 => Some(Sort::SizeDescending),
+            8 => Some(Sort::ModifiedAscending),
             _ => return Err(INVALID.into()),
         };
         if flags > 7 || view.auto && (!view.grid || view.sort.is_none()) {
@@ -247,6 +255,31 @@ mod tests {
         let bytes = encode(&sample(0), 3).unwrap();
         for end in 0..bytes.len() {
             assert!(decode(&bytes[..end]).is_err());
+        }
+    }
+
+    #[test]
+    fn sort_round_trip_keeps_legacy_codes_and_default_directions() {
+        let mut state = sample(1);
+        for (code, sort) in [
+            None,
+            Some(Sort::Name),
+            Some(Sort::Type),
+            Some(Sort::Size),
+            Some(Sort::Modified),
+            Some(Sort::NameDescending),
+            Some(Sort::TypeDescending),
+            Some(Sort::SizeDescending),
+            Some(Sort::ModifiedAscending),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            state.view.sort = sort;
+            let bytes = encode(&state, 3).unwrap();
+            // Header, generation, size, flags, sort.
+            assert_eq!(bytes[HEADER_LEN + 8 + 2] as usize, code);
+            assert_eq!(decode(&bytes).unwrap().1.view.sort, sort);
         }
     }
 

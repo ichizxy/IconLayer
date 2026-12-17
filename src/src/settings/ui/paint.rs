@@ -246,6 +246,23 @@ impl Look {
                 c.properties();
                 c.label_preview(layout.preview(), &dialog.draft.borrow());
             } else if dialog.page.get() == MENUS {
+                if !layout.sidebar() {
+                    let start = layout.at(RENDERER_TITLE).top;
+                    let end = layout.at(ORGANIZE).bottom;
+                    c.fill(
+                        rect(
+                            layout.left() - 8,
+                            start - 3,
+                            layout.w - layout.margin() + 8,
+                            end + 3,
+                        ),
+                        a.paper,
+                        c.radius(),
+                    );
+                }
+                if !dialog.editing_tree() {
+                    return;
+                }
                 c.layer.field(
                     native(layout.scale(field)),
                     true,
@@ -351,8 +368,13 @@ impl Look {
                         c.layer.colors.soft = mix(a.soft, a.ink, 20);
                     }
                     let kind = match id {
-                        DAY | NIGHT | SYSTEM..=LARGE | PLAIN..=DARK => Button::Option(indicator()),
-                        BADGES | CHECKS | SHOW_LABELS | WALLPAPER_BLUR => {
+                        DAY
+                        | NIGHT
+                        | SYSTEM..=LARGE
+                        | PLAIN..=DARK
+                        | WINDOWS_MENU
+                        | CUSTOM_MENU => Button::Option(indicator()),
+                        BADGES | CHECKS | SHOW_LABELS | WALLPAPER_BLUR | ORGANIZE => {
                             Button::Switch(dialog.motion.toggle(id, active, enabled))
                         }
                         SAVE => Button::Primary,

@@ -26,7 +26,7 @@ pub(crate) mod tests;
 mod tree;
 
 use desktop_settings::{
-    ColorScheme, Mode, Theme,
+    ColorScheme, MenuRenderer, Mode, Theme,
     layout::{Layout, controls::*},
 };
 use layout::{Placement, native};
@@ -186,7 +186,7 @@ impl Dialog {
         self.motion.set_design(p.mode.design());
         for id in appearance() {
             let on = match id {
-                FAMILY_TITLE..=PLATE_TITLE => {
+                FAMILY_TITLE..=PLATE_TITLE | RENDERER_TITLE => {
                     self.add(WC_STATIC, id, WINDOW_STYLE(SS_CENTERIMAGE.0))?;
                     continue;
                 }
@@ -207,9 +207,15 @@ impl Dialog {
                 CHECKS => p.checkboxes,
                 SHOW_LABELS => p.show_labels,
                 WALLPAPER_BLUR => p.wallpaper_blur,
+                WINDOWS_MENU => p.menu_renderer == MenuRenderer::Native,
+                CUSTOM_MENU => p.menu_renderer == MenuRenderer::Custom,
+                ORGANIZE => p.menu_organization,
                 _ => false,
             };
-            let kind = if matches!(id, BADGES | CHECKS | SHOW_LABELS | WALLPAPER_BLUR) {
+            let kind = if matches!(
+                id,
+                BADGES | CHECKS | SHOW_LABELS | WALLPAPER_BLUR | ORGANIZE
+            ) {
                 BS_AUTOCHECKBOX
             } else {
                 BS_AUTORADIOBUTTON
@@ -226,6 +232,8 @@ impl Dialog {
                     | CHECKS
                     | SHOW_LABELS
                     | WALLPAPER_BLUR
+                    | WINDOWS_MENU
+                    | ORGANIZE
             ) {
                 style |= WS_GROUP;
             }
@@ -349,7 +357,7 @@ impl Dialog {
             }
         }
         frame::arrange(self.hwnd, layout.dpi)?;
-        if self.page.get() == MENUS {
+        if self.editing_tree() {
             self.layout_tree()?;
         }
         self.select();
@@ -424,8 +432,17 @@ impl Dialog {
         Ok(())
     }
 
+    fn editing_tree(&self) -> bool {
+        self.page.get() == MENUS && self.draft.borrow().menu_organization
+    }
+
     fn show_control(&self, id: i32) {
-        let visible = visible(id, self.page.get(), self.look.borrow().design);
+        let visible = visible(
+            id,
+            self.page.get(),
+            self.look.borrow().design,
+            self.draft.borrow().menu_organization,
+        );
         unsafe {
             let _ = ShowWindow(
                 child(self.hwnd, id),
@@ -439,7 +456,7 @@ impl Dialog {
         for id in controls() {
             self.show_control(id);
         }
-        if page == MENUS {
+        if self.editing_tree() {
             // The menu tree survives page changes, including its scroll
             // position, collapsed branches, search and keyboard selection.
             if send(child(self.hwnd, TREE), TVM_GETCOUNT, 0, 0) == 0 {
@@ -454,7 +471,13 @@ impl Dialog {
 
     fn select(&self) {
         let layout = self.look.borrow().layout;
-        for ids in [APPEAR..=MENUS, DAY..=NIGHT, SYSTEM..=LARGE, PLAIN..=DARK] {
+        for ids in [
+            APPEAR..=MENUS,
+            DAY..=NIGHT,
+            SYSTEM..=LARGE,
+            PLAIN..=DARK,
+            WINDOWS_MENU..=CUSTOM_MENU,
+        ] {
             if let Some(id) = ids.clone().find(|&id| checked(self.hwnd, id)) {
                 let enabled = unsafe { IsWindowEnabled(child(self.hwnd, id)) }.as_bool();
                 let r = native(layout.bounds(id));
@@ -465,7 +488,7 @@ impl Dialog {
                 }
             }
         }
-        for id in [BADGES, CHECKS, SHOW_LABELS, WALLPAPER_BLUR] {
+        for id in [BADGES, CHECKS, SHOW_LABELS, WALLPAPER_BLUR, ORGANIZE] {
             self.motion.toggle(id, checked(self.hwnd, id), true);
         }
     }
@@ -501,6 +524,18 @@ impl Dialog {
             }
             (FAMILY | POINTS, CBN_CLOSEUP) => self.dropdown.set(None),
             (FAMILY | POINTS, CBN_SELCHANGE) => self.font_changed(id)?,
+            (WINDOWS_MENU | CUSTOM_MENU, BN_CLICKED) => {
+                self.draft.borrow_mut().menu_renderer = if id == WINDOWS_MENU {
+                    MenuRenderer::Native
+                } else {
+                    MenuRenderer::Custom
+                };
+            }
+            (ORGANIZE, BN_CLICKED) => {
+                self.cancel_drag();
+                self.draft.borrow_mut().menu_organization = checked(self.hwnd, id);
+                self.page(MENUS)?;
+            }
             (SCOPE, CBN_SELCHANGE) | (SEARCH, EN_CHANGE) => self.refresh_tree()?,
             (SEARCH, EN_SETFOCUS | EN_KILLFOCUS) => invalidate(self.hwnd),
             (NEW_FOLDER..=MORE, BN_CLICKED) => self.toolbar(id)?,
@@ -524,7 +559,7 @@ impl Dialog {
             _ => {}
         }
         if code == BN_CLICKED
-            && matches!(id, APPEAR..=MENUS | FIRST_THEME..=LAST_THEME | DAY | NIGHT | SYSTEM..=SHOW_LABELS | WALLPAPER_BLUR)
+            && matches!(id, APPEAR..=MENUS | FIRST_THEME..=LAST_THEME | DAY | NIGHT | SYSTEM..=SHOW_LABELS | WALLPAPER_BLUR | WINDOWS_MENU..=ORGANIZE)
         {
             self.select();
         }
@@ -547,7 +582,7 @@ impl Dialog {
             return false;
         }
         let key = VIRTUAL_KEY(msg.wParam.0 as u16);
-        if self.page.get() == MENUS && self.tree_key(msg.hwnd, key) {
+        if self.editing_tree() && self.tree_key(msg.hwnd, key) {
             return true;
         }
         if key == VK_ESCAPE && send(child(self.hwnd, SCOPE), CB_GETDROPPEDSTATE, 0, 0) == 0 {
@@ -578,9 +613,18 @@ impl Dialog {
                     APPEAR + (self.page.get() - APPEAR + step).rem_euclid(MENUS - APPEAR + 1)
                 };
                 send(child(self.hwnd, tab), BM_CLICK, 0, 0);
-                let target = child(self.hwnd, if key == VK_F { SEARCH } else { tab });
+                let target = child(
+                    self.hwnd,
+                    if key != VK_F {
+                        tab
+                    } else if self.editing_tree() {
+                        SEARCH
+                    } else {
+                        ORGANIZE
+                    },
+                );
                 let _ = SetFocus(Some(target));
-                if key == VK_F {
+                if key == VK_F && self.editing_tree() {
                     send(target, EM_SETSEL, 0, -1);
                 }
                 return true;
@@ -762,7 +806,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT
                     if matches!(
                         GetDlgCtrlID(HWND(l.0 as _)),
-                        NOTICE | SEARCH | FAMILY_TITLE..=PLATE_TITLE
+                        NOTICE | SEARCH | FAMILY_TITLE..=PLATE_TITLE | RENDERER_TITLE
                     ) =>
                 {
                     let dc = HDC(w.0 as _);

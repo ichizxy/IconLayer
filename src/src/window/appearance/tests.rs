@@ -1,7 +1,7 @@
 use super::*;
 use crate::render::LabelStyle;
 use crate::settings::{EditorCase, inspect_editor};
-use desktop_settings::layout::controls::{DAY, DEFAULT_THEME, NIGHT, THEME};
+use desktop_settings::layout::controls::{DAY, DEFAULT_THEME, NIGHT, ORGANIZE, THEME};
 use std::cell::RefCell;
 use windows::Win32::{System::Threading::GetCurrentThreadId, UI::Controls::BST_CHECKED};
 
@@ -85,7 +85,7 @@ unsafe extern "system" fn drive(owner: HWND, _: u32, _: usize, _: u32) {
                 STEP.set(3);
                 // Re-selecting Settings must not create a second editor.
                 SendMessageW(TARGET.get(), tray::OPEN_SETTINGS, None, None);
-                for id in [THEME, NIGHT, 10, 33, 37, 40, 41, 12] {
+                for id in [THEME, NIGHT, 10, 33, 37, 40, 41, 12, ORGANIZE] {
                     click(id)
                 }
                 if let Ok(tree) = GetDlgItem(Some(hwnd), 53) {

@@ -11,7 +11,10 @@ use crate::{AppResult, menu, model::IconSize};
 use std::{cell::RefCell, rc::Rc};
 use windows::Win32::Foundation::HWND;
 
-pub(crate) use catalog::{arrangement, hidden, menu_scope, migrate_key, observe_menu, organized};
+pub(crate) use catalog::{
+    arrangement, hidden, menu_organization_enabled, menu_scope, migrate_key, observe_menu,
+    organized,
+};
 #[cfg(test)]
 use desktop_settings::organization;
 pub(crate) use desktop_settings::{
@@ -65,6 +68,33 @@ impl Session {
 
     pub(crate) fn mode(&self) -> menu::Mode {
         self.catalog.borrow().current().mode
+    }
+
+    pub(crate) fn menu_mode(&self) -> menu::Mode {
+        let catalog = self.catalog.borrow();
+        let prefs = catalog.current();
+        prefs
+            .menu_renderer
+            .resolve(prefs.mode, theme::system_dark())
+    }
+
+    pub(crate) fn menu_organization_enabled(&self) -> bool {
+        self.catalog.borrow().current().menu_organization
+    }
+
+    pub(crate) fn start_menu(&self, overrides: menu::mode::Overrides) {
+        let mut prefs = self.current();
+        if let Some(renderer) = overrides.renderer {
+            prefs.menu_renderer = renderer;
+        }
+        if let Some(enabled) = overrides.organize {
+            prefs.menu_organization = enabled;
+        }
+        self.catalog.borrow_mut().apply(prefs);
+    }
+
+    pub(crate) fn needs_migration(&self) -> bool {
+        matches!(&*self.store.borrow(), Some(Ok(store)) if store.needs_migration())
     }
 
     pub(crate) fn current(&self) -> Preferences {

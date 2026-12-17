@@ -1,7 +1,9 @@
-//! Exact v1 text format. The host enforces the same byte limit before reading.
+//! Read v1 or v2, write only v2. The host enforces the same byte limit before reading.
 use super::*;
 
-pub const LIMIT: u64 = 256 * 1024;
+pub const V1_LIMIT: u64 = 256 * 1024;
+// Even a full v1 record must have room for the extra line on upgrade.
+pub const LIMIT: u64 = V1_LIMIT + "popup native off\n".len() as u64;
 pub const INVALID: &str = "桌面设置格式无效或版本不兼容，未覆盖原文件";
 
 // Persist only opaque semantic identifiers. Never accept labels, verbs,
@@ -158,11 +160,15 @@ pub fn encode(prefs: &Preferences) -> AppResult<String> {
         Some(IconSize::Medium) => "medium",
         Some(IconSize::Large) => "large",
     };
+    let renderer = match prefs.menu_renderer {
+        MenuRenderer::Native => "native",
+        MenuRenderer::Custom => "custom",
+    };
+    let organize = if prefs.menu_organization { "on" } else { "off" };
     let mut text = format!(
-        "IconLayer 1\nmode {mode}\nsize {size}\nbadges {}\ncheckboxes {}\n",
+        "IconLayer 2\nmode {mode}\npopup {renderer} {organize}\nsize {size}\nbadges {}\ncheckboxes {}\n",
         prefs.badges, prefs.checkboxes
     );
-    // Native is the original v1 format, including its storage limit.
     match prefs.label_style {
         LabelStyle::Native => {}
         LabelStyle::Light => text.push_str("labels light\n"),
@@ -200,13 +206,34 @@ pub fn decode(text: &str) -> AppResult<Preferences> {
         return Err(INVALID.into());
     }
     let mut lines = text.lines();
-    if lines.next() != Some("IconLayer 1") {
-        return Err(INVALID.into());
-    }
+    let legacy = match lines.next() {
+        Some("IconLayer 1") if text.len() as u64 <= V1_LIMIT => true,
+        Some("IconLayer 2") => false,
+        _ => return Err(INVALID.into()),
+    };
     let mode = lines
         .next()
         .and_then(|s| Mode::from_id(s.strip_prefix("mode ")?))
         .ok_or(INVALID)?;
+    let (menu_renderer, organize) = if legacy {
+        (MenuRenderer::legacy(mode), None)
+    } else {
+        let (renderer, organize) = lines
+            .next()
+            .and_then(|line| line.strip_prefix("popup ")?.split_once(' '))
+            .ok_or(INVALID)?;
+        let renderer = match renderer {
+            "native" => MenuRenderer::Native,
+            "custom" => MenuRenderer::Custom,
+            _ => return Err(INVALID.into()),
+        };
+        let organize = match organize {
+            "on" => true,
+            "off" => false,
+            _ => return Err(INVALID.into()),
+        };
+        (renderer, Some(organize))
+    };
     let size = match lines.next() {
         Some("size system") => None,
         Some("size small") => Some(IconSize::Small),
@@ -231,7 +258,8 @@ pub fn decode(text: &str) -> AppResult<Preferences> {
     };
     // Legacy v1 pickers: validate once at their original positions but
     // never override mode or write these records back on the next edit.
-    if let Some(line) = lines.next_if(|s| s.starts_with("material "))
+    if legacy
+        && let Some(line) = lines.next_if(|s| s.starts_with("material "))
         && !matches!(
             line,
             "material cloud" | "material acrylic" | "material glass"
@@ -239,7 +267,8 @@ pub fn decode(text: &str) -> AppResult<Preferences> {
     {
         return Err(INVALID.into());
     }
-    if let Some(line) = lines.next_if(|s| s.starts_with("design "))
+    if legacy
+        && let Some(line) = lines.next_if(|s| s.starts_with("design "))
         && !matches!(
             line,
             "design island" | "design deck" | "design index" | "design frost" | "design liquid"
@@ -276,6 +305,8 @@ pub fn decode(text: &str) -> AppResult<Preferences> {
     }
     let prefs = Preferences {
         mode,
+        menu_renderer,
+        menu_organization: organize.unwrap_or(!hidden.is_empty() || !organization.0.is_empty()),
         wallpaper_blur,
         size,
         label_style,

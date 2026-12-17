@@ -134,6 +134,7 @@ fn caption_drag() -> AppResult<()> {
             let place = Placement::on(144, layout::rect(0, 0, 1600, 1060), None)?;
             let d = open(owner, &Preferences::default(), &fixture(), place)?;
             click(child(d.hwnd, MENUS));
+            click(child(d.hwnd, ORGANIZE));
             let edit = child(d.hwnd, SEARCH);
             unsafe { SetWindowTextW(edit, w!("小图")) }.map_err(error)?;
             let draft = d.draft.borrow().clone();
@@ -344,6 +345,7 @@ fn private_scaled_fields() -> AppResult<()> {
             for id in [FAMILY, POINTS, SCOPE] {
                 if id == SCOPE {
                     click(child(d.hwnd, MENUS));
+                    click(child(d.hwnd, ORGANIZE));
                 }
                 let h = child(d.hwnd, id);
                 let mut actual = RECT::default();
@@ -482,6 +484,7 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
         capture(d.hwnd, "night")?;
         click(ctrl(CHECKS));
         click(ctrl(MENUS));
+        click(ctrl(ORGANIZE));
         assert!(!IsWindowVisible(ctrl(DAY)).as_bool());
         assert!(!IsWindowVisible(ctrl(DARK)).as_bool());
         assert!(!IsWindowVisible(ctrl(FAMILY)).as_bool());
@@ -732,12 +735,16 @@ fn compact_work_area(owner: HWND) -> AppResult<()> {
     let d = open(owner, &Preferences::default(), &entries, place)?;
     capture(d.hwnd, "compact")?;
     click(child(d.hwnd, MENUS));
+    click(child(d.hwnd, ORGANIZE));
     capture(d.hwnd, "compact-menu")?;
     Ok(())
 }
 
 fn reopen_and_restore_across_scopes(owner: HWND) -> AppResult<()> {
-    let mut saved = Preferences::default();
+    let mut saved = Preferences {
+        menu_organization: true,
+        ..Default::default()
+    };
     saved.hidden.insert((MenuScope::Desktop, "view".into()));
     saved.hidden.insert((MenuScope::Desktop, "small".into()));
     saved.hidden.insert((MenuScope::Folder, "open".into()));
@@ -811,6 +818,65 @@ fn reopen_and_restore_across_scopes(owner: HWND) -> AppResult<()> {
     click(child(d.hwnd, RESET));
     click(child(d.hwnd, SAVE));
     assert_eq!(d.answer.get(), Some(true));
-    assert_eq!(d.run(owner)?, Some(Preferences::default()));
+    saved.hidden.clear();
+    assert_eq!(d.run(owner)?, Some(saved));
     Ok(())
+}
+
+#[test]
+fn private_popup_options_follow_native_keyboard_and_keep_paused_rules() -> AppResult<()> {
+    private_session(|owner| unsafe {
+        for (w, h) in [(960, 860), (380, 312)] {
+            let place = Placement::on(96, layout::rect(0, 0, w, h), None)?;
+            let d = open(owner, &Preferences::default(), &fixture(), place)?;
+            let ctrl = |id| child(d.hwnd, id);
+            click(ctrl(MENUS));
+            let visible = |id| IsWindowVisible(ctrl(id)).as_bool();
+            assert!(checked(d.hwnd, WINDOWS_MENU) && !checked(d.hwnd, ORGANIZE));
+            for id in SCOPE..=MORE {
+                assert!(!visible(id), "visible {id}");
+            }
+            for id in WINDOWS_MENU..=ORGANIZE {
+                assert!(visible(id));
+                let mut name = [0; 64];
+                let len = GetWindowTextW(ctrl(id), &mut name);
+                assert_eq!(String::from_utf16_lossy(&name[..len as usize]), label(id));
+            }
+            capture(d.hwnd, &format!("popup-off-{w}"))?;
+            let _ = SetFocus(Some(ctrl(MENUS)));
+            for (key, target) in [
+                (VK_TAB, WINDOWS_MENU),
+                (VK_RIGHT, CUSTOM_MENU),
+                (VK_TAB, ORGANIZE),
+            ] {
+                let msg = MSG {
+                    hwnd: GetFocus(),
+                    message: WM_KEYDOWN,
+                    wParam: WPARAM(key.0 as usize),
+                    ..Default::default()
+                };
+                assert!(IsDialogMessageW(d.hwnd, &msg).as_bool());
+                assert_eq!(GetFocus(), ctrl(target));
+            }
+            assert!(checked(d.hwnd, CUSTOM_MENU));
+            send(ctrl(ORGANIZE), WM_KEYDOWN, VK_SPACE.0 as usize, 0);
+            send(ctrl(ORGANIZE), WM_KEYUP, VK_SPACE.0 as usize, 0);
+            assert!(visible(TREE) && visible(SEARCH) && visible(SCOPE));
+            capture(d.hwnd, &format!("popup-on-{w}"))?;
+            let tree = ctrl(TREE);
+            let root = send(tree, TVM_GETNEXTITEM, TVGN_ROOT as _, 0);
+            send(tree, TVM_SELECTITEM, TVGN_CARET as _, root);
+            send(tree, WM_KEYDOWN, VK_SPACE.0 as usize, 0);
+            send(tree, WM_KEYUP, VK_SPACE.0 as usize, 0);
+            click(ctrl(ORGANIZE));
+            assert!(!visible(TREE) && !visible(RESET));
+            click(ctrl(SAVE));
+            let saved = d.run(owner)?.ok_or("菜单偏好未保存")?;
+            assert!(!saved.menu_organization);
+            assert_eq!(saved.menu_renderer, MenuRenderer::Custom);
+            assert_eq!(saved.mode, Mode::Builtin);
+            assert!(!saved.hidden.is_empty());
+        }
+        Ok(())
+    })
 }

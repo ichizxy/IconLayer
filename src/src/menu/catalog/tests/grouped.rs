@@ -15,6 +15,7 @@ fn local_copy_requires_an_absent_shell_command() -> AppResult<()> {
         let copy = visibility::standard(scope, "copy", "复制").key;
         let roots = std::slice::from_ref(&copy);
         let mut prefs = session.current();
+        prefs.menu_organization = true;
         let folder = prefs.create_folder(scope, roots, None, "常用")?;
         prefs.move_node(scope, roots, &copy, Some(&folder), None)?;
         session.commit(prefs)?;
@@ -108,6 +109,7 @@ fn folders_keep_proofs_on_original_slots_and_ancestors() -> AppResult<()> {
         let key = |i: usize| identities[i].as_ref().unwrap().key.as_str();
         let roots: Vec<_> = identities.iter().flatten().map(|e| e.key.clone()).collect();
         let mut prefs = session.current();
+        prefs.menu_organization = true;
         let tools = prefs.create_folder(scope, &roots, None, "A & B")?;
         let nested = prefs.create_folder(scope, &roots, Some(&tools), "解压")?;
         prefs.move_node(scope, &roots, key(1), Some(&nested), None)?;
@@ -206,6 +208,7 @@ fn private_organized_extensions() -> AppResult<()> {
             .find(|e| e.label.to_ascii_lowercase().contains("7-zip"))
             .ok_or("缺少 7-Zip")?;
         let mut grouped = settings::Preferences::default();
+        grouped.menu_organization = true;
         assert!(grouped.auto_group(scope, &labels)? > 0);
         let tree = grouped.tree(scope, &roots);
         let id = tree
@@ -419,11 +422,7 @@ fn dispatch_copy_to_spy(req: &Request<'_>, out: &Path, name: &str) -> AppResult<
                     dialog_owner: req.owner,
                 },
                 &Operations::new(req.owner, false)?,
-                Arrangement {
-                    entries: vec![],
-                    undo: false,
-                    redo: false,
-                },
+                Arrangement::default(),
                 &|| Ok(()),
                 |action, dir| {
                     assert_eq!(action, Action::File(crate::operations::Command::Copy));

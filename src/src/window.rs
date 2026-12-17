@@ -417,9 +417,13 @@ impl Surface {
         self.settings.mode()
     }
 
-    /// Isolated probes use the same session-only launch override as the CLI.
+    /// Isolated probes emulate explicit --menu-mode, not a theme edit.
     pub(crate) fn start_theme(&self, mode: menu::Mode) {
         self.state.borrow_mut().start_theme(&self.settings, mode);
+        self.settings.start_menu(menu::mode::Overrides {
+            renderer: Some(desktop_settings::MenuRenderer::legacy(mode)),
+            ..Default::default()
+        });
     }
 
     fn dialog_owner(&self) -> HWND {
@@ -1222,8 +1226,11 @@ impl Window {
         items: Vec<Item>,
         source: menu::Source,
         mode: menu::Mode,
+        overrides: menu::mode::Overrides,
     ) -> AppResult<()> {
-        Self::interactive(items, source, mode)?.run()
+        let window = Self::interactive(items, source, mode)?;
+        window.settings.start_menu(overrides);
+        window.run()
     }
 
     pub fn run(&self) -> AppResult<()> {

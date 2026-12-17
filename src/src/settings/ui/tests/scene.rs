@@ -56,6 +56,9 @@ pub(crate) fn inspect_editor(hwnd: HWND, case: EditorCase) -> AppResult<()> {
             return Err("托盘没有默认进入外观".into());
         }
         click(MENUS);
+        if !checked(hwnd, ORGANIZE) {
+            click(ORGANIZE);
+        }
         if matches!(case, EditorCase::Fresh) {
             if !is_visible(NOTICE) {
                 return Err("未提示如何识别桌面项".into());
@@ -95,6 +98,9 @@ pub(crate) fn inspect_editor(hwnd: HWND, case: EditorCase) -> AppResult<()> {
         }
         click(CANCEL);
         return Ok(());
+    }
+    if !checked(hwnd, ORGANIZE) {
+        click(ORGANIZE);
     }
     if !checked(hwnd, MENUS)
         || send(ctrl(SCOPE), CB_GETCURSEL, 0, 0) as usize != folder

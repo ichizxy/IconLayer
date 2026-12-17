@@ -66,6 +66,8 @@ pub struct Operations {
     hwnd: HWND,
     live: bool,
     clip: clipboard::Clipboard,
+    // Track one publication without retaining the Shell's data object.
+    shell_cut: RefCell<Option<std::rc::Rc<clipboard::ShellCut>>>,
     paste_report: RefCell<Option<paste::Report>>,
     history: History<history::Step>,
     substitute: RefCell<Option<erase::Substitute>>,
@@ -80,6 +82,7 @@ impl Operations {
             hwnd,
             live,
             clip: Default::default(),
+            shell_cut: Default::default(),
             paste_report: RefCell::new(None),
             history: History::default(),
             substitute: RefCell::new(None),

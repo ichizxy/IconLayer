@@ -69,10 +69,20 @@ fn desktop_entry(args: &[OsString]) -> bool {
 }
 
 fn interactive_mode(args: &[OsString]) -> AppResult<(menu::Source, menu::Mode)> {
+    interactive_launch(args).map(|(source, mode, _)| (source, mode))
+}
+
+fn interactive_launch(
+    args: &[OsString],
+) -> AppResult<(menu::Source, menu::Mode, menu::mode::Overrides)> {
     if desktop_entry(args) {
-        Ok((menu::Source::Layer, settings::startup_mode()))
+        Ok((
+            menu::Source::Layer,
+            settings::startup_mode(),
+            Default::default(),
+        ))
     } else {
-        menu::parse(args)
+        menu::mode::launch(args)
     }
 }
 
@@ -146,7 +156,7 @@ fn dispatch(args: &[OsString]) -> AppResult<()> {
             if graphical && live::activate_existing()? {
                 return Ok(());
             }
-            let (source, mode) = interactive_mode(args)?;
+            let (source, mode, overrides) = interactive_launch(args)?;
             let _sample;
             let items = match source {
                 menu::Source::Layer => Vec::new(),
@@ -157,7 +167,7 @@ fn dispatch(args: &[OsString]) -> AppResult<()> {
                     items
                 }
             };
-            let result = window::Window::run_interactive(items, source, mode);
+            let result = window::Window::run_interactive(items, source, mode, overrides);
             if !graphical && let Err(reason) = &result {
                 window::report_stop(reason, false);
             }

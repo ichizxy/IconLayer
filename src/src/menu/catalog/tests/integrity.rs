@@ -36,6 +36,7 @@ fn revisiting_filtered_siblings_and_rebuilding_with_reused_ids() -> AppResult<()
         let sub =
             visibility::identify(scope, &subpath, &level(child, &shell.context, shell.count)?);
         let mut prefs = session.current();
+        prefs.menu_organization = true;
         for entry in [&top[3], &sub[0], &sub[2]] {
             prefs
                 .hidden
@@ -89,6 +90,7 @@ fn revisiting_filtered_siblings_and_rebuilding_with_reused_ids() -> AppResult<()
         drop(filter);
         // A reset applies on the next query, never by restoring stale slots.
         let mut prefs = session.current();
+        prefs.menu_organization = true;
         prefs.hidden.clear();
         session.commit(prefs)?;
         siblings(child, [3, 6, 5, 7])?;
@@ -118,6 +120,7 @@ fn reattached_popup_is_owned_by_its_live_parent() -> AppResult<()> {
         let scope = visibility::scope(req.items);
         let top = visibility::identify(scope, &visibility::Path::default(), &entries(&shell)?);
         let mut prefs = session.current();
+        prefs.menu_organization = true;
         prefs
             .hidden
             .insert((scope, top[1].as_ref().unwrap().key.clone()));

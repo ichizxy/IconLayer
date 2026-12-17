@@ -8,6 +8,126 @@ unsafe extern "system" fn owner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
 }
 
 #[test]
+#[ignore = "live background; capture and cancel only on a private non-input desktop"]
+fn current_original_desktop_root() -> AppResult<()> {
+    use crate::model::{IconSize, Sort, View};
+    crate::fixture::project_target()?;
+    crate::check::menus::private(|| {
+        with_owner("original-root", |hwnd| {
+            let out = crate::fixture::fresh_dir("original-desktop")?;
+            let dir = Bound::directory(std::path::Path::new(&shell::desktop_directory(false)?))?;
+            let req = Request {
+                items: &[],
+                mode: Mode::Native,
+                owner: hwnd,
+                at: POINT { x: 60, y: 50 },
+                ..request(&dir)
+            };
+            for (name, state) in [
+                ("original", Some(View::default())),
+                (
+                    "sorted",
+                    Some(View {
+                        size: IconSize::Large,
+                        grid: false,
+                        auto: true,
+                        visible: false,
+                        sort: Some(Sort::TypeDescending),
+                    }),
+                ),
+                (
+                    "reopened",
+                    Some(View {
+                        size: IconSize::Small,
+                        sort: Some(Sort::Name),
+                        ..View::default()
+                    }),
+                ),
+                ("keyboard", None),
+            ] {
+                let mut report = Report::default();
+                let native =
+                    Native::query_original(&req, false, state, &mut report, &|| dir.validate())?;
+                println!(
+                    "case={name} source={} fallback={} reason={}",
+                    report.source, report.fallback, report.source_reason
+                );
+                assert!(
+                    !report.fallback
+                        && matches!(report.source, "desktop_background" | "local_desktop_view")
+                );
+                assert!(native.layout.is_none() && native.desktop.is_some());
+                if let (Some(original::Desktop::Local(view)), Some(state)) =
+                    (&native.desktop, state)
+                {
+                    let folder = view.folder_view()?;
+                    let mut mode = FOLDERVIEWMODE::default();
+                    let mut size = 0;
+                    unsafe { folder.GetViewModeAndIconSize(&mut mode, &mut size) }
+                        .map_err(error)?;
+                    let flags = unsafe { folder.GetCurrentFolderFlags() }.map_err(error)?;
+                    println!("state={state:?} flags={flags:#x} size={size}");
+                    assert_eq!(mode, FVM_ICON);
+                    assert_eq!(
+                        size,
+                        match state.size {
+                            IconSize::Small => 32,
+                            IconSize::Medium => 48,
+                            IconSize::Large => 96,
+                        }
+                    );
+                    assert_ne!(flags & FWF_DESKTOP.0 as u32, 0);
+                    assert_eq!(flags & FWF_NOICONS.0 as u32 == 0, state.visible);
+                    assert_eq!(flags & FWF_AUTOARRANGE.0 as u32 != 0, state.auto);
+                    assert_eq!(flags & FWF_SNAPTOGRID.0 as u32 != 0, state.grid);
+                    if let Some(sort) = state.sort {
+                        use windows::Win32::Storage::EnhancedStorage::{
+                            PKEY_ItemNameDisplay, PKEY_ItemTypeText,
+                        };
+                        let mut columns = [SORTCOLUMN::default()];
+                        unsafe { folder.GetSortColumns(&mut columns) }.map_err(error)?;
+                        let (key, direction) = match sort {
+                            Sort::Name => (PKEY_ItemNameDisplay, SORT_ASCENDING),
+                            Sort::TypeDescending => (PKEY_ItemTypeText, SORT_DESCENDING),
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(columns[0].propkey, key);
+                        assert_eq!(columns[0].direction, direction);
+                    }
+                }
+                let rows = entries(&native)?;
+                for row in rows.iter().filter(|r| !r.separator && name == "original") {
+                    println!(
+                        "id={} verb={:?} enabled={} caption={}",
+                        row.id, row.raw, row.enabled, row.name
+                    );
+                }
+                for verb in ["view", "arrange", "refresh", "paste", "pastelink"] {
+                    let mut found = rows.iter().filter(|r| r.raw.as_deref() == Some(verb));
+                    let row = found.next().unwrap_or_else(|| panic!("missing {verb}"));
+                    assert!(found.next().is_none(), "duplicate {verb}");
+                    assert_eq!(!row.child.is_invalid(), matches!(verb, "view" | "arrange"));
+                    if matches!(verb, "view" | "arrange" | "refresh") {
+                        assert!(row.enabled);
+                    }
+                }
+                if name == "original" {
+                    probe::exercise(hwnd, &out, name, probe::Action::Cancel, || {
+                        probe::start(hwnd, &native, req.at, HMENU::default(), false, None)?;
+                        let selected =
+                            native.track_original(&req, &|| dir.validate(), &mut report)?;
+                        assert!(selected.is_none());
+                        probe::finish(hwnd, 0)
+                    })?;
+                    println!("capture={} commands=0", out.join("original.png").display());
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
+#[test]
 #[ignore = "generated folder only; private non-input desktop; cancel every popup"]
 fn private_extensions() -> AppResult<()> {
     private("menu-extensions", check)
@@ -384,6 +504,7 @@ fn check(req: &mut Request<'_>, out: &std::path::Path) -> AppResult<()> {
         archive.is_some()
     );
     let mut prefs = session.current();
+    prefs.menu_organization = true;
     if let Some(entry) = everything {
         prefs.hidden.insert((entry.scope, entry.key.clone()));
     }

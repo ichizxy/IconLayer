@@ -60,6 +60,7 @@ fn mask_is_inherited_but_only_the_users_checks_persist() -> AppResult<()> {
     let session = Session::new(false, true);
     let mut p = session.current();
     let roots = [key(1), key(2)];
+    p.menu_organization = true;
     let outer = p.create_folder(File, &roots, None, "工具")?;
     let inner = p.create_folder(File, &roots, Some(&outer), "扫描")?;
     for key in &roots {
@@ -193,6 +194,7 @@ fn one_click_groups_explicit_products_only_preserving_order_and_hidden_items() -
     assert_eq!(roots, (1..=12).chain([15]).map(key).collect::<Vec<_>>());
 
     let mut p = Preferences::default();
+    p.menu_organization = true;
     let manual = p.create_folder(File, &roots, None, "常用")?;
     p.move_node(File, &roots, &key(11), Some(&manual), None)?;
     p.hidden.insert((File, key(4)));
@@ -344,9 +346,17 @@ fn reopen_an_old_file_without_leaking_the_catalog_or_overwriting_a_newer_layout(
     reopened.in_menu(|| assert!(hidden(File, &key(1))));
     p.reset_tree(File);
     reopened.commit(p)?;
-    assert_eq!(fs::read_to_string(&path).unwrap(), old);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        old.replace("IconLayer 1", "IconLayer 2")
+            .replace("size small", "popup custom on\nsize small")
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("settings-v1.txt")).unwrap(),
+        legacy
+    );
     println!(
-        "{} legacy → grouped → legacy; stale save rejected",
+        "{} legacy → grouped → original layout; stale save rejected",
         crate::fixture::evidence(&path)
     );
     Ok(())

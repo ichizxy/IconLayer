@@ -18,6 +18,11 @@ pub(crate) enum Origin<'a> {
         dir: &'a Bound,
         items: &'a [Bound],
     },
+    // Ctrl is part of the shortcut, not a drop-effect override. A key
+    // command also has no meaningful mouse invocation point.
+    Keyboard {
+        background: Option<&'a Bound>,
+    },
     Properties,
 }
 
@@ -49,6 +54,10 @@ impl Verb<'_> {
         // Selection providers already have their PIDLs.
         let (at, directory) = match &self.origin {
             Origin::Properties => (POINT::default(), None),
+            Origin::Keyboard { background } => (
+                POINT::default(),
+                background.map(|dir| HSTRING::from(dir.source.as_os_str())),
+            ),
             Origin::Popup {
                 at, dir, items: [], ..
             } => (*at, Some(HSTRING::from(dir.source.as_os_str()))),

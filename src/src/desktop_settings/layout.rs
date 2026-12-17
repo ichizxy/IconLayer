@@ -190,9 +190,29 @@ impl Layout {
         )
     }
 
+    // Stack the switch below the renderer on normal work areas. Keep one
+    // full tree row even with a two-line recovery notice on short screens.
+    fn menu_option(self, id: i32) -> DipRect {
+        let left = self.left();
+        let right = self.w - self.margin();
+        let inline = self.h < 380;
+        let top = self.tabs() + if inline { 4 } else { self.menu_gap() };
+        let height = if inline { 26 } else { 36 };
+        let start = if inline { left + 62 } else { left + 104 };
+        let end = if inline { right - 122 } else { right };
+        let mid = start + (end - start + 52) / 2;
+        match id {
+            RENDERER_TITLE => rect(left, top, start - 4, top + height),
+            WINDOWS_MENU => rect(start, top, mid, top + height),
+            CUSTOM_MENU => rect(mid, top, end, top + height),
+            _ if inline => rect(right - 116, top, right + 8, top + height),
+            _ => rect(left - 8, top + 40, right + 8, top + 80),
+        }
+    }
+
     pub fn search(self) -> DipRect {
         let left = self.left() + 136;
-        let y = self.tabs() + self.menu_gap();
+        let y = self.menu_option(ORGANIZE).bottom + self.menu_gap();
         rect(left, y, self.w - self.margin(), y + 34)
     }
 
@@ -385,6 +405,7 @@ impl Layout {
                 };
                 rect(l, y - half, r, y + half)
             }
+            RENDERER_TITLE..=ORGANIZE => self.menu_option(id),
             SCOPE | SEARCH => {
                 let edit = self.search();
                 if id == SCOPE {

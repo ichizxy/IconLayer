@@ -9,10 +9,28 @@ pub use outcome::{Outcome, ResultItem};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sort {
+    // Existing menu commands use ascending order except for Modified.
     Name,
     Type,
     Size,
     Modified,
+    NameDescending,
+    TypeDescending,
+    SizeDescending,
+    ModifiedAscending,
+}
+
+impl Sort {
+    /// The legacy menu has one command per column, regardless of direction.
+    pub fn default_order(self) -> Self {
+        match self {
+            Self::NameDescending => Self::Name,
+            Self::TypeDescending => Self::Type,
+            Self::SizeDescending => Self::Size,
+            Self::ModifiedAscending => Self::Modified,
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,10 +220,10 @@ impl Action {
             Action::Layout(action) => {
                 use self::{IconSize as I, LayoutAction::*, Sort as S};
                 match action {
-                    Sort(S::Size) => "size",
-                    Sort(S::Modified) => "modified",
-                    Sort(S::Name) => "name",
-                    Sort(S::Type) => "type",
+                    Sort(S::Size | S::SizeDescending) => "size",
+                    Sort(S::Modified | S::ModifiedAscending) => "modified",
+                    Sort(S::Name | S::NameDescending) => "name",
+                    Sort(S::Type | S::TypeDescending) => "type",
                     Size(I::Small) => "small",
                     Size(I::Medium) => "medium",
                     Size(I::Large) => "large",

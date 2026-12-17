@@ -316,6 +316,7 @@ pub fn modes() -> AppResult<()> {
     p.focus_safe()?;
     let owner = p.window.hwnd;
     verify!(p.window.theme() == Mode::Native);
+    probe::untouched(owner, p.dir)?;
     probe::exercise(owner, p.dir, "native", probe::Action::Expand, || {
         p.right(None, false)
     })?;

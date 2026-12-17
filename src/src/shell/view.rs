@@ -1,4 +1,4 @@
-//! A private folder background for a preview. The disabled child is never
+//! Local Shell views for previews and the desktop namespace. The disabled child is never
 //! an input, popup or dispatch target. No site, Explorer window or global
 //! view state is shared. The binding and all interface references stay on
 //! the owning STA; every menu asks for a fresh SVGIO_BACKGROUND object.
@@ -99,8 +99,7 @@ impl Drop for Pane {
 
 struct Binding {
     pane: Pane,
-    dir: Bound,
-    _lease: File,
+    preview: Option<(Bound, File)>,
     root: Pidl,
     pending: Cell<bool>,
     created: Cell<bool>,
@@ -111,7 +110,10 @@ impl Binding {
     fn valid(&self) -> AppResult<()> {
         require(!self.rejected.get())?;
         self.pane.check()?;
-        self.dir.validate()
+        if let Some((dir, _)) = &self.preview {
+            dir.validate()?;
+        }
+        Ok(())
     }
     fn equal(&self, id: *const ITEMIDLIST) -> bool {
         !id.is_null() && unsafe { ILIsEqual(self.root.ptr(), id) }.as_bool()
@@ -160,12 +162,20 @@ impl View {
     fn open(owner: HWND, dir: &Bound) -> AppResult<Self> {
         let lease = dir.lock_directory()?;
         let root = Pidl::new(&dir.source)?;
+        Self::bind(owner, root, Some((dir.clone(), lease)))
+    }
+
+    pub(crate) fn desktop(owner: HWND) -> AppResult<Self> {
+        Self::bind(owner, Pidl::desktop()?, None)
+    }
+
+    fn bind(owner: HWND, root: Pidl, preview: Option<(Bound, File)>) -> AppResult<Self> {
+        let desktop = preview.is_none();
         let pane = Pane::open(owner)?;
         let host = pane.host;
         let binding = Rc::new(Binding {
             pane,
-            dir: dir.clone(),
-            _lease: lease,
+            preview,
             root,
             pending: Cell::new(false),
             created: Cell::new(false),
@@ -175,8 +185,15 @@ impl View {
         let browser = unsafe { CoCreateInstance(&ExplorerBrowser, None, CLSCTX_INPROC_SERVER) }
             .map_err(error)?;
         let settings = FOLDERSETTINGS {
-            ViewMode: FVM_LIST.0 as u32,
-            fFlags: (FWF_NOBROWSERVIEWSTATE.0 | FWF_NOSUBFOLDERS.0 | FWF_NOWEBVIEW.0) as u32,
+            ViewMode: if desktop { FVM_ICON } else { FVM_LIST }.0 as u32,
+            fFlags: (FWF_NOBROWSERVIEWSTATE.0
+                | FWF_NOWEBVIEW.0
+                | if desktop {
+                    FWF_DESKTOP
+                } else {
+                    FWF_NOSUBFOLDERS
+                }
+                .0) as u32,
         };
         let mut view = Self {
             browser,
@@ -205,7 +222,7 @@ impl View {
         }
         // Do not pump the application's queue or translate accelerators.
         // Only the private subtree's posted control messages are eligible.
-        let until = Instant::now() + Duration::from_millis(80);
+        let until = Instant::now() + Duration::from_millis(if desktop { 500 } else { 80 });
         while !view.binding.loaded.get() || !view.binding.created.get() {
             require(Instant::now() < until)?;
             view.check()?;
@@ -253,6 +270,19 @@ impl View {
             self.check()?;
             Ok((view, hwnd, folder))
         }
+    }
+
+    pub(crate) fn folder_view(&self) -> AppResult<IFolderView2> {
+        self.current().map(|(_, _, folder)| folder)
+    }
+
+    pub(crate) fn desktop_menu(&self) -> AppResult<IContextMenu> {
+        let (view, hwnd, folder) = self.current()?;
+        let flags = unsafe { folder.GetCurrentFolderFlags() }.map_err(error)?;
+        require(self.binding.preview.is_none() && flags & FWF_DESKTOP.0 as u32 != 0)?;
+        let menu = unsafe { view.GetItemObject(SVGIO_BACKGROUND) }.map_err(error)?;
+        require(self.current()?.1 == hwnd)?;
+        Ok(menu)
     }
 
     pub fn background(&self) -> AppResult<Background> {
@@ -332,11 +362,11 @@ impl Preview {
     pub fn background(&self, owner: HWND, dir: &Bound) -> AppResult<(HWND, Background)> {
         let view = match self.0.take() {
             Some(v) => {
+                let (current, _) = v.binding.preview.as_ref().ok_or("预览目录已失效")?;
                 require(
                     v.binding.pane.owner == owner
-                        && v.binding.dir.source == dir.source
-                        && v.binding
-                            .dir
+                        && current.source == dir.source
+                        && current
                             .version
                             .zip(dir.version)
                             .is_some_and(|(a, b)| a.same_file(&b)),

@@ -37,6 +37,10 @@ pub const NEW_FOLDER: i32 = 56;
 pub const GROUP: i32 = 57;
 pub const MOVE: i32 = 58;
 pub const MORE: i32 = 59;
+pub const RENDERER_TITLE: i32 = 60;
+pub const WINDOWS_MENU: i32 = 61;
+pub const CUSTOM_MENU: i32 = 62;
+pub const ORGANIZE: i32 = 63;
 pub const DAY: i32 = 70;
 pub const NIGHT: i32 = 71;
 pub const SIZES: [(Option<IconSize>, &str); 4] = [
@@ -68,6 +72,10 @@ pub fn label(id: i32) -> &'static str {
         FAMILY_TITLE => "字体",
         POINTS_TITLE => "字号",
         PLATE_TITLE => "底色",
+        RENDERER_TITLE => "显示方式",
+        WINDOWS_MENU => "Windows 原生",
+        CUSTOM_MENU => "自绘",
+        ORGANIZE => "菜单整理",
         RESET => "显示全部菜单项",
         RESTORE => "恢复未识别项",
         NEW_FOLDER => "新建文件夹",
@@ -88,6 +96,7 @@ pub fn appearance() -> impl Iterator<Item = i32> {
         .chain([BADGES, CHECKS, SHOW_LABELS])
         .chain([FAMILY_TITLE, FAMILY, POINTS_TITLE, POINTS, PLATE_TITLE])
         .chain(PLAIN..=DARK)
+        .chain(RENDERER_TITLE..=ORGANIZE)
 }
 
 pub fn controls() -> impl Iterator<Item = i32> {
@@ -97,13 +106,14 @@ pub fn controls() -> impl Iterator<Item = i32> {
 }
 
 /// Notices and their recovery action are shown after rebuilding the tree.
-pub fn visible(id: i32, page: i32, design: Design) -> bool {
+pub fn visible(id: i32, page: i32, design: Design, organize: bool) -> bool {
     match id {
         SYSTEM..=PLATE_TITLE => page == APPEAR,
         FIRST_THEME..=LAST_THEME => page == THEME,
         DAY | NIGHT => page == THEME && design.theme().supports_scheme(),
         WALLPAPER_BLUR => page == THEME && design.capabilities().wallpaper_blur,
-        SCOPE..=TREE | NEW_FOLDER..=MORE => page == MENUS,
+        RENDERER_TITLE..=ORGANIZE => page == MENUS,
+        SCOPE..=TREE | NEW_FOLDER..=MORE => page == MENUS && organize,
         NOTICE | RESTORE => false,
         _ => true,
     }

@@ -8,14 +8,29 @@ pub enum Source {
     Layer,
 }
 
+use desktop_settings::MenuRenderer;
 pub use desktop_settings::Mode;
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Overrides {
+    pub renderer: Option<MenuRenderer>,
+    pub organize: Option<bool>,
+}
+
 fn mode_usage() -> String {
-    format!("--menu-mode {}", Mode::ALL.map(Mode::id).join("|"))
+    format!(
+        "--menu-mode {} 或 --menu-renderer native|custom，可选 --menu-organization on|off",
+        Mode::ALL.map(Mode::id).join("|")
+    )
 }
 
 pub fn parse(args: &[OsString]) -> AppResult<(Source, Mode)> {
+    launch(args).map(|(source, mode, _)| (source, mode))
+}
+
+pub(crate) fn launch(args: &[OsString]) -> AppResult<(Source, Mode, Overrides)> {
     let (mut source, mut mode_key) = (None, None);
+    let mut overrides = Overrides::default();
     let mut legacy_builtin = false;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
@@ -28,6 +43,20 @@ pub fn parse(args: &[OsString]) -> AppResult<(Source, Mode)> {
                         .and_then(|s| s.to_str())
                         .ok_or_else(mode_usage)?,
                 );
+            }
+            Some("--menu-renderer") if overrides.renderer.is_none() => {
+                overrides.renderer = Some(match args.next().and_then(|s| s.to_str()) {
+                    Some("native") => MenuRenderer::Native,
+                    Some("custom") => MenuRenderer::Custom,
+                    _ => return Err(mode_usage()),
+                });
+            }
+            Some("--menu-organization") if overrides.organize.is_none() => {
+                overrides.organize = Some(match args.next().and_then(|s| s.to_str()) {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err(mode_usage()),
+                });
             }
             Some("--beautifier") if !legacy_builtin => {
                 if args.next().and_then(|s| s.to_str()) != Some("builtin") {
@@ -48,6 +77,9 @@ pub fn parse(args: &[OsString]) -> AppResult<(Source, Mode)> {
     if legacy_builtin && mode_key != Some("beautified") {
         return Err(mode_usage());
     }
+    if mode_key.is_some() && overrides.renderer.is_some() {
+        return Err("--menu-mode 已指定菜单显示方式，不能与 --menu-renderer 同用".into());
+    }
     let mode = match mode_key {
         Some("beautified") => Mode::Builtin,
         Some(key) => Mode::ALL
@@ -57,7 +89,10 @@ pub fn parse(args: &[OsString]) -> AppResult<(Source, Mode)> {
         None if source == Source::Layer => crate::settings::startup_mode(),
         None => Mode::Native,
     };
-    Ok((source, mode))
+    if mode_key.is_some() {
+        overrides.renderer = Some(MenuRenderer::legacy(mode));
+    }
+    Ok((source, mode, overrides))
 }
 
 #[test]
@@ -132,5 +167,48 @@ fn legacy_builtin_requires_the_exact_original_pair_in_either_order() {
         "--menu-mode beautified --beautifier builtin --menu-mode beautified",
     ] {
         assert!(run(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn explicit_menu_overrides_are_independent_and_duplicates_are_errors() {
+    let run = |s: &str| launch(&s.split_whitespace().map(OsString::from).collect::<Vec<_>>());
+    assert_eq!(run("").unwrap().2, Overrides::default());
+    assert_eq!(run("--takeover").unwrap().2, Overrides::default());
+    for (arg, renderer) in [
+        ("native", MenuRenderer::Native),
+        ("custom", MenuRenderer::Custom),
+    ] {
+        let (_, theme, overrides) =
+            run(&format!("--menu-renderer {arg} --menu-organization on")).unwrap();
+        assert_eq!(theme, Mode::Native);
+        assert_eq!(
+            overrides,
+            Overrides {
+                renderer: Some(renderer),
+                organize: Some(true)
+            }
+        );
+    }
+    for mode in Mode::ALL {
+        let (_, theme, overrides) = run(&format!(
+            "--menu-mode {} --menu-organization off",
+            mode.name()
+        ))
+        .unwrap();
+        assert_eq!(theme, mode);
+        assert_eq!(overrides.renderer, Some(MenuRenderer::legacy(mode)));
+        assert_eq!(overrides.organize, Some(false));
+    }
+    for bad in [
+        "--menu-renderer native --menu-mode night",
+        "--menu-mode day --menu-renderer custom",
+        "--menu-organization off --menu-organization on",
+        "--menu-renderer custom --menu-renderer native",
+        "--menu-renderer day",
+        "--menu-organization true",
+        "--menu-organization",
+    ] {
+        assert!(run(bad).is_err());
     }
 }

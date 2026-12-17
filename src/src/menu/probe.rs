@@ -1,8 +1,9 @@
 //! Observe the native #32768 windows on our *own UI thread*. Drive a popup
 //! by posting menu navigation keys only to its owner. Never send system input.
 use super::*;
-#[cfg(test)]
 pub(super) mod grouped;
+mod original;
+pub(crate) use original::untouched;
 mod inspect;
 pub(crate) mod integration;
 mod source;
@@ -501,8 +502,9 @@ impl Test {
 }
 
 pub(super) fn message(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) {
-    #[cfg(test)]
-    grouped::message(owner, msg, w);
+    if crate::check::isolated() {
+        grouped::message(owner, msg, w);
+    }
     let Some(test) = CHECK.with_borrow(Clone::clone).filter(|p| p.owner == owner) else {
         return;
     };

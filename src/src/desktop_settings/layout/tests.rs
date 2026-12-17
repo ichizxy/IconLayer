@@ -54,7 +54,7 @@ fn all_pages_have_disjoint_targets_after_dpi_rounding() {
         for design in Design::ALL {
             for page in APPEAR..=MENUS {
                 let targets: Vec<_> = controls()
-                    .filter(|&id| visible(id, page, design))
+                    .filter(|&id| visible(id, page, design, true))
                     .map(|id| (id, l.bounds(id)))
                     .collect();
                 disjoint(l, &targets);
@@ -118,7 +118,7 @@ fn tree_reserves_notice_and_restore_before_sizing_visible_rows() {
         ] {
             let g = l.tree(Some(text), empty, restore);
             let mut targets: Vec<_> = controls()
-                .filter(|&id| visible(id, MENUS, Design::INITIAL) && id != TREE)
+                .filter(|&id| visible(id, MENUS, Design::INITIAL, true) && id != TREE)
                 .map(|id| (id, l.bounds(id)))
                 .collect();
             targets.push((NOTICE, g.notice));
