@@ -39,8 +39,10 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
                 mode,
                 menu_renderer: MenuRenderer::Native,
                 menu_organization: false,
+                desktop_submenu: false,
                 wallpaper_blur: size.is_some(),
                 size,
+                icons: Default::default(),
                 label_style: LabelStyle::Native,
                 label_font: LabelFont::default(),
                 show_labels: true,
@@ -276,6 +278,9 @@ fn inclusive_capacity_counts_utf8_bytes_in_both_directions() -> AppResult<()> {
     let mut prefs = codec::decode(&text)?;
     assert_eq!(codec::encode(&prefs)?, migrated(&text));
     prefs.menu_organization = false;
+    assert!(!prefs.desktop_submenu);
+    prefs.desktop_submenu = true;
+    assert_eq!(codec::decode(&codec::encode(&prefs)?)?, prefs);
     assert_eq!(codec::encode(&prefs)?.len(), codec::LIMIT as usize);
     let oversized = text.replace(&name, &format!("{name}a"));
     assert_eq!(oversized.len(), text.len() + 1);

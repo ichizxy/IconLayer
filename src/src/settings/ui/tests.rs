@@ -824,6 +824,128 @@ fn reopen_and_restore_across_scopes(owner: HWND) -> AppResult<()> {
 }
 
 #[test]
+fn private_crop_parameters() -> AppResult<()> {
+    use desktop_settings::icons::{Crop, Scope};
+    private_session(|owner| {
+        let d = open(
+            owner,
+            &Preferences::default(),
+            &fixture(),
+            Placement::on(96, layout::rect(0, 0, 960, 850), None)?,
+        )?;
+        let pick = |id| click(child(d.hwnd, id));
+        pick(ICONS);
+        pick(SHAPE + 2);
+        crate::settings::crop::PROBE.set(Some(IDOK.0));
+        pick(ADJUST);
+        assert_eq!(d.crop().values(), [13, 76, 143, -17, 12]);
+        capture(d.hwnd, "adjusted")?;
+        pick(SAVE);
+        let p = d.run(owner)?.ok_or("未保存调整")?;
+        assert_eq!(p.icons.crops[&Scope::Global].x, -17);
+        let old = Some(Crop {
+            radius: 20,
+            ..Default::default()
+        });
+        for action in [IDCANCEL.0, 9] {
+            crate::settings::crop::PROBE.set(Some(action));
+            let result = crate::settings::crop::edit(
+                owner,
+                desktop_settings::icons::Shape::Rounded,
+                Crop::default(),
+                old,
+            )?;
+            assert_eq!(result, if action == 9 { None } else { old });
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn private_icon_styles() -> AppResult<()> {
+    use desktop_settings::icons::*;
+    private_session(|owner| unsafe {
+        for (w, h, dpi) in [(380, 312, 96), (960, 850, 96), (1920, 1080, 144)] {
+            let place = Placement::on(dpi, layout::rect(0, 0, w, h), None)?;
+            let d = open(owner, &Preferences::default(), &fixture(), place)?;
+            let ctrl = |id| child(d.hwnd, id);
+            d.motion.test_clock(false, true);
+            let stage = crate::motion_preview::sample::Stage::new(96, false)?;
+            assert!(
+                d.targets
+                    .set(IconTargets::from_desktop(&stage.desktop))
+                    .is_ok()
+            );
+            capture(d.hwnd, &format!("entry-{w}"))?;
+            click(ctrl(ICONS));
+            assert!(IsWindowVisible(ctrl(PLATE)).as_bool());
+            capture(d.hwnd, &format!("normal-{w}"))?;
+            click(ctrl(SHAPE + 1));
+            assert_eq!(d.shape(), Shape::Circle);
+            capture(d.hwnd, &format!("shape-{w}"))?;
+            for id in [PLATE + 1, HOVER + 2, SELECTED + 3, CHECK_SHAPE + 1] {
+                click(ctrl(id));
+            }
+            for (id, v) in [(OPACITY, 68), (RADIUS, 16)] {
+                let h = ctrl(id);
+                send(h, TBM_SETPOS, 1, v);
+                send(d.hwnd, WM_HSCROLL, 0, h.0 as _);
+            }
+            let s = Style {
+                plate: Plate::Circle,
+                hover: Hover::Rounded,
+                selected: Selected::Both,
+                check: Check::Circle,
+                opacity: 68,
+                radius: 16,
+                ..Default::default()
+            };
+            assert_eq!(d.style(), s);
+            capture(d.hwnd, &format!("custom-{w}"))?;
+            let scope = ctrl(ICON_SCOPE);
+            let count = send(scope, CB_GETCOUNT, 0, 0);
+            assert!(count > 2);
+            for index in [1, count - 1] {
+                send(scope, CB_SETCURSEL, index as _, 0);
+                d.command(ICON_SCOPE, CBN_SELCHANGE)?;
+                assert_eq!(d.style(), s);
+                click(ctrl(PLATE + 3));
+                assert_eq!(d.style().plate, Plate::Square);
+                assert_eq!(d.draft.borrow().icons.global, s);
+                click(ctrl(ICON_RESET));
+                assert_eq!(d.style(), s);
+            }
+            send(scope, CB_SETCURSEL, 0, 0);
+            d.command(ICON_SCOPE, CBN_SELCHANGE)?;
+            click(ctrl(APPEAR));
+            assert!(!IsWindowVisible(ctrl(PLATE)).as_bool());
+            click(ctrl(ICONS));
+            assert_eq!(d.style(), s);
+            click(ctrl(SAVE));
+            let saved = d.run(owner)?.unwrap();
+            assert_eq!(saved.icons.global, s);
+            assert_eq!(
+                saved.icons.shape(Scope::Global, Scope::Global),
+                Shape::Circle
+            );
+            let d = open(
+                owner,
+                &saved,
+                &fixture(),
+                Placement::on(dpi, layout::rect(0, 0, w, h), None)?,
+            )?;
+            click(child(d.hwnd, ICONS));
+            assert_eq!(d.style(), s);
+            click(child(d.hwnd, ICON_RESET));
+            assert_eq!(d.style(), Style::default());
+            click(child(d.hwnd, CANCEL));
+            assert!(d.run(owner)?.is_none());
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn private_popup_options_follow_native_keyboard_and_keep_paused_rules() -> AppResult<()> {
     private_session(|owner| unsafe {
         for (w, h) in [(960, 860), (380, 312)] {
@@ -836,19 +958,22 @@ fn private_popup_options_follow_native_keyboard_and_keep_paused_rules() -> AppRe
             for id in SCOPE..=MORE {
                 assert!(!visible(id), "visible {id}");
             }
-            for id in WINDOWS_MENU..=ORGANIZE {
+            assert!(!visible(WINDOWS_MENU) && !visible(CUSTOM_MENU));
+            for id in ORGANIZE..=DESKTOP_SUBMENU {
                 assert!(visible(id));
                 let mut name = [0; 64];
                 let len = GetWindowTextW(ctrl(id), &mut name);
                 assert_eq!(String::from_utf16_lossy(&name[..len as usize]), label(id));
             }
+            assert!(!checked(d.hwnd, DESKTOP_SUBMENU));
+            click(ctrl(DESKTOP_SUBMENU));
+            assert!(checked(d.hwnd, DESKTOP_SUBMENU));
             capture(d.hwnd, &format!("popup-off-{w}"))?;
-            let _ = SetFocus(Some(ctrl(MENUS)));
-            for (key, target) in [
-                (VK_TAB, WINDOWS_MENU),
-                (VK_RIGHT, CUSTOM_MENU),
-                (VK_TAB, ORGANIZE),
-            ] {
+            click(ctrl(THEME));
+            assert!(visible(WINDOWS_MENU) && visible(CUSTOM_MENU) && !visible(ORGANIZE));
+            capture(d.hwnd, &format!("renderer-{w}"))?;
+            let _ = SetFocus(Some(ctrl(DEFAULT_THEME)));
+            for (key, target) in [(VK_TAB, WINDOWS_MENU), (VK_RIGHT, CUSTOM_MENU)] {
                 let msg = MSG {
                     hwnd: GetFocus(),
                     message: WM_KEYDOWN,
@@ -858,7 +983,20 @@ fn private_popup_options_follow_native_keyboard_and_keep_paused_rules() -> AppRe
                 assert!(IsDialogMessageW(d.hwnd, &msg).as_bool());
                 assert_eq!(GetFocus(), ctrl(target));
             }
+            click(ctrl(NATIVE));
+            assert!(visible(CUSTOM_MENU) && checked(d.hwnd, CUSTOM_MENU));
+            click(ctrl(DEFAULT_THEME));
             assert!(checked(d.hwnd, CUSTOM_MENU));
+            click(ctrl(MENUS));
+            let _ = SetFocus(Some(ctrl(MENUS)));
+            let msg = MSG {
+                hwnd: GetFocus(),
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_TAB.0 as usize),
+                ..Default::default()
+            };
+            assert!(IsDialogMessageW(d.hwnd, &msg).as_bool());
+            assert_eq!(GetFocus(), ctrl(ORGANIZE));
             send(ctrl(ORGANIZE), WM_KEYDOWN, VK_SPACE.0 as usize, 0);
             send(ctrl(ORGANIZE), WM_KEYUP, VK_SPACE.0 as usize, 0);
             assert!(visible(TREE) && visible(SEARCH) && visible(SCOPE));
@@ -873,6 +1011,7 @@ fn private_popup_options_follow_native_keyboard_and_keep_paused_rules() -> AppRe
             click(ctrl(SAVE));
             let saved = d.run(owner)?.ok_or("菜单偏好未保存")?;
             assert!(!saved.menu_organization);
+            assert!(saved.desktop_submenu);
             assert_eq!(saved.menu_renderer, MenuRenderer::Custom);
             assert_eq!(saved.mode, Mode::Builtin);
             assert!(!saved.hidden.is_empty());

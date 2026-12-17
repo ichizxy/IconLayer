@@ -268,7 +268,7 @@ impl Dialog {
         }
         let x = (r.left + r.right) / 2;
         let y = (r.top + r.bottom) / 2;
-        let chosen = matches!(c.kind, Kind::Tab | Kind::Radio { .. } | Kind::Switch(_))
+        let chosen = matches!(c.kind, Kind::Tab | Kind::Shape | Kind::Radio { .. } | Kind::Switch(_))
             && send(h, BM_GETCHECK, 0, 0) != 0;
         look.buffer
             .paint(d.hdc, r, |image| {
@@ -333,7 +333,7 @@ impl Dialog {
                                 Button::Switch(self.motion.toggle(c.id, chosen, state.enabled)),
                                 &look.font,
                             ),
-                            Kind::Radio { .. } => (
+                            Kind::Shape | Kind::Radio { .. } => (
                                 Button::Option(self.motion.indicator(c.id, native(c.area))),
                                 &look.font,
                             ),

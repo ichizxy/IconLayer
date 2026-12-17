@@ -190,6 +190,29 @@ impl Catalog {
             }
             manage.push(this.new_items());
         }
+        if let Some(show) = desktop_submenu::preference(req, policy.live) {
+            // Layout and native navigation remain available independently
+            // of the one app branch, for both renderers.
+            separator(&mut rows);
+            rows.extend(manage);
+            rows.push(this.row("完整原生菜单(&Y)", "\u{e8a9}", Choice::System));
+            if show {
+                let mut children = Vec::new();
+                for &(title, choice) in desktop_submenu::COMMANDS {
+                    if choice == Choice::ExitDesktop {
+                        separator(&mut children);
+                    }
+                    children.push(this.row(title, glyph(choice.tag()), choice));
+                }
+                separator(&mut rows);
+                rows.push(Row {
+                    forward_accelerators: true,
+                    ..group(desktop_submenu::TITLE, "\u{e770}", children)
+                });
+            }
+            this.rows = rows;
+            return Ok(this);
+        }
         if manager::offers_icon(req) {
             manage.push(this.app("更改图标(&I)…", "\u{eb9f}", Action::CustomizeIcon));
         }

@@ -374,6 +374,7 @@ impl State {
         }
         let mut replacement = Canvas::new(layout.bounds, background(self.layered))?;
         replacement.contrast = self.canvas.contrast;
+        replacement.icons = self.canvas.icons.clone();
         replacement.label_style = self.canvas.label_style;
         self.desktop.cancel();
         self.press = None;

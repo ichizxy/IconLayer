@@ -40,6 +40,8 @@ pub enum Kind {
     Text {
         target: i32,
     },
+    Shape,
+    Adjust,
     Radio {
         choice: Choice,
         first: i32,
@@ -64,6 +66,7 @@ impl Kind {
     /// same range, including the selected option when temporarily disabled.
     pub fn group(self) -> Option<RangeInclusive<i32>> {
         match self {
+            Self::Shape => Some(ICON_SHAPE..=ICON_SHAPE + 4),
             Self::Tab => Some(PAGE..=LAST_PAGE),
             Self::Radio { first, last, .. } => Some(first..=last),
             _ => None,

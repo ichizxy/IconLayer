@@ -127,10 +127,10 @@ impl Canvas<'_> {
 
         let height = r.bottom - r.top;
         // Dense grids put the name beside a miniature instead of clipping
-        // either the preview rows or the radio label on short work areas.
-        let compact = height < 100;
+        // either the desktop scene or the radio label on short work areas.
+        let compact = height < 100 && r.right - r.left >= 160;
         let (preview, band) = if compact {
-            let mid = (body.left + body.right) / 2;
+            let mid = body.left + (body.right - body.left) / 3;
             (
                 DipRect {
                     right: mid,
@@ -170,21 +170,14 @@ impl Canvas<'_> {
                 }
             }
         }
-        if compact {
-            self.menu_chip(preview, mode);
-        } else {
-            // Keep the sun, moon or window clear on short work areas.
-            let offset = (height / 4 - 12).max(40 - height / 3);
-            self.menu_sample(
-                DipRect {
-                    top: preview.top + offset,
-                    ..preview
-                },
-                mode,
-            );
-        }
+        self.shelf_sample(preview, mode.design());
         let ink = if state.checked { a.accent } else { a.ink };
-        self.text(band, label(id), &self.look.heading, ink, DT_CENTER);
+        let font = if band.right - band.left < 130 {
+            &self.look.body
+        } else {
+            &self.look.heading
+        };
+        self.text(band, label(id), font, ink, DT_CENTER);
         let label_width =
             label(id).chars().count() as i32 * a.design.definition().typography.heading;
         if state.checked && band.right - band.left >= label_width + 54 {

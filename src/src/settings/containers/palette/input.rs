@@ -509,6 +509,9 @@ impl Dialog {
             WM_LBUTTONUP => {
                 if let Some(drag) = p.drag.get().filter(|d| d.id() == id) {
                     p.drag.set(None);
+                    if id == RAIL {
+                        self.flush_track()?;
+                    }
                     let held = unsafe { GetCapture() } == hwnd;
                     if held {
                         unsafe {

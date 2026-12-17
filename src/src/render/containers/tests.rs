@@ -276,6 +276,49 @@ fn opacity_and_contour_have_no_residual_tint() -> AppResult<()> {
 }
 
 #[test]
+fn icon_style_damage_and_inheritance() -> AppResult<()> {
+    use desktop_settings::icons::{Plate, Scope, Selected, Style as Icons};
+    crate::check::menus::private(|| {
+        let area = rect(-32, -20, 660, 460);
+        let ms = [monitor(area, 120)];
+        let mut d = sample(&ms, &["Alpha", "Beta"])?;
+        let mut images = Images::stock()?;
+        let mut canvas = Canvas::new(area, Background::Transparent)?;
+        let mut ws = Workspace::default();
+        let panel = ws.create(Layout::Grid, "工作", placement(&ms[0], 150, 56, 328, 200))?;
+        let tab = ws.panel(panel).unwrap().active;
+        ws.move_items(d.layout_items(), &[1], Some(tab), 0)?;
+        d.install_board(ws, &ms, false);
+        d.select_item(0);
+        let before = d.icon_frame(0).bounds;
+        let slot = d.board.slot(1).unwrap().bounds;
+        let item = crate::render::icon_style::item_scope(&d, 1).unwrap();
+        let custom = Icons {
+            plate: Plate::Circle,
+            selected: Selected::Both,
+            color: Some(0xff0000),
+            ..Default::default()
+        };
+        let mut draw = |c: &mut Canvas| -> AppResult<Vec<u32>> {
+            c.draw(&d, &mut images, true)?;
+            c.check_patches(&d, &images, true, &[before, slot])?;
+            Ok(c.dib.pixels().to_vec())
+        };
+        let base = draw(&mut canvas)?;
+        std::sync::Arc::make_mut(&mut canvas.icons).set(Scope::Panel(panel), custom);
+        let changed = draw(&mut canvas)?;
+        assert!(changed != base);
+        std::sync::Arc::make_mut(&mut canvas.icons).set(item, Icons::default());
+        assert!(draw(&mut canvas)? == base);
+        std::sync::Arc::make_mut(&mut canvas.icons).global = custom;
+        assert!(draw(&mut canvas)? != base);
+        assert_eq!(before, d.icon_frame(0).bounds);
+        assert_eq!(slot, d.board.slot(1).unwrap().bounds);
+        Ok(())
+    })
+}
+
+#[test]
 fn empty_board_preserves_desktop_and_partial_patches_clip_the_foreground() -> AppResult<()> {
     crate::check::menus::private(|| {
         let area = rect(-32, -20, 660, 460);

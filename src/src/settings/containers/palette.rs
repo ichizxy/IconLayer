@@ -139,6 +139,9 @@ pub(super) struct Quick {
 }
 
 impl Quick {
+    pub(super) fn tracking_rail(&self) -> bool {
+        matches!(self.drag.get(), Some(Drag::Rail(_)))
+    }
     pub(super) fn lifted(&self) -> bool {
         self.lifted.get()
     }
@@ -653,8 +656,7 @@ impl Dialog {
             return Ok(());
         }
         NumberField::Transparency.set(Rc::make_mut(&mut self.draft.borrow_mut()), self.panel, n)?;
-        self.sync_sample()?;
-        self.changed();
+        self.track_changed(self.quick(RAIL))?;
         send(self.quick(RAIL), TBM_SETPOS, 1, n as isize);
         self.animate(|m, t, on| m.value.retarget(n as f64, t, on))
     }

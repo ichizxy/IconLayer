@@ -2,13 +2,15 @@
 mod backdrop;
 mod backend;
 mod containers;
+pub(crate) mod icon_style;
 #[cfg(test)]
 mod label_tests;
 mod labels;
 mod live;
 #[cfg(test)]
 mod motion;
-mod selection;
+pub(crate) mod selection;
+use desktop_settings::icons::{Check, Scope as IconScope, Style as IconStyle, Styles};
 mod upload;
 
 pub(crate) use labels::LabelStyle;
@@ -179,6 +181,7 @@ pub struct Canvas {
     sparse: Option<Sparse>,
     raster: u64,
     pub(crate) contrast: Option<Contrast>,
+    pub(crate) icons: Arc<Styles>,
     pub(crate) label_style: LabelStyle,
 }
 
@@ -207,6 +210,9 @@ struct Scene {
     band: Option<Band>,
     cut: Vec<usize>,
     contrast: Option<Contrast>,
+    icons: Arc<Styles>,
+    item_styles: HashMap<usize, IconScope>,
+    accent: u32,
     label_style: LabelStyle,
     focused: bool,
 }
@@ -395,6 +401,42 @@ impl Scene {
             }),
             cut,
             contrast: canvas.contrast,
+            icons: canvas.icons.clone(),
+            item_styles: if canvas
+                .icons
+                .overrides
+                .keys()
+                .chain(canvas.icons.shapes.keys())
+                .chain(canvas.icons.crops.keys())
+                .any(|k| matches!(k, IconScope::Item(_)))
+            {
+                desktop
+                    .layout_items()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(id, _)| {
+                        let key = icon_style::item_scope(desktop, id)?;
+                        (canvas.icons.overrides.contains_key(&key)
+                            || canvas.icons.shapes.contains_key(&key)
+                            || canvas.icons.crops.contains_key(&key))
+                        .then_some((id, key))
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            },
+            accent: if canvas.icons.global == IconStyle::default()
+                && canvas.icons.overrides.is_empty()
+            {
+                0
+            } else {
+                crate::settings::theme::Palette::styled(
+                    desktop.board.design(),
+                    crate::settings::theme::system_dark(),
+                    false,
+                )
+                .accent
+            },
             label_style: if canvas.contrast.is_some() {
                 LabelStyle::Native
             } else {
@@ -402,6 +444,31 @@ impl Scene {
             },
             focused,
         })
+    }
+
+    fn icon_style(&self, id: usize, panel: Option<u64>) -> IconStyle {
+        if self.contrast.is_some() {
+            return IconStyle::default();
+        }
+        self.item_styles
+            .get(&id)
+            .and_then(|key| self.icons.overrides.get(key))
+            .copied()
+            .or_else(|| {
+                panel.and_then(|id| self.icons.overrides.get(&IconScope::Panel(id)).copied())
+            })
+            .unwrap_or(self.icons.global)
+    }
+
+    fn crop(&self, id: usize, panel: Option<u64>) -> desktop_settings::icons::Crop {
+        let parent = panel.map_or(IconScope::Global, IconScope::Panel);
+        self.icons
+            .crop(self.item_styles.get(&id).copied().unwrap_or(parent), parent)
+    }
+    fn shape(&self, id: usize, panel: Option<u64>) -> desktop_settings::icons::Shape {
+        let parent = panel.map_or(IconScope::Global, IconScope::Panel);
+        self.icons
+            .shape(self.item_styles.get(&id).copied().unwrap_or(parent), parent)
     }
 
     fn is_cut(&self, id: usize) -> bool {
@@ -418,6 +485,9 @@ impl Scene {
         if self.native != old.native
             || self.font != old.font
             || self.contrast != old.contrast
+            || self.icons != old.icons
+            || self.item_styles != old.item_styles
+            || self.accent != old.accent
             || self.label_style != old.label_style
             || self.cut != old.cut
         {
@@ -540,6 +610,7 @@ impl Canvas {
             sparse: None,
             raster: 0,
             contrast: None,
+            icons: Default::default(),
             label_style: LabelStyle::Native,
         })
     }
@@ -755,6 +826,18 @@ impl Canvas {
             } else {
                 None
             };
+            let style = scene.icon_style(f.id, None);
+            let system = f.ghost
+                || style == IconStyle::default()
+                || icon_style::Sample {
+                    icon: f.icon,
+                    dpi: f.dpi,
+                    accent: scene.accent,
+                    hot: f.hot,
+                    selected: f.selected,
+                    alpha: 255,
+                }
+                .draw(&mut out, style);
             if let Some(c) = self.contrast
                 && !f.ghost
             {
@@ -762,9 +845,9 @@ impl Canvas {
                 if f.hot {
                     out.edge(r, if f.selected { c.active_text } else { c.text });
                 }
-            } else if let Some(theme) = &theme {
+            } else if system && let Some(theme) = &theme {
                 theme.highlight(&mut out, f);
-            } else if !f.ghost && (f.selected || f.hot) {
+            } else if system && !f.ghost && (f.selected || f.hot) {
                 let strength = match (f.selected, f.hot) {
                     (true, true) => 77,
                     (true, false) => 51,
@@ -777,7 +860,13 @@ impl Canvas {
             }
             let alpha = if f.ghost { 148 } else { 255 };
             if pass != Pass::Cell {
-                let image = images.peek(f.id, f.image_size);
+                let image = icon_style::crop(
+                    images.peek(f.id, f.image_size),
+                    scene.shape(f.id, None),
+                    scene.crop(f.id, None),
+                    f.dpi,
+                    f.icon.right - f.icon.left,
+                );
                 out.icon(
                     image.view(),
                     f.icon,
@@ -846,12 +935,22 @@ impl Canvas {
             if pass != Pass::Cell
                 && let Some(box_rect) = f.checkbox
             {
-                selection::check(
-                    &mut out,
-                    box_rect,
-                    f.selected,
-                    theme.and_then(|t| t.checkbox(f.selected)),
-                );
+                if style.check != Check::System {
+                    icon_style::checkbox(
+                        &mut out,
+                        box_rect,
+                        f.selected,
+                        style.check,
+                        style.color.unwrap_or(scene.accent),
+                    );
+                } else {
+                    selection::check(
+                        &mut out,
+                        box_rect,
+                        f.selected,
+                        theme.and_then(|t| t.checkbox(f.selected)),
+                    );
+                }
             }
             if f.focused && scene.focused {
                 if let Some(ink) = ink {

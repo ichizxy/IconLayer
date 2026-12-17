@@ -114,6 +114,25 @@ impl Preview {
         Ok(())
     }
 
+    pub(super) fn icons(
+        &mut self,
+        style: desktop_settings::icons::Style,
+        shape: super::IconShape,
+        crop: desktop_settings::icons::Crop,
+    ) {
+        if let Some(stage) = &mut self.stage {
+            let icons = &mut stage.canvas.icons;
+            if icons.crop(super::IconScope::Global, super::IconScope::Global) != crop
+                || icons.global != style
+                || icons.shape(super::IconScope::Global, super::IconScope::Global) != shape
+            {
+                let styles = std::sync::Arc::make_mut(icons);
+                styles.global = style;
+                styles.set_crop(super::IconScope::Global, Some(crop));
+                styles.set_shape(super::IconScope::Global, Some(shape));
+            }
+        }
+    }
     pub(super) fn paint(&mut self, dc: HDC) -> AppResult<()> {
         let Some(stage) = &mut self.stage else {
             return Ok(());

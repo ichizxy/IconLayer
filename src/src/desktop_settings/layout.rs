@@ -96,7 +96,7 @@ impl Layout {
                 let top = self.search().top;
                 Some(self.px(top + 280) - self.px(top))
             }
-            FAMILY | POINTS => Some(self.px(260)),
+            FAMILY | POINTS | ICON_SCOPE => Some(self.px(260)),
             _ => None,
         }
     }
@@ -190,34 +190,33 @@ impl Layout {
         )
     }
 
-    // Stack the switch below the renderer on normal work areas. Keep one
-    // full tree row even with a two-line recovery notice on short screens.
     fn menu_option(self, id: i32) -> DipRect {
         let left = self.left();
         let right = self.w - self.margin();
         let inline = self.h < 380;
         let top = self.tabs() + if inline { 4 } else { self.menu_gap() };
-        let height = if inline { 26 } else { 36 };
-        let start = if inline { left + 62 } else { left + 104 };
-        let end = if inline { right - 122 } else { right };
-        let mid = start + (end - start + 52) / 2;
         match id {
-            RENDERER_TITLE => rect(left, top, start - 4, top + height),
-            WINDOWS_MENU => rect(start, top, mid, top + height),
-            CUSTOM_MENU => rect(mid, top, end, top + height),
-            _ if inline => rect(right - 116, top, right + 8, top + height),
+            ORGANIZE if inline => rect(left - 8, top, left + 116, top + 26),
+            DESKTOP_SUBMENU if inline => rect(left + 120, top, right + 8, top + 26),
+            ORGANIZE => rect(left - 8, top, right + 8, top + 40),
             _ => rect(left - 8, top + 40, right + 8, top + 80),
         }
     }
 
     pub fn search(self) -> DipRect {
         let left = self.left() + 136;
-        let y = self.menu_option(ORGANIZE).bottom + self.menu_gap();
+        let y = self.menu_option(DESKTOP_SUBMENU).bottom + self.menu_gap();
         rect(left, y, self.w - self.margin(), y + 34)
     }
 
     fn menu_gap(self) -> i32 {
-        if self.h >= 420 { 14 } else { 8 }
+        if self.h >= 420 {
+            14
+        } else if self.h < 340 {
+            4
+        } else {
+            8
+        }
     }
 
     pub fn list(self) -> DipRect {
@@ -231,7 +230,14 @@ impl Layout {
     }
 
     pub fn toolbar_bottom(self) -> i32 {
-        self.list().top + if self.h >= 420 { 44 } else { 38 }
+        self.list().top
+            + if self.h >= 420 {
+                44
+            } else if self.h < 340 {
+                32
+            } else {
+                38
+            }
     }
 
     // Keep a 12 DIP drag gap even at 380 DIP. The three tabs can
@@ -314,24 +320,39 @@ impl Layout {
         // Keep one row through four packages. Balance longer registries
         // across rows so the last row never contains a single orphan.
         let rows = if count <= 4 { 1 } else { (count + 2) / 3 };
-        let gap = self.gap() * 2;
         let left = self.left();
         let right = self.w - self.margin();
+        let space = self.footer() - self.tabs();
+        // Reserve an always-visible renderer row, even for system-following themes.
+        let dense = space < 52 * rows + 112;
+        let gap = if dense { 2 } else { self.gap() * 2 };
+        let row_gap = if dense { 4 } else { 8 };
         let top = self.tabs() + gap;
-        let available = self.footer() - top - 2 * gap - 40;
-        // On the shortest screens a dense grid needs all three rows.
-        // Put the segment next to the wallpaper switch in this case.
-        let inline = available - gap - 36 < 44 * rows + 8 * (rows - 1);
+        let line = if dense { 30 } else { 36 };
+        let available = space - 3 * gap - line - 40;
+        let inline = available - gap - 36 < 44 * rows + row_gap * (rows - 1);
         let extra = if inline { 0 } else { 36 + gap };
         let height = (available - extra).min(256 * rows);
+        let renderer = top + height + gap;
+        let field = left + if right - left >= 400 { 104 } else { 78 };
+        if matches!(id, RENDERER_TITLE..=CUSTOM_MENU) {
+            let start = field;
+            let mid = start + (right - start + 52) / 2;
+            let bottom = renderer + line;
+            return match id {
+                RENDERER_TITLE => rect(left, renderer, start - 4, bottom),
+                WINDOWS_MENU => rect(start, renderer, mid, bottom),
+                _ => rect(mid, renderer, right, bottom),
+            };
+        }
         if matches!(id, DAY | NIGHT | WALLPAPER_BLUR) {
-            let y = top + height + gap;
+            let y = renderer + line + gap;
             // One compact group, not a separate caption beneath each card.
             let center = (left + right) / 2;
             let (start, end) = if inline {
                 (left, center - 12)
             } else {
-                (center - 120, center + 120)
+                (field, right)
             };
             let mid = (start + end) / 2;
             return match id {
@@ -350,10 +371,26 @@ impl Layout {
         let column = index - first(row);
         let columns = first(row + 1) - first(row);
         let x = |i| left + i * (right - left + gutter) / columns;
-        let y = |i| top + i * (height + 8) / rows;
-        rect(x(column), y(row), x(column + 1) - gutter, y(row + 1) - 8)
+        let y = |i| top + i * (height + row_gap) / rows;
+        rect(
+            x(column),
+            y(row),
+            x(column + 1) - gutter,
+            y(row + 1) - row_gap,
+        )
     }
 
+    pub fn icon_row(self) -> i32 {
+        ((self.footer() - self.tabs()) / 9).min(52)
+    }
+    pub fn icon_preview(self) -> DipRect {
+        rect(
+            self.left(),
+            self.tabs() + 2,
+            self.w - self.margin(),
+            self.footer() - 7 * self.icon_row() - 2,
+        )
+    }
     pub fn at(self, id: i32) -> DipRect {
         let m = self.left();
         let end = self.w - self.margin();
@@ -361,9 +398,11 @@ impl Layout {
         match id {
             // Adjacent native hit targets are the viewports of one rail.
             APPEAR..=MENUS => self.nav(id),
-            FIRST_THEME..=LAST_THEME | DAY | NIGHT | WALLPAPER_BLUR => {
-                self.theme_option(id, Theme::ALL.len() as i32)
-            }
+            FIRST_THEME..=LAST_THEME
+            | RENDERER_TITLE..=CUSTOM_MENU
+            | DAY
+            | NIGHT
+            | WALLPAPER_BLUR => self.theme_option(id, Theme::ALL.len() as i32),
             SYSTEM..=LARGE => {
                 let (_, field, x) = self.fields();
                 let start = if self.sidebar() {
@@ -405,7 +444,7 @@ impl Layout {
                 };
                 rect(l, y - half, r, y + half)
             }
-            RENDERER_TITLE..=ORGANIZE => self.menu_option(id),
+            ORGANIZE..=DESKTOP_SUBMENU => self.menu_option(id),
             SCOPE | SEARCH => {
                 let edit = self.search();
                 if id == SCOPE {
@@ -417,6 +456,37 @@ impl Layout {
                         edit.right - 8,
                         edit.bottom - 4,
                     )
+                }
+            }
+            ICONS => rect(m, mid - 17, m + 112, mid + 17),
+            ICON_SCOPE => rect(m, mid - 17, (end - 258).min(m + 254), mid + 17),
+            ICON_RESET => rect(end - 256, mid - 17, end - 202, mid + 17),
+            ADJUST => {
+                let r = self.at(SHAPE_END);
+                rect(r.right + 5, r.top, end, r.bottom)
+            }
+            SHAPE..=PICK => {
+                let (i, &(a, b, _)) = STYLE_GROUPS
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (a, b, _))| (*a..=*b).contains(&id))
+                    .unwrap();
+                let row = self.icon_row();
+                let y = self.footer() - (7 - i as i32) * row + row / 2;
+                let half = (row / 2 - 1).min(17);
+                let start = m + if end - m >= 400 { 96 } else { 68 };
+                let end = if a == SHAPE { end - 58 } else { end };
+                let edge = |k: i32| start + (end - start) * (k - a) / (b - a + 1);
+                rect(edge(id), y - half, edge(id + 1), y + half)
+            }
+            OPACITY | RADIUS => {
+                let x = (m + end) / 2;
+                let y = self.footer() - self.icon_row() / 2;
+                let h = (self.icon_row() / 2 - 1).min(17);
+                if id == OPACITY {
+                    rect(m + 62, y - h, x - 42, y + h)
+                } else {
+                    rect(x + 72, y - h, end - 36, y + h)
                 }
             }
             RESET => rect(m - 8, mid - 17, m + 114, mid + 17),
@@ -481,7 +551,7 @@ impl Layout {
             let center = if empty {
                 (tree.top + tree.bottom) / 2
             } else {
-                tree.top + 8 + lines * 10
+                tree.top + if self.h < 340 && lines == 2 { 2 } else { 8 } + lines * 10
             };
             area.top = center - lines * 10;
             area.bottom = center + lines * 10 + 3;

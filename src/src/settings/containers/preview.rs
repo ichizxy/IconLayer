@@ -12,9 +12,14 @@ impl Dialog {
         let draft = self.current();
         let panel = draft.panel(self.panel).ok_or("找不到收纳盒")?;
         let scale = self.look.borrow().scale;
-        self.live
-            .borrow_mut()
-            .sync(panel, scale.design, scale.dpi, area, animate)
+        let mut live = self.live.borrow_mut();
+        live.sync(panel, scale.design, scale.dpi, area, animate)?;
+        live.icons(
+            self.icon_style.get(),
+            self.shape.get().unwrap_or(self.inherited.get()),
+            self.crop.get().unwrap_or(self.parent_crop.get()),
+        );
+        Ok(())
     }
 
     pub(super) fn sync_sample(&self) -> AppResult<()> {

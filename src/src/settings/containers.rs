@@ -27,6 +27,7 @@ use windows::{
     core::{HSTRING, w},
 };
 
+use desktop_settings::icons::{Scope as IconScope, Shape as IconShape, Styles as IconStyles};
 mod form;
 mod live;
 mod paint;
@@ -88,6 +89,7 @@ pub(crate) fn edit(
     workspace: &Workspace,
     panel: PanelId,
     design: Design,
+    icons: &mut IconStyles,
     preview: &mut dyn FnMut(&Workspace) -> AppResult<()>,
 ) -> AppResult<Option<Workspace>> {
     let mut screens = vec![];
@@ -116,7 +118,7 @@ pub(crate) fn edit(
         panel,
         screens,
     )?
-    .run(owner, preview)
+    .run_with_icons(owner, icons, preview)
 }
 
 /// The motion preview has a single virtual screen, not the physical
@@ -127,6 +129,7 @@ pub(crate) fn edit_preview(
     workspace: &Workspace,
     panel: PanelId,
     design: Design,
+    icons: &mut IconStyles,
     preview: &mut dyn FnMut(&Workspace) -> AppResult<()>,
 ) -> AppResult<Option<Workspace>> {
     Dialog::open(
@@ -136,7 +139,7 @@ pub(crate) fn edit_preview(
         panel,
         vec![("stage".into(), "预览窗口".into())],
     )?
-    .run(owner, preview)
+    .run_with_icons(owner, icons, preview)
 }
 
 struct Dialog {
@@ -146,6 +149,11 @@ struct Dialog {
     panel: PanelId,
     screens: Vec<(String, String)>,
     draft: RefCell<Rc<Workspace>>,
+    crop: Cell<Option<desktop_settings::icons::Crop>>,
+    parent_crop: Cell<desktop_settings::icons::Crop>,
+    shape: Cell<Option<IconShape>>,
+    inherited: Cell<IconShape>,
+    icon_style: Cell<desktop_settings::icons::Style>,
     page: Cell<i32>,
     look: RefCell<Look>,
     motion: theme::Controls,
@@ -157,6 +165,7 @@ struct Dialog {
     syncing: Cell<bool>,
     issues: RefCell<BTreeMap<i32, String>>,
     dirty: Cell<bool>,
+    pending_track: Cell<bool>,
     answer: Cell<Option<bool>>,
     failure: RefCell<Option<String>>,
 }
@@ -225,6 +234,11 @@ impl Dialog {
             panel,
             screens,
             draft: RefCell::new(Rc::new(workspace.clone())),
+            crop: Default::default(),
+            parent_crop: Default::default(),
+            shape: Default::default(),
+            inherited: Default::default(),
+            icon_style: Default::default(),
             page: Cell::new(PAGE),
             motion: theme::Controls::new(hwnd, look.contrast),
             animate: Cell::new(crate::animation::motion_enabled()),
@@ -236,6 +250,7 @@ impl Dialog {
             syncing: Cell::new(false),
             issues: RefCell::default(),
             dirty: Cell::new(false),
+            pending_track: Cell::new(false),
             answer: Cell::default(),
             failure: RefCell::default(),
         });
@@ -298,7 +313,7 @@ impl Dialog {
                 WC_COMBOBOX,
                 stop | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
             ),
-            Kind::Tab | Kind::Radio { .. } => {
+            Kind::Tab | Kind::Shape | Kind::Radio { .. } => {
                 let group = if c.kind.group().is_some_and(|ids| *ids.start() == id) {
                     stop
                 } else {
@@ -347,7 +362,10 @@ impl Dialog {
                     0,
                 );
             }
-            Kind::Track { field, .. } => configure_track(h, field),
+            Kind::Track { field, .. } => {
+                theme::style_track(h)?;
+                configure_track(h, field)
+            }
             Kind::Screen => {
                 theme::style_combo(h);
                 for (_, label) in &self.screens {
@@ -459,6 +477,12 @@ impl Dialog {
         Ok(())
     }
 
+    fn is_checked(&self, c: Widget, page: i32, p: &crate::shelf::Panel) -> bool {
+        if c.kind == Kind::Shape {
+            return c.id == ICON_SHAPE + self.shape.get().map_or(0, |s| s as i32 + 1);
+        }
+        c.checked(page, p)
+    }
     fn select(&self) {
         let ws = self.current();
         let Some(p) = ws.panel(self.panel) else {
@@ -471,9 +495,9 @@ impl Dialog {
                 continue;
             }
             if matches!(c.kind, Kind::Switch(_)) {
-                self.motion.toggle(c.id, c.checked(page, p), true);
+                self.motion.toggle(c.id, self.is_checked(c, page, p), true);
             } else if let Some(ids) = c.kind.group()
-                && c.checked(page, p)
+                && self.is_checked(c, page, p)
             {
                 let enabled = unsafe { IsWindowEnabled(self.child(c.id)) }.as_bool();
                 if c.kind == Kind::Tab && look.scale.side() {
@@ -567,7 +591,10 @@ impl Dialog {
             let h = self.child(c.id);
             let visible = !matches!(c.kind, Kind::Reset | Kind::Quick) || valid;
             if visible {
-                let enabled = c.enabled(p, screen_count) && (c.kind != Kind::Save || valid);
+                let enabled = c.enabled(p, screen_count)
+                    && (c.kind != Kind::Save || valid)
+                    && (c.kind != Kind::Adjust
+                        || self.shape.get().unwrap_or(self.inherited.get()) != IconShape::Original);
                 unsafe {
                     // Draw a muted label rather than the native embossed
                     // disabled text, which is unreadable on graphite.
@@ -582,8 +609,8 @@ impl Dialog {
                             write(h, title)?;
                         }
                     }
-                    Kind::Tab | Kind::Switch(_) | Kind::Radio { .. } => {
-                        send(h, BM_SETCHECK, usize::from(c.checked(page, p)), 0);
+                    Kind::Tab | Kind::Switch(_) | Kind::Shape | Kind::Radio { .. } => {
+                        send(h, BM_SETCHECK, usize::from(self.is_checked(c, page, p)), 0);
                     }
                     Kind::Screen => {
                         let count = self.screens.len();
@@ -627,6 +654,28 @@ impl Dialog {
         }
     }
 
+    // Keep input, values and validation synchronous. Reproject the sample
+    // and notify the desktop at most once per frame during native capture.
+    fn track_changed(&self, track: HWND) -> AppResult<()> {
+        if (unsafe { GetCapture() } == track || self.palette.tracking_rail())
+            && (self.pending_track.get() || self.motion.request())
+        {
+            self.pending_track.set(true);
+            return Ok(());
+        }
+        self.pending_track.set(false);
+        self.sync_sample()?;
+        self.changed();
+        Ok(())
+    }
+    fn flush_track(&self) -> AppResult<()> {
+        if self.pending_track.take() {
+            self.sync_sample()?;
+            self.changed();
+        }
+        Ok(())
+    }
+
     fn changed(&self) {
         if !self.dirty.replace(true) {
             self.wake();
@@ -663,10 +712,14 @@ impl Dialog {
                         invalidate(self.child(id));
                     }
                 }
-                if !matches!(c.kind, Kind::Edit(Field::Number(field)) if field.is_placement()) {
-                    self.sync_sample()?;
+                if let Some((track, _)) = c.track() {
+                    self.track_changed(self.child(track))?;
+                } else {
+                    if !matches!(c.kind, Kind::Edit(Field::Number(field)) if field.is_placement()) {
+                        self.sync_sample()?;
+                    }
+                    self.changed();
                 }
-                self.changed();
             }
             Err(e) => {
                 self.issues.borrow_mut().insert(c.id, e);
@@ -754,6 +807,21 @@ impl Dialog {
         if c.kind == Kind::Save {
             self.finish(true);
             return Ok(());
+        }
+        if c.kind == Kind::Adjust {
+            let result = super::crop::edit(
+                self.hwnd,
+                self.shape.get().unwrap_or(self.inherited.get()),
+                self.parent_crop.get(),
+                self.crop.get(),
+            )?;
+            self.crop.set(result);
+            return self.sync_sample();
+        }
+        if c.kind == Kind::Shape {
+            self.shape
+                .set(IconShape::ALL.get((id - ICON_SHAPE - 1) as usize).copied());
+            return self.sync();
         }
         if c.kind == Kind::Tab {
             return self.sync_page(id);
@@ -866,6 +934,29 @@ impl Dialog {
         self.finish(false);
     }
 
+    fn run_with_icons(
+        &self,
+        owner: HWND,
+        icons: &mut IconStyles,
+        preview: &mut dyn FnMut(&Workspace) -> AppResult<()>,
+    ) -> AppResult<Option<Workspace>> {
+        let scope = IconScope::Panel(self.panel);
+        self.crop.set(icons.crops.get(&scope).copied());
+        self.parent_crop
+            .set(icons.crop(IconScope::Global, IconScope::Global));
+        self.shape.set(icons.shapes.get(&scope).copied());
+        self.inherited
+            .set(icons.shape(IconScope::Global, IconScope::Global));
+        self.icon_style.set(icons.resolve(scope, IconScope::Global));
+        self.sync()?;
+        let result = self.run(owner, preview)?;
+        if result.is_some() {
+            icons.set_shape(scope, self.shape.get());
+            icons.set_crop(scope, self.crop.get());
+        }
+        Ok(result)
+    }
+
     fn run(
         &self,
         owner: HWND,
@@ -881,6 +972,9 @@ impl Dialog {
             }
             // Never call into the surface from a control's window procedure.
             // Rc snapshots also keep reentrant host messages off the active borrow.
+            if self.answer.get() == Some(true) {
+                self.flush_track()?;
+            }
             if self.dirty.take() {
                 preview(&self.current()).map_err(|e| format!("无法预览收纳盒：{e}"))?;
                 continue;
@@ -942,6 +1036,9 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             if d.motion.message(msg, w) {
                 d.caption.frame(hwnd, &d.motion);
                 let now = std::time::Instant::now();
+                if let Err(e) = d.flush_track() {
+                    d.failed(e);
+                }
                 d.sample_frame(now);
                 if let Err(e) = d.palette_frame(now) {
                     d.failed(e);
@@ -1005,6 +1102,9 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                             // Capture is released after the notification on
                             // some versions of comctl32. Sample it on paint.
                             invalidate(h);
+                            if let Err(e) = d.flush_track() {
+                                d.failed(e);
+                            }
                         }
                         let edit = d.child(edit);
                         let n = field.display(send(h, GET_POS, 0, 0) as i32);

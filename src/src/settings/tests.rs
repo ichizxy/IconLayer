@@ -303,23 +303,28 @@ fn popup_snapshot_gates_all_rules_and_survives_nested_edits() -> AppResult<()> {
     for renderer in [MenuRenderer::Native, MenuRenderer::Custom] {
         prefs.menu_renderer = renderer;
         prefs.menu_organization = true;
+        prefs.desktop_submenu = false;
         session.commit(prefs.clone())?;
         assert_eq!(
             session.menu_mode() == menu::Mode::Native,
             renderer == MenuRenderer::Native
         );
         session.in_menu(|| -> AppResult<()> {
+            assert_eq!(desktop_submenu(), Some(false));
             prefs.menu_organization = false;
+            prefs.desktop_submenu = true;
             session.commit(prefs.clone())?;
             assert!(!session.menu_organization_enabled());
             session.in_menu(|| {
                 assert!(!menu_organization_enabled());
+                assert_eq!(desktop_submenu(), Some(true));
                 for scope in MenuScope::ALL {
                     assert!(!hidden(scope, KEY) && !organized(scope));
                     assert!(arrangement(scope, &[KEY.into()]).is_none());
                 }
             });
             assert!(menu_organization_enabled());
+            assert_eq!(desktop_submenu(), Some(false));
             for scope in MenuScope::ALL {
                 assert!(hidden(scope, KEY) && organized(scope));
                 assert!(arrangement(scope, &[KEY.into()]).is_some());

@@ -465,6 +465,41 @@ impl Layout {
         })
     }
 
+    // The optional management branch must not own refresh or arrangement.
+    // Move only the host-created child, never a provider-owned submenu.
+    pub(super) fn expose_layout(&self, group: Popup) -> AppResult<()> {
+        unsafe {
+            require(GetSubMenu(group.0, 0) == self.arrange)?;
+            RemoveMenu(group.0, 0, MF_BYPOSITION).map_err(error)?;
+            let arrange = Popup(self.arrange);
+            let n = GetMenuItemCount(Some(self.root));
+            if n > 0 && !plain_separator(self.root, n - 1) {
+                AppendMenuW(self.root, MF_SEPARATOR, 0, None).map_err(error)?;
+            }
+            AppendMenuW(
+                self.root,
+                MF_POPUP,
+                self.arrange.0 as _,
+                &HSTRING::from(ARRANGE_TITLE),
+            )
+            .map_err(error)?;
+            std::mem::forget(arrange);
+            let flags = if self.refresh {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            AppendMenuW(
+                self.root,
+                flags,
+                REFRESH as _,
+                &HSTRING::from(shortcuts::REFRESH.title),
+            )
+            .map_err(error)?;
+        }
+        Ok(())
+    }
+
     pub fn configure(&self, view: &Arrangement) -> AppResult<()> {
         // Background Shell groups were detached in attach(). Only our
         // submenu is extended here. Verified Name/Type IDs stay in place.
@@ -532,7 +567,13 @@ impl Layout {
     pub fn command(&self, id: u32, management: HMENU) -> AppResult<Option<Choice>> {
         let item = self.current(id)?;
         if id == REFRESH {
-            require(self.refresh && item.parent == management && item.branch == management)?;
+            let at_root = management == self.arrange;
+            let (parent, branch) = if at_root {
+                (self.root, HMENU::default())
+            } else {
+                (management, management)
+            };
+            require(self.refresh && item.parent == parent && item.branch == branch)?;
             return Ok(Some(Choice::Application(Action::Refresh)));
         }
         if let Some(spec) = rows().find(|&(v, _, _)| v == id) {

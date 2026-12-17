@@ -161,14 +161,23 @@ impl Preview {
             },
             y: (r.top + r.bottom) / 2,
         };
+        let mut prefs = self.settings.current();
         let result = self.modal(|| {
-            containers::edit_preview(self.hwnd, at, &original, panel, design, &mut |draft| {
-                self.advance();
-                self.stage.borrow_mut().desktop.set_workspace(draft.clone());
-                self.invalidate();
-                self.schedule();
-                Ok(())
-            })
+            containers::edit_preview(
+                self.hwnd,
+                at,
+                &original,
+                panel,
+                design,
+                &mut prefs.icons,
+                &mut |draft| {
+                    self.advance();
+                    self.stage.borrow_mut().desktop.set_workspace(draft.clone());
+                    self.invalidate();
+                    self.schedule();
+                    Ok(())
+                },
+            )
         });
         if unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
             let final_state = result.as_ref().ok().and_then(Option::as_ref);
@@ -176,6 +185,11 @@ impl Preview {
                 .borrow_mut()
                 .desktop
                 .set_workspace(final_state.cloned().unwrap_or(original));
+            if final_state.is_some() && prefs != self.settings.current() {
+                self.settings.commit(prefs.clone())?;
+                self.stage.borrow_mut().canvas.icons = std::sync::Arc::new(prefs.icons);
+                self.invalidate();
+            }
             self.sync_target()?;
         }
         result.map(|_| ())

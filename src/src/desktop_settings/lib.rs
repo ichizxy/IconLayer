@@ -5,6 +5,7 @@
 pub mod catalog;
 pub mod codec;
 mod grouping;
+pub mod icons;
 pub mod layout;
 mod mode;
 pub mod organization;
@@ -82,8 +83,10 @@ pub struct Preferences {
     pub mode: Mode,
     pub menu_renderer: MenuRenderer,
     pub menu_organization: bool,
+    pub desktop_submenu: bool,
     pub wallpaper_blur: bool,
     pub size: Option<IconSize>,
+    pub icons: icons::Styles,
     pub label_style: LabelStyle,
     pub label_font: LabelFont,
     pub show_labels: bool,
@@ -99,8 +102,10 @@ impl Default for Preferences {
             mode: Mode::Builtin,
             menu_renderer: MenuRenderer::Native,
             menu_organization: false,
+            desktop_submenu: false,
             wallpaper_blur: false,
             size: None,
+            icons: Default::default(),
             label_style: LabelStyle::Native,
             label_font: LabelFont::default(),
             show_labels: true,

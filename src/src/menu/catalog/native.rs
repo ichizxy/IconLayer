@@ -18,6 +18,7 @@ pub(in crate::menu) struct Filter {
     context: IContextMenu,
     count: u32,
     group: HMENU,
+    pub(in crate::menu) submenu: Option<desktop_submenu::Submenu>,
     root: HMENU,
     added: HashMap<u32, &'static str>,
     branches: HashMap<usize, Branch>,
@@ -65,6 +66,7 @@ impl Filter {
             context: shell.context.clone(),
             count: shell.count,
             group,
+            submenu: None,
             root,
             added,
             branches: HashMap::from([(
@@ -103,7 +105,9 @@ impl Filter {
         };
         if menu == self.root {
             for item in &mut items {
-                if item.child == self.group {
+                if item.child == self.group
+                    || self.submenu.is_some_and(|s| s.owns(item.child.0 as usize))
+                {
                     item.name.clear();
                 } else if let Some(verb) = self.added.get(&item.id) {
                     item.raw = Some(visibility::file_verb(verb).into());

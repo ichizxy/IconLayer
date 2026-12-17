@@ -517,8 +517,19 @@ impl Content<'_> {
             u32::from(slot.alpha)
         };
         let focus = f.focused && scene.focused;
-        let mark = f.selected || f.hot || focus;
         let icon = slot.icon;
+        let style = scene.icon_style(slot.id, Some(panel.id));
+        let system = style == super::IconStyle::default()
+            || super::icon_style::Sample {
+                icon,
+                dpi: slot.dpi,
+                accent: scene.accent,
+                hot: f.hot,
+                selected: f.selected,
+                alpha,
+            }
+            .draw(out, style);
+        let mark = (system && (f.selected || f.hot)) || (focus && !f.selected);
         if colors.glass.is_some() && (mark || scene.panels.pressed == Some(slot.id)) {
             let pressed = scene.panels.pressed == Some(slot.id);
             frost::mark(out, panel, colors, slot, f.selected, focus, pressed);
@@ -564,7 +575,13 @@ impl Content<'_> {
                 dp(slot.dpi, 1),
             );
         }
-        let image = images.peek(slot.id, slot.image_size);
+        let image = super::icon_style::crop(
+            images.peek(slot.id, slot.image_size),
+            scene.shape(slot.id, Some(panel.id)),
+            scene.crop(slot.id, Some(panel.id)),
+            slot.dpi,
+            w(slot.icon),
+        );
         let opacity = if scene.is_cut(slot.id) || (scene.panels.dragging && f.selected) {
             107
         } else {
@@ -574,7 +591,7 @@ impl Content<'_> {
             && panel.design.panel_motion().rolling
             && let Some(face) = frost::turn(panel, index)
         {
-            face.draw(out, image, opacity);
+            face.draw(out, &image, opacity);
         } else {
             out.smooth_icon(image.view(), icon, alpha * opacity / 255);
         }

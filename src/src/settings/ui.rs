@@ -19,6 +19,8 @@ use windows::{
 mod drag;
 mod edit;
 mod fonts;
+mod icons;
+pub(crate) use icons::IconTargets;
 mod layout;
 mod paint;
 #[cfg(test)]
@@ -70,6 +72,7 @@ struct Dialog {
     look: RefCell<Look>,
     motion: theme::Controls,
     page: Cell<i32>,
+    targets: std::cell::OnceCell<IconTargets>,
     rebuilding: Cell<bool>,
     view: RefCell<tree::View>,
     drag: Cell<Option<usize>>,
@@ -83,8 +86,11 @@ pub(super) fn show(
     owner: HWND,
     current: &Preferences,
     directory: Directory,
+    targets: IconTargets,
 ) -> AppResult<Option<Preferences>> {
-    open(owner, current, directory, Placement::monitor(None)?)?.run(owner)
+    let dialog = open(owner, current, directory, Placement::monitor(None)?)?;
+    let _ = dialog.targets.set(targets);
+    dialog.run(owner)
 }
 
 fn open(
@@ -96,7 +102,7 @@ fn open(
     unsafe {
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_TREEVIEW_CLASSES | ICC_STANDARD_CLASSES,
+            dwICC: ICC_TREEVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_BAR_CLASSES,
         })
         .ok()
         .map_err(error)?;
@@ -114,6 +120,7 @@ fn open(
         motion: theme::Controls::new(hwnd, look.contrast),
         look: RefCell::new(look),
         page: Cell::new(APPEAR),
+        targets: Default::default(),
         rebuilding: Cell::new(false),
         view: RefCell::default(),
         drag: Cell::default(),
@@ -175,7 +182,7 @@ impl Dialog {
             )
             .map_err(error)?
         };
-        if matches!(id, FAMILY | POINTS | SCOPE) {
+        if matches!(id, FAMILY | POINTS | SCOPE | ICON_SCOPE) {
             theme::style_combo(h);
         }
         Ok(h)
@@ -187,7 +194,7 @@ impl Dialog {
         for id in appearance() {
             let on = match id {
                 FAMILY_TITLE..=PLATE_TITLE | RENDERER_TITLE => {
-                    self.add(WC_STATIC, id, WINDOW_STYLE(SS_CENTERIMAGE.0))?;
+                    self.add(WC_STATIC, id, WINDOW_STYLE(SS_CENTERIMAGE.0) | WS_GROUP)?;
                     continue;
                 }
                 FAMILY | POINTS => {
@@ -210,11 +217,12 @@ impl Dialog {
                 WINDOWS_MENU => p.menu_renderer == MenuRenderer::Native,
                 CUSTOM_MENU => p.menu_renderer == MenuRenderer::Custom,
                 ORGANIZE => p.menu_organization,
+                DESKTOP_SUBMENU => p.desktop_submenu,
                 _ => false,
             };
             let kind = if matches!(
                 id,
-                BADGES | CHECKS | SHOW_LABELS | WALLPAPER_BLUR | ORGANIZE
+                BADGES | CHECKS | SHOW_LABELS | WALLPAPER_BLUR | ORGANIZE | DESKTOP_SUBMENU
             ) {
                 BS_AUTOCHECKBOX
             } else {
@@ -234,6 +242,7 @@ impl Dialog {
                     | WALLPAPER_BLUR
                     | WINDOWS_MENU
                     | ORGANIZE
+                    | DESKTOP_SUBMENU
             ) {
                 style |= WS_GROUP;
             }
@@ -245,6 +254,7 @@ impl Dialog {
                 send(button, BM_SETCHECK, BST_CHECKED.0 as usize, 0);
             }
         }
+        self.create_icons()?;
         self.enable_labels(p.show_labels);
         let combo = self.add(
             WC_COMBOBOX,
@@ -307,14 +317,17 @@ impl Dialog {
             let height = r.bottom - r.top;
             send(ctrl, WM_SETFONT, font.0 as usize, 0);
             match id {
+                OPACITY | RADIUS => {
+                    send(ctrl, TBM_SETTHUMBLENGTH, layout.px(18) as _, 0);
+                }
                 TREE => {
                     send(ctrl, TVM_SETINDENT, layout.px(18) as usize, 0);
                 }
-                SCOPE | FAMILY | POINTS => {
+                SCOPE | ICON_SCOPE | FAMILY | POINTS => {
                     if id != SCOPE {
                         send(ctrl, CB_SETMINVISIBLE, 12, 0);
                     }
-                    if id == FAMILY {
+                    if matches!(id, FAMILY | ICON_SCOPE) {
                         send(ctrl, CB_SETDROPPEDWIDTH, layout.px(300) as usize, 0);
                     }
                 }
@@ -331,7 +344,7 @@ impl Dialog {
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 )
                 .map_err(error)?;
-                if matches!(id, SCOPE | FAMILY | POINTS) {
+                if matches!(id, SCOPE | ICON_SCOPE | FAMILY | POINTS) {
                     send(
                         ctrl,
                         CB_SETITEMHEIGHT,
@@ -477,7 +490,10 @@ impl Dialog {
             SYSTEM..=LARGE,
             PLAIN..=DARK,
             WINDOWS_MENU..=CUSTOM_MENU,
-        ] {
+        ]
+        .into_iter()
+        .chain(STYLE_GROUPS.map(|(first, last, _)| first..=last))
+        {
             if let Some(id) = ids.clone().find(|&id| checked(self.hwnd, id)) {
                 let enabled = unsafe { IsWindowEnabled(child(self.hwnd, id)) }.as_bool();
                 let r = native(layout.bounds(id));
@@ -488,13 +504,30 @@ impl Dialog {
                 }
             }
         }
-        for id in [BADGES, CHECKS, SHOW_LABELS, WALLPAPER_BLUR, ORGANIZE] {
+        for id in [
+            BADGES,
+            CHECKS,
+            SHOW_LABELS,
+            WALLPAPER_BLUR,
+            ORGANIZE,
+            DESKTOP_SUBMENU,
+        ] {
             self.motion.toggle(id, checked(self.hwnd, id), true);
         }
     }
 
     fn command(&self, id: i32, code: u32) -> AppResult<()> {
         match (id, code) {
+            (ICONS, BN_CLICKED) => {
+                self.load_targets()?;
+                self.page(ICONS)?;
+                unsafe {
+                    let _ = SetFocus(Some(child(self.hwnd, ICON_SCOPE)));
+                }
+            }
+            (ICON_SCOPE, CBN_SELCHANGE) => self.sync_icons(),
+            (ADJUST, BN_CLICKED) => self.adjust()?,
+            (ICON_RESET..=PICK, BN_CLICKED) => self.style_command(id),
             (SAVE | CANCEL, BN_CLICKED) => self.finish(id == SAVE),
             (APPEAR..=MENUS, BN_CLICKED) if self.page.get() != id => self.page(id)?,
             (FIRST_THEME..=LAST_THEME | DAY | NIGHT, BN_CLICKED) => self.change_mode(id)?,
@@ -531,6 +564,9 @@ impl Dialog {
                     MenuRenderer::Custom
                 };
             }
+            (DESKTOP_SUBMENU, BN_CLICKED) => {
+                self.draft.borrow_mut().desktop_submenu = checked(self.hwnd, id);
+            }
             (ORGANIZE, BN_CLICKED) => {
                 self.cancel_drag();
                 self.draft.borrow_mut().menu_organization = checked(self.hwnd, id);
@@ -559,7 +595,7 @@ impl Dialog {
             _ => {}
         }
         if code == BN_CLICKED
-            && matches!(id, APPEAR..=MENUS | FIRST_THEME..=LAST_THEME | DAY | NIGHT | SYSTEM..=SHOW_LABELS | WALLPAPER_BLUR | WINDOWS_MENU..=ORGANIZE)
+            && matches!(id, APPEAR..=MENUS | FIRST_THEME..=LAST_THEME | DAY | NIGHT | SYSTEM..=SHOW_LABELS | WALLPAPER_BLUR | WINDOWS_MENU..=DESKTOP_SUBMENU)
         {
             self.select();
         }
@@ -585,7 +621,10 @@ impl Dialog {
         if self.editing_tree() && self.tree_key(msg.hwnd, key) {
             return true;
         }
-        if key == VK_ESCAPE && send(child(self.hwnd, SCOPE), CB_GETDROPPEDSTATE, 0, 0) == 0 {
+        if key == VK_ESCAPE
+            && send(child(self.hwnd, ICON_SCOPE), CB_GETDROPPEDSTATE, 0, 0) == 0
+            && send(child(self.hwnd, SCOPE), CB_GETDROPPEDSTATE, 0, 0) == 0
+        {
             // The list reports arrow-key previews as selection changes.
             // Escape cancels just this dropdown, including its live preview.
             if let Some((id, initial)) = self.dropdown.take() {
@@ -610,7 +649,14 @@ impl Dialog {
                     } else {
                         1
                     };
-                    APPEAR + (self.page.get() - APPEAR + step).rem_euclid(MENUS - APPEAR + 1)
+                    APPEAR
+                        + (if self.page.get() == ICONS {
+                            APPEAR
+                        } else {
+                            self.page.get()
+                        } - APPEAR
+                            + step)
+                            .rem_euclid(MENUS - APPEAR + 1)
                 };
                 send(child(self.hwnd, tab), BM_CLICK, 0, 0);
                 let target = child(
@@ -755,6 +801,10 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     d.finish(false);
                 }
+                WM_HSCROLL if l.0 != 0 => {
+                    d.style_scroll(HWND(l.0 as _));
+                    return LRESULT(0);
+                }
                 WM_COMMAND => {
                     if let Err(e) = d.command((w.0 & 0xffff) as i32, (w.0 >> 16) as u32) {
                         d.failed(e);
@@ -792,7 +842,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 WM_ERASEBKGND => return LRESULT(1),
                 theme::COMBO | theme::COMBO_HOT => {
                     let h = HWND(w.0 as _);
-                    if [SCOPE, FAMILY, POINTS]
+                    if [SCOPE, ICON_SCOPE, FAMILY, POINTS]
                         .into_iter()
                         .any(|id| child(hwnd, id) == h)
                     {
@@ -811,7 +861,15 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 {
                     let dc = HDC(w.0 as _);
                     let a = d.look.borrow().palette();
-                    let paper = theme::rgb(a.paper);
+                    let paper = theme::rgb(
+                        if GetDlgCtrlID(HWND(l.0 as _)) == RENDERER_TITLE
+                            && !d.look.borrow().layout.sidebar()
+                        {
+                            a.soft
+                        } else {
+                            a.paper
+                        },
+                    );
                     SetBkColor(dc, paper);
                     SetDCBrushColor(dc, paper);
                     let ctrl = HWND(l.0 as _);

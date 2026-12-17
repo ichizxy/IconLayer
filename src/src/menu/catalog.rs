@@ -20,6 +20,7 @@ pub(crate) use visibility::{default_entries, history_keys};
 pub(super) enum Choice {
     Native { offset: u32, verb: &'static str },
     EmptyBin,
+    ExitDesktop,
     OpenWith,
     Application(Action),
     System,
@@ -31,6 +32,7 @@ impl Choice {
         match self {
             Self::Native { verb, .. } => verb,
             Self::EmptyBin => "empty",
+            Self::ExitDesktop => "exit-desktop",
             Self::OpenWith => "openas",
             Self::Compatible => "compatibility",
             Self::System => "system",
@@ -244,7 +246,7 @@ impl Catalog {
         }
         Row {
             forward_accelerators: true,
-            ..group("桌面管理(&M)", "\u{e770}", items)
+            ..group(desktop_submenu::TITLE, "\u{e770}", items)
         }
     }
 }

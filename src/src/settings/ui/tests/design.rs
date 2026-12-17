@@ -57,7 +57,7 @@ fn private_wallpaper_blur() -> AppResult<()> {
         assert!(!visible());
         assert_eq!(
             GetNextDlgTabItem(d.hwnd, Some(h(NATIVE)), false).map_err(error)?,
-            h(SAVE)
+            h(WINDOWS_MENU)
         );
         click(h(DEFAULT_THEME));
         click(h(NIGHT));
@@ -247,7 +247,10 @@ fn private_designs() -> AppResult<()> {
             assert_eq!(*d.draft.borrow(), expected);
             if theme.supports_scheme() {
                 unsafe {
-                    let next = GetNextDlgTabItem(d.hwnd, Some(GetFocus()), false).map_err(error)?;
+                    let renderer =
+                        GetNextDlgTabItem(d.hwnd, Some(GetFocus()), false).map_err(error)?;
+                    assert_eq!(renderer, child(d.hwnd, WINDOWS_MENU));
+                    let next = GetNextDlgTabItem(d.hwnd, Some(renderer), false).map_err(error)?;
                     assert_eq!(next, child(d.hwnd, DAY));
                     let _ = SetFocus(Some(next));
                     for (target, scheme) in [(NIGHT, ColorScheme::Dark), (DAY, ColorScheme::Light)]

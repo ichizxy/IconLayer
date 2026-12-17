@@ -1,19 +1,21 @@
 //! Preferences belong to one surface. Only a daily desktop can open user storage.
 mod catalog;
 pub(crate) mod containers;
+mod crop;
 pub(crate) mod frame;
 mod motion;
 mod store;
 pub(crate) mod theme;
 mod ui;
+pub(crate) use ui::IconTargets;
 
 use crate::{AppResult, menu, model::IconSize};
 use std::{cell::RefCell, rc::Rc};
 use windows::Win32::Foundation::HWND;
 
 pub(crate) use catalog::{
-    arrangement, hidden, menu_organization_enabled, menu_scope, migrate_key, observe_menu,
-    organized,
+    arrangement, desktop_submenu, hidden, menu_organization_enabled, menu_scope, migrate_key,
+    observe_menu, organized,
 };
 #[cfg(test)]
 use desktop_settings::organization;
@@ -111,7 +113,11 @@ impl Session {
     }
 
     pub(crate) fn in_menu<R>(&self, f: impl FnOnce() -> R) -> R {
-        catalog::with(&self.catalog, f)
+        catalog::with(&self.catalog, false, f)
+    }
+
+    pub(crate) fn with_management<R>(&self, f: impl FnOnce() -> R) -> R {
+        catalog::with(&self.catalog, true, f)
     }
 
     pub(crate) fn edit(
@@ -119,7 +125,20 @@ impl Session {
         owner: HWND,
         current: &Preferences,
     ) -> AppResult<Option<Preferences>> {
-        ui::show(owner, current, catalog::directory(&self.catalog))
+        ui::show(
+            owner,
+            current,
+            catalog::directory(&self.catalog),
+            IconTargets::default(),
+        )
+    }
+    pub(crate) fn edit_desktop(
+        &self,
+        owner: HWND,
+        current: &Preferences,
+        targets: IconTargets,
+    ) -> AppResult<Option<Preferences>> {
+        ui::show(owner, current, catalog::directory(&self.catalog), targets)
     }
 
     pub(crate) fn commit(&self, mut prefs: Preferences) -> AppResult<()> {

@@ -3,7 +3,8 @@ use super::*;
 
 pub const V1_LIMIT: u64 = 256 * 1024;
 // Even a full v1 record must have room for the extra line on upgrade.
-pub const LIMIT: u64 = V1_LIMIT + "popup native off\n".len() as u64;
+const SUBMENU: &str = "desktop-submenu";
+pub const LIMIT: u64 = V1_LIMIT + "popup native off\n".len() as u64 + SUBMENU.len() as u64 + 1;
 pub const INVALID: &str = "桌面设置格式无效或版本不兼容，未覆盖原文件";
 
 // Persist only opaque semantic identifiers. Never accept labels, verbs,
@@ -169,6 +170,11 @@ pub fn encode(prefs: &Preferences) -> AppResult<String> {
         "IconLayer 2\nmode {mode}\npopup {renderer} {organize}\nsize {size}\nbadges {}\ncheckboxes {}\n",
         prefs.badges, prefs.checkboxes
     );
+    if prefs.desktop_submenu {
+        text.push_str(SUBMENU);
+        text.push('\n');
+    }
+    prefs.icons.write(&mut text)?;
     match prefs.label_style {
         LabelStyle::Native => {}
         LabelStyle::Light => text.push_str("labels light\n"),
@@ -250,6 +256,30 @@ pub fn decode(text: &str) -> AppResult<Preferences> {
     let badges = flag("badges ")?;
     let checkboxes = flag("checkboxes ")?;
     let mut lines = lines.peekable();
+    let desktop_submenu = !legacy && lines.next_if_eq(&SUBMENU).is_some();
+    let mut icons = icons::Styles::default();
+    let mut seen = BTreeSet::new();
+    if !legacy {
+        while let Some(line) = lines.next_if(|s| s.starts_with("crop ")) {
+            let (scope, crop) = icons::Styles::parse_crop(line).ok_or(INVALID)?;
+            if icons.crops.insert(scope, crop).is_some() {
+                return Err(INVALID.into());
+            }
+        }
+        while let Some(line) = lines.next_if(|s| s.starts_with("shape ")) {
+            let (scope, shape) = icons::Styles::parse_shape(line).ok_or(INVALID)?;
+            if icons.shapes.insert(scope, shape).is_some() {
+                return Err(INVALID.into());
+            }
+        }
+        while let Some(line) = lines.next_if(|s| s.starts_with("icons ")) {
+            let (scope, style) = icons::Styles::parse(line).ok_or(INVALID)?;
+            if !seen.insert(scope) {
+                return Err(INVALID.into());
+            }
+            icons.set(scope, style);
+        }
+    }
     let label_style = match lines.next_if(|s| s.starts_with("labels ")) {
         None => LabelStyle::Native,
         Some("labels light") => LabelStyle::Light,
@@ -307,8 +337,10 @@ pub fn decode(text: &str) -> AppResult<Preferences> {
         mode,
         menu_renderer,
         menu_organization: organize.unwrap_or(!hidden.is_empty() || !organization.0.is_empty()),
+        desktop_submenu,
         wallpaper_blur,
         size,
+        icons,
         label_style,
         label_font: LabelFont { family, points },
         show_labels,

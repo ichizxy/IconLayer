@@ -52,6 +52,8 @@ pub mod ids {
     pub const SCROLL: i32 = 158;
     pub const EDGE_SPEED: i32 = 159;
     pub const HOVER: i32 = 160;
+    pub const ADJUST: i32 = 175;
+    pub const ICON_SHAPE: i32 = 170;
     pub const TRACK: i32 = 200;
     pub const ALPHA_TRACK: i32 = ALPHA + TRACK;
     pub const LABEL: i32 = 400;
@@ -60,6 +62,7 @@ use ids::*;
 
 #[derive(Clone, Copy)]
 pub(super) enum Input {
+    Shape,
     Name,
     Options(&'static [(Choice, &'static str)]),
     Toggle(Choice),
@@ -166,6 +169,7 @@ pub(super) const PAGES: &[Page] = &[
             row(3, GAP, "图标间距 DIP", Number(NumberField::Gap)),
             row(4, LABELS, "图标名称", LABEL_MODES),
             row(5, FONT, "文字大小 DIP", Number(NumberField::FontSize)),
+            row(6, ICON_SHAPE, "图标形状", Input::Shape),
         ],
     },
     Page {

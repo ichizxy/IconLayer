@@ -113,7 +113,7 @@ impl Brush {
     }
 }
 
-pub(super) struct Theme {
+pub(crate) struct Theme {
     hot: Brush,
     selected: Brush,
     hot_selected: Brush,
@@ -121,7 +121,7 @@ pub(super) struct Theme {
 }
 
 impl Theme {
-    pub(super) fn new(dpi: u32) -> Self {
+    pub(crate) fn new(dpi: u32) -> Self {
         let list = Part::open(dpi, w!("Desktop::ListView"), LVP_LISTITEM.0);
         let button = Part::open(dpi, w!("Button"), BP_CHECKBOX.0);
         Self {
@@ -133,20 +133,23 @@ impl Theme {
     }
 
     pub(super) fn highlight(&self, out: &mut Paint, frame: &Frame) {
-        let brush = match (frame.selected, frame.hot) {
+        self.highlight_area(out, frame.bounds, frame.selected, frame.hot)
+    }
+    pub(crate) fn highlight_area(&self, out: &mut Paint, r: Rect, selected: bool, hot: bool) {
+        let brush = match (selected, hot) {
             (true, true) => &self.hot_selected,
             (true, false) => &self.selected,
             _ => &self.hot,
         };
-        brush.draw(out, frame.bounds);
+        brush.draw(out, r);
     }
 
-    pub(super) fn checkbox(&self, checked: bool) -> Option<&Image> {
+    pub(crate) fn checkbox(&self, checked: bool) -> Option<&Image> {
         self.boxes[usize::from(checked)].as_ref()
     }
 }
 
-pub(super) fn check(out: &mut Paint<'_>, r: Rect, checked: bool, mask: Option<&Image>) {
+pub(crate) fn check(out: &mut Paint<'_>, r: Rect, checked: bool, mask: Option<&Image>) {
     let side = r.right - r.left;
     if let Some(mask) = mask {
         if side >= mask.w {

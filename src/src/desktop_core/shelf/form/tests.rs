@@ -49,7 +49,8 @@ fn identities_and_tab_order_are_independent_of_presentation() {
             115, 116, 110, 320, 120, 321, 121,
         ],
         &[
-            130, 131, 132, 133, 340, 140, 341, 141, 342, 142, 145, 146, 147, 344, 144,
+            130, 131, 132, 133, 340, 140, 341, 141, 342, 142, 145, 146, 147, 344, 144, 170, 171,
+            172, 173, 174, 175,
         ],
         &[350, 150, 355, 155, 356, 156, 360, 160, 351, 151],
         &[357, 157, 358, 158, 359, 159, 152, 153, 354, 154],
@@ -122,7 +123,7 @@ fn labels_groups_sliders_and_swatches_resolve_to_the_same_parameter() {
                 assert_eq!(c.page, control.page);
                 assert!(matches!(
                     control.kind,
-                    Kind::Radio { .. } | Kind::Edit(_) | Kind::Screen
+                    Kind::Shape | Kind::Radio { .. } | Kind::Edit(_) | Kind::Screen
                 ));
             }
             Kind::Track { edit, field } => {

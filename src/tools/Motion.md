@@ -129,7 +129,7 @@ cargo test --manifest-path src/Cargo.toml --target-dir target --release --offlin
 
 | 要改什么 | 入口与约束 |
 | --- | --- |
-| 设置与滑轨 | 两种设置窗的[窗顶拖动](../src/settings/frame/drag.rs)按当前屏幕指针定位，松手取抬起点，Esc 撤回移动。关闭按钮、系统菜单和键盘移动保留原生行为。[Controls](../src/settings/motion.rs) 先处理 `message`，切设计用 `set_design`，系统设置变化时调用 `preferences`。[宿主](../src/settings/theme/controls/value.rs)保留命中、焦点和键盘，把原生滑块几何传给 [Slider / Painter](../src/ui_core/slider.rs)，拖尾不改变实际抓点。 |
+| 设置与滑轨 | 两种设置窗的[窗顶拖动](../src/settings/frame/drag.rs)按当前屏幕指针定位，松手取抬起点，Esc 撤回移动。关闭按钮、系统菜单和键盘移动保留原生行为。[Controls](../src/settings/motion.rs) 先处理 `message`，切设计用 `set_design`，系统设置变化时调用 `preferences`。[宿主](../src/settings/theme/controls/value.rs)保留命中、焦点和键盘，把原生滑块几何传给 [Slider / Painter](../src/ui_core/slider.rs)，拖动期间直接跟随原生抓点，不附加弹簧拖尾。自绘轨道以 [style_track](../src/settings/theme.rs) 在原生绘制前扩大刷新范围，避免旧滑块边缘残留。收纳盒滑动时同步数值，按帧合并预览，松手或保存前提交末值。 |
 | 弹性和调度 | [Spring](../src/ui_core/spring.rs) 的 `response_ms` 是无阻尼周期，不是结束时刻。`retarget` 先按旧目标推进到输入时刻，再保留速度换向。每窗共用一个按需唤醒的 [FrameClock](../src/animation/clock.rs)，同帧取同一 `Instant`。`tick` 返回 false 时仍画最后一帧，之后不再申请唤醒；停用后也让 `take` 排空过期消息。 |
 | 快速样式 | 数值先写入[草稿](../src/settings/containers/palette.rs)，动画只追随它。[Frame::layout](../src/settings/containers/palette/frame.rs) 用同一 `QUICK` 节点展开和收起，[输入](../src/settings/containers/palette/input.rs)与[绘制](../src/settings/containers/palette/paint.rs)共用[当帧投影](../src/ui_core/scene.rs)。改变[输入序列](../src/settings/containers/palette/tests.rs)时同步 [Write-Viewer](Export-Motion.ps1) 的帧号。 |
 | 收纳盒和 Dock | [Board](../src/desktop_core/model/board/motion.rs) 从当前几何重定向，按折叠、预览和换页分别推进。[液态拖拽](../src/desktop_core/model/board/liquid.rs) 把黏连与实际抓点分开，[玻璃边缘](../src/ui_core/material/cpu/optics.rs) 只折射程序自有的不透明背景，不抓取其他窗口。调输入序列看[离线时间轴](../src/check/visual/motion/scene.rs)。 |

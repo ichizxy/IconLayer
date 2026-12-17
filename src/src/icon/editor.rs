@@ -313,6 +313,7 @@ impl<'a> Dialog<'a> {
                 )
                 .map_err(error)?;
             }
+            theme::style_track(dialog.child(ZOOM))?;
             // During motion this layer owns hit testing, never keyboard
             // focus. The native children retain their accessible actions.
             CreateWindowExW(

@@ -1,4 +1,4 @@
-//! The application contributes exactly one root group. Its IDs are outside
+//! The application contributes at most one management group. Its IDs are outside
 //! the range handed to QueryContextMenu and are checked against the live tree.
 use super::*;
 use crate::model::LayoutAction;
@@ -107,6 +107,7 @@ pub(super) struct Group {
     pub menu: HMENU,
     pub shelf: Option<(HMENU, &'static [ShelfItem])>,
     complete: bool,
+    inline: bool,
     icon: bool,
     history: [Option<History>; 2],
 }
@@ -124,9 +125,32 @@ impl Group {
         } else {
             Popup(unsafe { CreatePopupMenu() }.map_err(error)?)
         };
-        let menu = popup.0;
+        let inline = desktop_submenu::preference(req, policy.is_some_and(|p| p.live)).is_some();
         let view = policy.map(|p| &p.view);
         let history = history(view.filter(|_| native.layout.is_some()), complete);
+        if inline {
+            let layout = native.layout.as_ref().ok_or("缺少桌面布局菜单")?;
+            layout.expose_layout(popup)?;
+            unsafe {
+                for row in history.iter().flatten() {
+                    AppendMenuW(root, MF_STRING, row.id as _, &HSTRING::from(row.title))
+                        .map_err(error)?;
+                }
+                if !complete {
+                    AppendMenuW(root, MF_STRING, SYSTEM as _, w!("完整原生菜单(&Y)"))
+                        .map_err(error)?;
+                }
+            }
+            return Ok(Self {
+                menu: layout.arrange,
+                shelf: None,
+                complete,
+                inline,
+                icon: false,
+                history,
+            });
+        }
+        let menu = popup.0;
         for row in history.iter().flatten() {
             unsafe { AppendMenuW(menu, MF_STRING, row.id as _, &HSTRING::from(row.title)) }
                 .map_err(error)?;
@@ -172,13 +196,20 @@ impl Group {
             if count > 0 && !layout::plain_separator(root, count - 1) {
                 AppendMenuW(root, MF_SEPARATOR, 0, None).map_err(error)?;
             }
-            AppendMenuW(root, MF_POPUP, menu.0 as _, w!("桌面管理(&M)")).map_err(error)?;
+            AppendMenuW(
+                root,
+                MF_POPUP,
+                menu.0 as _,
+                &HSTRING::from(desktop_submenu::TITLE),
+            )
+            .map_err(error)?;
         }
         std::mem::forget(popup);
         Ok(Self {
             menu,
             shelf,
             complete,
+            inline,
             icon,
             history,
         })
@@ -194,14 +225,18 @@ impl Group {
                 (menu, Choice::Application(Action::Shelf(row.action)))
             } else if id == ICON && self.icon {
                 (self.menu, Choice::Application(Action::CustomizeIcon))
-            } else if id == SETTINGS {
+            } else if id == SETTINGS && !self.inline {
                 (self.menu, Choice::Application(Action::Settings))
             } else if id == SYSTEM && !self.complete {
                 (self.menu, Choice::System)
             } else {
                 return Ok(None);
             };
-        layout::checked_branch(root, id, parent, self.menu)?;
+        if self.inline {
+            layout::checked_branch(root, id, root, HMENU::default())?;
+        } else {
+            layout::checked_branch(root, id, parent, self.menu)?;
+        }
         Ok(Some(choice))
     }
 }

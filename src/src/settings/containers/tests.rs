@@ -257,7 +257,14 @@ fn private_motion() -> AppResult<()> {
         send(slider, WM_LBUTTONDOWN, 1, start);
         let _ = snapshot()?;
         d.motion.test_elapsed(36);
-        send(slider, WM_MOUSEMOVE, 1, start + 84);
+        for dx in [20, 46, 12, 84] {
+            send(slider, WM_MOUSEMOVE, 1, start + dx);
+            let _ = snapshot()?;
+            assert!(d.pending_track.get());
+            assert!(!d.motion.travel(ALPHA + TRACK).0, "drag should not trail");
+        }
+        d.flush_track()?;
+        assert!(!d.pending_track.get());
         let pos = send(slider, GET_POS, 0, 0);
         assert_eq!(
             d.current().panel(panel).unwrap().style.transparency,
@@ -655,6 +662,51 @@ fn caption_drag() -> AppResult<()> {
 }
 
 #[test]
+fn private_icon_shape() -> AppResult<()> {
+    isolated(|owner| {
+        let (w, id) = fixture()?;
+        let mut styles = IconStyles::default();
+        styles.set_shape(IconScope::Global, Some(IconShape::Rounded));
+        for compact in [false, true] {
+            let d = open_with(owner, &w, id, compact, Design::Day)?;
+            d.motion.test_clock(false, true);
+            d.inherited.set(IconShape::Rounded);
+            d.command(PAGE + 2, BN_CLICKED)?;
+            let pick = |i| send(d.child(ICON_SHAPE + i), BM_CLICK, 0, 0);
+            pick(2);
+            assert_eq!(d.shape.get(), Some(IconShape::Circle));
+            capture(
+                &d,
+                if compact {
+                    "shape-small"
+                } else {
+                    "shape-large"
+                },
+            )?;
+            crate::settings::crop::PROBE.set(Some(IDCANCEL.0));
+            send(d.child(ADJUST), BM_CLICK, 0, 0);
+            assert_eq!(d.crop.get(), None);
+            pick(0);
+            assert_eq!(d.shape.get(), None);
+            post(d.child(ICON_SHAPE + 2), BM_CLICK, 0, 0)?;
+            post(d.child(if compact { CANCEL } else { SAVE }), BM_CLICK, 0, 0)?;
+            styles.set_shape(IconScope::Panel(id), None);
+            let result = d.run_with_icons(owner, &mut styles, &mut |_| Ok(()))?;
+            assert_eq!(result.is_some(), !compact);
+            assert_eq!(
+                styles.shape(IconScope::Panel(id), IconScope::Global),
+                if compact {
+                    IconShape::Rounded
+                } else {
+                    IconShape::Circle
+                }
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn tuning_native_endpoints_and_cancel() -> AppResult<()> {
     isolated(|owner| {
         let (w, id) = fixture()?;
@@ -850,6 +902,7 @@ fn private_window() -> AppResult<()> {
             &workspace,
             panel,
             Design::Native,
+            &mut IconStyles::default(),
             &mut |_| Err("宿主关闭后不应预览".into()),
         )?;
         assert!(answer.is_none() && !IsWindow(Some(owner)).as_bool());

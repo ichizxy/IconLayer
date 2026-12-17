@@ -10,12 +10,17 @@ struct Visit {
     catalog: Rc<RefCell<Catalog>>,
     popup: MenuVisit,
     rules: Option<MenuRules>,
+    desktop_submenu: bool,
 }
 
 type Active = Option<Visit>;
 thread_local! { static ACTIVE: RefCell<Active> = const { RefCell::new(None) }; }
 
-pub(super) fn with<R>(catalog: &Rc<RefCell<Catalog>>, f: impl FnOnce() -> R) -> R {
+pub(super) fn with<R>(
+    catalog: &Rc<RefCell<Catalog>>,
+    management: bool,
+    f: impl FnOnce() -> R,
+) -> R {
     struct Restore(Active);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -26,6 +31,7 @@ pub(super) fn with<R>(catalog: &Rc<RefCell<Catalog>>, f: impl FnOnce() -> R) -> 
         catalog: catalog.clone(),
         popup: MenuVisit::default(),
         rules: catalog.borrow().popup_rules(),
+        desktop_submenu: management || catalog.borrow().current().desktop_submenu,
     })));
     f()
 }
@@ -68,6 +74,10 @@ pub(crate) fn migrate_key(scope: MenuScope, old: &str, new: &str) {
             .borrow_mut()
             .migrate_popup(scope, old, new, visit.rules.as_mut());
     });
+}
+
+pub(crate) fn desktop_submenu() -> Option<bool> {
+    ACTIVE.with_borrow(|active| active.as_ref().map(|v| v.desktop_submenu))
 }
 
 pub(crate) fn menu_organization_enabled() -> bool {

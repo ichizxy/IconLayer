@@ -2,6 +2,7 @@
 //! The surface owns the top-level menu, layout actions and settings.
 mod catalog;
 pub(crate) mod containers;
+mod desktop_submenu;
 pub use crate::operations::create;
 mod files;
 mod layout;
@@ -90,6 +91,7 @@ struct Routing {
     owner: HWND,
     provider: Provider,
     group: Option<manager::Group>,
+    submenu: Option<desktop_submenu::Submenu>,
     original: Option<original::Selection>,
     layout: Option<Rc<layout::Layout>>,
     filter: RefCell<Option<catalog::Filter>>,
@@ -154,12 +156,14 @@ pub fn forward(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         .with_borrow(Clone::clone)
         .filter(|r| r.owner == owner)?;
     let ours = |h: usize| {
-        active.group.is_some_and(|g| {
-            g.shelf.is_some_and(|(menu, _)| menu.0 as usize == h) || h == g.menu.0 as usize
-        }) || active
-            .layout
-            .as_ref()
-            .is_some_and(|a| a.arrange.0 as usize == h)
+        active.submenu.is_some_and(|s| s.owns(h))
+            || active.group.is_some_and(|g| {
+                g.shelf.is_some_and(|(menu, _)| menu.0 as usize == h) || h == g.menu.0 as usize
+            })
+            || active
+                .layout
+                .as_ref()
+                .is_some_and(|a| a.arrange.0 as usize == h)
     };
     if (matches!(msg, WM_INITMENUPOPUP | WM_UNINITMENUPOPUP) && ours(w.0))
         || (msg == WM_MENUCHAR && ours(l.0 as usize))
@@ -388,18 +392,26 @@ impl Native {
             unsafe { GetMenuItemCount(Some(self.popup.0)) } - 1,
         );
         let group = manager::Group::attach(self, req, policy, complete)?;
+        let submenu = desktop_submenu::Submenu::attach_if_enabled(
+            self.popup.0,
+            req,
+            policy.is_some_and(|p| p.live),
+        )?;
         let filter =
             controls
                 .as_ref()
                 .zip(policy)
                 .filter(|_| !complete)
                 .map(|(controls, policy)| {
-                    catalog::Filter::new(req, self, group.menu, controls, policy)
+                    let mut filter = catalog::Filter::new(req, self, group.menu, controls, policy);
+                    filter.submenu = submenu;
+                    filter
                 });
         let route = Rc::new(Routing {
             owner,
             provider: Provider::new(&self.context),
             group: Some(group),
+            submenu,
             original: None,
             layout: self.layout.clone(),
             filter: RefCell::new(filter),
@@ -443,6 +455,9 @@ impl Native {
                 .is_some_and(|f| !f.allowed(id))
         {
             return Err("隐藏命令不可用".into());
+        }
+        if let Some(choice) = desktop_submenu::resolve(submenu, self.popup.0, id)? {
+            return Ok(Some(choice));
         }
         self.selected(id, controls.as_ref(), Some(group))
     }
@@ -914,7 +929,7 @@ impl Request<'_> {
             return Ok(());
         };
         report.command = choice.tag();
-        report.dispatch_owner = if matches!(choice, Choice::Application(_)) {
+        report.dispatch_owner = if matches!(choice, Choice::Application(_) | Choice::ExitDesktop) {
             "host"
         } else {
             "shell"
@@ -925,6 +940,13 @@ impl Request<'_> {
         }
         match choice {
             Choice::System | Choice::Compatible => return Err("重复的系统菜单请求".into()),
+            Choice::ExitDesktop => {
+                drop(projection);
+                drop(shell);
+                validate()?;
+                report.count = 1;
+                desktop_submenu::exit(self, operations.live())?;
+            }
             Choice::Application(action) => {
                 drop(projection);
                 drop(shell);

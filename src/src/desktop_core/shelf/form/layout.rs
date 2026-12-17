@@ -341,6 +341,20 @@ impl Row {
         }
         match self.input {
             Input::Toggle(choice) => add(id, label, Kind::Switch(choice), control),
+            Input::Shape => {
+                let adjust = control.segment(5, 6, 0);
+                let choices = Dip {
+                    right: adjust.left - 4,
+                    ..control
+                };
+                for (n, text) in ["继承", "原始", "圆形", "圆角", "方形"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    add(id + n as i32, text, Kind::Shape, choices.segment(n, 5, 0));
+                }
+                add(ADJUST, "调整", Kind::Adjust, adjust);
+            }
             Input::Screen => add(id, label, Kind::Screen, control),
             Input::Name => add(id, label, Kind::Edit(Field::Name), control.edit()),
             Input::Options(options) => {

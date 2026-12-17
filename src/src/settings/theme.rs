@@ -426,6 +426,33 @@ impl Canvas<'_> {
 }
 
 mod controls;
+
+// A native TRACKBAR invalidates only its own narrow thumb rectangle. Our
+// grip and filled channel are wider, so expand damage before BeginPaint.
+pub(crate) fn style_track(h: HWND) -> AppResult<()> {
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    unsafe extern "system" fn track(
+        h: HWND,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        unsafe {
+            if msg == WM_PAINT {
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+            if msg == WM_NCDESTROY {
+                let _ = RemoveWindowSubclass(h, Some(track), id);
+            }
+            DefSubclassProc(h, msg, w, l)
+        }
+    }
+    unsafe { SetWindowSubclass(h, Some(track), 1, 0) }
+        .ok()
+        .map_err(error)
+}
 mod mist;
 
 #[cfg(test)]

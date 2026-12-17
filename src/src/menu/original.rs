@@ -1,11 +1,16 @@
-//! An untouched, single-use Shell popup. No application command IDs,
-//! presentation policies, clipboard probes or synthetic submenu messages.
+//! A single-use Shell popup. The opt-in IconLayer branch owns a separate
+//! command range; Shell commands never pass through the app file policy.
 use super::*;
 use crate::operations::{Command, Operations};
 use std::cell::Cell;
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
 mod view;
+
+pub(super) enum Pick {
+    Shell(Selected),
+    Host(Choice),
+}
 
 pub(super) enum Desktop {
     Explorer(IShellView),
@@ -102,15 +107,17 @@ impl Native {
     pub(super) fn track_original(
         &self,
         req: &Request<'_>,
+        submenu: Option<desktop_submenu::Submenu>,
         validate: &dyn Fn() -> AppResult<()>,
         report: &mut Report,
-    ) -> AppResult<Option<Selected>> {
+    ) -> AppResult<Option<Pick>> {
         report.flags = self.flags;
         report.stage = "track";
         let route = Rc::new(Routing {
             owner: req.owner,
             provider: Provider::new(&self.context),
             group: None,
+            submenu,
             original: Some(Selection::new(self)),
             layout: None,
             filter: RefCell::default(),
@@ -125,10 +132,13 @@ impl Native {
             return Ok(None);
         }
         report.stage = "selection";
+        if let Some(choice) = desktop_submenu::resolve(route.submenu, root, id)? {
+            return Ok(Some(Pick::Host(choice)));
+        }
         let offset = self.offset(id)?;
         let selected = route.original.as_ref().unwrap().resolve(id, offset)?;
         validate()?;
-        Ok(Some(selected))
+        Ok(Some(Pick::Shell(selected)))
     }
 }
 
@@ -279,8 +289,23 @@ impl Request<'_> {
         execute: impl FnOnce(Action, &Bound) -> AppResult<()>,
         report: &mut Report,
     ) -> AppResult<()> {
-        let Some(selected) = native.track_original(self, validate, report)? else {
-            return Ok(());
+        let submenu =
+            desktop_submenu::Submenu::attach_if_enabled(native.popup.0, self, operations.live())?;
+        let selected = match native.track_original(self, submenu, validate, report)? {
+            None => return Ok(()),
+            Some(Pick::Shell(selected)) => selected,
+            Some(Pick::Host(choice)) => {
+                drop(native);
+                validate()?;
+                report.command = choice.tag();
+                report.dispatch_owner = "host";
+                report.count = 1;
+                return match choice {
+                    Choice::Application(action) => execute(action, self.dir),
+                    Choice::ExitDesktop => desktop_submenu::exit(self, operations.live()),
+                    _ => Err("无效的桌面命令".into()),
+                };
+            }
         };
         let command = self.popup_verb(&native, dialog_owner, selected.offset);
         let verb = selected.verb.as_deref();

@@ -2,7 +2,6 @@
 //! are real HWNDs; the system still owns focus, toggles and keyboard input.
 use super::*;
 use crate::{
-    menu::presenter::Style,
     settings::theme::{self, Button, Palette, State, mix, rgb, system},
     text::{Font, LabelFont},
 };
@@ -10,6 +9,7 @@ use desktop_settings::layout::{DipRect, rect};
 use ui_core::Emblem;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 mod chrome;
+mod icons;
 
 pub(super) const SEARCH_HINT: PCWSTR = w!("搜索菜单项");
 
@@ -89,9 +89,10 @@ pub(super) struct Look {
     heading: Font,
     title: Font,
     icon: Font,
-    samples: Vec<Font>,
     sample_icon: Font,
     label: Font,
+    sample_art: std::cell::OnceCell<crate::pixels::Image>,
+    sample_theme: std::cell::OnceCell<crate::render::selection::Theme>,
     pub contrast: bool,
 }
 
@@ -178,15 +179,9 @@ impl Look {
             heading: font(typography.heading, 600, face)?,
             title: font(typography.title, 600, face)?,
             icon: font(16, 400, icons)?,
-            samples: Design::ALL
-                .into_iter()
-                .map(|design| {
-                    let t = design.definition().typography;
-                    let name = HSTRING::from(t.family);
-                    font((t.menu - 3).clamp(9, 13), 400, PCWSTR(name.as_ptr()))
-                })
-                .collect::<AppResult<_>>()?,
             sample_icon: font(11, 400, icons)?,
+            sample_art: Default::default(),
+            sample_theme: Default::default(),
             label: Font::for_label(&prefs.label_font, layout.dpi as u32, true)?,
             contrast,
         })
@@ -242,13 +237,26 @@ impl Look {
         let a = self.palette();
         self.surface(dc, bounds, |c| {
             c.frame(bounds);
-            if dialog.page.get() == APPEAR {
+            if dialog.page.get() == ICONS {
+                c.icon_settings(dialog);
+            } else if dialog.page.get() == APPEAR {
                 c.properties();
                 c.label_preview(layout.preview(), &dialog.draft.borrow());
+            } else if dialog.page.get() == THEME {
+                let day = layout.at(DAY);
+                if day.left > layout.left() && self.design.theme().supports_scheme() {
+                    c.text(
+                        rect(layout.left(), day.top, day.left, day.bottom),
+                        "颜色模式",
+                        &self.body,
+                        a.ink,
+                        DT_LEFT,
+                    );
+                }
             } else if dialog.page.get() == MENUS {
                 if !layout.sidebar() {
-                    let start = layout.at(RENDERER_TITLE).top;
-                    let end = layout.at(ORGANIZE).bottom;
+                    let start = layout.at(ORGANIZE).top;
+                    let end = layout.at(DESKTOP_SUBMENU).bottom;
                     c.fill(
                         rect(
                             layout.left() - 8,
@@ -303,6 +311,29 @@ impl Look {
         if self.contrast || label(id).is_empty() {
             return false;
         }
+        if matches!(id, OPACITY | RADIUS) {
+            let mut r = RECT::default();
+            if unsafe { GetClientRect(draw.hdr.hwndFrom, &mut r) }.is_err() {
+                return false;
+            }
+            return self
+                .surface(draw.hdc, r, |c| {
+                    let a = c.layer.colors;
+                    c.layer.fill(
+                        r,
+                        if self.layout.sidebar() {
+                            a.paper
+                        } else {
+                            a.soft
+                        },
+                        0,
+                    );
+                    if c.layer.slider(r, draw, &dialog.motion).focused {
+                        c.layer.focus(r, false);
+                    }
+                })
+                .is_ok();
+        }
         let ctrl = draw.hdr.hwndFrom;
         let active = send(ctrl, BM_GETCHECK, 0, 0) == BST_CHECKED.0 as isize;
         let state = dialog.motion.button(draw, active);
@@ -311,7 +342,12 @@ impl Look {
         let w = base.right - base.left;
         let h = base.bottom - base.top;
         let r = rect(0, 0, w, h);
-        let text = label(id);
+        let picked = if id == PICK {
+            dialog.style().color.map(|c| format!("#{c:06X}"))
+        } else {
+            None
+        };
+        let text = picked.as_deref().unwrap_or_else(|| label(id));
         let squeeze = (state.press * 2.).round() as i32;
         let indicator = || dialog.motion.indicator(id, native(self.layout.bounds(id)));
         self.surface(draw.hdc, draw.rc, |c| {
@@ -319,7 +355,17 @@ impl Look {
             let a = c.layer.colors;
             let base = match id {
                 APPEAR..=MENUS if sidebar => a.soft,
-                FIRST_THEME..=LAST_THEME | DAY | NIGHT | WALLPAPER_BLUR if !sidebar => a.soft,
+                FIRST_THEME..=LAST_THEME
+                | DAY
+                | NIGHT
+                | WALLPAPER_BLUR
+                | WINDOWS_MENU
+                | CUSTOM_MENU
+                    if !sidebar =>
+                {
+                    a.soft
+                }
+                SHAPE..=PICK if !sidebar => a.soft,
                 _ => a.paper,
             };
             c.layer.fill(draw.rc, base, 0);
@@ -364,7 +410,7 @@ impl Look {
                 FIRST_THEME..=LAST_THEME => c.theme_card(r, state, id, dialog.scheme()),
                 _ => {
                     // Compact pages already use the segment track's surface.
-                    if matches!(id, DAY | NIGHT) && !sidebar {
+                    if matches!(id, DAY | NIGHT | SHAPE..=PICK) && !sidebar {
                         c.layer.colors.soft = mix(a.soft, a.ink, 20);
                     }
                     let kind = match id {
@@ -373,12 +419,14 @@ impl Look {
                         | SYSTEM..=LARGE
                         | PLAIN..=DARK
                         | WINDOWS_MENU
+                        | SHAPE..=PICK
                         | CUSTOM_MENU => Button::Option(indicator()),
-                        BADGES | CHECKS | SHOW_LABELS | WALLPAPER_BLUR | ORGANIZE => {
+                        BADGES | CHECKS | SHOW_LABELS | WALLPAPER_BLUR | ORGANIZE
+                        | DESKTOP_SUBMENU => {
                             Button::Switch(dialog.motion.toggle(id, active, enabled))
                         }
                         SAVE => Button::Primary,
-                        RESET => Button::Link,
+                        RESET | ICON_RESET => Button::Link,
                         _ => Button::Secondary,
                     };
                     c.layer
@@ -516,107 +564,61 @@ impl Canvas<'_> {
         self.text(band, text, font, ink, DT_CENTER);
     }
 
-    // A thumbnail too small for actual text still shows both menu states.
-    fn menu_chip(&mut self, r: DipRect, mode: Mode) {
-        let (paper, hover, ink, radius) = if let Some(style) = Style::for_mode(mode) {
-            let face = style.face();
-            (
-                face.colors.paper,
-                face.colors.hover,
-                face.colors.ink,
-                (face.radius + 2) / 3,
-            )
-        } else {
-            (
-                system(COLOR_MENU),
-                system(COLOR_HIGHLIGHT),
-                system(COLOR_MENUTEXT),
-                0,
+    // Miniature desktop shelf: use the candidate design, not the active dialog
+    // palette or the independently selected context-menu renderer.
+    fn shelf_sample(&mut self, r: DipRect, design: Design) {
+        let a = Palette::styled(design, theme::system_dark(), self.look.contrast);
+        let radius = design
+            .resolve(ui_core::Role::Panel, Default::default())
+            .radius;
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        let unit = ((w - 6) / 16).min((h - 4) / 12).clamp(1, 9);
+        let x = r.left + (w - 16 * unit) / 2;
+        let y = r.top + (h - 10 * unit) * 2 / 3;
+        let area = |l, t, right, bottom| {
+            rect(
+                x + l * unit,
+                y + t * unit,
+                x + right * unit,
+                y + bottom * unit,
             )
         };
-        let y = (r.top + r.bottom) / 2;
-        let width = (r.right - r.left - 22).min(38);
-        let x = (r.left + r.right - width) / 2 + 5;
-        self.fill(rect(x, y - 9, x + width, y + 9), paper, radius);
-        self.fill(rect(x + 2, y - 7, x + width - 2, y), hover, radius.min(3));
-        self.fill(rect(x + 5, y + 3, x + width - 9, y + 5), ink, 1);
-    }
-
-    fn menu_sample(&mut self, r: DipRect, mode: Mode) {
-        let width = (r.right - r.left - 14).min(96);
-        let space = r.bottom - r.top;
-        let height = (space - if space >= 40 { 10 } else { 4 }).min(60);
-        let y = (r.top + r.bottom) / 2;
-        let x = (r.left + r.right - width) / 2;
-        let menu = rect(x, y - height / 2, x + width, y + height / 2);
-        let (face, ink) = if let Some(style) = Style::for_mode(mode) {
-            let face = style.face();
-            self.fill(menu, face.colors.paper, (face.radius + 1) / 2);
-            (Some(face), face.colors.ink)
+        let corner = (radius / 2).min(unit * 2);
+        let paper = if design.capabilities().wallpaper_blur && !a.contrast {
+            mix(a.paper, design.definition().preview.tint, 32)
         } else {
-            self.fill(menu, system(COLOR_MENU), 0);
-            (None, system(COLOR_MENUTEXT))
+            a.paper
         };
-        // A compact work area can fit just the submenu row.
-        let split = if height >= 30 { y } else { menu.top };
-        let selected = rect(x + 3, menu.top + 3, x + width - 3, split);
-        if split == y {
-            if let Some(face) = face {
-                face.highlight(
-                    &mut self.layer,
-                    layout::native(self.look.layout.scale(selected)),
-                );
-            } else {
-                self.fill(selected, system(COLOR_HIGHLIGHT), 0);
-            }
-        }
-        let normal = rect(x + 3, split, x + width - 3, menu.bottom - 3);
-        for (band, text, icon) in [(selected, "刷新", "\u{e72c}"), (normal, "新建", "\u{e710}")]
-        {
-            if band.bottom <= band.top {
-                continue;
-            }
-            // Tiny cards drop only the decorative glyph, not the label or arrow.
-            if let Some(face) = face
-                && width >= 70
-            {
-                self.text(
-                    rect(x + 7, band.top, x + 27, band.bottom),
-                    icon,
-                    &self.look.sample_icon,
-                    if band == selected {
-                        face.colors.accent
-                    } else {
-                        face.icon
-                    },
-                    DT_CENTER,
-                );
-            }
-            let color = match (band == selected, face) {
-                (true, None) => system(COLOR_HIGHLIGHTTEXT),
-                (true, Some(face)) => face.active,
-                _ => ink,
-            };
+        self.panel(area(0, 0, 16, 10), paper, a.border, corner);
+        if unit >= 5 {
+            self.text(area(1, 0, 12, 4), "工作", &self.look.body, a.ink, DT_LEFT);
             self.text(
-                rect(
-                    x + if width >= 70 { 27 } else { 7 },
-                    band.top,
-                    menu.right,
-                    band.bottom,
-                ),
-                text,
-                &self.look.samples[mode.design() as usize],
-                color,
-                DT_LEFT,
+                area(12, 0, 16, 4),
+                "···",
+                &self.look.body,
+                a.muted,
+                DT_CENTER,
             );
+        } else {
+            self.fill(area(2, 2, 7, 3), a.muted, 1);
         }
-        self.text(
-            rect(menu.right - 20, split, menu.right - 4, normal.bottom),
-            "\u{e76c}",
-            &self.look.sample_icon,
-            ink,
-            DT_CENTER,
-        );
+        self.line(x + unit, x + 15 * unit, y + 4 * unit, a.border);
+        self.fill(area(2, 5, 4, 7), 0xe59925, 1);
+        self.fill(area(2, 6, 5, 9), 0xffc443, 1);
+        for (l, color) in [(7, 0x3478da), (12, 0x21966e)] {
+            self.fill(area(l, 5, l + 2, 9), color, unit / 3);
+            if unit >= 3 {
+                for row in [6, 7] {
+                    self.line(
+                        x + l * unit + unit / 2,
+                        x + (l + 2) * unit - unit / 2,
+                        y + row * unit,
+                        0xffffff,
+                    );
+                }
+            }
+        }
     }
 
     fn landscape(&mut self, r: DipRect, preview: ui_core::PreviewStyle) {

@@ -41,6 +41,29 @@ pub const RENDERER_TITLE: i32 = 60;
 pub const WINDOWS_MENU: i32 = 61;
 pub const CUSTOM_MENU: i32 = 62;
 pub const ORGANIZE: i32 = 63;
+pub const DESKTOP_SUBMENU: i32 = 64;
+pub const ADJUST: i32 = 106;
+pub const ICONS: i32 = 80;
+pub const ICON_SCOPE: i32 = 81;
+pub const ICON_RESET: i32 = 82;
+pub const SHAPE: i32 = 83;
+pub const SHAPE_END: i32 = 86;
+pub const PLATE: i32 = 87;
+pub const HOVER: i32 = 91;
+pub const SELECTED: i32 = 95;
+pub const CHECK_SHAPE: i32 = 99;
+pub const FOLLOW: i32 = 102;
+pub const PICK: i32 = 103;
+pub const OPACITY: i32 = 104;
+pub const RADIUS: i32 = 105;
+pub const STYLE_GROUPS: [(i32, i32, &str); 6] = [
+    (SHAPE, SHAPE_END, "图标形状"),
+    (PLATE, HOVER - 1, "图标底板"),
+    (HOVER, SELECTED - 1, "悬停样式"),
+    (SELECTED, CHECK_SHAPE - 1, "选中样式"),
+    (CHECK_SHAPE, FOLLOW - 1, "复选框"),
+    (FOLLOW, PICK, "强调色"),
+];
 pub const DAY: i32 = 70;
 pub const NIGHT: i32 = 71;
 pub const SIZES: [(Option<IconSize>, &str); 4] = [
@@ -60,6 +83,7 @@ pub fn label(id: i32) -> &'static str {
         APPEAR => "外观",
         THEME => "主题",
         MENUS => "右键菜单",
+        NATIVE => "Windows 风格",
         FIRST_THEME..=LAST_THEME => Theme::ALL[(id - FIRST_THEME) as usize].label(),
         DAY => "白天",
         NIGHT => "黑夜",
@@ -72,16 +96,43 @@ pub fn label(id: i32) -> &'static str {
         FAMILY_TITLE => "字体",
         POINTS_TITLE => "字号",
         PLATE_TITLE => "底色",
-        RENDERER_TITLE => "显示方式",
+        RENDERER_TITLE => "右键菜单",
         WINDOWS_MENU => "Windows 原生",
         CUSTOM_MENU => "自绘",
         ORGANIZE => "菜单整理",
+        DESKTOP_SUBMENU => "显示桌面管理",
         RESET => "显示全部菜单项",
         RESTORE => "恢复未识别项",
         NEW_FOLDER => "新建文件夹",
         GROUP => "一键收纳",
         MOVE => "移动到",
         MORE => "更多",
+        ADJUST => "调整",
+        ICONS => "图标样式",
+        ICON_SCOPE => "全部图标",
+        ICON_RESET => "还原",
+        SHAPE..=SHAPE_END => ["原始", "圆形", "圆角", "方形"][(id - SHAPE) as usize],
+        PLATE..=PICK => [
+            "无",
+            "圆形",
+            "圆角",
+            "方形",
+            "系统",
+            "圆形",
+            "圆角",
+            "无",
+            "系统",
+            "填充",
+            "描边",
+            "填充描边",
+            "系统",
+            "圆形",
+            "方形",
+            "跟随主题",
+            "自定义",
+        ][(id - PLATE) as usize],
+        OPACITY => "不透明度",
+        RADIUS => "底板圆角",
         SAVE => "保存",
         CANCEL => "取消",
         _ => "",
@@ -91,16 +142,17 @@ pub fn label(id: i32) -> &'static str {
 pub fn appearance() -> impl Iterator<Item = i32> {
     (APPEAR..=MENUS)
         .chain(FIRST_THEME..=LAST_THEME)
+        .chain(RENDERER_TITLE..=CUSTOM_MENU)
         .chain([DAY, NIGHT, WALLPAPER_BLUR])
         .chain(SYSTEM..=LARGE)
         .chain([BADGES, CHECKS, SHOW_LABELS])
         .chain([FAMILY_TITLE, FAMILY, POINTS_TITLE, POINTS, PLATE_TITLE])
         .chain(PLAIN..=DARK)
-        .chain(RENDERER_TITLE..=ORGANIZE)
+        .chain(ORGANIZE..=DESKTOP_SUBMENU)
 }
 
 pub fn controls() -> impl Iterator<Item = i32> {
-    appearance().chain([
+    appearance().chain(ICONS..=ADJUST).chain([
         SCOPE, SEARCH, NEW_FOLDER, GROUP, MOVE, MORE, TREE, NOTICE, RESTORE, RESET, SAVE, CANCEL,
     ])
 }
@@ -108,11 +160,13 @@ pub fn controls() -> impl Iterator<Item = i32> {
 /// Notices and their recovery action are shown after rebuilding the tree.
 pub fn visible(id: i32, page: i32, design: Design, organize: bool) -> bool {
     match id {
+        ICONS => page == APPEAR,
+        ICON_SCOPE..=ADJUST => page == ICONS,
         SYSTEM..=PLATE_TITLE => page == APPEAR,
-        FIRST_THEME..=LAST_THEME => page == THEME,
+        FIRST_THEME..=LAST_THEME | RENDERER_TITLE..=CUSTOM_MENU => page == THEME,
         DAY | NIGHT => page == THEME && design.theme().supports_scheme(),
         WALLPAPER_BLUR => page == THEME && design.capabilities().wallpaper_blur,
-        RENDERER_TITLE..=ORGANIZE => page == MENUS,
+        ORGANIZE..=DESKTOP_SUBMENU => page == MENUS,
         SCOPE..=TREE | NEW_FOLDER..=MORE => page == MENUS && organize,
         NOTICE | RESTORE => false,
         _ => true,

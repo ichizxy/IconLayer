@@ -411,7 +411,7 @@ impl Surface<'_> {
             };
             let bounds = rect(0, 0, area.right - area.left, area.bottom - area.top);
             local.fill(bounds, paper, 0);
-            local.rail(bounds, rail.channel, state, x, lag);
+            local.rail(bounds, rail.channel, state, x, if state.pressed {x} else {lag});
             if focused {
                 local.focus(bounds, false);
             }

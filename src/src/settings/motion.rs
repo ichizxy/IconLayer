@@ -277,7 +277,7 @@ impl Controls {
         let id = d.hdr.idFrom as i32;
         let mut state = State::new(d, false);
         state.pressed = state.enabled && unsafe { GetCapture() } == d.hdr.hwndFrom;
-        let spring = self.follow(id..=id, Axis::Thumb, x, state.enabled);
+        let spring = self.follow(id..=id, Axis::Thumb, x, state.enabled && !state.pressed);
         (self.contact(d, state), spring)
     }
 

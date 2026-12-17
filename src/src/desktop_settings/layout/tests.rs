@@ -52,7 +52,7 @@ fn all_pages_have_disjoint_targets_after_dpi_rounding() {
         assert_eq!(l.sidebar(), l.w >= 532);
         assert_eq!(l.nav_icons(), l.w >= 436);
         for design in Design::ALL {
-            for page in APPEAR..=MENUS {
+            for page in (APPEAR..=MENUS).chain([ICONS]) {
                 let targets: Vec<_> = controls()
                     .filter(|&id| visible(id, page, design, true))
                     .map(|id| (id, l.bounds(id)))
@@ -92,7 +92,14 @@ fn registered_cards_fit_every_supported_picker_size() {
                 );
                 targets.push((id, l.scale(r)));
             }
-            for id in [DAY, NIGHT, WALLPAPER_BLUR] {
+            for id in [
+                RENDERER_TITLE,
+                WINDOWS_MENU,
+                CUSTOM_MENU,
+                DAY,
+                NIGHT,
+                WALLPAPER_BLUR,
+            ] {
                 let r = l.theme_option(id, count);
                 assert!(r.right - r.left >= if id == WALLPAPER_BLUR { 152 } else { 64 });
                 targets.push((id, l.scale(r)));

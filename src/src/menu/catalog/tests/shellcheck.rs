@@ -25,6 +25,7 @@ fn current_original_desktop_root() -> AppResult<()> {
             };
             for (name, state) in [
                 ("original", Some(View::default())),
+                ("iconlayer", Some(View::default())),
                 (
                     "sorted",
                     Some(View {
@@ -111,11 +112,34 @@ fn current_original_desktop_root() -> AppResult<()> {
                         assert!(row.enabled);
                     }
                 }
+                if name == "iconlayer" {
+                    let root = native.popup.0;
+                    let submenu = desktop_submenu::Submenu::attach(root)?;
+                    let index = unsafe { GetMenuItemCount(Some(root)) } as usize - 1;
+                    let selected =
+                        probe::grouped::drive(hwnd, &[index, 0], &out.join(name), || {
+                            native.track_original(
+                                &req,
+                                Some(submenu),
+                                &|| dir.validate(),
+                                &mut report,
+                            )
+                        })?;
+                    assert!(matches!(
+                        selected,
+                        Some(original::Pick::Host(Choice::Application(Action::Settings)))
+                    ));
+                    assert_eq!(report.count, 0);
+                    println!(
+                        "submenu={} commands=0",
+                        out.join("iconlayer.2.png").display()
+                    );
+                }
                 if name == "original" {
                     probe::exercise(hwnd, &out, name, probe::Action::Cancel, || {
                         probe::start(hwnd, &native, req.at, HMENU::default(), false, None)?;
                         let selected =
-                            native.track_original(&req, &|| dir.validate(), &mut report)?;
+                            native.track_original(&req, None, &|| dir.validate(), &mut report)?;
                         assert!(selected.is_none());
                         probe::finish(hwnd, 0)
                     })?;

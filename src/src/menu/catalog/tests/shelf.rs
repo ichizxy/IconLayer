@@ -15,6 +15,102 @@ fn fixture(req: &Request<'_>, policy: &files::Policy) -> AppResult<(Native, Rc<C
 }
 
 #[test]
+fn desktop_management_is_one_optional_branch_across_renderers() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let dir = Bound::item("mock".into(), None);
+        let mut req = Request {
+            items: &[],
+            ..request(&dir)
+        };
+        let session = Session::new(false, false);
+        let mut policy = policy(&req)?;
+        policy.live = true;
+        policy.view = Arrangement::read(&crate::model::Desktop::default());
+        for organize in [false, true] {
+            for show in [true, false] {
+                let mut prefs = session.current();
+                prefs.menu_organization = organize;
+                prefs.desktop_submenu = show;
+                session.commit(prefs)?;
+                session.in_menu(|| -> AppResult<()> {
+                    for mode in Mode::ALL {
+                        req.mode = mode;
+                        let (shell, counts) = fixture(&req, &policy)?;
+                        let list = Catalog::new(&req, &shell, &policy)?;
+                        let matching: Vec<_> = list
+                            .rows
+                            .iter()
+                            .filter(|r| r.label == desktop_submenu::TITLE)
+                            .collect();
+                        assert_eq!(matching.len(), usize::from(show));
+                        assert!(!list.rows.iter().any(|r| r.label == "IconLayer"));
+                        assert!(list.rows.iter().any(|r| r.label == layout::ARRANGE_TITLE));
+                        if show {
+                            let actions = matching[0]
+                                .children
+                                .iter()
+                                .filter_map(|r| r.command)
+                                .map(|i| list.choices[i])
+                                .collect::<Vec<_>>();
+                            assert_eq!(
+                                actions,
+                                desktop_submenu::COMMANDS
+                                    .iter()
+                                    .map(|c| c.1)
+                                    .collect::<Vec<_>>()
+                            );
+                        }
+                        assert_eq!(counts.calls.get(), 0);
+                    }
+                    req.mode = Mode::Native;
+                    let (shell, _) = fixture(&req, &policy)?;
+                    let group = manager::Group::attach(&shell, &req, Some(&policy), false)?;
+                    let root = shell.popup.0;
+                    if desktop_submenu::preference(&req, policy.live) == Some(true) {
+                        desktop_submenu::Submenu::attach(root)?;
+                    }
+                    let rows = entries(&shell)?;
+                    assert_eq!(
+                        rows.iter()
+                            .filter(|r| r.name == desktop_submenu::TITLE)
+                            .count(),
+                        usize::from(show)
+                    );
+                    assert!(!rows.iter().any(|r| r.name == "IconLayer"));
+                    let refresh = rows
+                        .iter()
+                        .find(|r| r.name == shortcuts::REFRESH.title)
+                        .unwrap();
+                    assert_eq!(
+                        shell.selected(refresh.id, None, Some(group))?,
+                        Some(Choice::Application(Action::Refresh))
+                    );
+                    let first = unsafe { GetMenuItemID(group.menu, 0) };
+                    // An empty desktop cannot sort, but visibility always works.
+                    assert!(shell.selected(first, None, Some(group)).is_err());
+                    let visible = policy
+                        .view
+                        .entries
+                        .iter()
+                        .find(|r| r.action == Action::Layout(crate::model::LayoutAction::Visible))
+                        .unwrap();
+                    assert_eq!(
+                        shell.selected(visible.id, None, Some(group))?,
+                        Some(Choice::Application(visible.action))
+                    );
+                    Ok(())
+                })?;
+                session.with_management(|| {
+                    assert_eq!(desktop_submenu::preference(&req, true), Some(true))
+                });
+                assert_eq!(session.current().desktop_submenu, show);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn only_live_layer_can_offer_shelf_commands() -> AppResult<()> {
     crate::check::menus::private(|| {
         let items = [

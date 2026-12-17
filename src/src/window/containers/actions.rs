@@ -155,6 +155,8 @@ impl Surface {
     fn edit_shelf(&self, mut ctx: Context, panel: PanelId, at: POINT) -> AppResult<()> {
         let original = self.state.borrow().desktop.clone();
         let before = original.board.workspace();
+        let prefs = self.settings.current();
+        let mut next_prefs = prefs.clone();
         let answer = self.with_editor(|| {
             crate::settings::containers::edit(
                 self.dialog_owner(),
@@ -162,6 +164,7 @@ impl Surface {
                 before,
                 panel,
                 original.board.design(),
+                &mut next_prefs.icons,
                 &mut |candidate| {
                     let mut s = self.state.borrow_mut();
                     if self.activity.closed()
@@ -181,13 +184,30 @@ impl Surface {
             )
         });
         let result = answer.and_then(|answer| {
-            let Some(next) = answer.filter(|next| next != before) else {
+            let Some(next) =
+                answer.filter(|next| next != before || next_prefs.icons != prefs.icons)
+            else {
                 return Ok(false);
             };
             self.check_shelf(ctx)?;
             let mut s = self.state.borrow_mut();
-            session(&mut s.shelf)?.commit(before, &next)?;
-            s.desktop.set_workspace(next);
+            let changed = next_prefs.icons != prefs.icons;
+            if changed {
+                self.settings.commit(next_prefs.clone())?;
+            }
+            if &next != before {
+                let saved = session(&mut s.shelf).and_then(|shelf| shelf.commit(before, &next));
+                if let Err(e) = saved {
+                    if changed {
+                        self.settings.commit(prefs)?;
+                    }
+                    return Err(e);
+                }
+                s.desktop.set_workspace(next);
+            }
+            if changed {
+                s.canvas.icons = std::sync::Arc::new(next_prefs.icons);
+            }
             Ok(true)
         });
         if !matches!(result, Ok(true)) {

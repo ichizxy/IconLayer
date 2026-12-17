@@ -56,6 +56,7 @@ impl State {
     }
 
     fn set_appearance(&mut self, prefs: &Appearance) {
+        self.canvas.icons = std::sync::Arc::new(prefs.icons.clone());
         self.canvas.label_style = prefs.label_style;
         self.images.set_badges(prefs.badges);
         self.checkboxes = prefs.checkboxes;
@@ -234,7 +235,11 @@ impl Surface {
     pub(super) fn show_settings(&self, revision: u64) -> AppResult<()> {
         self.check_operation(revision)?;
         let current = self.settings.current();
-        let answer = self.with_editor(|| self.settings.edit(self.dialog_owner(), &current));
+        let targets = crate::settings::IconTargets::from_desktop(&self.state.borrow().desktop);
+        let answer = self.with_editor(|| {
+            self.settings
+                .edit_desktop(self.dialog_owner(), &current, targets)
+        });
         if !self.activity.closed()
             && let Some(next) = answer?
             && (next != current || self.settings.needs_migration())

@@ -111,6 +111,7 @@ impl Surface {
                     .ok()
                     .map_err(error)?;
             }
+            let alt_click = pos.is_some() && unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
             let request = menu::Request {
                 owner: self.hwnd,
                 items: &items,
@@ -121,13 +122,13 @@ impl Surface {
                 mode: popup_mode(
                     self.settings.menu_mode(),
                     preview.1 && self.files.live() && !crate::check::isolated(),
-                    pos.is_some() && unsafe { GetKeyState(VK_MENU.0 as i32) } < 0,
+                    alt_click,
                     self.settings.menu_organization_enabled(),
                 ),
             };
             self.redraw();
             let arrangement = menu::Arrangement::read(&self.state.borrow().desktop);
-            let result = self.settings.in_menu(|| {
+            let show = || {
                 request.show(
                     menu::Host {
                         preview: &self.preview_view,
@@ -143,7 +144,12 @@ impl Surface {
                         )
                     },
                 )
-            });
+            };
+            let result = if alt_click {
+                self.settings.with_management(show)
+            } else {
+                self.settings.in_menu(show)
+            };
             if self.activity.closed() || result.is_err() {
                 self.preview_view.close();
             }

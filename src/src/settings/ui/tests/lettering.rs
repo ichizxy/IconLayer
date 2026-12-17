@@ -269,16 +269,20 @@ fn private_theme_preview() -> AppResult<()> {
         // Inspect the actual WM_PRINT output, not a parallel thumbnail model.
         for design in Design::ALL {
             choose_design(&d, design);
+            // Keep keyboard focus off the card in both renderings.
+            pick(WINDOWS_MENU);
             let pixels = card(FIRST_THEME + design.theme() as i32)?;
             let contains = |rgb| pixels.iter().any(|pixel| pixel & 0xffffff == rgb);
             assert!(
                 contains(design.definition().preview.colors[0]),
                 "{design:?}: sky"
             );
-            if let Some(face) = design.menu_face(theme::system_dark()) {
-                assert!(contains(face.colors.paper), "{design:?}: menu");
-                assert!(contains(face.colors.hover), "{design:?}: selection");
+            for color in [0xffc443, 0x3478da, 0x21966e] {
+                assert!(contains(color), "{design:?}: shelf icon {color:x}");
             }
+            pick(CUSTOM_MENU);
+            assert!(pixels == card(FIRST_THEME + design.theme() as i32)?, "renderer changed {design:?} card");
+            pick(WINDOWS_MENU);
         }
         choose_design(&d, Design::Day);
         let day = card(DEFAULT_THEME)?;
