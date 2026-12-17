@@ -847,10 +847,11 @@ fn private_crop_parameters() -> AppResult<()> {
             radius: 20,
             ..Default::default()
         });
-        for action in [IDCANCEL.0, 9] {
+        for action in [IDCANCEL.0, crate::settings::frame::CLOSE, 9] {
             crate::settings::crop::PROBE.set(Some(action));
             let result = crate::settings::crop::edit(
                 owner,
+                crate::settings::theme::Palette::DARK,
                 desktop_settings::icons::Shape::Rounded,
                 Crop::default(),
                 old,

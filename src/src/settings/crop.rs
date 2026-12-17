@@ -1,10 +1,17 @@
 //! One modal draft shared by the global and container editors. Only the
 //! caller's outer Save commits the returned parameters.
-use super::theme;
+use super::{
+    frame,
+    theme::{self, Button, Canvas, Controls, Palette},
+};
+use crate::text::Font;
 use crate::{AppResult, pixels::Image, render::icon_style};
 use desktop_settings::icons::{Crop, Shape};
 use std::cell::Cell;
-use windows::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_OWNERDRAW, SS_RIGHT};
+use std::cell::OnceCell;
+use windows::Win32::System::SystemServices::SS_OWNERDRAW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::core::PCWSTR;
 use windows::{
     Win32::{
         Foundation::*,
@@ -14,6 +21,7 @@ use windows::{
     core::HSTRING,
 };
 
+const TITLE: i32 = 7;
 const PREVIEW: i32 = 8;
 const RESET: i32 = 9;
 const FIRST: i32 = 10;
@@ -47,18 +55,17 @@ pub(super) fn artwork() -> Image {
 // Standard DLGTEMPLATE with a native tab order, DPI-scaled dialog units,
 // arrow keys, capture, accessible control names, Enter and Escape.
 fn template(shape: Shape) -> Vec<u32> {
-    let style =
-        (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_MODALFRAME | DS_SETFONT | DS_CENTER) as u32;
+    let style = frame::STYLE.0 | (DS_SETFONT | DS_CENTER) as u32;
     let mut v = vec![
         style as u16,
         (style >> 16) as u16,
         0,
         0,
-        19,
+        20,
         0,
         0,
         270,
-        196,
+        220,
         0,
         0,
     ];
@@ -68,7 +75,8 @@ fn template(shape: Shape) -> Vec<u32> {
         Shape::Square => "方形",
         Shape::Original => "原始",
     };
-    v.extend(format!("调整图标 · {name}").encode_utf16().chain([0, 10]));
+    let title = format!("调整图标 · {name}");
+    v.extend(title.encode_utf16().chain([0, 10]));
     v.extend("Microsoft YaHei UI".encode_utf16().chain([0]));
     let mut item = |class: u16, id: i32, x, y, w, h, extra: u32, label: &str| {
         if v.len() % 2 != 0 {
@@ -93,41 +101,48 @@ fn template(shape: Shape) -> Vec<u32> {
         }
         v.extend(label.encode_utf16().chain([0, 0]));
     };
-    item(0x82, PREVIEW, 10, 8, 250, 58, SS_OWNERDRAW.0, "裁剪预览");
+    item(0x82, TITLE, 10, 0, 210, 22, SS_OWNERDRAW.0, &title);
+    item(0x82, PREVIEW, 10, 24, 250, 58, SS_OWNERDRAW.0, "裁剪预览");
     for (i, title) in NAMES.iter().enumerate() {
-        let y = 70 + i as u16 * 19;
+        let y = 87 + i as u16 * 19;
         let id = FIRST + i as i32;
-        item(0x82, 30 + id, 12, y, 53, 18, SS_CENTERIMAGE.0, title);
-        item(0, id, 65, y + 3, 150, 18, WS_TABSTOP.0 | TBS_NOTICKS, title);
-        item(
-            0x82,
-            10 + id,
-            216,
-            y,
-            42,
-            18,
-            SS_CENTERIMAGE.0 | SS_RIGHT.0,
-            "",
-        );
+        item(0x82, 30 + id, 12, y, 53, 18, SS_OWNERDRAW.0, title);
+        item(0, id, 65, y, 150, 18, WS_TABSTOP.0 | TBS_NOTICKS, title);
+        item(0x82, 10 + id, 216, y, 42, 18, SS_OWNERDRAW.0, "");
     }
-    item(0x80, RESET, 10, 168, 56, 19, WS_TABSTOP.0, "还原");
+    item(0x80, RESET, 10, 189, 56, 21, WS_TABSTOP.0, "还原");
     item(
         0x80,
         IDOK.0,
         144,
-        168,
+        189,
         55,
-        19,
+        21,
         WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
         "确定",
     );
-    item(0x80, IDCANCEL.0, 205, 168, 55, 19, WS_TABSTOP.0, "取消");
+    item(0x80, IDCANCEL.0, 205, 189, 55, 21, WS_TABSTOP.0, "取消");
     v.chunks(2)
         .map(|s| u32::from(s[0]) | (u32::from(*s.get(1).unwrap_or(&0)) << 16))
         .collect()
 }
 
+struct Chrome {
+    dpi: i32,
+    body: Font,
+    heading: Font,
+    motion: Controls,
+}
+
+fn label(h: HWND) -> String {
+    let mut text = [0; 64];
+    let n = unsafe { GetWindowTextW(h, &mut text) };
+    String::from_utf16_lossy(&text[..n as usize])
+}
+
 struct Editor {
+    colors: Palette,
+    chrome: OnceCell<Chrome>,
     shape: Shape,
     inherited: Crop,
     local: Cell<Option<Crop>>,
@@ -135,6 +150,63 @@ struct Editor {
     buffer: theme::Buffer,
 }
 impl Editor {
+    fn init(&self, h: HWND) -> AppResult<()> {
+        let dpi = unsafe { GetDpiForWindow(h) } as i32;
+        let ty = self.colors.design.definition().typography;
+        let name = HSTRING::from(ty.family);
+        let font =
+            |size, weight| theme::font((size * dpi + 48) / 96, weight, PCWSTR(name.as_ptr()));
+        let motion = Controls::new(h, self.colors.contrast);
+        motion.set_design(self.colors.design);
+        let _ = self.chrome.set(Chrome {
+            dpi,
+            motion,
+            body: font(ty.body, 400)?,
+            heading: font(ty.heading, 600)?,
+        });
+        frame::arrange(h, dpi)?;
+        self.update(h, true)
+    }
+    fn control(&self, c: &Chrome, d: &NMCUSTOMDRAW) -> bool {
+        let id = d.hdr.idFrom as i32;
+        let a = self.colors;
+        if id == frame::CLOSE {
+            return frame::paint(d, &self.buffer, &c.motion, c.dpi, a);
+        }
+        let mut r = RECT::default();
+        if unsafe { GetClientRect(d.hdr.hwndFrom, &mut r) }.is_err() {
+            return false;
+        }
+        self.buffer
+            .paint(d.hdc, r, |image| {
+                let mut b = Canvas {
+                    image,
+                    dpi: c.dpi,
+                    colors: a,
+                };
+                b.fill(r, a.paper, 0);
+                if (FIRST..FIRST + 5).contains(&id) {
+                    if b.slider(r, d, &c.motion).focused {
+                        b.focus(r, false);
+                    }
+                } else {
+                    let kind = match id {
+                        RESET => Button::Link,
+                        n if n == IDOK.0 => Button::Primary,
+                        _ => Button::Secondary,
+                    };
+                    b.button(
+                        r,
+                        c.motion.button(d, false),
+                        kind,
+                        &label(d.hdr.hwndFrom),
+                        &c.body,
+                        &c.body,
+                    );
+                }
+            })
+            .is_ok()
+    }
     fn value(&self) -> Crop {
         self.local.get().unwrap_or(self.inherited)
     }
@@ -176,9 +248,37 @@ impl Editor {
         }
         Ok(())
     }
-    fn paint(&self, d: &DRAWITEMSTRUCT) -> AppResult<()> {
+    fn paint(&self, c: &Chrome, d: &DRAWITEMSTRUCT) -> AppResult<()> {
         let r = d.rcItem;
         self.buffer.paint(d.hDC, r, |dib| {
+            let a = self.colors;
+            let mut b = Canvas {
+                image: dib,
+                dpi: c.dpi,
+                colors: a,
+            };
+            b.fill(r, a.paper, 0);
+            let id = d.CtlID as i32;
+            if id != PREVIEW {
+                let value = (20..25).contains(&id);
+                let inactive = matches!(id, 20 | 40) && self.shape != Shape::Rounded;
+                let ink = if inactive {
+                    a.disabled
+                } else if value {
+                    a.accent
+                } else {
+                    a.ink
+                };
+                b.text(
+                    r,
+                    &label(d.hwndItem),
+                    if id == TITLE { &c.heading } else { &c.body },
+                    ink,
+                    if value { DT_RIGHT } else { DT_LEFT },
+                );
+                return;
+            }
+            b.fill(r, a.soft, 14 * c.dpi / 96);
             let w = r.right - r.left;
             let h = r.bottom - r.top;
             let area = ui_core::Rect {
@@ -188,7 +288,7 @@ impl Editor {
                 bottom: dib.h,
             };
             let mut out = ui_core::raster::Paint::new(area, area, dib.pixels());
-            out.fill(area, 0xffdce9f0);
+
             let side = h * 4 / 5;
             let x = (w - side) / 2;
             let y = (h - side) / 2;
@@ -221,7 +321,7 @@ fn probe(h: HWND, action: i32) -> AppResult<()> {
         if action == RESET {
             SendMessageW(h, WM_COMMAND, Some(WPARAM(RESET as usize)), None);
         }
-        if action == IDOK.0
+        if (action == IDOK.0 || action == frame::CLOSE)
             && let Some(dir) = std::env::var_os("ICON_LAYER_SETTINGS_CAPTURE")
         {
             let mut r = RECT::default();
@@ -235,11 +335,17 @@ fn probe(h: HWND, action: i32) -> AppResult<()> {
                     (PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND | PRF_NONCLIENT) as _,
                 )),
             );
-            let f = std::fs::File::create_new(std::path::Path::new(&dir).join("adjust.png"))
-                .map_err(|e| e.to_string())?;
+            let f = std::fs::File::create_new(std::path::Path::new(&dir).join(
+                if action == frame::CLOSE {
+                    "adjust-dark.png"
+                } else {
+                    "adjust.png"
+                },
+            ))
+            .map_err(|e| e.to_string())?;
             dib.image().write(f)?;
         }
-        let id = if action == IDCANCEL.0 { action } else { IDOK.0 };
+        let id = if action == RESET { IDOK.0 } else { action };
         SendMessageW(h, WM_COMMAND, Some(WPARAM(id as usize)), None);
     }
     Ok(())
@@ -252,17 +358,50 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         let Some(e) = (GetWindowLongPtrW(h, GWLP_USERDATA) as *const Editor).as_ref() else {
             return 0;
         };
+        if let Some(c) = e.chrome.get() {
+            if c.motion.message(msg, w) {
+                return 1;
+            }
+            match msg {
+                WM_CTLCOLORDLG | WM_CTLCOLORSTATIC => {
+                    SetDCBrushColor(HDC(w.0 as _), theme::rgb(e.colors.paper));
+                    return GetStockObject(DC_BRUSH).0 as isize;
+                }
+                WM_NCHITTEST => {
+                    SetWindowLongPtrW(
+                        h,
+                        WINDOW_LONG_PTR_INDEX(DWLP_MSGRESULT as _),
+                        frame::hit(h, l, c.dpi).0,
+                    );
+                    return 1;
+                }
+                WM_NOTIFY if l.0 != 0 && (*(l.0 as *const NMHDR)).code == NM_CUSTOMDRAW => {
+                    let draw = &*(l.0 as *const NMCUSTOMDRAW);
+                    if draw.dwDrawStage == CDDS_PREPAINT && e.control(c, draw) {
+                        SetWindowLongPtrW(
+                            h,
+                            WINDOW_LONG_PTR_INDEX(DWLP_MSGRESULT as _),
+                            CDRF_SKIPDEFAULT as _,
+                        );
+                        return 1;
+                    }
+                }
+                _ => {}
+            }
+        }
         let result = match msg {
             WM_INITDIALOG => {
                 #[cfg(test)]
                 if let Some(action) = PROBE.take() {
                     let _ = PostMessageW(Some(h), WM_APP + 29, WPARAM(action as usize), LPARAM(0));
                 }
-                e.update(h, true)
+                e.init(h)
             }
             #[cfg(test)]
             m if m == WM_APP + 29 => probe(h, w.0 as i32),
-            WM_DRAWITEM if w.0 == PREVIEW as usize => e.paint(&*(l.0 as *const DRAWITEMSTRUCT)),
+            WM_DRAWITEM if let Some(c) = e.chrome.get() => {
+                e.paint(c, &*(l.0 as *const DRAWITEMSTRUCT))
+            }
             WM_HSCROLL if l.0 != 0 => {
                 let track = HWND(l.0 as _);
                 let index = (GetDlgCtrlID(track) - FIRST) as usize;
@@ -277,6 +416,10 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 values[index] = value;
                 e.local.set(Crop::from_values(values));
                 e.refresh(h, false, Some(index))
+            }
+            WM_CLOSE | WM_COMMAND if msg == WM_CLOSE || w.0 as i32 == frame::CLOSE => {
+                let _ = EndDialog(h, IDCANCEL.0 as _);
+                return 1;
             }
             WM_COMMAND if w.0 as i32 == RESET => {
                 e.local.set(None);
@@ -296,11 +439,14 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
 }
 pub(super) fn edit(
     owner: HWND,
+    colors: Palette,
     shape: Shape,
     inherited: Crop,
     local: Option<Crop>,
 ) -> AppResult<Option<Crop>> {
     let editor = Editor {
+        colors,
+        chrome: OnceCell::new(),
         shape,
         inherited,
         local: Cell::new(local),

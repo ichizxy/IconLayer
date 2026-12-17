@@ -113,7 +113,8 @@ impl Dialog {
             };
             (inherited, d.icons.crops.get(&t.scope).copied())
         };
-        let value = crate::settings::crop::edit(self.hwnd, self.shape(), parent, local)?;
+        let colors = self.look.borrow().palette();
+        let value = crate::settings::crop::edit(self.hwnd, colors, self.shape(), parent, local)?;
         self.draft.borrow_mut().icons.set_crop(t.scope, value);
         invalidate(self.hwnd);
         Ok(())

@@ -811,6 +811,7 @@ impl Dialog {
         if c.kind == Kind::Adjust {
             let result = super::crop::edit(
                 self.hwnd,
+                self.colors(),
                 self.shape.get().unwrap_or(self.inherited.get()),
                 self.parent_crop.get(),
                 self.crop.get(),
