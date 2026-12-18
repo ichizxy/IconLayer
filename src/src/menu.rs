@@ -165,17 +165,29 @@ pub fn forward(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
                 .as_ref()
                 .is_some_and(|a| a.arrange.0 as usize == h)
     };
-    if (matches!(msg, WM_INITMENUPOPUP | WM_UNINITMENUPOPUP) && ours(w.0))
-        || (msg == WM_MENUCHAR && ours(l.0 as usize))
-    {
-        return None;
-    }
     if msg == WM_UNINITMENUPOPUP
         && let Some(selection) = &active.original
     {
         selection.closing(HMENU(w.0 as _));
     }
-    let result = active.provider.message(msg, w, l);
+    if (matches!(msg, WM_INITMENUPOPUP | WM_UNINITMENUPOPUP) && ours(w.0))
+        || (msg == WM_MENUCHAR && ours(l.0 as usize))
+    {
+        return None;
+    }
+    let dispatch = || active.provider.message(msg, w, l);
+    let result = if msg == WM_INITMENUPOPUP
+        && let Some(selection) = &active.original
+    {
+        selection.initialize(HMENU(w.0 as _), dispatch)
+    } else {
+        dispatch()
+    };
+    if msg == WM_UNINITMENUPOPUP
+        && let Some(selection) = &active.original
+    {
+        selection.closed(HMENU(w.0 as _));
+    }
     if msg == WM_INITMENUPOPUP
         && let Ok(mut slot) = active.filter.try_borrow_mut()
         && let Some(filter) = slot.as_mut()
@@ -731,6 +743,21 @@ impl Request<'_> {
         Ok(self.layer && (explicit || (self.mode == Mode::Native && !organize)))
     }
 
+    fn confirm_empty(
+        &self,
+        native: &Native,
+        operations: &crate::operations::Operations,
+        dialog_owner: HWND,
+        validate: &dyn Fn() -> AppResult<()>,
+        report: &mut Report,
+    ) -> AppResult<()> {
+        files::verify_empty(native, self, operations, shell::recycle::occupied)?;
+        validate()?;
+        // Keep Windows' confirmation and progress UI. Never invoke
+        // the extension's offset, pass modifiers or retry on failure.
+        report.invoke_empty(|| shell::invoke::empty_bin(dialog_owner))
+    }
+
     fn dispatch(
         &self,
         host: Host<'_>,
@@ -966,11 +993,8 @@ impl Request<'_> {
                 execute(action, dir)?;
             }
             Choice::EmptyBin => {
-                files::verify_empty(&shell, self, operations, shell::recycle::occupied)?;
-                validate()?;
-                // Keep Windows' confirmation and progress UI. Never invoke
-                // the extension's offset, pass modifiers or retry on failure.
-                report.invoke_empty(|| shell::invoke::empty_bin(dialog_owner))?;
+                catalog::EmptyBin::verify(&shell)?;
+                self.confirm_empty(&shell, operations, dialog_owner, &validate, report)?;
             }
             Choice::OpenWith => {
                 report.invoke(|| shell::invoke::open_with(dialog_owner, &self.items[0]))?;

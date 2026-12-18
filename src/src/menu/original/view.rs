@@ -75,7 +75,7 @@ impl Change {
             Self::View {
                 view,
                 old,
-                reselected_size: checked_radio(selected.path.parent, selected.path.id),
+                reselected_size: selected.checked_radio,
             }
         } else {
             Self::Unavailable
@@ -99,7 +99,7 @@ impl Change {
 
 // Re-selecting the checked size in Explorer's View submenu is a no-op
 // there, but the surface may have been zoomed independently since then.
-fn checked_radio(parent: HMENU, id: u32) -> bool {
+pub(super) fn checked_radio(parent: HMENU, id: u32) -> bool {
     let mut item = MENUITEMINFOW {
         cbSize: size_of::<MENUITEMINFOW>() as u32,
         fMask: MIIM_FTYPE | MIIM_STATE,

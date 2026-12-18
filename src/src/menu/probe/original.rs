@@ -39,6 +39,7 @@ enum Paste {
     Fail,
     Allow,
     Disabled,
+    EnableOnInit,
     Revoke,
 }
 
@@ -62,7 +63,8 @@ impl IContextMenu_Impl for Fixture_Impl {
         let populate = || unsafe {
             let child = CreatePopupMenu()?;
             self.0.child.set(child);
-            let enabled = self.1.offered()? && self.2 != Paste::Disabled;
+            let enabled =
+                self.1.offered()? && !matches!(self.2, Paste::Disabled | Paste::EnableOnInit);
             let state = if enabled { MF_STRING } else { MF_GRAYED };
             AppendMenuW(menu, state, 5, w!("粘贴"))?;
             AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
@@ -79,7 +81,7 @@ impl IContextMenu_Impl for Fixture_Impl {
         if !info.is_null() {
             self.0.offset.set(unsafe { (*info).lpVerb.0 as usize });
         }
-        if self.0.offset.get() == 4 && self.2 == Paste::Allow {
+        if self.0.offset.get() == 4 && matches!(self.2, Paste::Allow | Paste::EnableOnInit) {
             return self.1.consume();
         }
         Err(E_NOTIMPL.into()) // a failed call must not be replayed
@@ -116,6 +118,9 @@ impl IContextMenu2_Impl for Fixture_Impl {
                     shape(menu)? == *self.0.queried.borrow()
                         && unsafe { GetMenuItemCount(Some(child)) } == 0,
                 );
+                if self.2 == Paste::EnableOnInit {
+                    let _ = unsafe { EnableMenuItem(menu, 5, MF_BYCOMMAND | MF_ENABLED) };
+                }
             }
             WM_INITMENUPOPUP if menu == child => {
                 self.0.opened.set(true);
@@ -164,6 +169,13 @@ pub(crate) fn untouched(owner: HWND, dir: &Path) -> AppResult<()> {
         ("dynamic", &[2, 0][..], Some(7), false, Paste::Allow),
         ("stale", &[0][..], None, true, Paste::Allow),
         ("virtual", &[0][..], Some(4), false, Paste::Allow),
+        (
+            "enabled_on_init",
+            &[0][..],
+            Some(4),
+            false,
+            Paste::EnableOnInit,
+        ),
         ("disabled", &[][..], None, false, Paste::Disabled),
         ("revoked", &[0][..], None, false, Paste::Revoke),
     ] {
@@ -173,7 +185,8 @@ pub(crate) fn untouched(owner: HWND, dir: &Path) -> AppResult<()> {
         let native = Native::query(&req, context.cast().map_err(error)?)?;
         if layout::root_leaf(native.popup.0, 1).is_ok()
             || native.offset(9).is_ok()
-            || layout::root_leaf(native.popup.0, 5).unwrap_or(false) != (paste != Paste::Disabled)
+            || layout::root_leaf(native.popup.0, 5).unwrap_or(false)
+                != !matches!(paste, Paste::Disabled | Paste::EnableOnInit)
         {
             return Err("未拒绝禁用或越界的原生命令".into());
         }
@@ -196,7 +209,7 @@ pub(crate) fn untouched(owner: HWND, dir: &Path) -> AppResult<()> {
             )
         });
         let dynamic = expected == Some(7);
-        let consumed = expected == Some(4) && paste == Paste::Allow;
+        let consumed = expected == Some(4) && matches!(paste, Paste::Allow | Paste::EnableOnInit);
         offer.check(case, consumed)?;
         if !trace.shown.get()
             || trace.opened.get() != dynamic
@@ -246,5 +259,150 @@ fn virtual_paste_respects_the_provider_without_prefetch() -> AppResult<()> {
             let _ = SetFocus(Some(window.hwnd));
         }
         untouched(window.hwnd, &dir)
+    })
+}
+
+#[test]
+fn dynamic_offsets_belong_to_the_successful_init_that_added_them() -> AppResult<()> {
+    use crate::menu::original::{Pick, Selection};
+    crate::check::menus::private(|| unsafe {
+        for (case, id, allowed) in [
+            ("preexisting", 5, false),
+            ("provider", 8, true),
+            ("failure", 8, false),
+            ("nested_failure", 8, false),
+            ("nested_success", 8, true),
+            ("nested_preexisting", 5, false),
+        ] {
+            let trace = Rc::new(Trace::default());
+            let context: IContextMenu2 =
+                Fixture(trace.clone(), Offer::new().map_err(error)?, Paste::Allow).into();
+            let popup = Popup(CreatePopupMenu().map_err(error)?);
+            let child = CreatePopupMenu().map_err(error)?;
+            AppendMenuW(popup.0, MF_POPUP, child.0 as _, w!("发送到")).map_err(error)?;
+            trace.root.set(popup.0);
+            trace.child.set(child);
+            let native = Native {
+                popup,
+                context: context.cast().map_err(error)?,
+                count: 8,
+                flags: CMF_ITEMMENU,
+                empty: None,
+                layout: None,
+                desktop: None,
+                preview: None,
+            };
+            let selection = Selection::new(&native, None)?;
+            let provider = Provider::new(&native.context);
+            // Offset 4 is a valid paste verb but was not supplied at query
+            // time. The real provider callback adds only offset 7.
+            AppendMenuW(child, MF_STRING, 5, w!("粘贴")).map_err(error)?;
+            let initialize = || {
+                provider
+                    .message(WM_INITMENUPOPUP, WPARAM(child.0 as _), LPARAM(0))
+                    .filter(|_| !matches!(case, "failure" | "nested_failure"))
+            };
+            if case.starts_with("nested_") {
+                selection.initialize(child, || {
+                    selection.initialize(child, initialize);
+                    (case == "nested_failure").then_some(LRESULT(0))
+                });
+            } else {
+                selection.initialize(child, initialize);
+            }
+            assert!(trace.opened.get());
+            selection.selected(WPARAM(id as _), LPARAM(child.0 as _));
+            selection.closing(child);
+            let picked = selection.resolve(&native, id);
+            if allowed {
+                let Pick::Shell(command) = picked? else {
+                    panic!("expected provider command")
+                };
+                assert_eq!(command.offset, 7);
+                assert_eq!(command.verb.as_deref(), Some("vendor.dynamic"));
+                command.verify(&native)?;
+            } else {
+                assert!(picked.is_err(), "{case}");
+            }
+            assert_eq!(trace.calls.get(), 0);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn projected_file_command_keeps_shell_identity() -> AppResult<()> {
+    use crate::menu::original::{Pick, Selection};
+    crate::check::menus::private(|| unsafe {
+        let context: IContextMenu2 =
+            Fixture(Rc::default(), Offer::new().map_err(error)?, Paste::Allow).into();
+        let popup = Popup(CreatePopupMenu().map_err(error)?);
+        let mirror = Popup(CreatePopupMenu().map_err(error)?);
+        let child = CreatePopupMenu().map_err(error)?;
+        AppendMenuW(popup.0, MF_POPUP, child.0 as _, w!("发送到")).map_err(error)?;
+        AppendMenuW(popup.0, MF_STRING, 8, w!("原始命令")).map_err(error)?;
+        AppendMenuW(mirror.0, MF_OWNERDRAW, 8, None).map_err(error)?;
+        let native = Native {
+            popup,
+            context: context.cast().map_err(error)?,
+            count: 8,
+            flags: CMF_ITEMMENU,
+            empty: None,
+            layout: None,
+            desktop: None,
+            preview: None,
+        };
+        let select = |parent: HMENU| {
+            let s = Selection::new(&native, None).unwrap();
+            s.selected(WPARAM(8), LPARAM(parent.0 as _));
+            s
+        };
+        let finish = |s: Selection, parent: HMENU| {
+            s.closing(parent);
+            s.selected(WPARAM(0xffff0000), LPARAM(0));
+            s.resolve(&native, 8)
+        };
+        let Pick::Shell(picked) = finish(select(mirror.0), mirror.0)? else {
+            panic!("provider command")
+        };
+        assert_eq!(picked.verb.as_deref(), Some("vendor.dynamic"));
+        picked.verify(&native)?;
+        assert!(finish(select(child), child).is_err());
+        let s = select(mirror.0);
+        let _ = EnableMenuItem(mirror.0, 8, MF_BYCOMMAND | MF_GRAYED);
+        assert!(finish(s, mirror.0).is_err());
+        let _ = EnableMenuItem(mirror.0, 8, MF_BYCOMMAND | MF_ENABLED);
+        let revoked = select(mirror.0);
+        revoked.closing(mirror.0);
+        let _ = EnableMenuItem(mirror.0, 8, MF_BYCOMMAND | MF_GRAYED);
+        revoked.closed(mirror.0);
+        let _ = EnableMenuItem(mirror.0, 8, MF_BYCOMMAND | MF_ENABLED);
+        assert!(revoked.resolve(&native, 8).is_err());
+        let s = select(mirror.0);
+        let moved = Selection::new(&native, None)?;
+        RemoveMenu(native.popup.0, 8, MF_BYCOMMAND).map_err(error)?;
+        AppendMenuW(child, MF_STRING, 8, w!("替换命令")).map_err(error)?;
+        assert!(finish(s, mirror.0).is_err());
+        assert!(picked.verify(&native).is_err());
+        // Reparenting before the highlight is presentation. Reparenting
+        // after it (above) is not the command the user picked.
+        moved.selected(WPARAM(8), LPARAM(child.0 as _));
+        moved.closing(child);
+        let Pick::Shell(command) = moved.resolve(&native, 8)? else {
+            panic!("provider command")
+        };
+        assert_eq!(command.offset, 7);
+        assert_eq!(command.verb.as_deref(), Some("vendor.dynamic"));
+        assert!(moved.resolve(&native, 8).is_err());
+        AppendMenuW(native.popup.0, MF_STRING, 8, w!("重复命令")).map_err(error)?;
+        assert!(finish(select(mirror.0), mirror.0).is_err());
+        let ambiguous = Selection::new(&native, None)?;
+        RemoveMenu(child, 8, MF_BYCOMMAND).map_err(error)?;
+        assert!(ambiguous.resolve(&native, 8).is_err());
+        let unknown = Selection::new(&native, None)?;
+        AppendMenuW(native.popup.0, MF_STRING, 5, w!("粘贴")).map_err(error)?;
+        unknown.selected(WPARAM(5), LPARAM(native.popup.0.0 as _));
+        assert!(unknown.resolve(&native, 5).is_err());
+        Ok(())
     })
 }

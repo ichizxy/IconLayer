@@ -60,20 +60,31 @@ impl EmptyBin {
 
     pub(super) fn matches(&self, row: &Entry) -> bool {
         row.id == EMPTY_BIN
-            && row.data == (&*self.token as *const u8) as usize
+            && row.data == self.token()
             && row.name == self.label
             && row.enabled == self.enabled
     }
 
-    pub(in crate::menu) fn verify(shell: &Native) -> AppResult<()> {
+    pub(in crate::menu) fn token(&self) -> usize {
+        (&*self.token as *const u8) as usize
+    }
+
+    pub(in crate::menu) fn binding(shell: &Native) -> AppResult<&Self> {
         let bin = shell
             .empty
             .as_ref()
             .filter(|bin| bin.enabled)
             .ok_or("未授权清空回收站")?;
+        if verb(&shell.context, shell.offset(bin.source)?) != Some("empty") {
+            return Err("清空回收站命令已改变".into());
+        }
+        Ok(bin)
+    }
+
+    pub(in crate::menu) fn verify(shell: &Native) -> AppResult<()> {
+        let bin = Self::binding(shell)?;
         let rows = entries(shell)?;
-        if verb(&shell.context, shell.offset(bin.source)?) != Some("empty")
-            || rows.iter().any(|row| row.verb == Some("empty"))
+        if rows.iter().any(|row| row.verb == Some("empty"))
             || !layout::plain_slot(shell.popup.0, EMPTY_BIN, bin.source)?
                 .and_then(|pos| rows.get(pos as usize))
                 .is_some_and(|row| bin.matches(row))

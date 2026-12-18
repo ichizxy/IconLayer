@@ -57,7 +57,7 @@ fn only_one_live_namespace_bin() {
 // An inert provider with a mutable canonical verb. These tests own the
 // HMENU and stop at the returned choice; no Shell command can be invoked.
 #[implement(IContextMenu)]
-struct Verbs(Rc<Cell<&'static str>>);
+struct Verbs(Rc<Cell<&'static str>>, Option<Box<dyn Fn()>>);
 impl IContextMenu_Impl for Verbs_Impl {
     fn QueryContextMenu(&self, _: HMENU, _: u32, _: u32, _: u32, _: u32) -> HRESULT {
         E_NOTIMPL
@@ -73,6 +73,9 @@ impl IContextMenu_Impl for Verbs_Impl {
         text: PSTR,
         max: u32,
     ) -> windows::core::Result<()> {
+        if let Some(callback) = &self.1 {
+            callback();
+        }
         let word = HSTRING::from(self.0.get());
         if kind != GCS_VERBW || word.len() >= max as usize {
             return Err(E_NOTIMPL.into());
@@ -90,13 +93,163 @@ fn popup(verb: &'static str) -> (Native, Rc<Cell<&'static str>>) {
         popup,
         empty: None,
         layout: None,
-        context: Verbs(verb.clone()).into(),
+        context: Verbs(verb.clone(), None).into(),
         desktop: None,
         preview: None,
         count: 2,
         flags: CMF_ITEMMENU,
     };
     (native, verb)
+}
+
+#[test]
+fn native_close_rejects_transient_rebinding_and_reentrant_selection() -> AppResult<()> {
+    use original::Selection;
+    let (mut native, verb) = popup("open");
+    let root = native.popup.0;
+    let selection = Selection::new(&native, None)?;
+    verb.set("delete");
+    selection.selected(WPARAM(FIRST as _), LPARAM(root.0 as _));
+    selection.closing(root);
+    verb.set("open");
+    selection.closed(root);
+    assert!(selection.resolve(&native, FIRST).is_err());
+
+    // Re-enter from GetCommandString with no selection RefCell borrowed.
+    let active = Rc::new(RefCell::new(None::<std::rc::Weak<Selection>>));
+    let callback = active.clone();
+    native.context = Verbs(
+        verb,
+        Some(Box::new(move || {
+            if let Some(selection) = callback.take().as_ref().and_then(std::rc::Weak::upgrade) {
+                selection.selected(WPARAM(FIRST as _), LPARAM(root.0 as _));
+            }
+        })),
+    )
+    .into();
+    let selection = Rc::new(Selection::new(&native, None)?);
+    active.replace(Some(Rc::downgrade(&selection)));
+    selection.selected(WPARAM(FIRST as _), LPARAM(root.0 as _));
+    selection.closing(root);
+    assert!(selection.resolve(&native, FIRST).is_err());
+    Ok(())
+}
+
+#[test]
+fn native_host_commands_require_the_real_management_branch() -> AppResult<()> {
+    use original::{Pick, Selection};
+    let (native, _) = popup("open");
+    let submenu = desktop_submenu::Submenu::attach(native.popup.0)?;
+    let mirror = Popup(unsafe { CreatePopupMenu() }.map_err(error)?);
+    let id = 0x8604;
+    let branch = unsafe { GetSubMenu(native.popup.0, GetMenuItemCount(Some(native.popup.0)) - 1) };
+    unsafe { AppendMenuW(mirror.0, MF_STRING, id as _, w!("Exit")) }.map_err(error)?;
+    for parent in [mirror.0, branch] {
+        let selection = Selection::new(&native, Some(submenu))?;
+        selection.selected(WPARAM(id as _), LPARAM(parent.0 as _));
+        selection.closing(parent);
+        let result = selection.resolve(&native, id);
+        if parent == branch {
+            assert!(matches!(result?, Pick::Host(Choice::ExitDesktop)));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn native_initialization_cannot_promote_an_untrusted_command() -> AppResult<()> {
+    use original::Selection;
+    let (native, verb) = popup("paste");
+    let root = native.popup.0;
+    unsafe {
+        let _ = EnableMenuItem(root, FIRST, MF_GRAYED);
+        let selection = Selection::new(&native, None)?;
+        let _ = EnableMenuItem(root, FIRST, MF_ENABLED);
+        selection.initialize(root, || Some(LRESULT(0)));
+        assert!(selection.resolve(&native, FIRST).is_err());
+
+        let child = CreatePopupMenu().map_err(error)?;
+        AppendMenuW(root, MF_POPUP, child.0 as _, w!("Sub")).map_err(error)?;
+        let selection = Selection::new(&native, None)?;
+        let id = FIRST + 1;
+        verb.set("empty");
+        selection.initialize(child, || {
+            AppendMenuW(child, MF_STRING, id as _, w!("Empty")).expect("append dynamic command");
+            Some(LRESULT(0))
+        });
+        selection.selected(WPARAM(id as _), LPARAM(child.0 as _));
+        selection.closing(child);
+        assert!(selection.resolve(&native, id).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn destroyed_popup_needs_a_matching_live_receipt() -> AppResult<()> {
+    use original::{Pick, Selection};
+    for case in [
+        "refresh",
+        "empty",
+        "missing_close",
+        "revoked",
+        "changed",
+        "wrong_id",
+        "lost_token",
+    ] {
+        let empty = matches!(case, "empty" | "lost_token");
+        let (mut native, verb) = popup(if empty { "empty" } else { "refresh" });
+        let root = native.popup.0;
+        let id = if empty {
+            native.empty = catalog::EmptyBin::attach(&native, true)?;
+            EMPTY_BIN
+        } else {
+            FIRST
+        };
+        let selection = Selection::new(&native, None)?;
+        unsafe {
+            // A skin takes over item data and destroys the tracked handle
+            // after returning from the owner's WM_UNINITMENUPOPUP.
+            RemoveMenu(root, id, MF_BYCOMMAND).map_err(error)?;
+            if case == "lost_token" {
+                AppendMenuW(root, MF_STRING, id as _, w!("Empty")).map_err(error)?;
+            } else {
+                AppendMenuW(root, MF_OWNERDRAW, id as _, None).map_err(error)?;
+            }
+            selection.selected(WPARAM(id as _), LPARAM(root.0 as _));
+            if case != "missing_close" {
+                selection.closing(root);
+                if case == "revoked" {
+                    let _ = EnableMenuItem(root, id, MF_GRAYED);
+                }
+                selection.closed(root);
+            }
+            DestroyMenu(root).map_err(error)?;
+        }
+        if case == "changed" {
+            verb.set("delete");
+        }
+        let returned = if case == "wrong_id" { FIRST + 1 } else { id };
+        let result = selection.resolve(&native, returned);
+        match case {
+            "refresh" => {
+                let Pick::Shell(picked) = result? else {
+                    panic!("expected Shell binding")
+                };
+                assert_eq!(picked.verb.as_deref(), Some("refresh"));
+                picked.verify(&native)?;
+                verb.set("delete");
+                assert!(picked.verify(&native).is_err());
+            }
+            "empty" => {
+                assert!(matches!(result?, Pick::Host(Choice::EmptyBin)));
+                assert!(selection.resolve(&native, FIRST).is_err());
+            }
+            _ => assert!(result.is_err(), "{case}"),
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -239,6 +392,12 @@ fn refuse_ambiguous_default_and_unauthorized_verbs() -> AppResult<()> {
             Some(true)
         })?;
         assert!(native.empty.is_none(), "{case}");
+        if !matches!(case, "emptyrecyclebin" | "deletepermanently") {
+            let selection = original::Selection::new(&native, None)?;
+            selection.selected(WPARAM(FIRST as _), LPARAM(root.0 as _));
+            selection.closing(root);
+            assert!(selection.resolve(&native, FIRST).is_err(), "{case}");
+        }
         let policy = Policy::new(&req, &ops, view());
         let session = Session::attach(&native, &policy, false).expect(case);
         assert!(!layout::root_leaf(root, FIRST).unwrap_or(false), "{case}");
@@ -313,6 +472,14 @@ fn real_menu(mode: Mode, shift: bool, query: impl Fn() -> Option<bool>) -> AppRe
         occupied = query();
         occupied
     })?;
+    // The unorganized native tracker has no file Session or layout groups.
+    assert!(resolve_bin(&native, source).is_err());
+    if occupied == Some(true) {
+        assert_eq!(resolve_bin(&native, EMPTY_BIN)?, Some(Choice::EmptyBin));
+        verify_empty(&native, &request, &ops, &query)?;
+    } else {
+        assert!(resolve_bin(&native, EMPTY_BIN).is_err());
+    }
     let policy = Policy::new(&request, &ops, view());
     let expected = occupied == Some(true);
     if crate::menu::presenter::Style::for_mode(mode).is_some() {

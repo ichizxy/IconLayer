@@ -108,6 +108,22 @@ fn current_original_desktop_root() -> AppResult<()> {
                     let row = found.next().unwrap_or_else(|| panic!("missing {verb}"));
                     assert!(found.next().is_none(), "duplicate {verb}");
                     assert_eq!(!row.child.is_invalid(), matches!(verb, "view" | "arrange"));
+                    if verb == "refresh" {
+                        // Simulate a menu skin with a detached owner-drawn popup.
+                        // Resolve the real desktop offset but never invoke it.
+                        let mirror = Popup(unsafe { CreatePopupMenu() }.map_err(error)?);
+                        unsafe { AppendMenuW(mirror.0, MF_OWNERDRAW, row.id as _, None) }
+                            .map_err(error)?;
+                        let selection = original::Selection::new(&native, None)?;
+                        selection.selected(WPARAM(row.id as _), LPARAM(mirror.0.0 as _));
+                        selection.closing(mirror.0);
+                        let original::Pick::Shell(picked) = selection.resolve(&native, row.id)?
+                        else {
+                            panic!("provider command")
+                        };
+                        assert_eq!(picked.verb.as_deref(), Some("refresh"));
+                        picked.verify(&native)?;
+                    }
                     if matches!(verb, "view" | "arrange" | "refresh") {
                         assert!(row.enabled);
                     }

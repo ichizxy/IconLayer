@@ -1,11 +1,12 @@
-//! A single-use Shell popup. The opt-in IconLayer branch owns a separate
-//! command range; Shell commands never pass through the app file policy.
+//! A single-use Shell popup. Desktop management and the verified Recycle
+//! Bin confirmation slot use IDs outside the provider's command range.
 use super::*;
 use crate::operations::{Command, Operations};
-use std::cell::Cell;
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
+mod selection;
 mod view;
+pub(super) use selection::{Selected, Selection};
 
 pub(super) enum Pick {
     Shell(Selected),
@@ -118,7 +119,7 @@ impl Native {
             provider: Provider::new(&self.context),
             group: None,
             submenu,
-            original: Some(Selection::new(self)),
+            original: Some(Selection::new(self, submenu)?),
             layout: None,
             filter: RefCell::default(),
             failure: RefCell::default(),
@@ -132,114 +133,9 @@ impl Native {
             return Ok(None);
         }
         report.stage = "selection";
-        if let Some(choice) = desktop_submenu::resolve(route.submenu, root, id)? {
-            return Ok(Some(Pick::Host(choice)));
-        }
-        let offset = self.offset(id)?;
-        let selected = route.original.as_ref().unwrap().resolve(id, offset)?;
+        let selected = route.original.as_ref().unwrap().resolve(self, id)?;
         validate()?;
-        Ok(Some(Pick::Shell(selected)))
-    }
-}
-
-struct Receipt {
-    path: layout::Lineage,
-    verb: Option<String>,
-}
-
-pub(super) struct Selection {
-    root: HMENU,
-    context: IContextMenu,
-    count: u32,
-    highlight: Cell<Option<(HMENU, u32)>>,
-    closing: RefCell<Option<AppResult<Receipt>>>,
-}
-
-impl Selection {
-    fn new(native: &Native) -> Self {
-        Self {
-            root: native.popup.0,
-            context: native.context.clone(),
-            count: native.count,
-            highlight: Cell::default(),
-            closing: RefCell::default(),
-        }
-    }
-
-    pub(super) fn selected(&self, w: WPARAM, l: LPARAM) {
-        if l.0 == 0 {
-            return; // the final "menu closed" notification
-        }
-        self.closing.take();
-        let flags = (w.0 >> 16) as u32;
-        self.highlight.set(
-            (flags & (MF_POPUP | MF_SEPARATOR | MF_DISABLED | MF_GRAYED).0 == 0)
-                .then_some((HMENU(l.0 as _), w.0 as u32 & 0xffff)),
-        );
-    }
-
-    // Save a live, enabled lineage *before* the handler can dismantle its
-    // dynamic branch. Never invoke an offset on the strength of a label.
-    pub(super) fn closing(&self, menu: HMENU) {
-        let Some((parent, id)) = self.highlight.get() else {
-            return;
-        };
-        if menu != parent || id < FIRST || id - FIRST >= self.count {
-            return;
-        }
-        let receipt = layout::Lineage::current(self.root, id).and_then(|path| {
-            if path.parent != parent {
-                return Err("菜单选中路径已改变".into());
-            }
-            let verb = catalog::canonical(&self.context, id - FIRST);
-            path.verify(self.root, false)?;
-            Ok(Receipt { path, verb })
-        });
-        self.closing.replace(Some(receipt));
-    }
-
-    fn resolve(&self, id: u32, offset: u32) -> AppResult<Selected> {
-        let verb = catalog::canonical(&self.context, offset);
-        let (path, withdrawn) = match self.closing.take().transpose()? {
-            Some(receipt) => {
-                if receipt.path.id != id || receipt.verb != verb {
-                    return Err("菜单命令绑定已改变".into());
-                }
-                (receipt.path, verb.is_some())
-            }
-            None => {
-                let path = layout::Lineage::current(self.root, id)?;
-                if path.parent != self.root && self.highlight.get() != Some((path.parent, id)) {
-                    return Err("无法核验选中的子菜单".into());
-                }
-                (path, false)
-            }
-        };
-        path.verify(self.root, withdrawn)?;
-        Ok(Selected {
-            path,
-            offset,
-            verb,
-            withdrawn,
-        })
-    }
-}
-
-pub(super) struct Selected {
-    path: layout::Lineage,
-    pub(super) offset: u32,
-    pub(super) verb: Option<String>,
-    withdrawn: bool,
-}
-
-impl Selected {
-    pub(super) fn verify(&self, native: &Native) -> AppResult<()> {
-        if native.offset(self.path.id)? != self.offset
-            || catalog::canonical(&native.context, self.offset) != self.verb
-        {
-            return Err("系统命令已改变".into());
-        }
-        self.path.verify(native.popup.0, self.withdrawn)
+        Ok(Some(selected))
     }
 }
 
@@ -281,7 +177,7 @@ impl Request<'_> {
 
     pub(super) fn run_original(
         &self,
-        native: Native,
+        mut native: Native,
         dialog_owner: HWND,
         operations: &Operations,
         arrangement: &Arrangement,
@@ -289,11 +185,20 @@ impl Request<'_> {
         execute: impl FnOnce(Action, &Bound) -> AppResult<()>,
         report: &mut Report,
     ) -> AppResult<()> {
+        // Outside Explorer the Shell can mark "empty" disabled for a full bin.
+        // Keep the original menu and replace only its verified empty slot.
+        files::prepare_bin(&mut native, self, operations, shell::recycle::occupied)?;
         let submenu =
             desktop_submenu::Submenu::attach_if_enabled(native.popup.0, self, operations.live())?;
         let selected = match native.track_original(self, submenu, validate, report)? {
             None => return Ok(()),
             Some(Pick::Shell(selected)) => selected,
+            Some(Pick::Host(Choice::EmptyBin)) => {
+                report.command = Choice::EmptyBin.tag();
+                report.dispatch_owner = "shell";
+                report.stage = "invoke";
+                return self.confirm_empty(&native, operations, dialog_owner, validate, report);
+            }
             Some(Pick::Host(choice)) => {
                 drop(native);
                 validate()?;

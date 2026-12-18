@@ -105,13 +105,28 @@ pub(super) fn prepare_bin(
     Ok(())
 }
 
+// Both native trackers must reject the replaced provider ID, even if
+// a menu extension returns it instead of the dedicated confirmation slot.
+pub(super) fn resolve_bin(shell: &Native, id: u32) -> AppResult<Option<Choice>> {
+    if id == catalog::EMPTY_BIN {
+        catalog::EmptyBin::verify(shell)?;
+        return Ok(Some(Choice::EmptyBin));
+    }
+    if shell.empty.as_ref().is_some_and(|bin| bin.source == id) {
+        return Err("不允许调用该系统命令".into());
+    }
+    Ok(None)
+}
+
 pub(super) fn verify_empty(
     shell: &Native,
     req: &Request<'_>,
     ops: &Operations,
     occupied: impl FnOnce() -> Option<bool>,
 ) -> AppResult<()> {
-    catalog::EmptyBin::verify(shell)?;
+    // Presentation was checked by the respective tracker, while its
+    // HMENU still existed. The provider and target must remain valid.
+    catalog::EmptyBin::binding(shell)?;
     if !bin_selected(req, ops.live()) || occupied() != Some(true) {
         return Err("清空回收站命令已不可用".into());
     }
@@ -260,11 +275,10 @@ impl Session {
     }
 
     pub fn resolve(&self, shell: &Native, id: u32) -> AppResult<Option<Choice>> {
-        if id == catalog::EMPTY_BIN {
-            catalog::EmptyBin::verify(shell)?;
-            return Ok(Some(Choice::EmptyBin));
+        if let Some(choice) = resolve_bin(shell, id)? {
+            return Ok(Some(choice));
         }
-        if self.blocked.contains(&id) || shell.empty.as_ref().is_some_and(|bin| bin.source == id) {
+        if self.blocked.contains(&id) {
             return Err("不允许调用该系统命令".into());
         }
         let root = shell.popup.0;

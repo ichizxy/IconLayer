@@ -227,6 +227,12 @@ pub(super) struct Lineage {
     ancestors: Vec<(HMENU, u32)>,
 }
 
+pub(super) struct Snapshot {
+    pub menus: HashSet<usize>,
+    pub paths: HashMap<u32, Option<Lineage>>,
+    pub disabled_root: HashSet<u32>,
+}
+
 impl Lineage {
     pub fn branch(&self) -> Option<u32> {
         self.ancestors.last().map(|&(_, id)| id)
@@ -251,9 +257,43 @@ impl Lineage {
         })
     }
 
-    pub fn current(root: HMENU, id: u32) -> AppResult<Self> {
+    // Keep disabled, duplicate and popup IDs reserved. A later call to
+    // WM_INITMENUPOPUP must not turn them into fresh provider commands.
+    pub fn snapshot(root: HMENU) -> AppResult<Snapshot> {
+        let tree = Tree::read(root)?;
+        let mut paths = HashMap::new();
+        let mut disabled_root = HashSet::new();
+        for item in &tree.items {
+            let path = (item.enabled && item.leaf())
+                .then(|| Self::read(&tree, root, item.parent, item.id))
+                .transpose()?;
+            if paths.insert(item.id, path).is_some() {
+                paths.insert(item.id, None);
+                disabled_root.remove(&item.id);
+            } else if item.parent == root && item.leaf() && !item.enabled {
+                disabled_root.insert(item.id);
+            }
+        }
+        Ok(Snapshot {
+            menus: tree.seen,
+            paths,
+            disabled_root,
+        })
+    }
+
+    pub fn under(&self, menu: HMENU) -> bool {
+        self.ancestors.iter().any(|&(h, _)| h == menu)
+    }
+
+    // A detached popup must contain its own unique enabled leaf. Another
+    // branch in the tracked tree cannot vouch for the selected command.
+    pub fn displayed(root: HMENU, display: HMENU, id: u32) -> AppResult<Self> {
         let tree = Tree::read(root)?;
         let item = tree.available(id)?;
+        if display != item.parent {
+            require(!tree.seen.contains(&(display.0 as usize)))?;
+            require(Tree::read(display)?.available(id)?.parent == display)?;
+        }
         Self::read(&tree, root, item.parent, id)
     }
 
