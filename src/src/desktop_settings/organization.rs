@@ -12,7 +12,10 @@ pub const MAX_FOLDER_NAME_UNITS: usize = 48;
 const MISSING: &str = "找不到菜单项或文件夹";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Organization(pub(super) BTreeMap<MenuScope, Vec<MenuNode>>);
+pub struct Organization {
+    pub(super) trees: BTreeMap<MenuScope, Vec<MenuNode>>,
+    pub(super) rules: rules::Rules,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuNode {
@@ -37,7 +40,7 @@ impl MenuNode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum View {
+pub(super) enum View {
     Edit,  // Carry unavailable items through the edit.
     Tree,  // Show only known items but include empty folders.
     Popup, // Hide unchecked items and prune empty folders.
@@ -57,7 +60,10 @@ pub(super) fn folder_name(name: &str) -> AppResult<&str> {
     Ok(name)
 }
 
-fn locate<'a>(nodes: &'a mut Vec<MenuNode>, key: &str) -> Option<(&'a mut Vec<MenuNode>, usize)> {
+pub(super) fn locate<'a>(
+    nodes: &'a mut Vec<MenuNode>,
+    key: &str,
+) -> Option<(&'a mut Vec<MenuNode>, usize)> {
     if let Some(index) = nodes.iter().position(|n| n.key() == key) {
         return Some((nodes, index));
     }
@@ -100,7 +106,7 @@ fn fresh(nodes: &[MenuNode]) -> AppResult<String> {
         .ok_or_else(|| "此菜单的文件夹数量已达上限".into())
 }
 
-fn place(
+pub(super) fn place(
     nodes: &mut Vec<MenuNode>,
     node: MenuNode,
     parent: Option<&str>,
@@ -135,7 +141,7 @@ impl Preferences {
     // user's chosen order. Never merge unrelated already-known placements.
     pub(super) fn migrate_key(&mut self, scope: MenuScope, old: &str, new: &str) -> bool {
         let mut changed = false;
-        if let Some(nodes) = self.organization.0.get_mut(&scope)
+        if let Some(nodes) = self.organization.trees.get_mut(&scope)
             && locate(nodes, new).is_none()
             && let Some((siblings, i)) = locate(nodes, old)
             && let MenuNode::Item(key) = &mut siblings[i]
@@ -167,7 +173,7 @@ impl Preferences {
     pub fn auto_group(&mut self, scope: MenuScope, entries: &[MenuEntry]) -> AppResult<usize> {
         let entries = entries
             .iter()
-            .filter(|e| e.scope == scope && e.trail.is_empty());
+            .filter(|e| e.scope == scope && e.trail.is_empty() && e.persistent());
         let roots: Vec<_> = entries.clone().map(|e| e.key.clone()).collect();
         let labels: BTreeMap<_, _> = entries
             .filter_map(|e| grouping::product(&e.label).map(|b| (e.key.as_str(), b)))
@@ -205,7 +211,7 @@ impl Preferences {
             count += 1;
         }
         if count != 0 {
-            self.organization.0.insert(scope, nodes);
+            self.organization.trees.insert(scope, nodes);
         }
         Ok(count)
     }
@@ -225,7 +231,7 @@ impl Preferences {
             children: vec![],
         };
         place(&mut nodes, folder, parent, None)?;
-        self.organization.0.insert(scope, nodes);
+        self.organization.trees.insert(scope, nodes);
         Ok(key)
     }
 
@@ -240,13 +246,13 @@ impl Preferences {
         let mut nodes = self.project(scope, roots, View::Edit);
         let (siblings, i) = locate(&mut nodes, key).ok_or(MISSING)?;
         if matches!(&siblings[i], MenuNode::Child { .. })
-            || matches!(&siblings[i], MenuNode::Item(k) if !roots.contains(k))
+            || matches!(&siblings[i], MenuNode::Item(k) if !roots.contains(k) && self.user_action(scope,k).is_none())
         {
             return Err(MISSING.into());
         }
         let moving = siblings.remove(i);
         place(&mut nodes, moving, parent, before)?;
-        self.organization.0.insert(scope, nodes);
+        self.organization.trees.insert(scope, nodes);
         Ok(())
     }
 
@@ -263,7 +269,7 @@ impl Preferences {
         };
         let mut nodes = self
             .organization
-            .0
+            .trees
             .get(&entry.scope)
             .cloned()
             .ok_or(MISSING)?;
@@ -280,12 +286,12 @@ impl Preferences {
             };
             place(&mut nodes, node, parent, before)?;
         }
-        self.organization.0.insert(entry.scope, nodes);
+        self.organization.trees.insert(entry.scope, nodes);
         Ok(())
     }
 
     pub fn rename_folder(&mut self, scope: MenuScope, key: &str, name: &str) -> AppResult<()> {
-        let nodes = self.organization.0.get_mut(&scope).ok_or(MISSING)?;
+        let nodes = self.organization.trees.get_mut(&scope).ok_or(MISSING)?;
         let (siblings, i) = locate(nodes, key).ok_or(MISSING)?;
         let MenuNode::Folder { name: label, .. } = &mut siblings[i] else {
             return Err(MISSING.into());
@@ -295,7 +301,7 @@ impl Preferences {
     }
 
     pub fn dissolve_folder(&mut self, scope: MenuScope, key: &str) -> AppResult<()> {
-        let nodes = self.organization.0.get_mut(&scope).ok_or(MISSING)?;
+        let nodes = self.organization.trees.get_mut(&scope).ok_or(MISSING)?;
         let root = nodes.iter().any(|n| n.key() == key);
         let (siblings, i) = locate(nodes, key).ok_or(MISSING)?;
         let MenuNode::Folder { children, .. } = &mut siblings[i] else {
@@ -308,19 +314,24 @@ impl Preferences {
         siblings.splice(i..=i, contents);
         self.hidden.remove(&(scope, key.into()));
         if nodes.is_empty() {
-            self.organization.0.remove(&scope);
+            self.organization.trees.remove(&scope);
         }
+        self.remove_rule(scope, key);
         Ok(())
     }
 
     pub fn reset_tree(&mut self, scope: MenuScope) {
-        self.organization.0.remove(&scope);
+        self.organization.trees.remove(&scope);
+        if let Some(rules) = self.organization.rules.get_mut(&scope) {
+            rules.retain(|key, _| codec::valid(key));
+        }
+        self.organization.rules.retain(|_, rules| !rules.is_empty());
         self.hidden
-            .retain(|(s, key)| *s != scope || !folder_key(key));
+            .retain(|(s, key)| *s != scope || codec::valid(key));
     }
 
     pub fn has_tree(&self, scope: MenuScope) -> bool {
-        self.organization.0.contains_key(&scope)
+        self.organization.trees.contains_key(&scope)
     }
 
     pub(super) fn masked(&self) -> BTreeSet<(MenuScope, String)> {
@@ -345,7 +356,7 @@ impl Preferences {
             }
         }
         let mut masked = self.hidden.clone();
-        for (&scope, nodes) in &self.organization.0 {
+        for (&scope, nodes) in &self.organization.trees {
             visit(scope, nodes, &mut masked, false);
         }
         masked
@@ -371,7 +382,7 @@ impl Preferences {
         self.project(scope, roots, View::Tree)
     }
 
-    fn project(&self, scope: MenuScope, roots: &[String], view: View) -> Vec<MenuNode> {
+    pub(super) fn project(&self, scope: MenuScope, roots: &[String], view: View) -> Vec<MenuNode> {
         fn select(
             nodes: &[MenuNode],
             remaining: &mut BTreeSet<&str>,
@@ -413,12 +424,20 @@ impl Preferences {
         }
         let saved = self
             .organization
-            .0
+            .trees
             .get(&scope)
             .map_or(&[][..], Vec::as_slice);
         let visible =
             |key: &str| view != View::Popup || !self.hidden.contains(&(scope, key.into()));
-        let mut remaining = roots.iter().map(String::as_str).collect();
+        let mut remaining: BTreeSet<_> = roots.iter().map(String::as_str).collect();
+        if let Some(rules) = self.organization.rules.get(&scope) {
+            remaining.extend(
+                rules
+                    .iter()
+                    .filter(|(_, rule)| rule.action.is_some())
+                    .map(|(key, _)| key.as_str()),
+            );
+        }
         let mut nodes = select(saved, &mut remaining, &visible, view);
         for k in roots {
             if remaining.remove(k.as_str()) && visible(k) {

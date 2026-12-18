@@ -4,6 +4,7 @@ use super::*;
 use crate::operations::{Command, Operations};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
+mod owner;
 mod selection;
 mod view;
 pub(super) use selection::{Selected, Selection};
@@ -11,6 +12,7 @@ pub(super) use selection::{Selected, Selection};
 pub(super) enum Pick {
     Shell(Selected),
     Host(Choice),
+    User(desktop_settings::UserAction),
 }
 
 pub(super) enum Desktop {
@@ -128,7 +130,7 @@ impl Native {
         validate()?;
         let root = self.popup.0;
         report.rows = unsafe { GetMenuItemCount(Some(root)) }.max(0) as usize;
-        let id = route.track(root, req.at);
+        let id = owner::track(self, req, &route, validate)?;
         if id == 0 {
             return Ok(None);
         }
@@ -158,7 +160,7 @@ impl Request<'_> {
             Ok(())
         };
         report.original = true;
-        report.organize = false;
+        // organize records the setting snapshot; original records the actual route.
         report.provider = "system_classic";
         let rename =
             self.items.len() == 1 && operations.available(Command::Rename, self.items, self.dir);
@@ -190,9 +192,43 @@ impl Request<'_> {
         files::prepare_bin(&mut native, self, operations, shell::recycle::occupied)?;
         let submenu =
             desktop_submenu::Submenu::attach_if_enabled(native.popup.0, self, operations.live())?;
-        let selected = match native.track_original(self, submenu, validate, report)? {
+        let pick = native.track_original(self, submenu, validate, report)?;
+        self.finish_session(
+            native,
+            pick,
+            dialog_owner,
+            operations,
+            arrangement,
+            validate,
+            execute,
+            report,
+        )
+    }
+
+    pub(super) fn finish_session(
+        &self,
+        native: Native,
+        pick: Option<Pick>,
+        dialog_owner: HWND,
+        operations: &Operations,
+        arrangement: &Arrangement,
+        validate: &dyn Fn() -> AppResult<()>,
+        execute: impl FnOnce(Action, &Bound) -> AppResult<()>,
+        report: &mut Report,
+    ) -> AppResult<()> {
+        let selected = match pick {
             None => return Ok(()),
             Some(Pick::Shell(selected)) => selected,
+            Some(Pick::User(action)) => {
+                drop(native);
+                validate()?;
+                return launch::dispatch(
+                    report,
+                    self.layer && operations.live() && !crate::check::isolated(),
+                    action,
+                    |target| target.start(dialog_owner),
+                );
+            }
             Some(Pick::Host(Choice::EmptyBin)) => {
                 report.command = Choice::EmptyBin.tag();
                 report.dispatch_owner = "shell";
@@ -206,6 +242,13 @@ impl Request<'_> {
                 report.dispatch_owner = "host";
                 report.count = 1;
                 return match choice {
+                    Choice::Application(Action::Shelf(command))
+                        if !manager::shelf_items(self, operations.live())
+                            .iter()
+                            .any(|row| row.action == command) =>
+                    {
+                        Err("收纳命令已不可用".into())
+                    }
                     Choice::Application(action) => execute(action, self.dir),
                     Choice::ExitDesktop => desktop_submenu::exit(self, operations.live()),
                     _ => Err("无效的桌面命令".into()),

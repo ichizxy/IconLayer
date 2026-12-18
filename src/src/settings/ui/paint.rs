@@ -371,7 +371,7 @@ impl Look {
             c.layer.fill(draw.rc, base, 0);
             match id {
                 APPEAR..=MENUS => c.nav(draw.rc, state, id, dialog),
-                NEW_FOLDER..=MORE => {
+                ADD_ITEM..=MORE => {
                     if state.heat > 0. && enabled {
                         c.fill(
                             inset(r, squeeze, squeeze),
@@ -390,7 +390,7 @@ impl Look {
                             DT_CENTER,
                         );
                     } else if self.layout.toolbar_icons() {
-                        let glyph = if id == NEW_FOLDER {
+                        let glyph = if id == ADD_ITEM {
                             "\u{e710}"
                         } else {
                             "\u{e7b8}"

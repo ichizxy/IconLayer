@@ -188,7 +188,7 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(b.key, c.key);
         assert_eq!(a.label, "添加到 \"*.7z\"");
-        assert_eq!(a.key, "k17e97131c4f401fc");
+        assert_eq!(a.key, "~k17e97131c4f401fc");
     }
 
     #[test]
@@ -208,14 +208,14 @@ mod tests {
         let a = first[0].as_ref().unwrap();
         let b = first[1].as_ref().unwrap();
         assert_eq!(a.label, "A & B");
-        assert_eq!(a.key, "k190b7e9a928eda72");
-        assert_eq!(b.key, "k190b7f9a928edc25");
+        assert_eq!(a.key, "~k190b7e9a928eda72");
+        assert_eq!(b.key, "~k190b7f9a928edc25");
         assert_ne!(a.key, b.key);
         let second = identify(file, &root, &[entry(1, "&A && B")]);
         assert_eq!(second[0].as_ref(), Some(a));
         let nested = identify(file, &root.child(a), &[entry(1, "&A && B")]);
         assert_ne!(nested[0].as_ref().unwrap().key, a.key);
-        assert_eq!(nested[0].as_ref().unwrap().key, "k3f504ef4cc07297f");
+        assert_eq!(nested[0].as_ref().unwrap().key, "~k3f504ef4cc07297f");
         assert_eq!(nested[0].as_ref().unwrap().trail, ["A & B"]);
         for item in default_entries() {
             assert_eq!(item.key.len(), 17);

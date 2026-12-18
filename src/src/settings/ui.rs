@@ -20,6 +20,7 @@ mod drag;
 mod edit;
 mod fonts;
 mod icons;
+mod item;
 pub(crate) use icons::IconTargets;
 mod layout;
 mod paint;
@@ -279,7 +280,7 @@ impl Dialog {
         )?;
         send(edit, EM_SETCUEBANNER, 0, paint::SEARCH_HINT.0 as isize);
         send(edit, EM_SETLIMITTEXT, tree::SEARCH_LIMIT, 0);
-        for id in [NEW_FOLDER, GROUP, MOVE, MORE] {
+        for id in [ADD_ITEM, GROUP, MOVE, MORE] {
             self.add(WC_BUTTON, id, WS_TABSTOP | WS_GROUP)?;
         }
         self.create_tree()?;
@@ -574,7 +575,7 @@ impl Dialog {
             }
             (SCOPE, CBN_SELCHANGE) | (SEARCH, EN_CHANGE) => self.refresh_tree()?,
             (SEARCH, EN_SETFOCUS | EN_KILLFOCUS) => invalidate(self.hwnd),
-            (NEW_FOLDER..=MORE, BN_CLICKED) => self.toolbar(id)?,
+            (ADD_ITEM..=MORE, BN_CLICKED) => self.toolbar(id)?,
             (RESTORE, BN_CLICKED) => {
                 let notice = self.view.borrow().model.notice;
                 if let Some(note) = notice {
@@ -589,7 +590,8 @@ impl Dialog {
                 }
             }
             (RESET, BN_CLICKED) => {
-                self.draft.borrow_mut().hidden.clear();
+                let scope = self.scope();
+                self.draft.borrow_mut().hidden.retain(|(s, _)| *s != scope);
                 self.refresh_tree()?;
             }
             _ => {}

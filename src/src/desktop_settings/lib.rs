@@ -5,6 +5,8 @@
 pub mod catalog;
 pub mod codec;
 mod grouping;
+mod rules;
+pub use rules::{MenuIcon, UserAction};
 pub mod icons;
 pub mod layout;
 mod mode;
@@ -65,6 +67,14 @@ pub struct MenuEntry {
     pub label: String,
     pub trail: Vec<String>,
     pub origin: MenuOrigin,
+}
+
+impl MenuEntry {
+    /// A live popup can still present an ambiguous slot, but that slot
+    /// cannot identify an item on the next popup.
+    pub fn persistent(&self) -> bool {
+        !self.key.starts_with('~')
+    }
 }
 
 /// Only leaves with a unique canonical verb on an unambiguous path can

@@ -20,11 +20,11 @@ pub(crate) use visibility::{default_entries, history_keys};
 pub(super) enum Choice {
     Native { offset: u32, verb: &'static str },
     EmptyBin,
+    User(usize),
     ExitDesktop,
     OpenWith,
     Application(Action),
     System,
-    Compatible,
 }
 
 impl Choice {
@@ -32,9 +32,9 @@ impl Choice {
         match self {
             Self::Native { verb, .. } => verb,
             Self::EmptyBin => "empty",
+            Self::User(_) => "user",
             Self::ExitDesktop => "exit-desktop",
             Self::OpenWith => "openas",
-            Self::Compatible => "compatibility",
             Self::System => "system",
             Self::Application(action) => action.tag(),
         }
@@ -288,6 +288,7 @@ struct Entry {
     separator: bool,
     enabled: bool,
     checked: bool,
+    radio: bool,
     default_item: bool,
 }
 
@@ -341,6 +342,7 @@ impl Entry {
             separator,
             enabled: info.fState.0 & (MFS_GRAYED | MFS_DISABLED).0 == 0,
             checked: info.fState.contains(MFS_CHECKED),
+            radio: info.fType.contains(MFT_RADIOCHECK),
             default_item: info.fState.contains(MFS_DEFAULT),
             ..Default::default()
         })

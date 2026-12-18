@@ -184,6 +184,37 @@ impl Tracker {
         )));
     }
 
+    fn bound_menu(&self, menus: &[HMENU]) -> AppResult<HMENU> {
+        let root = self.root.get();
+        let depth = self.expanded.get();
+        if !menus.contains(&root) || menus.len() != 1 + depth {
+            return Err("实际弹窗与输入菜单不匹配".into());
+        }
+        let Some(t) = self.target.get() else {
+            return if depth == 0 {
+                Ok(root)
+            } else {
+                Err("取消前出现意外子菜单".into())
+            };
+        };
+        // locate rejects repeated handles, so matching every distinct ancestor
+        // and the exact window count also rules out duplicate popup bindings.
+        if locate(root, t.id)? != t {
+            return Err("原生目标在弹出后已变化".into());
+        }
+        let mut menu = root;
+        for level in 0..depth {
+            let Some(Some((_, child))) = t.path.get(level) else {
+                return Err("实际展开层级超出目标路径".into());
+            };
+            if !menus.contains(child) {
+                return Err("实际展开的不是应用管理菜单".into());
+            }
+            menu = *child;
+        }
+        Ok(menu)
+    }
+
     fn step(&self, owner: HWND) -> AppResult<()> {
         if self
             .start
@@ -212,26 +243,13 @@ impl Tracker {
         if menus.is_empty() {
             return Ok(());
         }
-        let root = self.root.get();
-        if !menus.contains(&root) || menus.len() != 1 + self.expanded.get() {
-            return Err("实际弹窗与输入菜单不匹配".into());
-        }
+        let menu = self.bound_menu(&menus)?;
         let Some(t) = self.target.get() else {
             unsafe { EndMenu() }.map_err(error)?;
             self.confirmed.set(true);
             return Ok(());
         };
-        if locate(root, t.id)? != t {
-            return Err("原生目标在弹出后已变化".into());
-        }
         let depth = self.expanded.get();
-        let mut menu = root;
-        for (_, child) in t.path.iter().take(depth).flatten() {
-            if !menus.contains(child) {
-                return Err("实际展开的不是应用管理菜单".into());
-            }
-            menu = *child;
-        }
         let (pos, id, popup) = match t.path.get(depth).copied().flatten() {
             Some((pos, _)) => (pos, pos, true),
             None => (t.pos, t.id, false),
@@ -293,6 +311,60 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tree() -> (Popup, HMENU) {
+        unsafe {
+            let root = Popup(CreatePopupMenu().unwrap());
+            let child = Popup(CreatePopupMenu().unwrap());
+            AppendMenuW(
+                child.0,
+                MF_STRING,
+                KNOWN[0].0 as usize,
+                windows::core::w!("刷新"),
+            )
+            .unwrap();
+            AppendMenuW(
+                root.0,
+                MF_POPUP,
+                child.0.0 as usize,
+                windows::core::w!("管理"),
+            )
+            .unwrap();
+            let handle = child.0;
+            std::mem::forget(child); // root owns the attached submenu
+            (root, handle)
+        }
+    }
+
+    #[test]
+    fn only_the_live_input_tree_can_cancel_or_select() {
+        let (root, child) = tree();
+        let (other, sibling) = tree();
+        let tracker = Tracker::default();
+        tracker.root.set(root.0);
+        assert_eq!(tracker.bound_menu(&[root.0]), Ok(root.0));
+        assert!(tracker.bound_menu(&[other.0]).is_err());
+        assert!(tracker.bound_menu(&[root.0, child]).is_err());
+
+        let id = KNOWN[0].0;
+        tracker.target.set(Some(locate(root.0, id).unwrap()));
+        assert_eq!(tracker.bound_menu(&[root.0]), Ok(root.0));
+        tracker.expanded.set(1);
+        assert_eq!(tracker.bound_menu(&[child, root.0]), Ok(child));
+        for menus in [&[other.0, child], &[root.0, sibling], &[root.0, root.0]] {
+            assert!(tracker.bound_menu(menus).is_err());
+        }
+        assert!(tracker.bound_menu(&[root.0]).is_err());
+        assert!(tracker.bound_menu(&[root.0, child, sibling]).is_err());
+        unsafe {
+            AppendMenuW(child, MF_STRING, id as usize, windows::core::w!("刷新")).unwrap();
+            assert!(tracker.bound_menu(&[root.0, child]).is_err());
+            RemoveMenu(child, 1, MF_BYPOSITION).unwrap();
+            RemoveMenu(child, 0, MF_BYPOSITION).unwrap();
+        }
+        assert!(tracker.bound_menu(&[root.0, child]).is_err());
+    }
+
     #[test]
     fn only_reserved_application_ids() {
         for (id, action) in KNOWN {

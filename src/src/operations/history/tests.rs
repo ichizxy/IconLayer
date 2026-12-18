@@ -31,6 +31,28 @@ fn sample(test: impl FnOnce(&Operations, &Path, &Bound) -> AppResult<()>) -> App
 }
 
 #[test]
+fn shell_paste_retires_old_undo_without_fabricating_a_receipt() -> AppResult<()> {
+    crate::check::menus::process::private_test(|| {
+        let root = fixture::fresh_dir("operations")?;
+        let dir = Bound::directory(&root)?;
+        let _guard = dir.lock_directory()?;
+        let ops = Operations::new(HWND::default(), false)?;
+        let src = put(&root.join("one.txt"), b"keep")?;
+        ops.execute(Rename, &[src], &dir, Some("two.txt"), &|| Ok(()))?;
+        for (verb, dispatched) in [("copy", true), ("cut", true), ("paste", false)] {
+            ops.observe_shell_history(Some(verb), dispatched);
+            assert_eq!(ops.history_kind(Undo), Some(Rename));
+        }
+        ops.observe_shell_history(Some("paste"), true);
+        assert_eq!(ops.history_kind(Undo), None);
+        assert_eq!(ops.history_kind(Redo), None);
+        assert!(exec(&ops, &dir, Undo).is_err());
+        assert_eq!(fs::read(root.join("two.txt")).map_err(io)?, b"keep");
+        Ok(())
+    })
+}
+
+#[test]
 fn private_recycle_restore() -> AppResult<()> {
     sample(|ops, root, dir| {
         let src = put(&root.join("one.txt"), b"recovery")?;

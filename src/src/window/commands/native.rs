@@ -17,21 +17,29 @@ struct Native<'a, F> {
 
 impl Surface {
     pub(super) fn shell_shortcut(&self, request: Request<'_>, cmd: Command) -> AppResult<()> {
-        let validate = || {
-            self.check_operation(request.revision)?;
+        // Only local identity, focus and model checks after the final
+        // GetCommandString calls. Do not re-enter the Shell at this point.
+        let check_target = || {
             request.dir.validate()?;
             request.items.iter().try_for_each(Bound::validate)?;
-            self.check_operation(request.revision)?;
             if unsafe { GetFocus() } != self.hwnd
                 || !unsafe { IsWindowEnabled(self.hwnd) }.as_bool()
             {
                 return Err("桌面已失去焦点".into());
             }
             let s = self.state.borrow();
-            if s.root() != *request.dir || (cmd != Command::Paste && s.targets() != request.items) {
+            if self.activity.closed()
+                || s.revision != request.revision
+                || s.root() != *request.dir
+                || (cmd != Command::Paste && s.targets() != request.items)
+            {
                 return Err("桌面或选择已改变".into());
             }
             Ok(())
+        };
+        let validate = || {
+            self.check_operation(request.revision)?;
+            check_target()
         };
         let result = menu::clipboard_verb(
             self.hwnd,
@@ -41,6 +49,7 @@ impl Surface {
             request.items,
             cmd,
             &validate,
+            &check_target,
         );
         self.refresh_cut();
         if cmd == Command::Paste {

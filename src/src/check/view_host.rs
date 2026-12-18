@@ -225,30 +225,35 @@ impl Browser {
                     return Ok(view);
                 }
             }
-            // Enumeration is asynchronous. Pump STA work without translating
-            // accelerators or delivering user commands to any child window.
-            let mut msg = MSG::default();
-            for _ in 0..64 {
-                if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                    break;
-                }
-                if msg.message == WM_QUIT {
-                    unsafe { PostQuitMessage(msg.wParam.0 as i32) };
-                    return Err("Shell 视图初始化中止".into());
-                }
-                if !matches!(msg.message,
-                    WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST |
-                    WM_NCMOUSEMOVE..=WM_NCXBUTTONDBLCLK | WM_CONTEXTMENU |
-                    WM_COMMAND | WM_SYSCOMMAND | WM_APPCOMMAND | WM_HOTKEY | WM_DROPFILES
-                ) {
-                    unsafe { DispatchMessageW(&msg) };
-                }
-            }
+            Self::pump()?;
             std::thread::sleep(Duration::from_millis(5));
         }
         Err("等待真实 Shell 视图及两项夹具超时".into())
     }
 
+    fn pump() -> AppResult<()> {
+        // Enumeration is asynchronous. Pump STA work without translating
+        // accelerators or delivering user commands to any child window.
+        let mut msg = MSG::default();
+        for _ in 0..64 {
+            if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                return Err("Shell 视图初始化中止".into());
+            }
+            if !matches!(msg.message,
+                WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST |
+                WM_NCMOUSEMOVE..=WM_NCXBUTTONDBLCLK | WM_CONTEXTMENU |
+                WM_COMMAND | WM_SYSCOMMAND | WM_APPCOMMAND | WM_HOTKEY | WM_DROPFILES
+            ) {
+                unsafe { DispatchMessageW(&msg) };
+            }
+        }
+
+        Ok(())
+    }
     fn shutdown(&mut self) -> AppResult<()> {
         let unadvise = self
             .cookie
@@ -314,6 +319,24 @@ impl Host {
 
     pub(super) fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    // The list posts its initial selection work after enumeration. Unlike the
+    // other studies, A has no popup loop between mount and the first selection.
+    pub(super) fn settle(&self) -> AppResult<()> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(400) {
+            self.browser.valid()?;
+            Browser::pump()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.current().map(|_| ())
+    }
+
+    pub(super) fn measure_interfaces(&self, ids: &[usize]) -> AppResult<()> {
+        self.verify(ids)?;
+        super::explorer_probe::local(&self.view, ids.is_empty());
+        self.verify(ids)
     }
 
     pub(super) fn check_array(&self, array: &IShellItemArray, ids: &[usize]) -> AppResult<()> {

@@ -26,6 +26,7 @@ pub(crate) fn personal() -> bool {
 pub(crate) enum Slot {
     Settings,
     SettingsV1,
+    SettingsV2,
     Shelf,
     Icons,
 }
@@ -33,7 +34,7 @@ pub(crate) enum Slot {
 impl Slot {
     fn directory(&self, root: &Path) -> AppResult<std::path::PathBuf> {
         let folder = match self {
-            Self::Settings | Self::SettingsV1 => "config",
+            Self::Settings | Self::SettingsV1 | Self::SettingsV2 => "config",
             Self::Shelf | Self::Icons => "data",
         };
         Ok(root.join(crate::fixture::app_folder(root, folder)?))
@@ -43,6 +44,7 @@ impl Slot {
         match self {
             Self::Settings => "settings.txt",
             Self::SettingsV1 => "settings-v1.txt",
+            Self::SettingsV2 => "settings-v2.txt",
             Self::Shelf => "shelf.bin",
             Self::Icons => "icons.bin",
         }

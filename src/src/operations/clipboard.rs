@@ -490,6 +490,16 @@ impl Operations {
         if !self.live {
             return;
         }
+        self.observe_shell_history(verb, dispatched);
+        if matches!(verb, Some("copy" | "cut")) {
+            let cut = dispatched && verb == Some("cut");
+            let after = unsafe { GetClipboardSequenceNumber() };
+            let owner = if cut { local_owner() } else { None };
+            self.observe_publication(cut, items, before, after, owner);
+        }
+    }
+
+    pub(super) fn observe_shell_history(&self, verb: Option<&str>, dispatched: bool) {
         // Do not offer an unrelated app undo while a Shell transfer may
         // still be running. Copy and cut do not change file history.
         if dispatched
@@ -499,12 +509,6 @@ impl Operations {
             )
         {
             self.clear_history();
-        }
-        if matches!(verb, Some("copy" | "cut")) {
-            let cut = dispatched && verb == Some("cut");
-            let after = unsafe { GetClipboardSequenceNumber() };
-            let owner = if cut { local_owner() } else { None };
-            self.observe_publication(cut, items, before, after, owner);
         }
     }
 

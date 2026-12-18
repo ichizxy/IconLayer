@@ -54,6 +54,10 @@ pub struct Catalog {
     rules: MenuRules,
     observed: Vec<MenuEntry>,
     index: BTreeMap<(MenuScope, String), usize>,
+    // Observation-only hashes: never list these as editable entries. If
+    // exhausted, stop inferring legacy aliases rather than forgetting one.
+    conflicts: BTreeSet<(MenuScope, String)>,
+    saturated: BTreeSet<MenuScope>,
 }
 
 impl Catalog {
@@ -62,6 +66,8 @@ impl Catalog {
             rules: MenuRules::new(current),
             observed: Vec::new(),
             index: BTreeMap::new(),
+            conflicts: BTreeSet::new(),
+            saturated: BTreeSet::new(),
         }
     }
 
@@ -88,8 +94,8 @@ impl Catalog {
     }
 
     /// An already observed old key may still represent a different command.
-    pub fn migrate_key(&mut self, scope: MenuScope, old: &str, new: &str) {
-        self.migrate_popup(scope, old, new, None);
+    pub fn migrate_key(&mut self, scope: MenuScope, old: &str, new: &str) -> bool {
+        self.migrate_popup(scope, old, new, None)
     }
 
     pub fn migrate_popup(
@@ -98,17 +104,32 @@ impl Catalog {
         old: &str,
         new: &str,
         popup: Option<&mut MenuRules>,
-    ) {
-        if !self.index.contains_key(&(scope, old.into())) {
-            self.rules.migrate_key(scope, old, new);
-            if let Some(rules) = popup {
-                rules.migrate_key(scope, old, new);
-            }
+    ) -> bool {
+        let prior = (scope, old.into());
+        if self.saturated.contains(&scope)
+            || self.index.contains_key(&prior)
+            || self.conflicts.contains(&prior)
+        {
+            return false;
         }
+        self.rules.migrate_key(scope, old, new);
+        if let Some(rules) = popup {
+            rules.migrate_key(scope, old, new);
+        }
+        // The ancestry is unambiguous even if only a descendant has rules.
+        true
     }
 
     pub fn observe(&mut self, entries: &[MenuEntry], visit: &mut MenuVisit) {
         for entry in entries {
+            if let Some(old) = entry.key.strip_prefix('~') {
+                if self.conflicts.len() < MAX_OBSERVED && codec::valid(old) {
+                    self.conflicts.insert((entry.scope, old.into()));
+                } else {
+                    self.saturated.insert(entry.scope);
+                }
+                continue;
+            }
             let key = (entry.scope, entry.key.clone());
             if let Some(&i) = self.index.get(&key) {
                 self.observed[i].clone_from(entry);
@@ -150,8 +171,12 @@ impl Catalog {
             }
         }
         let mut unknown = self.current().hidden.clone();
-        unknown.retain(|key| !self.index.contains_key(key) && !organization::folder_key(&key.1));
-        for entry in defaults {
+        unknown.retain(|key| {
+            !self.index.contains_key(key)
+                && !organization::folder_key(&key.1)
+                && self.current().user_action(key.0, &key.1).is_none()
+        });
+        for entry in defaults.into_iter().filter(MenuEntry::persistent) {
             let hidden = unknown.remove(&(entry.scope, entry.key.clone()));
             if hidden || !observed.contains(&entry.scope) {
                 entries.push(entry);
@@ -177,7 +202,7 @@ impl Directory {
     pub fn roots(&self, scope: MenuScope) -> Vec<String> {
         self.entries
             .iter()
-            .filter(|e| e.scope == scope && e.trail.is_empty())
+            .filter(|e| e.scope == scope && e.trail.is_empty() && e.persistent())
             .map(|e| e.key.clone())
             .collect()
     }

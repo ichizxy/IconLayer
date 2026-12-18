@@ -77,6 +77,22 @@ fn entries() -> impl Iterator<Item = Entry> {
         only("--check-trial-peer", Direct(live::trial::peer)),
         only("--check-perf", Perf(None)),
         only("--probe-menu-source", PrivateSta(super::probe_source)),
+        only(
+            "--check-menu-explorer",
+            PrivateSta(super::explorer_probe::run),
+        ),
+        only(
+            "--probe-menu-explorer-dedicated",
+            Sta(super::explorer_probe::dedicated),
+        ),
+        only(
+            "--check-menu-session",
+            PrivateSta(crate::menu::probe::session_experiment),
+        ),
+        only(
+            "--check-menu-extensions",
+            PrivateSta(super::extension_probe::run),
+        ),
         only("--check-shell-view", PrivateSta(super::shell_view::run)),
         only("--check-shell-owner", PrivateSta(super::shell_view::owners)),
         only(
@@ -164,7 +180,7 @@ mod tests {
                 assert!(resolve(&[extra.into(), arg.clone()]).is_err());
             }
         }
-        assert_eq!(standalone, 67);
+        assert_eq!(standalone, 71);
         assert_eq!(flags.len() - standalone, 11);
     }
 
@@ -172,6 +188,9 @@ mod tests {
     fn private_sta_joins_without_changing_argument_rules() {
         for (flag, standalone) in [
             ("--probe-menu-source", true),
+            ("--check-menu-explorer", true),
+            ("--check-menu-session", true),
+            ("--check-menu-extensions", true),
             ("--check-shell-view", true),
             ("--check-shell-owner", true),
             ("--check-shell-services", true),
@@ -200,6 +219,7 @@ mod tests {
         assert!(matches!(action("--check-trial-peer"), Action::Direct(_)));
         for flag in [
             "--probe-menu",
+            "--probe-menu-explorer-dedicated",
             "--check-model",
             "--check-drag-drop",
             "--check-context-menu",

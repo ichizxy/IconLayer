@@ -33,7 +33,7 @@ pub const RESET: i32 = 52;
 pub const TREE: i32 = 53;
 pub const NOTICE: i32 = 54;
 pub const RESTORE: i32 = 55;
-pub const NEW_FOLDER: i32 = 56;
+pub const ADD_ITEM: i32 = 56;
 pub const GROUP: i32 = 57;
 pub const MOVE: i32 = 58;
 pub const MORE: i32 = 59;
@@ -101,12 +101,12 @@ pub fn label(id: i32) -> &'static str {
         CUSTOM_MENU => "自绘",
         ORGANIZE => "菜单整理",
         DESKTOP_SUBMENU => "显示桌面管理",
-        RESET => "显示全部菜单项",
+        RESET => "全部显示",
         RESTORE => "恢复未识别项",
-        NEW_FOLDER => "新建文件夹",
+        ADD_ITEM => "添加项目",
         GROUP => "一键收纳",
         MOVE => "移动到",
-        MORE => "更多",
+        MORE => "编辑",
         ADJUST => "调整",
         ICONS => "图标样式",
         ICON_SCOPE => "全部图标",
@@ -153,7 +153,7 @@ pub fn appearance() -> impl Iterator<Item = i32> {
 
 pub fn controls() -> impl Iterator<Item = i32> {
     appearance().chain(ICONS..=ADJUST).chain([
-        SCOPE, SEARCH, NEW_FOLDER, GROUP, MOVE, MORE, TREE, NOTICE, RESTORE, RESET, SAVE, CANCEL,
+        SCOPE, SEARCH, ADD_ITEM, GROUP, MOVE, MORE, TREE, NOTICE, RESTORE, RESET, SAVE, CANCEL,
     ])
 }
 
@@ -167,7 +167,7 @@ pub fn visible(id: i32, page: i32, design: Design, organize: bool) -> bool {
         DAY | NIGHT => page == THEME && design.theme().supports_scheme(),
         WALLPAPER_BLUR => page == THEME && design.capabilities().wallpaper_blur,
         ORGANIZE..=DESKTOP_SUBMENU => page == MENUS,
-        SCOPE..=TREE | NEW_FOLDER..=MORE => page == MENUS && organize,
+        SCOPE..=TREE | ADD_ITEM..=MORE => page == MENUS && organize,
         NOTICE | RESTORE => false,
         _ => true,
     }

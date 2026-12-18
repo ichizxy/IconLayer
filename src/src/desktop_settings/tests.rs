@@ -387,3 +387,135 @@ fn history_split_keeps_placement_and_never_steals_an_existing_command() -> AppRe
     }
     Ok(())
 }
+
+#[test]
+fn user_rules_follow_stable_keys_while_paused_and_reset_only_one_scope() -> AppResult<()> {
+    use UserAction::*;
+    let mut p = Preferences {
+        mode: Mode::Custom,
+        desktop_submenu: true,
+        ..Default::default()
+    };
+    let defaults = p.clone();
+    let roots = [KEY.to_owned()];
+    for scope in MenuScope::ALL {
+        assert!(!p.has_menu_rules(scope));
+        p.set_menu_style(scope, KEY, Some("新名字"), Some(MenuIcon::Tool))?;
+        assert!(p.has_menu_rules(scope) && !p.has_tree(scope));
+        let group = p.create_folder(scope, &roots, None, "组")?;
+        p.set_menu_style(scope, &group, None, Some(MenuIcon::Folder))?;
+        p.move_node(scope, &roots, KEY, Some(&group), None)?;
+        let app = p.add_user(
+            scope,
+            &roots,
+            None,
+            "应用",
+            Application(r"C:\Some App\sample.EXE".into()),
+        )?;
+        p.set_menu_style(scope, &app, Some("应用"), Some(MenuIcon::Star))?;
+        let line = p.add_user(scope, &roots, None, "", Separator)?;
+        let dir = p.add_user(
+            scope,
+            &roots,
+            None,
+            "目录",
+            Folder(r"D:\Some Folder".into()),
+        )?;
+        let missing = ["k0000000000000001".into()];
+        p.move_node(scope, &missing, &app, Some(&group), Some(KEY))?;
+        let cmd = Command {
+            target: r"C:\Tool.exe".into(),
+            args: r#"--literal "a b" %1 & x"#.into(),
+        };
+        p.edit_user(scope, &app, "我的命令", cmd.clone())?;
+        assert_eq!(p.menu_icon(scope, &app), Some(MenuIcon::Star));
+        assert!(p.delete_user(scope, KEY).is_err());
+        assert!(p.delete_user(scope, &group).is_err());
+        assert!(p.delete_user(scope, &line).is_ok());
+        p.hidden.insert((scope, dir.clone()));
+        p.delete_user(scope, &dir)?;
+        assert!(!p.hidden.contains(&(scope, dir)));
+        assert_eq!(p.menu_name(scope, &missing[0]), None);
+        p.dissolve_folder(scope, &group)?;
+        assert_eq!(p.menu_icon(scope, &group), None);
+        assert_eq!(
+            p.arrangement(scope, &roots),
+            Some(vec![
+                MenuNode::Item(app.clone()),
+                MenuNode::Item(KEY.into())
+            ])
+        );
+        p.hidden.insert((scope, app.clone()));
+        assert_eq!(p.arrangement(scope, &roots), None);
+        p.add_user(scope, &roots, None, "", Separator)?;
+        p.add_user(
+            scope,
+            &roots,
+            None,
+            "应用",
+            Application(r"C:\Tool.exe".into()),
+        )?;
+        p.add_user(scope, &roots, None, "目录", Folder(r"D:\".into()))?;
+        let disk = codec::encode(&p)?;
+        assert!(disk.starts_with("IconLayer 3\n"));
+        assert_eq!(codec::decode(&disk)?, p);
+        let catalog = catalog::Catalog::new(p.clone());
+        assert!(catalog.popup_rules().is_none());
+        let directory = catalog.directory(None, []);
+        assert!(directory.unknown.is_empty());
+        let tree = tree::Tree::project(&directory, &p, scope, "命令", &Default::default());
+        assert!(
+            tree.rows()
+                .iter()
+                .any(|r| r.key == app && r.hidden && r.displayed)
+        );
+        assert_eq!(p.user_action(scope, &app), Some(&cmd));
+    }
+    for scope in MenuScope::ALL {
+        assert!(p.has_menu_rules(scope));
+        p.reset_scope(scope);
+        assert!(!p.has_menu_rules(scope));
+    }
+    assert_eq!(p, defaults);
+    Ok(())
+}
+
+#[test]
+fn invalid_actions_or_inconsistent_records_do_not_replace_a_rule() -> AppResult<()> {
+    use MenuScope::File;
+    use UserAction::*;
+    let mut p = Preferences::default();
+    let key = p.add_user(File, &[], None, "测试", Application(r"C:\Tool.exe".into()))?;
+    let before = p.clone();
+    for action in [
+        Separator,
+        Application("tool.exe".into()),
+        Application(r"C:\Tool.cmd".into()),
+        Folder(r"\\server\share".into()),
+        Command {
+            target: r"C:\Tool.exe".into(),
+            args: "a\nb".into(),
+        },
+    ] {
+        assert!(p.edit_user(File, &key, "测试", action).is_err());
+    }
+    assert!(p.set_menu_style(File, &key, None, None).is_err());
+    assert!(p.set_menu_style(File, KEY, Some("a\tb"), None).is_err());
+    assert_eq!(p, before);
+    let disk = codec::encode(&p)?;
+    for bad in [
+        disk.replace("IconLayer 3", "IconLayer 2"),
+        disk.replace("IconLayer 3", "IconLayer 4"),
+        disk.replace("done\n", ""),
+        disk.replace("u0001\n", "u0002\n"),
+        disk.replace("file u0001", "desktop u0001"),
+        disk.replace("u0001", KEY),
+        disk.replace("- app", "unknown app"),
+        disk.replace("app\t", "other\t"),
+        disk.replace("C:\\Tool.exe", "tool.exe"),
+        disk.replace("done\n", "file u0001 - separator\t\t\t\ndone\n"),
+    ] {
+        assert_eq!(codec::decode(&bad), Err(codec::INVALID.into()));
+    }
+    Ok(())
+}

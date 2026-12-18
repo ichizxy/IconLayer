@@ -1,5 +1,5 @@
-//! File verbs are application intents, never raw Shell offsets. Keep the
-//! other native commands, including lazy submenu branches, on their provider.
+//! Restricted surfaces redirect file intents locally. Live projections leave
+//! file commands and availability entirely with their original provider.
 use super::*;
 use crate::command::FileTarget;
 use crate::operations::{Command, Operations};
@@ -26,6 +26,17 @@ pub(super) struct Policy {
     blank: bool,
 }
 impl Policy {
+    pub(super) fn shell(view: Arrangement) -> Self {
+        Self {
+            view,
+            live: true,
+            choices: Vec::new(),
+            file_history: None,
+            strict: false,
+            blank: false,
+        }
+    }
+
     pub fn new(req: &Request<'_>, ops: &Operations, view: Arrangement) -> Self {
         let blank = req.items.is_empty();
         let folder = crate::command::paste_destination(req.dir, req.items);

@@ -490,14 +490,14 @@ impl Layout {
                 }
             }
             RESET => rect(m - 8, mid - 17, m + 114, mid + 17),
-            NEW_FOLDER..=MORE => {
+            ADD_ITEM..=MORE => {
                 let mid = (self.list().top + self.toolbar_bottom()) / 2;
                 let (left, right) = match (self.toolbar_icons(), id) {
-                    (true, NEW_FOLDER) => (m + 6, m + 124),
+                    (true, ADD_ITEM) => (m + 6, m + 124),
                     (true, GROUP) => (m + 126, m + 232),
                     (true, MOVE) => (end - 170, end - 80),
                     (true, _) => (end - 78, end - 6),
-                    (false, NEW_FOLDER) => (m + 6, m + 98),
+                    (false, ADD_ITEM) => (m + 6, m + 98),
                     (false, GROUP) => (m + 100, m + 178),
                     (false, MOVE) => (end - 146, end - 70),
                     (false, _) => (end - 68, end - 6),

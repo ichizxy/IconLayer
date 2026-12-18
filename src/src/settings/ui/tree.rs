@@ -241,7 +241,8 @@ impl Dialog {
     }
 
     fn reset_enabled(&self) {
-        let any = !self.draft.borrow().hidden.is_empty();
+        let scope = self.scope();
+        let any = self.draft.borrow().hidden.iter().any(|(s, _)| *s == scope);
         unsafe {
             let _ = EnableWindow(child(self.hwnd, RESET), any);
         }

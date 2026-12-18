@@ -257,7 +257,7 @@ pub fn describe<T: Item>(
     path: &Path,
     rows: &[T],
     previous: Option<&mut Survivors<T::Slot>>,
-    mut migrate: impl FnMut(MenuScope, &str, &str),
+    mut migrate: impl FnMut(MenuScope, &str, &str) -> bool,
     mut hidden: impl FnMut(&MenuEntry) -> bool,
 ) -> Vec<Option<MenuEntry>> {
     let mut siblings = HashMap::<String, Vec<(usize, String)>>::new();
@@ -317,9 +317,25 @@ pub fn describe<T: Item>(
             }
             let item = &rows[i];
             let row = item.row();
-            let reliable =
-                unique && !row.special && n == 0 && row.verb.is_none_or(|v| verbs[v] == 1);
-            let current = key(&path.key, &semantic, n);
+            // A caption and even the first occurrence of a repeated verb
+            // cannot identify a command in a later popup. Keep the old
+            // hash for live bookkeeping only, in a non-serializable namespace.
+            let reliable = unique
+                && !row.special
+                && n == 0
+                && row.verb.is_none_or(|v| verbs[v] == 1)
+                && (row.empty_bin
+                    || row.verb.is_some_and(|v| {
+                        canonical_token(v) || matches!(v, "file\0undo" | "file\0redo")
+                    }));
+            let mut current = key(
+                path.key.strip_prefix('~').unwrap_or(&path.key),
+                &semantic,
+                n,
+            );
+            if !reliable {
+                current.insert(0, '~');
+            }
             // Before GCS_VERBA support these preferences used the caption
             // fallback. Translate only a one-to-one match, including its
             // old parent path. Never use the old key as a command binding.
@@ -338,11 +354,9 @@ pub fn describe<T: Item>(
                     None
                 }
             });
-            if let Some(old) = &legacy
-                && *old != current
-            {
-                migrate(scope, old, &current);
-            }
+            // A conflict at a parent invalidates the old path for all its
+            // descendants, including those not expanded during that visit.
+            let legacy = legacy.filter(|old| *old == current || migrate(scope, old, &current));
             let origin = if !reliable {
                 MenuOrigin::Fixed
             } else if row.kind == Kind::Group {

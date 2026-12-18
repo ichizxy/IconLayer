@@ -15,6 +15,30 @@ struct Link {
 }
 
 impl Link {
+    fn live_index(&self, rows: &[Entry]) -> AppResult<usize> {
+        let saved = &self.item;
+        let mut matches = rows.iter().enumerate().filter(|(_, row)| {
+            if saved.child.is_invalid() {
+                row.id == saved.id
+            } else {
+                row.child == saved.child
+            }
+        });
+        let (index, row) = matches.next().ok_or("原始菜单项已撤销")?;
+        if matches.next().is_some()
+            || row.id != saved.id
+            || row.child != saved.child
+            || row.raw != saved.raw
+            || row.data != saved.data
+            || !row.enabled
+            || row.separator
+            || row.special
+        {
+            return Err("原始菜单项不可用或绑定已改变".into());
+        }
+        Ok(index)
+    }
+
     fn verify(&self, shell: &Native) -> AppResult<()> {
         let mut current = Entry::read(self.parent, self.pos, shell.count)?;
         current.identify(&shell.context);
@@ -50,15 +74,37 @@ impl Branch {
         Ok(())
     }
 
+    // Live provider identity excludes captions, bitmaps and menu positions.
+    // Locate by the original child handle or leaf ID, never a matching label.
+    fn live_position(&self, shell: &Native) -> AppResult<u32> {
+        let mut parent = shell.popup.0;
+        let mut pos = 0;
+        for link in &self.chain {
+            let saved = &link.item;
+            if link.parent != parent || !saved.enabled {
+                return Err("原始菜单层级或状态已改变".into());
+            }
+            let rows = level(parent, &shell.context, shell.count)?;
+            pos = link.live_index(&rows)? as u32;
+            parent = saved.child;
+        }
+        Ok(pos)
+    }
+
     // An added sibling can invalidate uniqueness without changing any
     // original slot. Recheck the whole route, then the actual slots again.
-    fn verify_collected(&self, shell: &Native, scope: MenuScope) -> AppResult<()> {
+    fn verify_collected(&self, shell: &Native, scope: MenuScope, live: bool) -> AppResult<()> {
         let mut path = self.path.root_path();
         for (link, key) in self.chain.iter().zip(&self.path.keys) {
             let rows = level(link.parent, &shell.context, shell.count)?;
             let entries = visibility::identify(scope, &path, &rows);
+            let index = if live {
+                link.live_index(&rows)?
+            } else {
+                link.pos as usize
+            };
             let entry = entries
-                .get(link.pos as usize)
+                .get(index)
                 .and_then(Option::as_ref)
                 .filter(|e| e.key == *key && e.origin != MenuOrigin::Fixed)
                 .ok_or("收纳的菜单路径已改变或不再唯一")?;
@@ -85,6 +131,10 @@ struct Pick {
 
 #[derive(Default)]
 pub(super) struct Projection {
+    selection: Option<original::Selection>,
+    frames: Vec<Frame>,
+    retired: HashSet<usize>,
+    stale_pages: HashSet<usize>,
     pages: Vec<Page>,
     loaded: HashMap<usize, Vec<Row>>,
     branches: HashMap<String, usize>,
@@ -93,7 +143,8 @@ pub(super) struct Projection {
     opened: Vec<HMENU>,
     consumed: usize,
     provider: Option<Provider>,
-    folder_icon: Option<crate::pixels::Dib>,
+    pub(super) icons: organization::Icons,
+    pub(super) users: Vec<desktop_settings::UserAction>,
 }
 
 impl Projection {
@@ -138,32 +189,143 @@ impl Projection {
     }
 }
 
-impl Drop for Projection {
-    fn drop(&mut self) {
-        if let Some(provider) = &self.provider {
-            for menu in self.opened.iter().rev() {
-                if unsafe { IsMenu(*menu) }.as_bool() {
-                    provider.message(WM_UNINITMENUPOPUP, WPARAM(menu.0 as _), LPARAM(0));
-                }
+// A displayed folder can open several source branches to collect leaves.
+// Unwind the whole suffix, including those otherwise-invisible ancestors.
+struct Frame {
+    index: usize,
+    opened: usize,
+    commands: usize,
+    pages: usize,
+}
+
+impl Projection {
+    fn unwind(&mut self, depth: usize) {
+        while self.opened.len() > depth {
+            let menu = self.opened.pop().unwrap();
+            if let Some(selection) = &self.selection {
+                selection.closing(menu);
+            }
+            if let Some(provider) = &self.provider
+                && unsafe { IsMenu(menu) }.as_bool()
+            {
+                provider.message(WM_UNINITMENUPOPUP, WPARAM(menu.0 as _), LPARAM(0));
+            }
+            if let Some(selection) = &self.selection {
+                selection.closed(menu);
             }
         }
     }
 }
 
+impl Drop for Projection {
+    fn drop(&mut self) {
+        self.unwind(0);
+    }
+}
+
 impl Catalog {
+    pub(in crate::menu) fn session(
+        req: &Request<'_>,
+        shell: &Native,
+        policy: &files::Policy,
+    ) -> AppResult<Self> {
+        Self::build(
+            req,
+            shell,
+            policy,
+            Some(original::Selection::new(shell, None)?),
+        )
+    }
+
+    pub(in crate::menu) fn finish(
+        mut self,
+        shell: &Native,
+        id: usize,
+    ) -> AppResult<original::Pick> {
+        let choice = self.resolve(shell, id)?;
+        let (parent, command) = match choice {
+            Choice::Native { offset, .. } => {
+                let link = self.projection.proofs[&id]
+                    .chain
+                    .last()
+                    .ok_or("缺少命令路径")?;
+                (link.parent, FIRST + offset)
+            }
+            Choice::User(index) => {
+                let action = std::mem::take(&mut self.projection.users)
+                    .into_iter()
+                    .nth(index)
+                    .ok_or("用户命令已失效")?;
+                return Ok(original::Pick::User(action));
+            }
+            Choice::EmptyBin => (shell.popup.0, EMPTY_BIN),
+            _ => return Ok(original::Pick::Host(choice)),
+        };
+        let selection = self
+            .projection
+            .selection
+            .as_ref()
+            .ok_or("缺少原始菜单会话")?;
+        selection.projected(parent, command)?;
+        self.projection.unwind(0);
+        self.projection
+            .selection
+            .take()
+            .unwrap()
+            .resolve(shell, command)
+    }
+
+    pub(in crate::menu) fn close(&mut self, index: usize) -> AppResult<()> {
+        let p = &mut self.projection;
+        let Some(at) = p.frames.iter().position(|f| f.index == index) else {
+            return Ok(());
+        };
+        let frame = p.frames.remove(at);
+        p.loaded.remove(&index);
+        for child in p.frames.drain(at..) {
+            p.loaded.remove(&child.index);
+        }
+        p.retired.extend(frame.commands..self.choices.len());
+        p.proofs.retain(|id, _| *id < frame.commands);
+        p.stale_pages.extend(frame.pages..p.pages.len());
+        p.branches.retain(|_, page| *page < frame.pages);
+        for pick in p.picks.values_mut() {
+            if pick
+                .row
+                .as_ref()
+                .and_then(|row| row.command)
+                .is_some_and(|id| id >= frame.commands)
+            {
+                pick.row = None;
+            }
+        }
+        p.unwind(frame.opened);
+        Ok(())
+    }
+
     pub(in crate::menu) fn new(
         req: &Request<'_>,
         shell: &Native,
         policy: &files::Policy,
     ) -> AppResult<Self> {
+        Self::build(req, shell, policy, None)
+    }
+
+    fn build(
+        req: &Request<'_>,
+        shell: &Native,
+        policy: &files::Policy,
+        selection: Option<original::Selection>,
+    ) -> AppResult<Self> {
         let mut this = Catalog::default();
+        this.projection.selection = selection;
         this.projection.provider = Some(Provider::new(&shell.context));
         let root = Branch {
             chain: vec![],
             path: Path::root(req.items),
         };
         let mut rows = this.project(req, shell, policy, &root)?;
-        this.projection.folder_icon = organization::folder_icon(&mut rows, req.owner);
+
         let mut manage = Vec::new();
         if let Some(layout) = &shell.layout {
             let mut options = Vec::new();
@@ -191,6 +353,14 @@ impl Catalog {
             manage.push(this.new_items());
         }
         if let Some(show) = desktop_submenu::preference(req, policy.live) {
+            if this.projection.selection.is_some() {
+                for item in manager::history(Some(&policy.view), false)
+                    .into_iter()
+                    .flatten()
+                {
+                    manage.push(this.row(item.title, glyph(item.choice.tag()), item.choice));
+                }
+            }
             // Layout and native navigation remain available independently
             // of the one app branch, for both renderers.
             separator(&mut rows);
@@ -224,9 +394,13 @@ impl Catalog {
                 .collect();
             manage.push(group(manager::SHELF_TITLE, "\u{e8fd}", items));
         }
-        let manager = this.management(manage, true);
         separator(&mut rows);
-        rows.push(manager);
+        if this.projection.selection.is_some() {
+            rows.extend(manage);
+            rows.push(this.row("完整原生菜单(&Y)", "\u{e8a9}", Choice::System));
+        } else {
+            rows.push(this.management(manage, true));
+        }
         this.rows = rows;
         Ok(this)
     }
@@ -241,12 +415,43 @@ impl Catalog {
         if let Some(rows) = self.projection.loaded.get(&index) {
             return Ok(rows.clone());
         }
+        if self.projection.stale_pages.contains(&index) {
+            return Err("子菜单已关闭".into());
+        }
         let page = self
             .projection
             .pages
             .get(index)
             .cloned()
             .ok_or("子菜单索引无效")?;
+        self.projection.frames.push(Frame {
+            index,
+            opened: self.projection.opened.len(),
+            commands: self.choices.len(),
+            pages: self.projection.pages.len(),
+        });
+        let result = self.load_page(page, req, shell, policy);
+        match result {
+            Ok(rows) => {
+                self.projection.loaded.insert(index, rows.clone());
+                Ok(rows)
+            }
+            Err(error) => {
+                // Roll back all provider frames opened for this page, including
+                // invisible ancestors of collected leaves, before another load.
+                self.close(index)?;
+                Err(error)
+            }
+        }
+    }
+
+    fn load_page(
+        &mut self,
+        page: Page,
+        req: &Request<'_>,
+        shell: &Native,
+        policy: &files::Policy,
+    ) -> AppResult<Vec<Row>> {
         let rows = match page {
             Page::Native(branch) => self.project(req, shell, policy, &branch)?,
             Page::Folder {
@@ -269,13 +474,10 @@ impl Catalog {
                         fixed.insert(at, row.clone());
                     }
                 }
-                if let Some(icon) = &self.projection.folder_icon {
-                    organization::assign(&mut fixed, icon.bitmap);
-                }
+                organization::clean(&mut fixed);
                 fixed
             }
         };
-        self.projection.loaded.insert(index, rows.clone());
         Ok(rows)
     }
 
@@ -294,12 +496,26 @@ impl Catalog {
         if branch.chain.len() >= MAX_NATIVE_DEPTH || self.projection.opened.contains(&menu) {
             return Err("子菜单嵌套异常".into());
         }
-        branch.verify(shell)?;
+        let session = self.projection.selection.is_some();
+        let verify = || {
+            if session {
+                branch.live_position(shell)
+            } else {
+                branch.verify(shell).map(|_| pos)
+            }
+        };
+        let pos = verify()?;
         if let Some(provider) = &self.projection.provider {
-            provider.message(WM_INITMENUPOPUP, WPARAM(menu.0 as _), LPARAM(pos as _));
+            let dispatch =
+                || provider.message(WM_INITMENUPOPUP, WPARAM(menu.0 as _), LPARAM(pos as _));
+            if let Some(selection) = &self.projection.selection {
+                selection.initialize(menu, dispatch);
+            } else {
+                dispatch();
+            }
         }
         self.projection.opened.push(menu);
-        branch.verify(shell)?;
+        verify()?;
         layout::validate_tree(shell.popup.0)?;
         let items = level(menu, &shell.context, shell.count)?;
         self.projection.consumed += items.len();
@@ -318,8 +534,10 @@ impl Catalog {
         // The first pass registers the entire level, including hidden rows.
         // Global Shell history is never an application history command.
         for (item, description) in items.iter().zip(&mut descriptions) {
-            if matches!(item.verb, Some("groupby" | "view" | "arrange"))
-                || files::prohibited(item.raw.as_deref(), !req.layer)
+            if session && matches!(item.raw.as_deref(), Some("empty" | "emptyrecyclebin"))
+                || !session
+                    && (matches!(item.verb, Some("groupby" | "view" | "arrange"))
+                        || files::prohibited(item.raw.as_deref(), !req.layer))
             {
                 *description = None;
             }
@@ -331,11 +549,15 @@ impl Catalog {
                 continue;
             }
             let child = !item.child.is_invalid();
-            let file = file_menu::provider(
-                item.raw.as_deref(),
-                !req.layer,
-                root && !child && req.items.is_empty(),
-            );
+            let file = if session {
+                FileVerb::Native
+            } else {
+                file_menu::provider(
+                    item.raw.as_deref(),
+                    !req.layer,
+                    root && !child && req.items.is_empty(),
+                )
+            };
             // A blank, truncated or owner-drawn slot still owns its verb.
             // Never replace it with an unbound, possibly enabled local row.
             // Shell history is independent of the application's own history.
@@ -353,8 +575,11 @@ impl Catalog {
             };
             // A hidden provider is not a visible row, but its unambiguous
             // path may still be needed by a leaf in a separate user folder.
-            let show = !hidden(&description);
-            let source = item.enabled && matches!(description.origin, MenuOrigin::Branch(_));
+            let stable = description.persistent()
+                && !item.offset.is_some_and(|id| duplicate_ids.contains(&id));
+            let show = !stable || !hidden(&description);
+            let source =
+                stable && item.enabled && matches!(description.origin, MenuOrigin::Branch(_));
             if !show && !source {
                 continue;
             }
@@ -371,8 +596,16 @@ impl Catalog {
             };
             let name = &item.name;
             let verb = item.verb.unwrap_or("extension");
+            // Only the explicit root navigation may reopen the whole menu.
+            // Unsupported slots stay accessible there, not as misleading actions.
+            let empty = root && shell.empty.as_ref().is_some_and(|bin| bin.matches(item));
+            if item.special
+                || !child && !empty && item.offset.is_none_or(|id| duplicate_ids.contains(&id))
+            {
+                continue;
+            }
             let mut proof = false;
-            let mut row = if root && shell.empty.as_ref().is_some_and(|bin| bin.matches(item)) {
+            let mut row = if empty {
                 self.row(name, glyph("empty"), Choice::EmptyBin)
             } else if file == FileVerb::Blocked {
                 // The native file policy cannot authorize an anonymous
@@ -381,10 +614,6 @@ impl Catalog {
                     label: name.clone(),
                     ..Default::default()
                 }
-            } else if item.special {
-                // Keep the extension in context, but never draw or invoke
-                // owner-supplied callback data ourselves.
-                self.row(name, "", Choice::Compatible)
             } else if child {
                 let index = self.projection.pages.len();
                 if source {
@@ -403,9 +632,7 @@ impl Catalog {
                     ..Default::default()
                 }
             } else if let Some(offset) = item.offset {
-                if duplicate_ids.contains(&offset) {
-                    self.row(name, "", Choice::Compatible)
-                } else if let FileVerb::Redirect(cmd) = file {
+                if let FileVerb::Redirect(cmd) = file {
                     if !root || unique(&items, pos).is_none() {
                         continue;
                     }
@@ -416,15 +643,17 @@ impl Catalog {
                     row.enabled = enabled;
                     row.bitmap = item.bitmap;
                     row.checked = item.checked;
+                    row.radio = item.radio;
                     row.default_item = item.default_item;
                     self.projection.proofs.insert(row.command.unwrap(), next);
                     rows.push(description.key, row);
                     continue;
-                } else if verb == "open" && (!root || !shell.default_open(offset))
-                    || item.raw.is_none() && scope == MenuScope::RecycleBin
-                    || item.verb.is_some() && unique(&items, pos).is_none()
+                } else if !session
+                    && (verb == "open" && (!root || !shell.default_open(offset))
+                        || item.raw.is_none() && scope == MenuScope::RecycleBin
+                        || item.verb.is_some() && unique(&items, pos).is_none())
                 {
-                    self.row(name, glyph(verb), Choice::Compatible)
+                    continue;
                 } else {
                     // Also accept extensions that support numeric invocation
                     // but no canonical verb. Only the exact, verified slot
@@ -439,21 +668,31 @@ impl Catalog {
                     self.row(&caption, glyph(verb), Choice::Native { offset, verb })
                 }
             } else {
-                self.row(name, "", Choice::Compatible)
+                continue;
             };
             if proof {
                 self.projection.proofs.insert(row.command.unwrap(), next);
             }
             row.checked = item.checked;
+            row.radio = item.radio;
             row.default_item = item.default_item;
             row.enabled &= item.enabled;
             row.bitmap = item.bitmap;
+            if !stable {
+                rows.push(String::new(), row);
+                continue;
+            }
+            if !root {
+                self.projection
+                    .icons
+                    .style(req.owner, scope, &description.key, &mut row, None);
+            }
             if proof && self.projection.take_child(&description, &row) {
                 continue;
             }
             rows.push(description.key, row);
         }
-        if root {
+        if root && !session {
             if !items.iter().any(|e| e.verb == Some("openas"))
                 && open_with(req)
                 && let Some(key) = observe_standard(scope, "openas", "打开方式")
@@ -475,15 +714,24 @@ impl Catalog {
                 rows.push(key, row);
             }
         }
-        let mut rows = rows.finish(root, scope, &mut self.projection);
-        if !root && rows.is_empty() && items.iter().all(|e| e.name.is_empty() || e.special) {
-            rows.push(self.row("完整原生菜单", "\u{e8a9}", Choice::Compatible));
-        }
+        let rows = rows.finish(
+            root,
+            scope,
+            self,
+            req.owner,
+            session && req.layer && policy.live,
+        );
         Ok(rows)
     }
 
     pub(in crate::menu) fn resolve(&self, shell: &Native, id: usize) -> AppResult<Choice> {
+        if self.projection.retired.contains(&id) {
+            return Err("菜单命令已撤销".into());
+        }
         let choice = *self.choices.get(id).ok_or("菜单会话索引无效")?;
+        if matches!(choice, Choice::User(_)) && self.projection.selection.is_none() {
+            return Err("预览不能启动用户菜单项".into());
+        }
         if let Some(proof) = self.projection.proofs.get(&id) {
             let link = proof.chain.last().ok_or("命令缺少原始位置")?;
             let entry = &link.item;
@@ -493,9 +741,11 @@ impl Catalog {
             if let Some(pick) = self.projection.picks.get(&proof.path.key)
                 && pick.row.as_ref().is_some_and(|row| row.command == Some(id))
             {
-                proof.verify_collected(shell, pick.scope)?;
+                proof.verify_collected(shell, pick.scope, self.projection.selection.is_some())?;
             }
-            if let Some(verb) = entry.verb {
+            if self.projection.selection.is_none()
+                && let Some(verb) = entry.verb
+            {
                 let rows = level(link.parent, &shell.context, shell.count)?;
                 if rows.get(link.pos as usize).is_none()
                     || unique(&rows, link.pos as usize) != entry.offset.map(|o| (o, verb))
@@ -517,7 +767,11 @@ impl Catalog {
                     return Err("粘贴命令已改变".into());
                 }
             } else {
-                proof.verify(shell)?;
+                if self.projection.selection.is_some() {
+                    proof.live_position(shell)?;
+                } else {
+                    proof.verify(shell)?;
+                }
                 layout::available(shell.popup.0, entry.id, link.parent)?;
             }
             if let Choice::Native { offset, .. } = choice {

@@ -14,7 +14,6 @@ use crate::{
     shell::error,
 };
 use std::{
-    collections::HashMap,
     ops::ControlFlow::{self, Break, Continue},
     rc::Rc,
     time::{Duration, Instant},
@@ -40,10 +39,14 @@ pub(super) struct Session<'a> {
     pub skin: Skin,
     pub work: Rect,
     load: &'a Loader<'a>,
-    loaded: HashMap<usize, Rc<[Row]>>,
+    close: &'a dyn Fn(usize) -> AppResult<()>,
     hover: Option<(Instant, Hover)>,
+    // An empty lazy branch can be retried explicitly or on pointer re-entry.
+    empty_hover: Option<(HWND, usize)>,
     travel: Travel,
     press: Option<(HWND, usize, u32)>,
+    // Even a cancelled click owns its release outside the popup.
+    held: Option<u32>,
     wheel: i32,
     checked: Instant,
 }
@@ -86,10 +89,12 @@ impl<'a> Session<'a> {
             skin,
             work,
             load: &super::no_children,
-            loaded: HashMap::new(),
+            close: &|_| Ok(()),
             hover: None,
+            empty_hover: None,
             travel: Travel::default(),
             press: None,
+            held: None,
             wheel: 0,
             checked: Instant::now(),
         })
@@ -100,6 +105,31 @@ impl<'a> Session<'a> {
         self
     }
 
+    pub fn with_close(mut self, close: &'a dyn Fn(usize) -> AppResult<()>) -> Self {
+        self.close = close;
+        self
+    }
+
+    // Drop borrowed bitmaps and accessibility rows before notifying the
+    // provider. On selection the caller keeps the open path for verification.
+    fn collapse(&mut self, level: usize) -> AppResult<()> {
+        while self.stack.len() > level + 1 {
+            let child = self.stack.pop().unwrap();
+            if self.empty_hover.is_some_and(|(hwnd, _)| hwnd == child.hwnd) {
+                self.empty_hover = None;
+            }
+            if self.press.is_some_and(|(hwnd, _, _)| hwnd == child.hwnd) {
+                self.press = None;
+            }
+            drop(child);
+            let parent = &self.stack.last().unwrap().panel;
+            if let Some(id) = parent.layout.selected.and_then(|i| parent.rows[i].lazy) {
+                (self.close)(id)?;
+            }
+        }
+        Ok(())
+    }
+
     fn select(&mut self, level: usize, index: Option<usize>, reveal: bool) -> AppResult<()> {
         if self.stack.len() == level + 1
             && self.stack[level].panel.layout.selected == index
@@ -108,7 +138,7 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         self.hover = None;
-        self.stack.truncate(level + 1);
+        self.collapse(level)?;
         let popup = &mut self.stack[level];
         if reveal {
             popup.panel.layout.select(index);
@@ -129,7 +159,7 @@ impl<'a> Session<'a> {
         if self.stack.len() > level + 1 && self.stack[level].panel.layout.selected == Some(i) {
             return Ok(Continue(()));
         }
-        self.stack.truncate(level + 1);
+        self.collapse(level)?;
         let row = &self.stack[level].panel.rows[i];
         let rows = if let Some(id) = row.lazy {
             // Shell initialization can pump messages. Never hold a mutable
@@ -137,28 +167,29 @@ impl<'a> Session<'a> {
             if !valid() || !self.active()? {
                 return Ok(Break(None));
             }
-            if let Some(cached) = self.loaded.get(&id) {
-                cached.clone()
-            } else {
-                let result = (self.load)(id);
-                if !valid() || !self.active()? {
-                    return Ok(Break(None));
-                }
-                let rows: Rc<[Row]> = result?.into();
-                self.loaded.insert(id, rows.clone());
-                rows
+            let result = (self.load)(id);
+            if !valid() || !self.active()? {
+                return Ok(Break(None));
             }
+            Rc::<[Row]>::from(result?)
         } else {
             Rc::from(row.children.as_slice())
         };
         if rows.is_empty() {
-            let row = &mut Rc::make_mut(&mut self.stack[level].panel.rows)[i];
-            row.lazy = None;
-            row.enabled = false;
+            if let Some(id) = row.lazy {
+                (self.close)(id)?;
+                if !valid() || !self.active()? {
+                    return Ok(Break(None));
+                }
+            }
+            // Keep the binding and focus, but never treat the matching
+            // button-up as a second request to initialize this branch.
+            self.empty_hover = Some((self.stack[level].hwnd, i));
             self.press = None;
-            self.select(level, None, true)?;
+            self.select(level, Some(i), true)?;
             return Ok(Continue(()));
         }
+        self.empty_hover = None;
         let parent = &mut self.stack[level];
         parent.panel.layout.select(Some(i));
         let p = &parent.panel;
@@ -191,10 +222,14 @@ impl<'a> Session<'a> {
         self.expand(level, i, keyboard, valid)
     }
 
-    fn key(&mut self, msg: &MSG, valid: &dyn Fn() -> bool) -> AppResult<Flow> {
+    fn cancel_pointer(&mut self) {
         self.hover = None;
         self.press = None;
         self.travel = Travel::default();
+    }
+
+    fn key(&mut self, msg: &MSG, valid: &dyn Fn() -> bool) -> AppResult<Flow> {
+        self.cancel_pointer();
         let level = self.stack.len() - 1;
         let panel = &self.stack[level].panel;
         let key = VIRTUAL_KEY(msg.wParam.0 as u16);
@@ -275,7 +310,7 @@ impl<'a> Session<'a> {
         }
         match key {
             VK_ESCAPE | VK_LEFT if level > 0 => {
-                self.stack.pop();
+                self.collapse(level - 1)?;
                 self.stack[level - 1].redraw(&self.skin, false)?;
             }
             VK_ESCAPE | VK_APPS | VK_F10 => return Ok(Break(None)),
@@ -346,7 +381,7 @@ impl<'a> Session<'a> {
         let open = row.enabled() && row.submenu();
         let selected = row.enabled().then_some(i);
         self.select(level, selected, false)?;
-        if open {
+        if open && self.empty_hover != Some((self.stack[level].hwnd, i)) {
             self.defer(Hover::Expand(level, i), 220);
         } else {
             self.hover = None;
@@ -355,10 +390,8 @@ impl<'a> Session<'a> {
     }
 
     fn scroll(&mut self, level: usize, ticks: i32) -> AppResult<()> {
-        self.hover = None;
-        self.press = None;
-        self.travel = Travel::default();
-        self.stack.truncate(level + 1);
+        self.cancel_pointer();
+        self.collapse(level)?;
         let popup = &mut self.stack[level];
         popup.panel.layout.scroll(ticks);
         popup.redraw(&self.skin, false)
@@ -412,6 +445,19 @@ impl<'a> Session<'a> {
         p.y += panel.layout.area.top;
         let hit = panel.layout.hit(p);
         if msg.message == WM_MOUSEMOVE {
+            if self
+                .empty_hover
+                .is_some_and(|(hwnd, i)| hwnd != msg.hwnd || !matches!(hit, Hit::Item(j) if j == i))
+            {
+                self.empty_hover = None;
+            }
+            // Crossing a row or panel disarms the original click. A return
+            // trip (possibly after a lazy expansion) must not invoke it.
+            if self.press.is_some_and(|(hwnd, i, _)| {
+                hwnd != msg.hwnd || !matches!(hit, Hit::Item(j) if j == i)
+            }) {
+                self.press = None;
+            }
             // The path to a tall child may leave both the parent panel and
             // the owner. Stop its hover timer even across that empty gap.
             if msg.pt.x == p.x && msg.pt.y == p.y {
@@ -458,6 +504,11 @@ impl<'a> Session<'a> {
                 }
             }
         } else if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+            self.held = Some(if msg.message == WM_LBUTTONDOWN {
+                WM_LBUTTONUP
+            } else {
+                WM_RBUTTONUP
+            });
             self.hover = None;
             self.press = None;
             match hit {
@@ -552,6 +603,12 @@ impl<'a> Session<'a> {
         }
         let level = self.stack.iter().position(|p| p.hwnd == msg.hwnd);
         let ours = level.is_some() || msg.hwnd == self.owner;
+        if self.held == Some(msg.message) {
+            self.held = None;
+            if level.is_none() {
+                return Ok((Some(msg), Break(None)));
+            }
+        }
         let flow = match msg.message {
             WM_QUIT => {
                 unsafe {
@@ -568,20 +625,29 @@ impl<'a> Session<'a> {
                 self.mouse(level, &msg, valid)?
             }
             WM_MOUSEMOVE if ours => {
-                self.hover = None;
-                self.travel = Travel::default();
+                self.empty_hover = None;
+                self.cancel_pointer();
                 Continue(())
             }
             WM_MOUSELEAVE if let Some(level) = level => {
+                if self.empty_hover.is_some_and(|(hwnd, _)| hwnd == msg.hwnd) {
+                    self.empty_hover = None;
+                    self.travel = Travel::default();
+                }
+                if self.press.is_some_and(|(hwnd, _, _)| hwnd == msg.hwnd) {
+                    self.press = None;
+                }
                 if self.hover.is_some_and(|(_, event)| match event {
                     Hover::Expand(i, _) | Hover::Change(i, _) | Hover::Scroll(i, _) => i == level,
                 }) {
                     self.hover = None;
+                    // Re-entry at the same pixel must rearm the hover.
+                    self.travel = Travel::default();
                 }
                 Continue(())
             }
-            WM_LBUTTONUP | WM_RBUTTONUP if self.press.is_some() => Break(None),
             access::ACTION if let Some(level) = level => {
+                self.cancel_pointer();
                 let i = msg.wParam.0;
                 if self.stack[level]
                     .panel

@@ -21,7 +21,8 @@ impl Binding {
         let verb = catalog::canonical(context, offset);
         // Even when no safe presentation slot could be attached, never
         // dispatch an empty-bin offset, including a lazily populated one.
-        (verb.as_deref() != Some("empty")).then_some(Self::Shell { offset, verb })
+        (verb.as_deref() != Some("empty") && verb.as_deref() != Some("emptyrecyclebin"))
+            .then_some(Self::Shell { offset, verb })
     }
 
     fn verify(&self, context: &IContextMenu) -> AppResult<()> {
@@ -245,9 +246,23 @@ impl Selection {
         } else if disabled {
             Some(Err("菜单命令已禁用".into()))
         } else {
-            Some(self.witness(menu, id))
+            Some(
+                self.witness(menu, id)
+                    .inspect_err(|_| self.trace("reject-witness", menu, id)),
+            )
         };
         self.highlight.replace(selection);
+    }
+
+    // The presenter supplies a session token, never an offset or caption.
+    // Witness the mapped provider slot while it is still live, before UNINIT.
+    pub(in crate::menu) fn projected(&self, parent: HMENU, id: u32) -> AppResult<()> {
+        let receipt = self.witness(parent, id)?;
+        if receipt.path.parent != parent || receipt.path != receipt.display.shown {
+            return Err("原始菜单分支已改变".into());
+        }
+        self.highlight.replace(Some(Ok(receipt)));
+        Ok(())
     }
 
     fn witness(&self, parent: HMENU, id: u32) -> AppResult<Receipt> {
@@ -258,7 +273,8 @@ impl Selection {
             .cloned()
             .flatten()
             .ok_or("菜单命令已失效")?;
-        let shown = Lineage::displayed(self.root, parent, id)?;
+        let named = binding.named();
+        let shown = Lineage::witness(self.root, parent, id, named)?;
         // Desktop commands stay on their actual management branch. The
         // confirmation slot has separate proof for a skin-owned popup.
         if let Binding::Empty(bin) = &mut binding {
@@ -274,6 +290,7 @@ impl Selection {
             path,
             binding,
             display: Display {
+                named,
                 root: self.root,
                 shown,
                 parent,
@@ -318,6 +335,15 @@ impl Selection {
                 receipt.verify(self.root)
             };
             if let Err(e) = verify() {
+                self.trace(
+                    if before {
+                        "reject-closing"
+                    } else {
+                        "reject-closed"
+                    },
+                    menu,
+                    receipt.path.id,
+                );
                 highlight = Some(Err(e));
             } else if self.revision.get() != revision {
                 highlight = Some(Err("菜单选中项已改变".into()));
@@ -350,7 +376,9 @@ impl Selection {
         if receipt.path.id != id {
             return Err("菜单命令绑定已改变".into());
         }
-        receipt.verify(self.root)?;
+        receipt
+            .verify(self.root)
+            .inspect_err(|_| self.trace("reject-return", receipt.display.parent, id))?;
         match receipt.binding {
             Binding::Shell { offset, verb } => {
                 let selected = Selected {
@@ -410,6 +438,7 @@ impl Receipt {
 }
 
 struct Display {
+    named: bool,
     root: HMENU,
     shown: Lineage,
     parent: HMENU,
@@ -420,7 +449,7 @@ struct Display {
 impl Display {
     fn verify(&self) -> AppResult<()> {
         if !self.closed {
-            if Lineage::displayed(self.root, self.parent, self.shown.id)? != self.shown {
+            if Lineage::witness(self.root, self.parent, self.shown.id, self.named)? != self.shown {
                 return Err("菜单命令绑定已改变".into());
             }
         } else {
@@ -429,7 +458,7 @@ impl Display {
             }
             if self.parent != self.shown.parent
                 && unsafe { IsMenu(self.parent) }.as_bool()
-                && !layout::root_leaf(self.parent, self.shown.id)?
+                && !layout::display_leaf(self.parent, self.shown.id, self.named)?
             {
                 return Err("菜单显示项已改变".into());
             }

@@ -25,6 +25,7 @@ pub(super) const ACTION: u32 = WM_APP + 0x5a1;
 struct Node {
     name: String,
     shortcut: String,
+    radio: bool,
     role: u32,
     state: u32,
     bounds: Option<Rect>,
@@ -41,6 +42,7 @@ impl Tree {
         let mut nodes = vec![Node {
             name: title,
             shortcut: String::new(),
+            radio: false,
             role: ROLE_SYSTEM_MENUPOPUP,
             state: 0,
             bounds: Some(panel.layout.area),
@@ -50,6 +52,7 @@ impl Tree {
             let hint = row.accelerator;
             Node {
                 name,
+                radio: row.radio,
                 shortcut: if hint.is_empty() {
                     key.map_or_else(String::new, |c| format!("Alt+{c}"))
                 } else {
@@ -72,7 +75,15 @@ impl Tree {
     }
 
     pub fn update(&mut self, panel: &Panel, expanded: bool) {
-        self.focus = panel.layout.selected.filter(|_| !expanded).map(|id| id + 1);
+        // Match the CHILDID_SELF focus event emitted when opening or
+        // scrolling a page without a highlighted item.
+        self.focus = (!expanded).then(|| panel.layout.selected.map_or(0, |id| id + 1));
+        self.nodes[0].state = STATE_SYSTEM_FOCUSABLE.0
+            | if self.focus == Some(0) {
+                STATE_SYSTEM_FOCUSED
+            } else {
+                0
+            };
         for (i, row) in panel.rows.iter().enumerate() {
             let node = &mut self.nodes[i + 1];
             node.bounds = panel.layout.bounds(i);
@@ -91,6 +102,9 @@ impl Tree {
             };
             if row.checked {
                 node.state |= STATE_SYSTEM_CHECKED;
+            }
+            if row.default_item {
+                node.state |= STATE_SYSTEM_DEFAULT;
             }
             let selected = panel.layout.selected == Some(i);
             if selected {
@@ -266,7 +280,7 @@ impl IAccessible_Impl for Provider_Impl {
         .into())
     }
     fn accSelect(&self, flags: i32, child: &VARIANT) -> Result<()> {
-        if flags as u32 & (SELFLAG_TAKEFOCUS | SELFLAG_TAKESELECTION) == 0 {
+        if flags == 0 || flags as u32 & !(SELFLAG_TAKEFOCUS | SELFLAG_TAKESELECTION) != 0 {
             return Err(E_INVALIDARG.into());
         }
         self.post(child, false)
@@ -325,7 +339,12 @@ impl IAccessible_Impl for Provider_Impl {
     fn get_accValue(&self, _: &VARIANT) -> Result<BSTR> {
         Err(S_FALSE.into())
     }
-    fn get_accDescription(&self, _: &VARIANT) -> Result<BSTR> {
+    fn get_accDescription(&self, child: &VARIANT) -> Result<BSTR> {
+        // MSAA has no radio-menu-item role. Preserve menu navigation and
+        // expose the choice type separately from checked and highlighted.
+        if self.node(child)?.radio {
+            return Ok("单选菜单项".into());
+        }
         Err(S_FALSE.into())
     }
     fn get_accHelp(&self, _: &VARIANT) -> Result<BSTR> {

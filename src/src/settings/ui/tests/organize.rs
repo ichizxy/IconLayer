@@ -142,7 +142,7 @@ fn private_collect_native_leaf() -> AppResult<()> {
         )?;
         let tree = child(d.hwnd, TREE);
         let ctrl = |id| child(d.hwnd, id);
-        click(ctrl(NEW_FOLDER));
+        choose(&d, ADD_ITEM, &[VK_DOWN]);
         rename(&d, "常用")?;
         send(
             tree,
@@ -173,7 +173,7 @@ fn private_collect_native_leaf() -> AppResult<()> {
         choose(&d, MORE, &[VK_UP, VK_UP]); // Ctrl+Left action
         assert_eq!(parent(&d, "unpack"), handle(&d, "archive"));
         choose(&d, MOVE, &[VK_UP]);
-        choose(&d, MORE, &[VK_UP]); // reset
+        drive(&d, Modal::Confirm, || choose(&d, MORE, &[VK_UP]))?; // reset
         assert_eq!(parent(&d, "unpack"), handle(&d, "archive"));
         assert_eq!(send(tree, TVM_GETCOUNT, 0, 0), 4);
         click(ctrl(SAVE));
@@ -194,7 +194,7 @@ fn private_collect_native_leaf() -> AppResult<()> {
 fn dialog(owner: HWND, prefs: &Preferences, work: RECT) -> AppResult<Box<Dialog>> {
     use MenuScope::*;
     let entries = vec![
-        entry(Folder, "open", "打开", &[]),
+        entry(Folder, "k123456789abcdef0", "打开", &[]),
         entry(Folder, "unlock", "使用火绒安全解除占用", &[]),
         entry(Folder, "copy", "复制文件地址", &[]),
         entry(Folder, "scan", "使用火绒安全杀毒", &[]),
@@ -426,7 +426,7 @@ fn organize(owner: HWND) -> AppResult<()> {
     println!(
         "one click: both 火绒 actions grouped; parent masks and restores per-child visibility"
     );
-    click(ctrl(NEW_FOLDER));
+    choose(&d, ADD_ITEM, &[VK_DOWN]);
     capture(d.hwnd, "naming")?;
     rename(&d, "常用")?;
     select(&d, "常用");
@@ -444,7 +444,7 @@ fn organize(owner: HWND) -> AppResult<()> {
     drag(&d, "copy", "工具箱", 50, false)?;
     drag(&d, "工具箱", "火绒", 50, false)?;
     assert_eq!(parent(&d, "工具箱"), handle(&d, "火绒"));
-    drag(&d, "工具箱", "open", 10, false)?;
+    drag(&d, "工具箱", "打开", 10, false)?;
     assert_eq!(
         send(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0),
         handle(&d, "工具箱")
@@ -499,7 +499,7 @@ fn organize(owner: HWND) -> AppResult<()> {
     choose(&d, MORE, &[VK_UP, VK_UP]);
     assert_eq!(parent(&d, "scan"), 0);
     assert_eq!(parent(&d, "copy"), 0);
-    choose(&d, MORE, &[VK_UP]);
+    drive(&d, Modal::Confirm, || choose(&d, MORE, &[VK_UP]))?;
     assert!(!d.draft.borrow().has_tree(MenuScope::Folder));
     assert_eq!(parent(&d, "new"), 0);
     assert_eq!(parent(&d, "txt"), handle(&d, "new"));
@@ -514,4 +514,164 @@ fn organize(owner: HWND) -> AppResult<()> {
     assert_eq!(d.run(owner)?, None);
     println!("Save, reopen, search, scope isolation, show-all without ungrouping, Cancel: ok");
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Modal {
+    Confirm,
+    Cancel,
+    Command,
+    IconOnly,
+    Alias,
+    Restore,
+    Shortcut,
+    Folder,
+}
+
+thread_local! {
+    static MODAL: Cell<Option<Modal>>=const {Cell::new(None)};
+    static RESULT: RefCell<AppResult<()>>=const {RefCell::new(Ok(()))};
+}
+
+// Address only the modal HWND owned by the private settings fixture.
+unsafe extern "system" fn modal_timer(owner: HWND, _: u32, _: usize, _: u32) {
+    unsafe {
+        let Ok(h) = GetWindow(owner, GW_ENABLEDPOPUP) else {
+            return;
+        };
+        if h == owner || !IsWindowVisible(h).as_bool() {
+            return;
+        }
+        let Some(step) = MODAL.take() else {
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+            return;
+        };
+        let result = (|| -> AppResult<()> {
+            let put = |id, value: &str| {
+                SetWindowTextW(child(h, id), &HSTRING::from(value)).map_err(error)
+            };
+            match step {
+                Modal::Command | Modal::Shortcut => {
+                    item::fill_target(h, false, Some(r"C:\Private fixture\tool.exe"))?;
+                    if GetWindowTextLengthW(child(h, 10)) != 4 {
+                        return Err("应用名称未自动填充".into());
+                    }
+                    put(10, "我的工具")?;
+                    item::fill_target(h, false, Some(r"C:\Private fixture\example.exe"))?;
+                    item::fill_target(h, false, None)?;
+                    if GetWindowTextLengthW(child(h, 10)) != 4 {
+                        return Err("覆盖用户填写的名称".into());
+                    }
+                    if matches!(step, Modal::Command) {
+                        put(12, r#"--note "%1 & literal""#)?;
+                        capture(h, "command-editor")?;
+                    }
+                }
+                Modal::Folder => item::fill_target(h, true, Some(r"C:\Private fixture\工具.v1"))?,
+                Modal::IconOnly => {
+                    if GetWindowTextLengthW(child(h, 10)) != 0 {
+                        return Err("自动填入动态标题".into());
+                    }
+                    send(child(h, 13), CB_SETCURSEL, 1, 0);
+                }
+                Modal::Alias => put(10, "打开工具")?,
+                Modal::Restore => click(child(h, 14)),
+                _ => {}
+            }
+            Ok(())
+        })();
+        let _ = RESULT.replace(result);
+        click(child(
+            h,
+            if matches!(step, Modal::Cancel) {
+                CANCEL
+            } else {
+                SAVE
+            },
+        ));
+    }
+}
+
+fn drive(d: &Dialog, step: Modal, run: impl FnOnce()) -> AppResult<()> {
+    MODAL.set(Some(step));
+    unsafe {
+        let timer = SetTimer(Some(d.hwnd), 43, 40, Some(modal_timer));
+        assert_ne!(timer, 0);
+        run();
+        let _ = KillTimer(Some(d.hwnd), timer);
+    }
+    assert!(MODAL.take().is_none(), "未打开对话框");
+    RESULT.replace(Ok(()))
+}
+
+#[test]
+fn private_menu_items() -> AppResult<()> {
+    use desktop_settings::{MenuIcon, UserAction};
+    edit_session(|owner| {
+        let scope = MenuScope::Folder;
+        let mut prefs = Preferences {
+            menu_organization: true,
+            ..Default::default()
+        };
+        prefs.hidden.insert((MenuScope::File, "copy".into()));
+        let d = dialog(owner, &prefs, layout::rect(0, 0, 1440, 1000))?;
+        select(&d, "打开");
+        drive(&d, Modal::IconOnly, || key(&d, VK_F2))?;
+        assert_eq!(d.draft.borrow().menu_name(scope, "k123456789abcdef0"), None);
+        assert_eq!(
+            d.draft.borrow().menu_icon(scope, "k123456789abcdef0"),
+            Some(MenuIcon::Star)
+        );
+        drive(&d, Modal::Alias, || key(&d, VK_F2))?;
+        assert_eq!(handle(&d, "打开工具"), handle(&d, "k123456789abcdef0"));
+        drive(&d, Modal::Restore, || key(&d, VK_F2))?;
+        assert_eq!(*d.draft.borrow(), prefs);
+        drive(&d, Modal::Command, || choose(&d, ADD_ITEM, &[VK_UP]))?;
+        let selected = || {
+            d.view.borrow().model.rows()[d.selected().unwrap()]
+                .key
+                .clone()
+        };
+        let command = selected();
+        assert_eq!(
+            d.draft.borrow().user_action(scope, &command),
+            Some(&UserAction::Command {
+                target: r"C:\Private fixture\example.exe".into(),
+                args: r#"--note "%1 & literal""#.into()
+            })
+        );
+        let before = d.draft.borrow().clone();
+        drive(&d, Modal::Cancel, || key(&d, VK_F2))?;
+        assert_eq!(*d.draft.borrow(), before);
+        choose(&d, ADD_ITEM, &[VK_DOWN, VK_DOWN]);
+        let separator = selected();
+        assert_eq!(
+            d.draft.borrow().user_action(scope, &separator),
+            Some(&UserAction::Separator)
+        );
+        key(&d, VK_DELETE);
+        assert!(d.draft.borrow().user_action(scope, &separator).is_none());
+        drive(&d, Modal::Shortcut, || choose(&d, ADD_ITEM, &[VK_DOWN; 3]))?;
+        assert!(matches!(
+            d.draft.borrow().user_action(scope, &selected()),
+            Some(UserAction::Application(_))
+        ));
+        drive(&d, Modal::Folder, || choose(&d, ADD_ITEM, &[VK_UP; 2]))?;
+        assert!(matches!(
+            d.draft.borrow().user_action(scope, &selected()),
+            Some(UserAction::Folder(_))
+        ));
+        assert_eq!(
+            d.draft.borrow().menu_name(scope, &selected()),
+            Some("工具.v1")
+        );
+        let before = d.draft.borrow().clone();
+        drive(&d, Modal::Cancel, || choose(&d, MORE, &[VK_UP]))?;
+        assert_eq!(*d.draft.borrow(), before);
+        drive(&d, Modal::Confirm, || choose(&d, MORE, &[VK_UP]))?;
+        assert_eq!(*d.draft.borrow(), prefs);
+        click(child(d.hwnd, CANCEL));
+        assert_eq!(d.run(owner)?, None);
+        Ok(())
+    })
 }

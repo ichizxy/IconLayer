@@ -1,4 +1,4 @@
-//! Read v1 or v2, write only v2. The host enforces the same byte limit before reading.
+//! Keep v2 until a user adds a rule requiring v3. The host enforces the same byte limit before reading.
 use super::*;
 
 pub const V1_LIMIT: u64 = 256 * 1024;
@@ -9,7 +9,7 @@ pub const INVALID: &str = "桌面设置格式无效或版本不兼容，未覆�
 
 // Persist only opaque semantic identifiers. Never accept labels, verbs,
 // paths or unconstrained provider data as settings keys.
-fn valid(key: &str) -> bool {
+pub(super) fn valid(key: &str) -> bool {
     key.len() == 17 && key.starts_with('k') && key[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -81,7 +81,7 @@ fn read_nodes<'a>(
                     key: key.into(),
                     parents: parents.split(' ').map(String::from).collect(),
                 }
-            } else if valid(line) {
+            } else if valid(line) || rules::user_key(line) {
                 MenuNode::Item(line.into())
             } else {
                 return Err(INVALID.into());
@@ -108,7 +108,7 @@ fn validate(prefs: &Preferences) -> AppResult<()> {
                 return Err(INVALID.into());
             }
             match node {
-                MenuNode::Item(key) if valid(key) => (),
+                MenuNode::Item(key) if valid(key) || rules::user_key(key) => (),
                 MenuNode::Child { key, parents }
                     if depth > 0
                         && valid(key)
@@ -136,12 +136,30 @@ fn validate(prefs: &Preferences) -> AppResult<()> {
     }
     for scope in MenuScope::ALL {
         let mut keys = BTreeSet::new();
-        if let Some(nodes) = prefs.organization.0.get(&scope) {
+        if let Some(nodes) = prefs.organization.trees.get(&scope) {
             if nodes.is_empty() {
                 return Err(INVALID.into());
             }
             let mut folders = 0;
             check(nodes, 0, &mut keys, &mut folders)?;
+        }
+        let records = prefs.organization.rules.get(&scope);
+        for key in keys.iter().filter(|k| rules::user_key(k)) {
+            if prefs.user_action(scope, key).is_none() {
+                return Err(INVALID.into());
+            }
+        }
+        if let Some(records) = records {
+            if records.values().filter(|r| r.action.is_some()).count() > rules::MAX_USERS {
+                return Err(INVALID.into());
+            }
+            for (key, rule) in records {
+                if *rule == rules::Rule::default() || (!valid(key) && !keys.contains(key.as_str()))
+                {
+                    return Err(INVALID.into());
+                }
+                rule.validate(key).map_err(|_| INVALID)?;
+            }
         }
         for (s, key) in &prefs.hidden {
             if *s == scope && !valid(key) && !keys.contains(key.as_str()) {
@@ -153,7 +171,17 @@ fn validate(prefs: &Preferences) -> AppResult<()> {
 }
 
 pub fn encode(prefs: &Preferences) -> AppResult<String> {
+    encode_version(prefs, false)
+}
+
+/// A file already migrated to v3 stays there, even after resetting the last scope.
+pub fn encode_version(prefs: &Preferences, keep_v3: bool) -> AppResult<String> {
     validate(prefs)?;
+    let version = if keep_v3 || !prefs.organization.rules.is_empty() {
+        3
+    } else {
+        2
+    };
     let mode = prefs.mode.id();
     let size = match prefs.size {
         None => "system",
@@ -167,7 +195,7 @@ pub fn encode(prefs: &Preferences) -> AppResult<String> {
     };
     let organize = if prefs.menu_organization { "on" } else { "off" };
     let mut text = format!(
-        "IconLayer 2\nmode {mode}\npopup {renderer} {organize}\nsize {size}\nbadges {}\ncheckboxes {}\n",
+        "IconLayer {version}\nmode {mode}\npopup {renderer} {organize}\nsize {size}\nbadges {}\ncheckboxes {}\n",
         prefs.badges, prefs.checkboxes
     );
     if prefs.desktop_submenu {
@@ -197,9 +225,37 @@ pub fn encode(prefs: &Preferences) -> AppResult<String> {
     for (scope, key) in &prefs.hidden {
         text.push_str(&format!("hide {} {key}\n", scope_id(*scope)));
     }
-    for (scope, nodes) in &prefs.organization.0 {
+    for (scope, nodes) in &prefs.organization.trees {
         text.push_str(&format!("menu {}\n", scope_id(*scope)));
         write_nodes(&mut text, nodes);
+    }
+    if version == 3 {
+        text.push_str("rules\n");
+        for (scope, records) in &prefs.organization.rules {
+            for (key, rule) in records {
+                let icon = match rule.icon {
+                    None => "-",
+                    Some(MenuIcon::Star) => "star",
+                    Some(MenuIcon::Folder) => "folder",
+                    Some(MenuIcon::Tool) => "tool",
+                };
+                let name = rule.name.as_deref().unwrap_or("");
+                let (kind, target, args) = match &rule.action {
+                    None => ("style", "", ""),
+                    Some(UserAction::Separator) => ("separator", "", ""),
+                    Some(UserAction::Application(path)) => ("app", path.as_str(), ""),
+                    Some(UserAction::Folder(path)) => ("folder", path.as_str(), ""),
+                    Some(UserAction::Command { target, args }) => {
+                        ("command", target.as_str(), args.as_str())
+                    }
+                };
+                text.push_str(&format!(
+                    "{} {key} {icon} {kind}\t{name}\t{target}\t{args}\n",
+                    scope_id(*scope)
+                ));
+            }
+        }
+        text.push_str("done\n");
     }
     if text.len() as u64 > LIMIT {
         return Err("设置超过容量上限，未应用更改".into());
@@ -212,9 +268,11 @@ pub fn decode(text: &str) -> AppResult<Preferences> {
         return Err(INVALID.into());
     }
     let mut lines = text.lines();
-    let legacy = match lines.next() {
+    let header = lines.next();
+    let v3 = header == Some("IconLayer 3");
+    let legacy = match header {
         Some("IconLayer 1") if text.len() as u64 <= V1_LIMIT => true,
-        Some("IconLayer 2") => false,
+        Some("IconLayer 2" | "IconLayer 3") => false,
         _ => return Err(INVALID.into()),
     };
     let mode = lines
@@ -326,17 +384,75 @@ pub fn decode(text: &str) -> AppResult<Preferences> {
         }
     }
     let mut organization = Organization::default();
-    while let Some(header) = lines.next() {
+    while let Some(header) = lines.next_if(|s| s.starts_with("menu ")) {
         let scope = parse_scope(header.strip_prefix("menu ").ok_or(INVALID)?)?;
         let nodes = read_nodes(&mut lines, 0)?;
-        if organization.0.insert(scope, nodes).is_some() {
+        if organization.trees.insert(scope, nodes).is_some() {
             return Err(INVALID.into());
         }
+    }
+    if v3 {
+        if lines.next() != Some("rules") {
+            return Err(INVALID.into());
+        }
+        loop {
+            let line = lines.next().ok_or(INVALID)?;
+            if line == "done" {
+                break;
+            }
+            let mut fields = line.split('\t');
+            let header = fields.next().ok_or(INVALID)?;
+            let name = fields.next().ok_or(INVALID)?;
+            let target = fields.next().ok_or(INVALID)?;
+            let args = fields.next().ok_or(INVALID)?;
+            if fields.next().is_some() {
+                return Err(INVALID.into());
+            }
+            let mut parts = header.split(' ');
+            let scope = parse_scope(parts.next().ok_or(INVALID)?)?;
+            let key = parts.next().ok_or(INVALID)?;
+            let icon = match parts.next().ok_or(INVALID)? {
+                "-" => None,
+                "star" => Some(MenuIcon::Star),
+                "folder" => Some(MenuIcon::Folder),
+                "tool" => Some(MenuIcon::Tool),
+                _ => return Err(INVALID.into()),
+            };
+            let action = match (parts.next().ok_or(INVALID)?, target, args) {
+                ("style", "", "") => None,
+                ("separator", "", "") => Some(UserAction::Separator),
+                ("app", path, "") => Some(UserAction::Application(path.into())),
+                ("folder", path, "") => Some(UserAction::Folder(path.into())),
+                ("command", target, args) => Some(UserAction::Command {
+                    target: target.into(),
+                    args: args.into(),
+                }),
+                _ => return Err(INVALID.into()),
+            };
+            let rule = rules::Rule {
+                name: (!name.is_empty()).then(|| name.into()),
+                icon,
+                action,
+            };
+            if parts.next().is_some()
+                || organization
+                    .rules
+                    .entry(scope)
+                    .or_default()
+                    .insert(key.into(), rule)
+                    .is_some()
+            {
+                return Err(INVALID.into());
+            }
+        }
+    }
+    if lines.next().is_some() {
+        return Err(INVALID.into());
     }
     let prefs = Preferences {
         mode,
         menu_renderer,
-        menu_organization: organize.unwrap_or(!hidden.is_empty() || !organization.0.is_empty()),
+        menu_organization: organize.unwrap_or(!hidden.is_empty() || !organization.trees.is_empty()),
         desktop_submenu,
         wallpaper_blur,
         size,

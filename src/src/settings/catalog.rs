@@ -66,14 +66,15 @@ pub(crate) fn hidden(scope: MenuScope, key: &str) -> bool {
 
 // Upgrade an unambiguous v1 presentation preference in the session.
 // Opening a menu never writes settings; the next explicit save persists it.
-pub(crate) fn migrate_key(scope: MenuScope, old: &str, new: &str) {
+pub(crate) fn migrate_key(scope: MenuScope, old: &str, new: &str) -> bool {
     ACTIVE.with_borrow_mut(|active| {
-        let Some(visit) = active else { return };
+        // No active catalog means no conflicting observation and no write.
+        let Some(visit) = active else { return true };
         visit
             .catalog
             .borrow_mut()
-            .migrate_popup(scope, old, new, visit.rules.as_mut());
-    });
+            .migrate_popup(scope, old, new, visit.rules.as_mut())
+    })
 }
 
 pub(crate) fn desktop_submenu() -> Option<bool> {
@@ -82,6 +83,47 @@ pub(crate) fn desktop_submenu() -> Option<bool> {
 
 pub(crate) fn menu_organization_enabled() -> bool {
     ACTIVE.with_borrow(|active| active.as_ref().is_some_and(|v| v.rules.is_some()))
+}
+
+// A visibility-only preference is a real rule even without a layout tree.
+pub(crate) fn has_menu_rules(scope: MenuScope) -> bool {
+    ACTIVE.with_borrow(|active| {
+        active
+            .as_ref()
+            .and_then(|v| v.rules.as_ref())
+            .is_some_and(|rules| rules.current().has_menu_rules(scope))
+    })
+}
+
+pub(crate) fn menu_style(
+    scope: MenuScope,
+    key: &str,
+) -> (Option<String>, Option<desktop_settings::MenuIcon>) {
+    ACTIVE.with_borrow(|active| {
+        active
+            .as_ref()
+            .and_then(|v| v.rules.as_ref())
+            .map(|rules| {
+                let prefs = rules.current();
+                (
+                    prefs.menu_name(scope, key).map(str::to_owned),
+                    prefs.menu_icon(scope, key),
+                )
+            })
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn user_action(scope: MenuScope, key: &str) -> Option<desktop_settings::UserAction> {
+    ACTIVE.with_borrow(|active| {
+        active
+            .as_ref()?
+            .rules
+            .as_ref()?
+            .current()
+            .user_action(scope, key)
+            .cloned()
+    })
 }
 
 pub(crate) fn organized(scope: MenuScope) -> bool {

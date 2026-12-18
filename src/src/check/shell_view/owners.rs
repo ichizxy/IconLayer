@@ -99,6 +99,70 @@ fn triplet(
     Ok(samples.len())
 }
 
+/// Two preplanned observations, not a fallback. Only a completed cancellation
+/// and a revalidated fixture permit the next fresh context.
+pub(in crate::check) fn extension_pair() -> AppResult<()> {
+    verify!(crate::check::isolated());
+    let pair = Pair::new(Study::Owner)?;
+    let p = pair.preview()?;
+    let owner = p.window.hwnd;
+    let host = Host::for_owner(owner, &pair.root, &pair.paths)?;
+    unsafe {
+        let _ = SetFocus(Some(owner));
+    }
+    check_model(&p, &pair, &[])?;
+    host.sync(&[])?;
+    let at = anchor(owner)?;
+    let validate = || {
+        check_view(&p, &pair, &host, &[])?;
+        verify!(anchor(owner)? == at);
+        Ok(())
+    };
+    let mut replaced = 0;
+    for (case, add) in [("direct", false), ("management", true)] {
+        validate()?;
+        let req = Request {
+            owner,
+            items: &[],
+            dir: &pair.dir,
+            layer: false,
+            at,
+            keys: Mods::default(),
+            mode: Mode::Native,
+        };
+        println!(
+            r#"{{"case":"{case}","source":"IShellView.SVGIO_BACKGROUND","requested":"native","owner":{},"view":{},"at":[{},{}],"model":[]}}"#,
+            owner.0 as usize,
+            host.hwnd().0 as usize,
+            at.x,
+            at.y
+        );
+        let context = host.context(&[])?;
+        let same = probe::extension_popup(&req, context, host.hwnd(), case, &validate, add)?;
+        validate()?;
+        replaced += usize::from(!same);
+        println!(
+            r#"{{"case":"{case}","result":"cancelled","model_after":[],"focus":"outer","capture":false,"same_handle":{same}}}"#
+        );
+    }
+    let view = host.hwnd();
+    host.close()?;
+    verify!(!unsafe { IsWindow(Some(view)) }.as_bool());
+    check_model(&p, &pair, &[])?;
+    drop(p);
+    verify!(!unsafe { IsWindow(Some(owner)) }.as_bool());
+    pair.verify()?;
+    println!(
+        r#"{{"scope":"management_pair","popups":2,"replaced":{replaced},"commands":0,"view_and_owner":"destroyed"}}"#
+    );
+    if replaced != 0 {
+        return Err(format!(
+            "管理组对照有 {replaced} 个异柄弹窗，不允许映射命令"
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn survey() -> AppResult<()> {
     verify!(crate::check::isolated());
     let pair = Pair::new(Study::Owner)?;

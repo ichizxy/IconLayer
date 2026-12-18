@@ -125,7 +125,20 @@ pub(super) fn plain_separator(menu: HMENU, index: i32) -> bool {
         && info.dwItemData == 0
 }
 
+fn tracing() -> bool {
+    std::env::var_os("ICON_LAYER_MENU_TRACE").as_deref() == Some("1".as_ref())
+}
+
+#[track_caller]
 fn require(ok: bool) -> AppResult<()> {
+    if !ok && tracing() {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "native-menu reject layout:{}",
+            std::panic::Location::caller().line()
+        );
+    }
     ok.then_some(())
         .ok_or_else(|| "系统菜单已变化，未执行操作".into())
 }
@@ -161,15 +174,67 @@ struct Tree {
 }
 
 impl Tree {
+    fn trace_slot(&self, phase: &str, root: HMENU, display: HMENU, id: u32) {
+        if !tracing() {
+            return;
+        }
+        use std::io::Write;
+        let mut matches = self.items.iter().filter(|item| item.id == id);
+        let _ = writeln!(
+            std::io::stderr(),
+            "native-menu {phase} id={id} root-display={} attached={} live={} matches={}",
+            root == display,
+            self.seen.contains(&(display.0 as usize)),
+            unsafe { IsMenu(display) }.as_bool(),
+            matches.clone().count()
+        );
+        for item in matches.by_ref().take(4) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "native-menu slot id={id} root={} display={} pos={} leaf={} enabled={} plain={}",
+                item.parent == root,
+                item.parent == display,
+                item.pos,
+                item.leaf(),
+                item.enabled,
+                item.plain
+            );
+        }
+    }
+
     fn read(root: HMENU) -> AppResult<Self> {
+        Self::read_display(root, false)
+    }
+
+    fn read_display(root: HMENU, skin: bool) -> AppResult<Self> {
         let mut t = Self::default();
-        t.visit(root, HMENU::default(), true, 0)?;
+        t.visit(root, HMENU::default(), true, 0, skin)?;
         Ok(t)
     }
 
-    fn visit(&mut self, parent: HMENU, branch: HMENU, enabled: bool, depth: u32) -> AppResult<()> {
+    fn visit(
+        &mut self,
+        parent: HMENU,
+        branch: HMENU,
+        enabled: bool,
+        depth: u32,
+        skin: bool,
+    ) -> AppResult<()> {
         require(depth < 16 && self.seen.insert(parent.0 as usize))?;
         let count = unsafe { GetMenuItemCount(Some(parent)) };
+        // A skin may destroy a submenu on UNINIT without clearing its
+        // parent's hSubMenu. Keep the popup ID reserved, but a dead handle
+        // cannot supply descendants. Never skip a live but unreadable page.
+        if skin && depth > 0 && count < 0 && !unsafe { IsMenu(parent) }.as_bool() {
+            if tracing() {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "native-menu detached dead-child depth={depth}"
+                );
+            }
+            return Ok(());
+        }
         require(count >= 0 && self.items.len() + count as usize <= 8192)?;
         for pos in 0..count as u32 {
             let mut data = MENUITEMINFOW {
@@ -198,6 +263,7 @@ impl Tree {
                     if depth == 0 { child } else { branch },
                     item.enabled,
                     depth + 1,
+                    skin,
                 )?;
             }
         }
@@ -288,17 +354,23 @@ impl Lineage {
     // A detached popup must contain its own unique enabled leaf. Another
     // branch in the tracked tree cannot vouch for the selected command.
     pub fn displayed(root: HMENU, display: HMENU, id: u32) -> AppResult<Self> {
+        Self::witness(root, display, id, false)
+    }
+
+    pub fn witness(root: HMENU, display: HMENU, id: u32, named: bool) -> AppResult<Self> {
         let tree = Tree::read(root)?;
+        tree.trace_slot("native", root, display, id);
         let item = tree.available(id)?;
         if display != item.parent {
             require(!tree.seen.contains(&(display.0 as usize)))?;
-            require(Tree::read(display)?.available(id)?.parent == display)?;
+            require(display_leaf(display, id, named)?)?;
         }
         Self::read(&tree, root, item.parent, id)
     }
 
     pub fn verify(&self, root: HMENU, withdrawn: bool) -> AppResult<()> {
         let tree = Tree::read(root)?;
+        tree.trace_slot("verify", root, self.parent, self.id);
         if tree.items.iter().any(|i| i.id == self.id) {
             require(tree.available(self.id)?.parent == self.parent)?;
         } else {
@@ -331,7 +403,13 @@ pub(super) fn attached_menus(root: HMENU) -> AppResult<HashSet<usize>> {
 }
 
 pub(super) fn root_leaf(menu: HMENU, id: u32) -> AppResult<bool> {
-    let item = Tree::read(menu)?.available(id)?;
+    display_leaf(menu, id, false)
+}
+
+pub(super) fn display_leaf(menu: HMENU, id: u32, skin: bool) -> AppResult<bool> {
+    let tree = Tree::read_display(menu, skin)?;
+    tree.trace_slot("display", menu, menu, id);
+    let item = tree.available(id)?;
     Ok(item.parent == menu && item.branch.is_invalid())
 }
 
@@ -682,6 +760,41 @@ impl Layout {
         }
         self.shell(&item)
     }
+}
+
+#[test]
+fn detached_skin_keeps_live_conflicts_after_sibling_destruction() -> AppResult<()> {
+    unsafe {
+        let root = Popup(CreatePopupMenu().map_err(error)?);
+        let display = Popup(CreatePopupMenu().map_err(error)?);
+        let dead = CreatePopupMenu().map_err(error)?;
+        let live = CreatePopupMenu().map_err(error)?;
+        for menu in [root.0, display.0] {
+            AppendMenuW(menu, MF_OWNERDRAW, 4, None).map_err(error)?;
+        }
+        for child in [dead, live] {
+            AppendMenuW(
+                display.0,
+                MF_POPUP,
+                child.0 as _,
+                windows::core::w!("child"),
+            )
+            .map_err(error)?;
+        }
+        let witness = || Lineage::witness(root.0, display.0, 4, true);
+        witness()?;
+        DestroyMenu(dead).map_err(error)?;
+        assert!(Lineage::displayed(root.0, display.0, 4).is_err());
+        assert!(root_leaf(display.0, 4).is_err());
+        witness()?;
+        AppendMenuW(live, MF_OWNERDRAW, 4, None).map_err(error)?;
+        assert!(witness().is_err());
+        RemoveMenu(live, 0, MF_BYPOSITION).map_err(error)?;
+        let _ = EnableMenuItem(display.0, 4, MF_BYCOMMAND | MF_GRAYED);
+        assert!(witness().is_err());
+        drop(display);
+    }
+    Ok(())
 }
 
 #[test]

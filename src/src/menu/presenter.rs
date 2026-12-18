@@ -6,6 +6,7 @@ mod layout;
 pub(in crate::menu) mod management;
 mod paint;
 mod probe;
+pub(in crate::menu) use probe::exercise_reopen;
 mod scenarios;
 mod window;
 use crate::AppResult;
@@ -31,6 +32,7 @@ pub struct Row {
     pub bitmap: HBITMAP,
     pub enabled: bool,
     pub checked: bool,
+    pub radio: bool,
     pub(in crate::menu) default_item: bool,
     pub children: Vec<Row>,
     /// A session-local submenu key. User folders retain their static
@@ -91,10 +93,25 @@ pub fn show_lazy(
     valid: &dyn Fn() -> bool,
     load: &Loader<'_>,
 ) -> AppResult<Option<usize>> {
+    show_session(owner, at, rows, style, valid, load, &|_| Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn show_session(
+    owner: HWND,
+    at: POINT,
+    rows: &[Row],
+    style: Style,
+    valid: &dyn Fn() -> bool,
+    load: &Loader<'_>,
+    close: &dyn Fn(usize) -> AppResult<()>,
+) -> AppResult<Option<usize>> {
     if !valid() {
         return Ok(None);
     }
-    let mut menu = input::Session::open(owner, at, rows, style)?.with_loader(load);
+    let mut menu = input::Session::open(owner, at, rows, style)?
+        .with_loader(load)
+        .with_close(close);
     loop {
         if let std::ops::ControlFlow::Break(choice) = menu.step(valid)?.1 {
             return Ok(choice);
@@ -125,10 +142,37 @@ pub fn exercise_lazy(
     png: &Path,
     load: &Loader<'_>,
 ) -> AppResult<Option<usize>> {
+    exercise_session(
+        owner,
+        at,
+        rows,
+        style,
+        valid,
+        select,
+        png,
+        load,
+        &|_| Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exercise_session(
+    owner: HWND,
+    at: POINT,
+    rows: &[Row],
+    style: Style,
+    valid: &dyn Fn() -> bool,
+    select: Option<usize>,
+    png: &Path,
+    load: &Loader<'_>,
+    close: &dyn Fn(usize) -> AppResult<()>,
+) -> AppResult<Option<usize>> {
     if !valid() {
         return Err("菜单会话失效".into());
     }
-    let menu = input::Session::open(owner, at, rows, style)?.with_loader(load);
+    let menu = input::Session::open(owner, at, rows, style)?
+        .with_loader(load)
+        .with_close(close);
     probe::drive(menu, valid, select, png)
 }
 

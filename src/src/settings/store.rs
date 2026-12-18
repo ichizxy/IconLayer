@@ -3,8 +3,11 @@
 use super::*;
 pub(super) use crate::storage::personal;
 use crate::storage::{FixedFile, Slot};
+pub(super) use desktop_settings::codec::decode;
+#[cfg(test)]
+pub(super) use desktop_settings::codec::encode;
+use desktop_settings::codec::encode_version;
 use desktop_settings::codec::{INVALID, LIMIT};
-pub(super) use desktop_settings::codec::{decode, encode};
 use std::path::PathBuf;
 
 const IO: &str = "无法读写桌面设置，未应用更改";
@@ -22,10 +25,16 @@ const BACKUP: FixedFile = FixedFile {
     ..FILE
 };
 
+const BACKUP_V2: FixedFile = FixedFile {
+    slot: Slot::SettingsV2,
+    conflict: "无法保留原设置，请先移走已有的 settings-v2.txt",
+    ..FILE
+};
+
 #[derive(PartialEq)]
 struct Record {
     prefs: Preferences,
-    legacy: Option<Vec<u8>>,
+    original: Vec<u8>,
 }
 
 pub(super) struct Store {
@@ -37,7 +46,7 @@ fn preferences(bytes: &[u8]) -> AppResult<Record> {
     let text = std::str::from_utf8(bytes).map_err(|_| IO)?;
     Ok(Record {
         prefs: decode(text)?,
-        legacy: (text.lines().next() == Some("IconLayer 1")).then(|| bytes.to_vec()),
+        original: bytes.to_vec(),
     })
 }
 
@@ -59,22 +68,36 @@ impl Store {
     }
 
     pub(super) fn needs_migration(&self) -> bool {
-        self.current.as_ref().is_some_and(|r| r.legacy.is_some())
+        self.current
+            .as_ref()
+            .is_some_and(|r| r.original.starts_with(b"IconLayer 1"))
     }
 
     pub(super) fn save(&mut self, next: &Preferences) -> AppResult<()> {
         if !self.needs_migration() && self.record() == Some(next) {
             return Ok(());
         }
-        let bytes = encode(next)?;
-        if let Some(legacy) = self.current.as_ref().and_then(|r| r.legacy.as_ref()) {
+        let original = self.current.as_ref().map(|r| r.original.as_slice());
+        let bytes = encode_version(
+            next,
+            original.is_some_and(|b| b.starts_with(b"IconLayer 3")),
+        )?;
+        if let Some(legacy) = original
+            && (self.needs_migration()
+                || (legacy.starts_with(b"IconLayer 2") && bytes.starts_with("IconLayer 3")))
+        {
+            let backup = if self.needs_migration() {
+                BACKUP
+            } else {
+                BACKUP_V2
+            };
             // A failed rename can leave our exact backup behind. Neither
             // adopt a different backup nor overwrite it on retry.
             let same = |raw: &[u8]| Ok(raw == legacy);
-            match BACKUP.load(&self.root, same)? {
+            match backup.load(&self.root, same)? {
                 Some(true) => (),
-                Some(false) => return Err(BACKUP.conflict.into()),
-                None => BACKUP.replace(&self.root, legacy, None, same)?,
+                Some(false) => return Err(backup.conflict.into()),
+                None => backup.replace(&self.root, legacy, None, same)?,
             }
         }
         FILE.replace(
@@ -85,7 +108,7 @@ impl Store {
         )?;
         self.current = Some(Record {
             prefs: next.clone(),
-            legacy: None,
+            original: bytes.into_bytes(),
         });
         Ok(())
     }

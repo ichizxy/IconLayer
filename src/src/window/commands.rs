@@ -56,8 +56,6 @@ impl Surface {
             && self.state.borrow().source.layer
             && self.files.live()
             && !crate::check::isolated()
-            && self.settings.menu_mode() == menu::Mode::Native
-            && !self.settings.menu_organization_enabled()
         {
             return self.shell_shortcut(request, cmd);
         }

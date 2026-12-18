@@ -40,6 +40,8 @@ pub mod actions;
 pub(crate) mod capacity;
 pub mod cross;
 pub(crate) mod entry;
+mod explorer_probe;
+mod extension_probe;
 pub(crate) mod input;
 pub(crate) mod layout;
 pub mod menu_integration;

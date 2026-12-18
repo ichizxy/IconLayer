@@ -1,5 +1,6 @@
-//! Local Shell views for previews and the desktop namespace. The disabled child is never
-//! an input, popup or dispatch target. No site, Explorer window or global
+//! Local Shell views for previews and the desktop namespace. Only a local desktop
+//! view can own a background popup; neither view receives input or executes verbs.
+//! No site, Explorer window or global
 //! view state is shared. The binding and all interface references stay on
 //! the owning STA; every menu asks for a fresh SVGIO_BACKGROUND object.
 use super::{Pidl, error};
@@ -283,6 +284,25 @@ impl View {
         let menu = unsafe { view.GetItemObject(SVGIO_BACKGROUND) }.map_err(error)?;
         require(self.current()?.1 == hwnd)?;
         Ok(menu)
+    }
+
+    pub(crate) fn desktop_popup_owner(
+        &self,
+        surface: HWND,
+    ) -> AppResult<Option<(HWND, IShellBrowser)>> {
+        require(self.binding.preview.is_none() && self.binding.pane.owner == surface)?;
+        let (_, hwnd, folder) = self.current()?;
+        let flags = unsafe { folder.GetCurrentFolderFlags() }.map_err(error)?;
+        require(flags & FWF_DESKTOP.0 as u32 != 0)?;
+        let Ok(browser) = self.browser.cast::<IShellBrowser>() else {
+            return Ok(None);
+        };
+        let Ok(active) = (unsafe { browser.QueryActiveShellView() }) else {
+            return Ok(None);
+        };
+        require(unsafe { active.GetWindow() }.map_err(error)? == hwnd)?;
+        require(self.current()?.1 == hwnd)?;
+        Ok(Some((hwnd, browser)))
     }
 
     pub fn background(&self) -> AppResult<Background> {

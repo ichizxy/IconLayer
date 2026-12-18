@@ -6,6 +6,7 @@ mod collected;
 mod grouped;
 mod integrity;
 mod invocation;
+mod organized;
 mod shelf;
 mod shellcheck;
 use crate::{operations::Operations, settings::Session};
@@ -52,6 +53,8 @@ impl IContextMenu_Impl for ProviderFixture_Impl {
             8 | 9 => "copy",
             10 => "undo",
             invocation::PROPERTIES => "properties",
+            12 => "archive.tools",
+            13 | 14 => "archive.more",
             _ => return Err(E_NOTIMPL.into()),
         });
         if kind != GCS_VERBW || word.len() >= max as usize {
@@ -111,6 +114,18 @@ fn menu() -> AppResult<(Native, Rc<Counts>)> {
     ))
 }
 
+// Deterministic canonical IDs for branches that are eligible for rules.
+// Other mock menus intentionally keep their anonymous submenus.
+fn branch_verb(menu: HMENU, position: u32, id: u32) -> AppResult<()> {
+    let info = MENUITEMINFOW {
+        cbSize: size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_ID,
+        wID: id,
+        ..Default::default()
+    };
+    unsafe { SetMenuItemInfoW(menu, position, true, &info) }.map_err(error)
+}
+
 fn request(item: &Bound) -> Request<'_> {
     Request {
         owner: HWND::default(),
@@ -125,11 +140,7 @@ fn request(item: &Bound) -> Request<'_> {
 
 fn policy(req: &Request<'_>) -> AppResult<files::Policy> {
     let ops = Operations::new(req.owner, false)?;
-    Ok(files::Policy::new(
-        req,
-        &ops,
-        Arrangement::default(),
-    ))
+    Ok(files::Policy::new(req, &ops, Arrangement::default()))
 }
 
 #[test]
@@ -238,6 +249,9 @@ fn root_and_child_visibility_match_across_styles_and_native() -> AppResult<()> {
     let mut prefs = session.current();
     prefs.menu_organization = true;
     let scope = visibility::scope(req.items);
+    let mut shell = shell;
+    shell.count = 13;
+    branch_verb(shell.popup.0, 1, 13)?;
     let root = entries(&shell)?;
     let descriptions = visibility::identify(scope, &visibility::Path::default(), &root);
     let parent = visibility::Path::default().child(descriptions[1].as_ref().unwrap());
@@ -340,6 +354,7 @@ fn organization_switch_covers_every_scope_without_elevating_previews() -> AppRes
                     assert_eq!(visibility::scope(items), scope);
                     settings::menu_scope(scope);
                     assert_eq!(settings::hidden(scope, &key(scope)), organize);
+                    assert_eq!(settings::has_menu_rules(scope), organize);
                     for mode in Mode::ALL {
                         let mut req = Request {
                             mode,
@@ -364,5 +379,108 @@ fn organization_switch_covers_every_scope_without_elevating_previews() -> AppRes
         }
         assert_eq!(session.current().hidden, prefs.hidden);
         Ok(())
+    })
+}
+
+#[test]
+fn session_projection_preserves_shell_commands_and_retires_collapsed_tokens() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let item = Bound::item("test".into(), None);
+        let session = Session::new(false, false);
+        let mut prefs = session.current();
+        prefs.menu_organization = true;
+        prefs.hidden.insert((
+            crate::settings::MenuScope::Folder,
+            visibility::standard(crate::settings::MenuScope::Folder, "copy", "复制").key,
+        ));
+        session.commit(prefs)?;
+        session.in_menu(|| -> AppResult<()> {
+            for mode in Mode::ALL {
+                let req = Request {
+                    mode,
+                    ..request(&item)
+                };
+                let scope = visibility::scope(req.items);
+                assert!(!crate::settings::has_menu_rules(scope));
+                assert_eq!(
+                    req.use_original(true, false, crate::settings::has_menu_rules(scope), false)?,
+                    mode == Mode::Native
+                );
+                let policy = files::Policy::shell(Arrangement::default());
+                let (mut shell, counts) = menu()?;
+                shell.count = 11;
+                unsafe {
+                    AppendMenuW(shell.popup.0, MF_STRING, 9, w!("复制")).map_err(error)?;
+                    AppendMenuW(shell.popup.0, MF_DISABLED, 11, w!("撤销")).map_err(error)?;
+                }
+                let mut catalog = Catalog::session(&req, &shell, &policy)?;
+                assert_eq!(counts.root.get(), 1);
+                assert_eq!(counts.branch.get(), 0);
+                assert!(
+                    !catalog
+                        .choices
+                        .iter()
+                        .any(|c| matches!(c, Choice::Application(Action::File(_))))
+                );
+                let command = |verb| {
+                    catalog
+                        .choices
+                        .iter()
+                        .position(|c| c.tag() == verb)
+                        .unwrap()
+                };
+                let copy = command("copy");
+                let undo = command("undo");
+                assert!(matches!(
+                    catalog.resolve(&shell, copy)?,
+                    Choice::Native { offset: 8, .. }
+                ));
+                assert!(catalog.resolve(&shell, undo).is_err());
+                unsafe {
+                    RemoveMenu(shell.popup.0, 9, MF_BYCOMMAND).map_err(error)?;
+                    AppendMenuW(shell.popup.0, MF_STRING, 9, w!("改名")).map_err(error)?;
+                }
+                assert!(matches!(
+                    catalog.resolve(&shell, copy)?,
+                    Choice::Native { offset: 8, .. }
+                ));
+                let index = catalog.rows.iter().find_map(|row| row.lazy).unwrap();
+                let old = catalog.load(index, &req, &shell, &policy)?[0]
+                    .command
+                    .unwrap();
+                catalog.close(index)?;
+                assert_eq!(counts.closed.get(), 1);
+                let new = catalog.load(index, &req, &shell, &policy)?[0]
+                    .command
+                    .unwrap();
+                assert_ne!(old, new);
+                assert!(catalog.resolve(&shell, old).is_err());
+                assert_eq!(counts.branch.get(), 2);
+                let original::Pick::Shell(selected) = catalog.finish(&shell, new)? else {
+                    panic!()
+                };
+                assert_eq!(selected.offset, 2);
+                assert_eq!(counts.closed.get(), 3);
+                let mut report = Report::default();
+                let operations = Operations::new(req.owner, false)?;
+                assert!(
+                    req.finish_session(
+                        shell,
+                        Some(original::Pick::Shell(selected)),
+                        HWND_MESSAGE,
+                        &operations,
+                        &policy.view,
+                        &|| Ok(()),
+                        |_, _| panic!("unexpected app fallback"),
+                        &mut report,
+                    )
+                    .is_err()
+                );
+                assert_eq!(counts.calls.get(), 1);
+                assert_eq!(report.count, 1);
+                assert_eq!(report.dispatch_owner, "shell");
+            }
+            Ok(())
+        })
     })
 }

@@ -14,8 +14,8 @@ use std::{cell::RefCell, rc::Rc};
 use windows::Win32::Foundation::HWND;
 
 pub(crate) use catalog::{
-    arrangement, desktop_submenu, hidden, menu_organization_enabled, menu_scope, migrate_key,
-    observe_menu, organized,
+    arrangement, desktop_submenu, has_menu_rules, hidden, menu_organization_enabled, menu_scope,
+    menu_style, migrate_key, observe_menu, organized, user_action,
 };
 #[cfg(test)]
 use desktop_settings::organization;

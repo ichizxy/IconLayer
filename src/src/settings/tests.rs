@@ -386,3 +386,52 @@ fn migration_is_lazy_recoverable_and_does_not_store_cli_overrides() -> AppResult
     assert_eq!(s.menu_mode(), menu::Mode::Native);
     Ok(())
 }
+
+#[test]
+fn v3_requires_explicit_save_preserves_original_and_never_overwrites_a_backup() -> AppResult<()> {
+    use desktop_settings::UserAction;
+    crate::check::isolate();
+    let root = crate::fixture::fresh_dir("settings-v3")?;
+    let open = || store::Store::open(root.clone());
+    let path = root.join("IconLayer/settings.txt");
+    let backup = path.with_file_name("settings-v2.txt");
+    let mut base = Preferences::default();
+    base.hidden.insert((MenuScope::Other, KEY.into()));
+    open()?.save(&base)?;
+    let old = fs::read(&path).unwrap();
+    let mut store = open()?;
+    let mut next = store.record().unwrap().clone();
+    next.add_user(
+        MenuScope::Desktop,
+        &[],
+        None,
+        "测试",
+        UserAction::Application(r"C:\Test.exe".into()),
+    )?;
+    assert_eq!(fs::read(&path).unwrap(), old);
+    assert!(!backup.exists());
+    fs::write(&backup, b"conflict").unwrap();
+    assert!(store.save(&next).is_err());
+    assert_eq!(fs::read(&backup).unwrap(), b"conflict");
+    assert_eq!(fs::read(&path).unwrap(), old);
+    fs::write(&backup, &old).unwrap();
+    store.save(&next)?;
+    assert_eq!(open()?.record(), Some(&next));
+    store.save(&base)?;
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("IconLayer 3\n")
+    );
+    store.save(&next)?;
+    assert_eq!(fs::read(&backup).unwrap(), old);
+    for invalid in ["IconLayer 3\n", "IconLayer 4\n"] {
+        fs::write(&path, invalid).unwrap();
+        assert!(open().is_err());
+        assert!(store.save(&base).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    }
+    fs::write(&path, &old).unwrap();
+    assert_eq!(open()?.record(), Some(&base));
+    Ok(())
+}

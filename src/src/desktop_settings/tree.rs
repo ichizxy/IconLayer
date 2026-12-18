@@ -95,12 +95,15 @@ impl Tree {
         expanded: &BTreeMap<String, bool>,
     ) -> Self {
         let nodes = draft.tree(scope, &directory.roots(scope));
-        let mut rows = project_rows(&directory.entries, scope, nodes);
+        let mut rows = project_rows(&directory.entries, draft, scope, nodes);
         let query = query.trim().to_lowercase();
         for i in 0..rows.len() {
             let (parents, rest) = rows.split_at_mut(i);
             let row = &mut rest[0];
             let parent = row.parent.map(|p| &parents[p]);
+            if let Some(name) = draft.menu_name(scope, &row.key) {
+                row.label = name.into();
+            }
             row.hidden = draft.hidden.contains(&(scope, row.key.clone()));
             row.masked = parent.is_some_and(|p| !p.checked());
             row.displayed = query.is_empty()
@@ -202,9 +205,16 @@ impl Tree {
     }
 }
 
-fn project_rows(entries: &[MenuEntry], scope: MenuScope, nodes: Vec<MenuNode>) -> Vec<Row> {
+fn project_rows(
+    entries: &[MenuEntry],
+    draft: &Preferences,
+    scope: MenuScope,
+    nodes: Vec<MenuNode>,
+) -> Vec<Row> {
     fn append(
         out: &mut Vec<Row>,
+        draft: &Preferences,
+        scope: MenuScope,
         parent: Option<usize>,
         nodes: Vec<MenuNode>,
         native: &BTreeMap<&str, &MenuEntry>,
@@ -219,10 +229,13 @@ fn project_rows(entries: &[MenuEntry], scope: MenuScope, nodes: Vec<MenuNode>) -
                     children,
                 } => {
                     out.push(Row::new(key, name, parent, Kind::Folder));
-                    append(out, Some(i), children, native, paths);
+                    append(out, draft, scope, Some(i), children, native, paths);
                 }
                 MenuNode::Item(key) => {
-                    if let Some(e) = native.get(key.as_str()).filter(|e| e.trail.is_empty()) {
+                    if draft.user_action(scope, &key).is_some() {
+                        out.push(Row::new(key, "分隔线".into(), parent, Kind::Command));
+                    } else if let Some(e) = native.get(key.as_str()).filter(|e| e.trail.is_empty())
+                    {
                         paths.insert(vec![e.label.clone()], i);
                         out.push(Row::new(key, e.label.clone(), parent, Kind::Command));
                     }
@@ -241,11 +254,13 @@ fn project_rows(entries: &[MenuEntry], scope: MenuScope, nodes: Vec<MenuNode>) -
     }
     // Graft the original dynamic submenus back onto their root. Folder
     // names are never part of the provider's path or command identity.
-    let current = entries.iter().filter(|e| e.scope == scope);
+    let current = entries
+        .iter()
+        .filter(|e| e.scope == scope && e.persistent());
     let native = current.clone().map(|e| (e.key.as_str(), e)).collect();
     let mut paths = BTreeMap::new();
     let mut out = Vec::new();
-    append(&mut out, None, nodes, &native, &mut paths);
+    append(&mut out, draft, scope, None, nodes, &native, &mut paths);
     let collected: BTreeSet<_> = out
         .iter()
         .filter(|r| r.kind == Kind::Collected)

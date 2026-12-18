@@ -1,12 +1,17 @@
 //! Keyboard, tool buttons and a drop all edit the same draft, by stable key.
 //! Menu indices have no meaning outside the local TrackPopupMenu call.
 use super::*;
+use desktop_settings::UserAction;
 use desktop_settings::tree::{Destination, Kind, Step, Target};
+use item::NewItem;
 use windows::core::PWSTR;
 
 #[derive(Clone, Copy)]
 enum Action {
     New(Option<usize>),
+    Add(NewItem),
+    Edit,
+    Delete,
     Collect,
     Toggle,
     Rename,
@@ -95,6 +100,20 @@ impl Dialog {
         }
     }
 
+    fn additions(&self) -> AppResult<Popup> {
+        let mut menu = Popup::new()?;
+        menu.add("新建分组\tCtrl+Shift+N", Some(Action::New(None)))?;
+        for option in [
+            NewItem::Separator,
+            NewItem::App,
+            NewItem::Folder,
+            NewItem::Command,
+        ] {
+            menu.add(option.label(), Some(Action::Add(option)))?;
+        }
+        Ok(menu)
+    }
+
     fn destinations(&self, i: usize) -> AppResult<Popup> {
         let mut menu = Popup::new()?;
         for (target, dest) in self.view.borrow().model.destinations(i) {
@@ -127,6 +146,22 @@ impl Dialog {
                 (!row.masked).then_some(Action::Toggle),
             )?;
         }
+        if let Some(i) = i {
+            let row = &rows[i];
+            let draft = self.draft.borrow();
+            let user = draft.user_action(self.scope(), &row.key);
+            if !row.kind.fixed() && !matches!(user, Some(UserAction::Separator)) {
+                let label = if user.is_some() {
+                    "编辑快捷入口…"
+                } else {
+                    "名称与图标…"
+                };
+                menu.add(label, (!row.masked).then_some(Action::Edit))?;
+            }
+            if user.is_some() {
+                menu.add("删除\tDel", (!row.masked).then_some(Action::Delete))?;
+            }
+        }
         if context {
             let enabled = unsafe { IsWindowEnabled(child(self.hwnd, MOVE)) }.as_bool();
             menu.add("移动到…\tCtrl+→", enabled.then_some(Action::Choose))?;
@@ -137,7 +172,7 @@ impl Dialog {
         for (step, label) in [
             (Step::Up, "上移\tCtrl+↑"),
             (Step::Down, "下移\tCtrl+↓"),
-            (Step::Out, "移出文件夹\tCtrl+←"),
+            (Step::Out, "移出分组\tCtrl+←"),
         ] {
             menu.add(
                 label,
@@ -146,14 +181,14 @@ impl Dialog {
         }
         if let Some(i) = folder {
             menu.add("", None)?;
-            menu.add("新建子文件夹", Some(Action::New(Some(i))))?;
+            menu.add("新建子分组", Some(Action::New(Some(i))))?;
             menu.add("重命名\tF2", Some(Action::Rename))?;
-            menu.add("解散文件夹，保留内容", Some(Action::Dissolve))?;
+            menu.add("解散分组，保留内容", Some(Action::Dissolve))?;
         }
         if !context {
             menu.add("", None)?;
-            let active = self.draft.borrow().has_tree(self.scope());
-            menu.add("恢复当前场景的默认布局", active.then_some(Action::Reset))?;
+            let active = self.draft.borrow().has_menu_rules(self.scope());
+            menu.add("恢复当前范围默认设置…", active.then_some(Action::Reset))?;
         }
         Ok(menu)
     }
@@ -161,10 +196,10 @@ impl Dialog {
     pub(super) fn toolbar(&self, id: i32) -> AppResult<()> {
         let current = self.selected();
         let action = match id {
-            NEW_FOLDER => Some(Action::New(None)),
             GROUP => Some(Action::Collect),
             _ => {
                 let menu = match (id, current) {
+                    (ADD_ITEM, _) => self.additions()?,
                     (MOVE, Some(i)) => self.destinations(i)?,
                     (MOVE, None) => return Ok(()),
                     _ => self.more(current, false)?,
@@ -217,7 +252,14 @@ impl Dialog {
                 .map(Action::Move)
         };
         let action = match key {
-            VK_F2 => Some(Action::Rename),
+            VK_F2 => current.map(|i| {
+                if self.view.borrow().model.rows()[i].kind == Kind::Folder {
+                    Action::Rename
+                } else {
+                    Action::Edit
+                }
+            }),
+            VK_DELETE => Some(Action::Delete),
             VK_N if ctrl && shift => Some(Action::New(None)),
             VK_RIGHT if ctrl && unsafe { IsWindowEnabled(child(self.hwnd, MOVE)) }.as_bool() => {
                 Some(Action::Choose)
@@ -260,7 +302,7 @@ impl Dialog {
             Action::New(parent) => {
                 let parent = parent.map(key);
                 let roots = self.directory.roots(scope);
-                let name = self.view.borrow().model.new_folder_name("新建文件夹");
+                let name = self.view.borrow().model.new_folder_name("新建分组");
                 self.draft
                     .borrow_mut()
                     .create_folder(scope, &roots, parent.as_deref(), &name)
@@ -305,8 +347,50 @@ impl Dialog {
                     .dissolve_folder(scope, &key(i))
                     .map(|()| first)
             }
+            Action::Add(NewItem::Separator) => self.draft.borrow_mut().add_user(
+                scope,
+                &self.directory.roots(scope),
+                None,
+                "",
+                UserAction::Separator,
+            ),
+            Action::Add(kind) => return self.item_dialog(None, Some(kind)),
+            Action::Edit => {
+                if let Some(i) = current {
+                    return self.item_dialog(Some(i), None);
+                }
+                return Ok(());
+            }
+            Action::Delete => {
+                let Some(i) = current else { return Ok(()) };
+                let k = key(i);
+                if self.view.borrow().model.rows()[i].masked
+                    || self.draft.borrow().user_action(scope, &k).is_none()
+                {
+                    return Ok(());
+                }
+                self.draft
+                    .borrow_mut()
+                    .delete_user(scope, &k)
+                    .map(|_| String::new())
+            }
             Action::Reset => {
-                self.draft.borrow_mut().reset_tree(scope);
+                let question = format!(
+                    "恢复「{}」菜单？该范围的快捷入口、分组和显示设置将被移除。",
+                    scope.label()
+                );
+                if unsafe {
+                    MessageBoxW(
+                        Some(self.hwnd),
+                        &HSTRING::from(question),
+                        w!("恢复默认设置"),
+                        MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING,
+                    )
+                } != IDOK
+                {
+                    return Ok(());
+                }
+                self.draft.borrow_mut().reset_scope(scope);
                 Ok(String::new())
             }
         };
@@ -376,7 +460,7 @@ impl Dialog {
         }
         let edit = HWND(send(tree, TVM_EDITLABELW, 0, h) as _);
         if edit.is_invalid() {
-            return self.message("无法编辑文件夹名称".into());
+            return self.message("无法编辑分组名称".into());
         }
         unsafe { SetWindowTextW(edit, &HSTRING::from(name)) }.map_err(error)?;
         send(

@@ -58,6 +58,7 @@ impl Face {
         colors.border = ink;
         colors.line = ink;
         colors.ink = ink;
+        colors.disabled = color(COLOR_GRAYTEXT);
         colors.muted = ink;
         colors.hover = color(COLOR_HIGHLIGHT);
         colors.accent = active;
@@ -95,6 +96,7 @@ pub(super) struct Skin {
     selection: theme::Buffer,
     face: Face,
     caption: Font,
+    default_caption: Font,
     glyph: Font,
     arrow: Font,
     icons: RefCell<HashMap<usize, Option<Dib>>>,
@@ -122,14 +124,14 @@ fn copy_icon(bitmap: HBITMAP) -> Option<Dib> {
     Some(dib)
 }
 
-fn font(px: i32, face: PCWSTR) -> AppResult<Font> {
+fn font(px: i32, face: PCWSTR, weight: i32) -> AppResult<Font> {
     let h = unsafe {
         CreateFontW(
             -px,
             0,
             0,
             0,
-            400,
+            weight,
             0,
             0,
             0,
@@ -179,9 +181,10 @@ impl Skin {
             alpha: (!high && composed && face.alpha < 255).then_some(face.alpha),
             radius: scale.px(face.radius),
             shadow: face.shadow,
-            caption: font(scale.px(typography.menu), PCWSTR(family.as_ptr()))?,
-            glyph: font(scale.px(15), w!("Segoe MDL2 Assets"))?,
-            arrow: font(scale.px(12), w!("Segoe MDL2 Assets"))?,
+            caption: font(scale.px(typography.menu), PCWSTR(family.as_ptr()), 400)?,
+            default_caption: font(scale.px(typography.menu), PCWSTR(family.as_ptr()), 700)?,
+            glyph: font(scale.px(15), w!("Segoe MDL2 Assets"), 400)?,
+            arrow: font(scale.px(12), w!("Segoe MDL2 Assets"), 400)?,
             icons: RefCell::default(),
         })
     }
@@ -212,14 +215,23 @@ impl Skin {
         unsafe { AlphaBlend(dc, x, y, w, h, icon.dc, 0, 0, icon.w, icon.h, blend) }.as_bool()
     }
 
+    fn label_font(&self, row: &Row) -> &Font {
+        if row.default_item {
+            &self.default_caption
+        } else {
+            &self.caption
+        }
+    }
+
     pub fn width(&self, rows: &[Row]) -> AppResult<i32> {
         let dib = Dib::new(1, 1)?;
-        unsafe { SelectObject(dib.dc, self.caption.0.into()) };
         let mut largest = 0;
         for row in rows {
+            unsafe { SelectObject(dib.dc, self.label_font(row).0.into()) };
             let caption = width(dib.dc, &row.caption().0)?;
+            unsafe { SelectObject(dib.dc, self.caption.0.into()) };
             let shortcut = width(dib.dc, row.parts().1)?;
-            let extra_check = row.checked && !row.bitmap.is_invalid();
+            let extra_check = row.checked && (!row.bitmap.is_invalid() || !row.icon.is_empty());
             largest = largest.max(self.scale.row_width(caption, shortcut, extra_check));
         }
         Ok(largest)
@@ -311,7 +323,7 @@ impl Skin {
                 fill(dc, c.line, start, y, w - scale.px(11), y + 1, 0);
                 continue;
             }
-            let hot = layout.selected == Some(i);
+            let hot = layout.selected == Some(i) && row.enabled();
             if hot {
                 self.highlight(dc, w, top, bottom)?;
             }
@@ -331,18 +343,12 @@ impl Skin {
                 bottom,
             };
             let slot = rect(scale.px(9), scale.px(34));
-            let bitmap = self.bitmap(dc, slot, row);
-            if !bitmap {
-                let icon = if row.checked { "\u{e73e}" } else { &row.icon };
-                let color = if self.radius != 0 && hot && row.enabled() {
-                    c.accent
-                } else {
-                    ink(self.face.icon)
-                };
-                text(dc, slot, &self.glyph, color, icon, DT_CENTER);
-            }
             let (label, shortcut) = row.parts();
-            let mut right = w - scale.end();
+            let mut right = if row.submenu() {
+                w - scale.end()
+            } else {
+                w - scale.px(14)
+            };
             if row.submenu() {
                 text(
                     dc,
@@ -353,17 +359,53 @@ impl Skin {
                     DT_CENTER,
                 );
             }
-            if !shortcut.is_empty() {
-                let end = if row.submenu() {
-                    right
+            // Keep a status beside the shortcut when an icon occupies the gutter.
+            // On a narrow work area the status takes priority over the icon.
+            let shortcut_width = if shortcut.is_empty() {
+                0
+            } else {
+                unsafe { SelectObject(dc, self.caption.0.into()) };
+                width(dc, shortcut)?
+            };
+            let min_key_start = scale.title() + scale.px(54);
+            let compact = row.checked && right - scale.check_gap() - shortcut_width < min_key_start;
+            let bitmap = !compact && self.bitmap(dc, slot, row);
+            if !compact && !bitmap {
+                text(
+                    dc,
+                    slot,
+                    &self.glyph,
+                    ink(self.face.icon),
+                    &row.icon,
+                    DT_CENTER,
+                );
+            }
+            if row.checked {
+                let mark = if !compact && (bitmap || !row.icon.is_empty()) {
+                    let mark = rect(right - scale.px(20), right);
+                    right -= scale.check_gap();
+                    mark
                 } else {
-                    w - scale.px(14)
+                    slot
                 };
-                unsafe {
-                    SelectObject(dc, self.caption.0.into());
+                let color = ink(self.face.icon);
+                if row.radio {
+                    let x = (mark.left + mark.right) / 2;
+                    let y = (top + bottom) / 2;
+                    let r = scale.px(4);
+                    unsafe {
+                        SetDCBrushColor(dc, rgb(color));
+                        let _ = Ellipse(dc, x - r, y - r, x + r + 1, y + r + 1);
+                    }
+                } else {
+                    text(dc, mark, &self.glyph, color, "\u{e73e}", DT_CENTER);
                 }
-                let start =
-                    (end - width(dc, shortcut)?).max((scale.title() + scale.px(64)).min(w / 2));
+            }
+            if !shortcut.is_empty() {
+                let end = right;
+                // Preserve a complete key chord before giving more width to
+                // an already ellipsized label. Keep at least a short caption.
+                let start = (end - shortcut_width).max(min_key_start);
                 text(
                     dc,
                     rect(start, end),
@@ -372,23 +414,14 @@ impl Skin {
                     shortcut,
                     DT_RIGHT | DT_NOPREFIX,
                 );
-                right = start - scale.px(8);
-            }
-            if bitmap && row.checked {
-                text(
-                    dc,
-                    rect(right - scale.px(20), right),
-                    &self.glyph,
-                    ink(self.face.icon),
-                    "\u{e73e}",
-                    DT_CENTER,
-                );
-                right -= scale.check_gap();
+                if start < end {
+                    right = start - scale.px(8);
+                }
             }
             text(
                 dc,
                 rect(scale.title(), right),
-                &self.caption,
+                self.label_font(row),
                 ink(c.ink),
                 label,
                 DT_LEFT,

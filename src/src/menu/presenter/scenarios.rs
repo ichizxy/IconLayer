@@ -73,6 +73,8 @@ fn sample() -> Vec<Row> {
         },
         Row {
             checked: true,
+            radio: true,
+            icon: String::new(),
             ..item("按名称(&N)", 2)
         },
         Row::default(),
@@ -147,7 +149,8 @@ fn corners(owner: HWND, rows: &[Row], dir: &Path, layout: &Layout) -> AppResult<
             ensure!(unsafe { reader.accChildCount() }.is_err());
             ensure!(unsafe { GetFocus() } == owner && unsafe { GetCapture() }.is_invalid());
             println!(
-                r#"{{"check":"popup_edge","scope":"physical","monitor":{i},"side":"{side}","levels":3,"msaa_disconnect":true,"commands":0,"status":"pass"}}"#
+                r#"{{"check":"popup_edge","scope":"physical","monitor":{i},"dpi":{},"work":[{},{},{},{}],"side":"{side}","levels":3,"msaa_disconnect":true,"commands":0,"status":"pass"}}"#,
+                monitor.dpi, work.left, work.top, work.right, work.bottom
             );
         }
     }
@@ -482,6 +485,7 @@ fn dynamic(owner: HWND, at: POINT, dir: &Path) -> AppResult<()> {
     let rows = [
         Row {
             bitmap: icon.unselect(),
+            default_item: true,
             accelerator: "Enter",
             ..item("打开(&O)\tEnter", 1)
         },
@@ -509,6 +513,7 @@ fn dynamic(owner: HWND, at: POINT, dir: &Path) -> AppResult<()> {
     for style in Style::painted() {
         let name = style.0.id();
         let calls = Cell::new(0);
+        let first_send = Cell::new(true);
         let load = |id| {
             calls.set(calls.get() + 1);
             Ok(match id {
@@ -516,16 +521,24 @@ fn dynamic(owner: HWND, at: POINT, dir: &Path) -> AppResult<()> {
                     Row {
                         checked: true,
                         bitmap: rows[0].bitmap,
-                        ..item("默认应用(&D)", 10)
+                        ..item("默认应用(&D)\tCtrl+D", 10)
                     },
                     lazy("其他应用(&T)", 9),
                 ],
-                8 => vec![],
+                8 if first_send.replace(false) => vec![],
+                8 => vec![item("目标目录", 12)],
                 9 => vec![item("A && B(&B)", 11)],
                 _ => return Err("意外加载菜单".into()),
             })
         };
-        let mut m = Session::open(owner, at, &rows, style)?.with_loader(&load);
+        let closed = std::cell::RefCell::new(Vec::new());
+        let close = |key| {
+            closed.borrow_mut().push(key);
+            Ok(())
+        };
+        let mut m = Session::open(owner, at, &rows, style)?
+            .with_loader(&load)
+            .with_close(&close);
         let point = center(m.stack[0].panel.layout.item(1));
         ensure!(m.pointer(0, WM_MOUSEMOVE, point)? == Continue(()));
         ensure!(calls.get() == 0);
@@ -536,26 +549,46 @@ fn dynamic(owner: HWND, at: POINT, dir: &Path) -> AppResult<()> {
         for key in [VK_LEFT, VK_RIGHT, VK_DOWN] {
             ensure!(m.press_key(&|| true, key)? == Continue(()));
         }
-        ensure!(calls.get() == 1 && m.stack[1].panel.layout.selected == Some(1));
+        ensure!(calls.get() == 2 && m.stack[1].panel.layout.selected == Some(1));
         capture(&m, &dir.join(format!("lazy-{name}.2.png")))?;
         let point = center(m.stack[1].panel.layout.item(1));
         for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
             ensure!(m.pointer(1, msg, point)? == Continue(()));
         }
-        ensure!(calls.get() == 2 && m.stack.len() == 3);
+        ensure!(calls.get() == 3 && m.stack.len() == 3);
+        ensure!(*closed.borrow() == [7]);
         inspect(&m.stack[1], true)?;
         inspect(&m.stack[2], false)?;
-        for key in [VK_ESCAPE, VK_ESCAPE, VK_N] {
+        for key in [VK_ESCAPE, VK_ESCAPE] {
             ensure!(m.press_key(&|| true, key)? == Continue(()));
         }
-        ensure!(calls.get() == 3 && m.stack.len() == 1);
-        ensure!(!m.stack[0].panel.rows[2].enabled());
+        let mut send = center(m.stack[0].panel.layout.item(2));
+        for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            ensure!(m.pointer(0, msg, send)? == Continue(()));
+        }
+        send.x += 1;
+        ensure!(m.pointer(0, WM_MOUSEMOVE, send)? == Continue(()));
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            ensure!(m.step(&|| true)?.1 == Continue(()));
+        }
+        ensure!(calls.get() == 4 && m.stack.len() == 1);
+        ensure!(*closed.borrow() == [7, 9, 7, 8]);
+        ensure!(m.stack[0].panel.rows[2].enabled());
+        ensure!(m.stack[0].panel.layout.selected == Some(2));
         let reader = inspect(&m.stack[0], false)?;
+        ensure!(m.press_key(&|| true, VK_N)? == Continue(()));
+        ensure!(calls.get() == 5 && m.stack.len() == 2);
+        ensure!(m.stack[1].panel.rows[0].command == Some(12));
+        inspect(&m.stack[1], false)?;
+        ensure!(m.press_key(&|| true, VK_ESCAPE)? == Continue(()));
+        ensure!(m.stack[0].panel.layout.selected == Some(2));
         unsafe { reader.accDoDefaultAction(&2.into()) }.map_err(error)?;
         settle(&mut m, 2)?;
         ensure!(m.press_key(&|| true, VK_T)? == Continue(()));
         ensure!(m.press_key(&|| true, VK_B)? == Break(Some(11)));
-        ensure!(calls.get() == 3);
+        ensure!(calls.get() == 7);
+        ensure!(*closed.borrow() == [7, 9, 7, 8, 8]);
     }
     let mut m = Session::open(owner, at, &rows, Style(Mode::Custom))?
         .with_loader(&|_| Err("加载菜单失败".into()));
@@ -571,7 +604,7 @@ fn dynamic(owner: HWND, at: POINT, dir: &Path) -> AppResult<()> {
     ensure!(m.stack.len() == 1 && !valid.get());
     let styles = Style::painted().count();
     println!(
-        r#"{{"check":"popup_lazy","scope":"owned_hwnd","depth":3,"styles":{styles},"hover":true,"msaa_action":true,"empty_disabled":true,"cached":true,"stale_cancel":true,"commands":0,"status":"pass"}}"#
+        r#"{{"check":"popup_lazy","scope":"owned_hwnd","depth":3,"styles":{styles},"hover":true,"msaa_action":true,"empty_retry":true,"cached":false,"reloaded":true,"stale_cancel":true,"commands":0,"status":"pass"}}"#
     );
     Ok(())
 }
@@ -783,6 +816,28 @@ fn private_menu_themes() -> AppResult<()> {
             y: m.work.top + 50,
         };
         let rows = sample();
+        simulated(&rows)?;
+        let scale = Scale { dpi: m.dpi };
+        let compact = Rect {
+            right: at.x + scale.px(208),
+            bottom: at.y + scale.px(150),
+            left: at.x,
+            top: at.y,
+        };
+        let mut crowded = rows.clone();
+        crowded.push(Row {
+            checked: true,
+            default_item: true,
+            ..item("显示所有文件扩展名(&E)\tCtrl+Shift+E", 5)
+        });
+        {
+            let skin = Skin::new(scale, Style(Mode::Custom), false, false)?;
+            let mut menu = Session::create(owner, at, &crowded, skin, compact)?;
+            ensure!(menu.press_key(&|| true, VK_END)? == Continue(()));
+            let page = &menu.stack[0].panel.layout;
+            ensure!(page.selected == Some(6) && page.bounds(6) == Some(page.item(6)));
+            capture(&menu, &dir.join("compact.png"))?;
+        }
         let prefs = settings::Session::fixture(dir.clone());
         for mode in Mode::ALL {
             let name = mode.id();
@@ -829,7 +884,13 @@ fn private_menu_themes() -> AppResult<()> {
 #[test]
 #[ignore = "generated menus on a private non-input desktop, requires two monitors"]
 fn private_presenter() -> AppResult<()> {
-    use windows::{Win32::System::Com::CoCreateGuid, core::w};
+    use windows::{
+        Win32::{
+            System::Com::CoCreateGuid,
+            UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+        },
+        core::w,
+    };
     crate::fixture::project_target()?;
     crate::check::menus::private(|| {
         ensure!(crate::check::isolated());
@@ -842,6 +903,11 @@ fn private_presenter() -> AppResult<()> {
         std::fs::create_dir(&out).map_err(|e| e.to_string())?;
         println!("private_presenter_dir={}", out.display());
         let owner = unsafe {
+            // This isolated STA otherwise sees a virtual 96 DPI desktop.
+            ensure!(
+                !SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                    .is_invalid()
+            );
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 w!("STATIC"),

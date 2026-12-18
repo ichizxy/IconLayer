@@ -11,6 +11,10 @@ struct Route {
     png: PathBuf,
     start: Instant,
     finished: Cell<bool>,
+    escape: bool,
+    reopen: Cell<bool>,
+    root: Cell<HMENU>,
+    root_window: Cell<HWND>,
     failure: RefCell<Option<String>>,
 }
 thread_local! {
@@ -42,9 +46,18 @@ impl Route {
             .map_err(error)
         };
         let png = self.png.with_extension(format!("{}.png", depth + 1));
+        if depth == 0 && self.reopen.get() {
+            self.root.set(menu);
+            self.root_window.set(hwnd);
+        } else if depth == 0 && !self.root.get().is_invalid() && self.root_window.get() != hwnd {
+            return Err("折叠后原生根窗口已改变".into());
+        }
         let Some(&pos) = self.positions.get(depth) else {
             capture(hwnd, &png)?;
             self.finished.set(true);
+            if self.escape {
+                return key(VK_ESCAPE);
+            }
             return unsafe { EndMenu() }.map_err(error);
         };
         // GetMenuState packs a popup's child count into the high byte,
@@ -61,6 +74,12 @@ impl Route {
         }
         if !item.fState.contains(MFS_HILITE) {
             return key(VK_DOWN);
+        }
+        if depth == 1 && self.reopen.replace(false) {
+            capture(hwnd, &self.png.with_extension("first.png"))?;
+            self.depth.set(0);
+            self.menu.set(self.root.get());
+            return key(VK_LEFT);
         }
         capture(hwnd, &png)?;
         let child = item.hSubMenu;
@@ -98,8 +117,23 @@ pub(in crate::menu) fn drive<T>(
     png: &Path,
     show: impl FnOnce() -> AppResult<T>,
 ) -> AppResult<T> {
+    drive_popup(owner, positions, png, false, false, show)
+}
+
+pub(super) fn drive_popup<T>(
+    owner: HWND,
+    positions: &[usize],
+    png: &Path,
+    escape: bool,
+    reopen: bool,
+    show: impl FnOnce() -> AppResult<T>,
+) -> AppResult<T> {
     assert!(crate::check::isolated());
     let test = Rc::new(Route {
+        reopen: Cell::new(reopen),
+        root: Cell::default(),
+        root_window: Cell::default(),
+        escape,
         owner,
         positions: positions.to_vec(),
         png: png.into(),

@@ -98,7 +98,8 @@ fn folders_keep_proofs_on_original_slots_and_ancestors() -> AppResult<()> {
         let policy = policy(&req)?;
         let session = Session::new(false, false);
         let (mut shell, counts) = menu()?;
-        shell.count = 8;
+        shell.count = 13;
+        branch_verb(shell.popup.0, 1, 13)?;
         unsafe {
             AppendMenuW(shell.popup.0, MF_STRING, 7, w!("数字扩展")).map_err(error)?;
             AppendMenuW(shell.popup.0, MF_STRING, 8, w!("其他")).map_err(error)?;
@@ -106,8 +107,12 @@ fn folders_keep_proofs_on_original_slots_and_ancestors() -> AppResult<()> {
         let scope = visibility::scope(req.items);
         let identities =
             visibility::identify(scope, &visibility::Path::default(), &entries(&shell)?);
-        let key = |i: usize| identities[i].as_ref().unwrap().key.as_str();
-        let roots: Vec<_> = identities.iter().flatten().map(|e| e.key.clone()).collect();
+        let key = |i: usize| identities[i].as_ref().unwrap().key.trim_start_matches('~');
+        let roots: Vec<_> = identities
+            .iter()
+            .flatten()
+            .map(|e| e.key.trim_start_matches('~').to_owned())
+            .collect();
         let mut prefs = session.current();
         prefs.menu_organization = true;
         let tools = prefs.create_folder(scope, &roots, None, "A & B")?;
@@ -121,17 +126,19 @@ fn folders_keep_proofs_on_original_slots_and_ancestors() -> AppResult<()> {
             let mut list = Catalog::new(&req, &shell, &policy)?;
             let parent = &list.rows[0];
             assert!(parent.folder && parent.label == "A && B");
-            let repeated = parent.children[0].command.unwrap();
-            let archive = parent.children[1].children[0].lazy.unwrap();
-            let search = parent.children[2].command.unwrap();
+            // An old ordinal rule cannot move either anonymous sibling.
+            assert_eq!(parent.children.len(), 2);
+            let archive = parent.children[0].children[0].lazy.unwrap();
+            let search = parent.children[1].command.unwrap();
             assert_eq!(counts.branch.get(), 0);
-            let other = list
+            let anonymous = list
                 .rows
                 .iter()
-                .find(|r| r.label == "数字扩展")
-                .unwrap()
-                .command
-                .unwrap();
+                .filter(|r| r.label == "数字扩展")
+                .map(|r| r.command.unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(anonymous.len(), 2);
+            let (other, repeated) = (anonymous[0], anonymous[1]);
             for (id, offset) in [(repeated, 6), (other, 0), (search, 1)] {
                 assert_eq!(
                     list.resolve(&shell, id)?,
@@ -183,6 +190,18 @@ fn fresh(req: &Request<'_>) -> AppResult<Native> {
     )
 }
 
+// The installed Huorong commands have no verb. Use two distinct fixture
+// verbs for the editable pair; exercise the installed pair separately.
+fn editable_pair() -> AppResult<(Native, Rc<Counts>)> {
+    let (mut shell, counts) = menu()?;
+    shell.count = 13;
+    unsafe {
+        AppendMenuW(shell.popup.0, MF_STRING, 3, w!("火绒测试解压")).map_err(error)?;
+        AppendMenuW(shell.popup.0, MF_STRING, 13, w!("火绒测试工具")).map_err(error)?;
+    }
+    Ok((shell, counts))
+}
+
 #[test]
 #[ignore = "requires Huorong and 7-Zip; non-input desktop, generated folder, no invocation"]
 fn private_organized_extensions() -> AppResult<()> {
@@ -199,17 +218,31 @@ fn private_organized_extensions() -> AppResult<()> {
         .into_iter()
         .flatten()
         .collect();
-        let roots: Vec<_> = labels.iter().map(|e| e.key.clone()).collect();
+        let mut roots: Vec<_> = labels
+            .iter()
+            .filter(|e| e.persistent())
+            .map(|e| e.key.clone())
+            .collect();
         let huorong: Vec<_> = labels.iter().filter(|e| e.label.contains("火绒")).collect();
         println!("fixture={} real_huorong={}", out.display(), huorong.len());
         assert_eq!(huorong.len(), 2);
+        assert!(huorong.iter().all(|e| !e.persistent()));
         let zip = labels
             .iter()
             .find(|e| e.label.to_ascii_lowercase().contains("7-zip"))
             .ok_or("缺少 7-Zip")?;
         let mut grouped = settings::Preferences::default();
         grouped.menu_organization = true;
-        assert!(grouped.auto_group(scope, &labels)? > 0);
+        let (pair, _) = editable_pair()?;
+        let pair: Vec<_> =
+            visibility::identify(scope, &visibility::Path::root(req.items), &entries(&pair)?)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.label.contains("火绒"))
+                .collect();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(grouped.auto_group(scope, &pair)?, 1);
+        roots.extend(pair.iter().map(|e| e.key.clone()));
         let tree = grouped.tree(scope, &roots);
         let id = tree
             .iter()
@@ -223,12 +256,22 @@ fn private_organized_extensions() -> AppResult<()> {
             })
             .ok_or("未收纳火绒")?;
         let mut one = grouped.clone();
-        one.hidden.insert((scope, huorong[0].key.clone()));
+        one.hidden.insert((scope, pair[0].key.clone()));
         let mut hidden = grouped.clone();
         hidden.hidden.insert((scope, id.clone()));
         let mut restored = hidden.clone();
         restored.dissolve_folder(scope, &id)?;
         let mut nested = grouped.clone();
+        for entry in huorong.into_iter().chain([labels
+            .iter()
+            .find(|e| e.label.to_ascii_lowercase().contains("everything"))
+            .ok_or("缺少 Everything")?])
+        {
+            nested.hidden.insert((
+                scope,
+                entry.key.strip_prefix('~').ok_or("应为临时标识")?.into(),
+            ));
+        }
         let tools = nested.create_folder(scope, &roots, None, "常用")?;
         nested.move_node(scope, &roots, &tools, None, Some(&id))?;
         nested.move_node(scope, &roots, &zip.key, Some(&tools), None)?;
@@ -325,6 +368,26 @@ fn expected_path(
             expected = Some(Choice::System);
         }
         "archive" => {
+            let originals = entries(shell)?;
+            for (tag, count) in [("火绒", 2), ("everything", 1)] {
+                let matching: Vec<_> = rows
+                    .iter()
+                    .filter(|r| r.label.to_ascii_lowercase().contains(tag))
+                    .collect();
+                assert_eq!(matching.len(), count);
+                for row in matching {
+                    assert!(row.enabled());
+                    let Choice::Native { offset, .. } =
+                        catalog.resolve(shell, row.command.unwrap())?
+                    else {
+                        return Err(format!("{tag} 未映射为当前系统命令"));
+                    };
+                    files::guard(shell, offset, policy)?;
+                    let source = originals.iter().find(|e| e.offset == Some(offset)).unwrap();
+                    assert!(row.label.starts_with(&source.name));
+                    assert_eq!(row.bitmap, source.bitmap);
+                }
+            }
             let i = rows
                 .iter()
                 .position(|r| r.folder && r.label == "常用")
@@ -344,7 +407,12 @@ fn inspect(req: &Request<'_>, out: &Path, case: &str, policy: &files::Policy) ->
     if case == "witness" {
         return dispatch_copy_to_spy(req, out, &name);
     }
-    let shell = fresh(req)?;
+    let (shell, counts) = if case == "archive" {
+        (fresh(req)?, None)
+    } else {
+        let (shell, counts) = editable_pair()?;
+        (shell, Some(counts))
+    };
     let mut catalog = Catalog::new(req, &shell, policy)?;
     let rows = std::mem::take(&mut catalog.rows);
     let (path, expected) = expected_path(&rows, case, &catalog, &shell, policy)?;
@@ -383,6 +451,9 @@ fn inspect(req: &Request<'_>, out: &Path, case: &str, policy: &files::Policy) ->
     assert_eq!(verified > 0, case == "archive");
     drop(catalog);
     drop(shell);
+    if let Some(counts) = counts {
+        assert_eq!(counts.calls.get(), 0);
+    }
     if resolved == Some(Choice::System) {
         let complete = fresh(req)?;
         probe::exercise(

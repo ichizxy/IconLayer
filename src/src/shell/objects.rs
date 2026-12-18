@@ -1,5 +1,7 @@
 //! Bind every operation to a fresh Shell identity. Absolute PIDLs own their
 //! storage; relative children returned by SHBindToParent borrow those PIDLs.
+mod results;
+
 use crate::AppResult;
 use std::{
     ffi::{OsStr, OsString},
@@ -92,14 +94,12 @@ fn selection<T: Interface>(items: &[OsString], owner: HWND) -> AppResult<T> {
         }
         // Desktop selections can span Public, user and virtual folders. Never
         // hand children from another parent to the first IShellFolder.
+        if T::IID == IContextMenu::IID {
+            return results::menu(&ids, owner);
+        }
         let absolute: Vec<_> = ids.iter().map(Pidl::ptr).collect();
         let array = SHCreateShellItemArrayFromIDLists(&absolute).map_err(error)?;
-        let handler = if T::IID == IDataObject::IID {
-            &BHID_DataObject
-        } else {
-            &BHID_SFUIObject
-        };
-        array.BindToHandler(None, handler).map_err(error)
+        array.BindToHandler(None, &BHID_DataObject).map_err(error)
     }
 }
 

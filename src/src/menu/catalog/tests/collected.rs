@@ -15,6 +15,7 @@ fn learn(
     let roots = top
         .iter()
         .flatten()
+        .filter(|e| e.persistent())
         .map(|e| e.key.clone())
         .collect::<Vec<_>>();
     let mut path = path.child(archive);
@@ -40,7 +41,8 @@ fn learn(
 
 fn sample() -> AppResult<(Native, Rc<Counts>, HMENU)> {
     let (mut shell, counts) = menu()?;
-    shell.count = 10;
+    shell.count = 15;
+    branch_verb(shell.popup.0, 1, 13)?;
     let archive = unsafe { GetSubMenu(shell.popup.0, 1) };
     Ok((shell, counts, archive))
 }
@@ -159,6 +161,7 @@ fn hidden_ancestors_do_not_own_a_moved_leaf() -> AppResult<()> {
                 let child = unsafe { CreatePopupMenu() }.map_err(error)?;
                 unsafe {
                     AppendMenuW(archive, MF_POPUP, child.0 as _, w!("更多")).map_err(error)?;
+                    branch_verb(archive, 0, 14)?;
                     AppendMenuW(child, MF_STRING, 3, w!("解压")).map_err(error)?;
                     AppendMenuW(child, MF_STRING, 5, w!("其他格式")).map_err(error)?;
                 }
@@ -266,6 +269,7 @@ fn nested_leaf_refuses_missing_ambiguous_disabled_or_changed_routes() -> AppResu
             let child = unsafe { CreatePopupMenu() }.map_err(error)?;
             unsafe {
                 AppendMenuW(archive, MF_POPUP, child.0 as _, w!("更多")).map_err(error)?;
+                branch_verb(archive, 0, 14)?;
                 AppendMenuW(child, MF_STRING, 3, w!("解压")).map_err(error)?;
                 AppendMenuW(child, MF_STRING, 5, w!("解压")).map_err(error)?;
             }
@@ -276,6 +280,7 @@ fn nested_leaf_refuses_missing_ambiguous_disabled_or_changed_routes() -> AppResu
                     "provider" => {
                         let second = CreatePopupMenu().map_err(error)?;
                         AppendMenuW(archive, MF_POPUP, second.0 as _, w!("更多")).map_err(error)?;
+                        branch_verb(archive, 1, 15)?;
                     }
                     "ambiguous" => AppendMenuW(child, MF_DISABLED, 6, w!("别名")).map_err(error)?,
                     "disabled" => {
@@ -346,6 +351,141 @@ fn nested_leaf_refuses_missing_ambiguous_disabled_or_changed_routes() -> AppResu
             assert_eq!((counts.branch.get(), counts.calls.get()), (1, 0));
             println!("nested: {case} ok");
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn live_collected_command_follows_unique_provider_not_old_positions() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let item = Bound::item("mock".into(), None);
+        let req = request(&item);
+        let policy = files::Policy::shell(Arrangement::default());
+        let (shell, counts, child) = sample()?;
+        unsafe {
+            AppendMenuW(child, MF_STRING, 3, w!("解压")).map_err(error)?;
+            AppendMenuW(child, MF_STRING, 5, w!("其他")).map_err(error)?;
+        }
+        let (prefs, _, _) = learn(&req, &shell, child)?;
+        let session = Session::new(false, false);
+        session.commit(prefs)?;
+        session.in_menu(|| -> AppResult<()> {
+            let mut list = Catalog::session(&req, &shell, &policy)?;
+            let index = list.rows.iter().find(|r| r.folder).unwrap().lazy.unwrap();
+            let rows = list.load(index, &req, &shell, &policy)?;
+            let id = rows[0].command.unwrap();
+            unsafe {
+                InsertMenuW(shell.popup.0, 0, MF_BYPOSITION, 7, w!("新增")).map_err(error)?;
+                RemoveMenu(child, 3, MF_BYCOMMAND).map_err(error)?;
+                assert!(list.resolve(&shell, id).is_err());
+                AppendMenuW(child, MF_STRING, 3, w!("更名")).map_err(error)?;
+                assert!(list.resolve(&shell, id).is_ok());
+                AppendMenuW(child, MF_DISABLED, 6, w!("同动词")).map_err(error)?;
+                assert!(list.resolve(&shell, id).is_err());
+                RemoveMenu(child, 6, MF_BYCOMMAND).map_err(error)?;
+            }
+            let original::Pick::Shell(selected) = list.finish(&shell, id)? else {
+                panic!()
+            };
+            assert_eq!(selected.offset, 2);
+            assert_eq!(counts.calls.get(), 0);
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn lazy_radio_state_and_callback_bitmap_rechecked_on_reopen() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let item = Bound::item("mock".into(), None);
+        let req = request(&item);
+        let policy = files::Policy::shell(Arrangement::default());
+        let (shell, counts, child) = sample()?;
+        let mut list = Catalog::session(&req, &shell, &policy)?;
+        let index = list.rows.iter().find_map(|r| r.lazy).unwrap();
+        assert_eq!(counts.branch.get(), 0);
+        let first = list.load(index, &req, &shell, &policy)?;
+        assert!(first[0].checked && !first[0].radio);
+        let stale = first[0].command.unwrap();
+        list.close(index)?;
+        let radio = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as _,
+            fMask: MIIM_FTYPE | MIIM_STATE,
+            fType: MFT_RADIOCHECK,
+            fState: MFS_CHECKED | MFS_DEFAULT,
+            ..Default::default()
+        };
+        let callback = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as _,
+            fMask: MIIM_BITMAP,
+            hbmpItem: HBMMENU_CALLBACK,
+            ..Default::default()
+        };
+        unsafe {
+            SetMenuItemInfoW(child, 0, true, &radio).map_err(error)?;
+            SetMenuItemInfoW(child, 1, true, &callback).map_err(error)?;
+        }
+        let second = list.load(index, &req, &shell, &policy)?;
+        assert_eq!(second.len(), 1);
+        assert!(second[0].radio && second[0].checked && second[0].default_item);
+        assert!(list.resolve(&shell, stale).is_err());
+        let id = second[0].command.unwrap();
+        assert!(matches!(list.finish(&shell, id)?, original::Pick::Shell(_)));
+        assert_eq!(
+            (counts.root.get(), counts.branch.get(), counts.closed.get()),
+            (1, 2, 3)
+        );
+        assert_eq!(counts.calls.get(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn live_special_and_duplicate_slots_never_navigate_implicitly() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let item = Bound::item("mock".into(), None);
+        let req = request(&item);
+        let policy = files::Policy::shell(Arrangement::default());
+        let (shell, counts, child) = sample()?;
+        unsafe {
+            AppendMenuW(shell.popup.0, MF_STRING, 1, w!("重复")).map_err(error)?;
+            AppendMenuW(shell.popup.0, MF_STRING, 80, w!("越界")).map_err(error)?;
+            AppendMenuW(child, MF_OWNERDRAW, 5, None).map_err(error)?;
+        }
+        let mut list = Catalog::session(&req, &shell, &policy)?;
+        let index = list.rows.iter().find_map(|r| r.lazy).unwrap();
+        let rows = list.load(index, &req, &shell, &policy)?;
+        assert!(rows.is_empty());
+        assert!(
+            !list
+                .rows
+                .iter()
+                .any(|row| matches!(row.label.as_str(), "重复" | "越界"))
+        );
+        assert_eq!(
+            list.choices
+                .iter()
+                .filter(|&&c| c == Choice::System)
+                .count(),
+            1
+        );
+        assert!(
+            list.choices
+                .iter()
+                .any(|c| matches!(c, Choice::Native { offset: 1, .. }))
+        );
+        let id = list
+            .rows
+            .iter()
+            .find(|r| r.label.starts_with("完整原生菜单"))
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(matches!(
+            list.finish(&shell, id)?,
+            original::Pick::Host(Choice::System)
+        ));
+        assert_eq!(counts.calls.get(), 0);
         Ok(())
     })
 }

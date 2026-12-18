@@ -5,6 +5,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 mod refresh;
 
 unsafe extern "system" fn owner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_MENUSELECT {
+        refresh::observe(w, l);
+    }
     forward(hwnd, msg, w, l).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, w, l) })
 }
 
@@ -527,7 +530,7 @@ fn check(req: &mut Request<'_>, out: &std::path::Path) -> AppResult<()> {
     let entries = entries(&shell)?;
     let descriptions = visibility::identify(
         visibility::scope(req.items),
-        &visibility::Path::default(),
+        &visibility::Path::root(req.items),
         &entries,
     );
     let everything = descriptions
@@ -547,8 +550,15 @@ fn check(req: &mut Request<'_>, out: &std::path::Path) -> AppResult<()> {
     let mut prefs = session.current();
     prefs.menu_organization = true;
     if let Some(entry) = everything {
-        prefs.hidden.insert((entry.scope, entry.key.clone()));
+        prefs
+            .hidden
+            .insert((entry.scope, entry.key.trim_start_matches('~').into()));
     }
+    // Keep a real, persistent hide/restore witness when Everything is fixed.
+    let zip = archive
+        .filter(|e| e.persistent())
+        .ok_or("缺少可隐藏的 7-Zip")?;
+    prefs.hidden.insert((zip.scope, zip.key.clone()));
     let mut nested = None;
     for (mode, style) in styles() {
         req.mode = mode;
@@ -613,11 +623,17 @@ fn check(req: &mut Request<'_>, out: &std::path::Path) -> AppResult<()> {
         req.mode = mode;
         let shell = fresh(req)?;
         let list = session.in_menu(|| Catalog::new(req, &shell, &policy))?;
+        assert_eq!(
+            list.rows
+                .iter()
+                .any(|r| r.label.to_lowercase().contains("everything")),
+            everything.is_some_and(|e| !e.persistent())
+        );
         assert!(
             !list
                 .rows
                 .iter()
-                .any(|r| r.label.to_lowercase().contains("everything"))
+                .any(|r| r.label.to_ascii_lowercase().contains("7-zip"))
         );
         assert!(list.rows.last().unwrap().label.starts_with("桌面管理"));
         let png = out.join(format!("{}-filtered.png", mode.name()));
@@ -641,7 +657,16 @@ fn check(req: &mut Request<'_>, out: &std::path::Path) -> AppResult<()> {
         let present = super::entries(&shell)?
             .iter()
             .any(|r| r.name.to_lowercase().contains("everything"));
-        assert_eq!(present, complete && everything.is_some());
+        assert_eq!(
+            present,
+            everything.is_some_and(|e| complete || !e.persistent())
+        );
+        assert_eq!(
+            super::entries(&shell)?
+                .iter()
+                .any(|r| r.name.to_ascii_lowercase().contains("7-zip")),
+            complete
+        );
         println!("case={name} everything={present} visible_archive_children={nested:?} invoked=0");
     }
     Ok(())

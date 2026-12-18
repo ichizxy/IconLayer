@@ -4,11 +4,13 @@ use super::*;
 pub(super) mod grouped;
 mod original;
 pub(crate) use original::untouched;
+mod session;
+pub(crate) use session::session_experiment;
 mod inspect;
 pub(crate) mod integration;
 mod source;
 use crate::pixels::Dib;
-pub(crate) use inspect::owner::owner_popup;
+pub(crate) use inspect::owner::{extension_popup, owner_popup};
 pub(crate) use source::compare;
 use std::{
     cell::Cell,

@@ -18,6 +18,7 @@ use windows::Win32::{
 };
 
 mod owners;
+pub(super) use owners::extension_pair;
 mod pair;
 mod rows;
 mod services;
@@ -194,6 +195,19 @@ fn drive(
     drop(p);
     verify!(!unsafe { IsWindow(Some(owner)) }.as_bool());
     pair.verify()
+}
+
+pub(super) fn measure_interfaces() -> AppResult<()> {
+    verify!(super::isolated());
+    let pair = Pair::new(Study::Source)?;
+    let p = pair.preview()?;
+    let host = Host::new(p.window.hwnd, &pair.root, &pair.paths)?;
+    host.settle()?;
+    drive(&pair, p, host, |p, host, _, ids| {
+        check_view(p, &pair, host, ids)?;
+        host.measure_interfaces(ids)?;
+        check_view(p, &pair, host, ids)
+    })
 }
 
 fn survey() -> AppResult<()> {

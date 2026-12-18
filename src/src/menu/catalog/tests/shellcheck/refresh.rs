@@ -4,28 +4,35 @@ use super::*;
 
 const TIMER: usize = 0x7aba;
 thread_local! {
-    static STATE: Cell<(HMENU,u32,u32)> = Cell::default();
+    static STATE: Cell<(u32,u32)> = Cell::default();
+    static HIGHLIGHT: Cell<Option<HMENU>> = Cell::default();
+}
+
+pub(super) fn observe(w: WPARAM, l: LPARAM) {
+    let flags = (w.0 >> 16) as u32;
+    let active = l.0 != 0
+        && w.0 as u32 & 0xffff == STATE.get().0
+        && flags & (MF_POPUP | MF_SEPARATOR | MF_DISABLED | MF_GRAYED).0 == 0;
+    HIGHLIGHT.set(active.then_some(HMENU(l.0 as _)));
 }
 
 unsafe extern "system" fn tick(hwnd: HWND, _: u32, _: usize, _: u32) {
     unsafe {
-        let (menu, id, ticks) = STATE.get();
-        STATE.set((menu, id, ticks + 1));
+        let (id, ticks) = STATE.get();
+        STATE.set((id, ticks + 1));
         if ticks > 30 {
             let _ = EndMenu();
             return;
         }
-        let Some(idx) = (0..GetMenuItemCount(Some(menu))).find(|&p| GetMenuItemID(menu, p) == id)
-        else {
-            let _ = EndMenu();
-            return;
-        };
-        let state = GetMenuState(menu, idx as _, MF_BYPOSITION);
-        if state == u32::MAX || state & (MF_DISABLED | MF_GRAYED).0 != 0 {
-            let _ = EndMenu();
-            return;
-        }
-        let key = if state & MFS_HILITE.0 != 0 {
+        let key = if let Some(menu) = HIGHLIGHT.get() {
+            let state = GetMenuState(menu, id, MF_BYCOMMAND);
+            if state == u32::MAX
+                || state & (MF_DISABLED | MF_GRAYED | MF_POPUP | MF_SEPARATOR).0 != 0
+                || state & MFS_HILITE.0 == 0
+            {
+                let _ = EndMenu();
+                return;
+            }
             VK_RETURN
         } else {
             VK_DOWN
@@ -70,11 +77,15 @@ fn private_refresh_sequence() -> AppResult<()> {
                         unsafe { GetModuleHandleW(w!("shell.dll")) }.is_ok()
                     );
                 }
-                STATE.set((menu, row.id, 0));
+                HIGHLIGHT.set(None);
+                STATE.set((row.id, 0));
+                let focus = unsafe { GetFocus() };
                 assert_ne!(unsafe { SetTimer(Some(hwnd), TIMER, 15, Some(tick)) }, 0);
                 let pick =
                     native.track_original(&req, Some(submenu), &|| dir.validate(), &mut report);
                 unsafe { KillTimer(Some(hwnd), TIMER) }.map_err(error)?;
+                assert_eq!(unsafe { GetFocus() }, focus);
+                assert!(unsafe { GetCapture() }.is_invalid());
                 let Some(original::Pick::Shell(selected)) = pick? else {
                     return Err(format!("round {round}: expected refresh"));
                 };

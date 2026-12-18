@@ -61,6 +61,39 @@ pub(super) fn inspect(popup: &Popup, expanded: bool) -> AppResult<IAccessible> {
             let selected = p.layout.selected == Some(i);
             ensure!((state & STATE_SYSTEM_UNAVAILABLE.0 == 0) == row.enabled());
             ensure!((state & STATE_SYSTEM_CHECKED != 0) == row.checked);
+            ensure!((state & STATE_SYSTEM_DEFAULT != 0) == row.default_item);
+            if row.radio {
+                ensure!(
+                    reader
+                        .get_accDescription(&child)
+                        .map_err(error)?
+                        .to_string()
+                        == "单选菜单项"
+                );
+            }
+            let shortcut = reader
+                .get_accKeyboardShortcut(&child)
+                .map_err(error)?
+                .to_string();
+            if !row.accelerator.is_empty() {
+                ensure!(shortcut == row.accelerator);
+            } else if let Some(key) = row.caption().1 {
+                ensure!(shortcut == format!("Alt+{key}"));
+            }
+            let action = reader
+                .get_accDefaultAction(&child)
+                .map_err(error)?
+                .to_string();
+            ensure!(
+                action
+                    == if !row.enabled() {
+                        ""
+                    } else if row.submenu() {
+                        "展开"
+                    } else {
+                        "执行"
+                    }
+            );
             ensure!((state & STATE_SYSTEM_SELECTED != 0) == selected);
             ensure!((state & STATE_SYSTEM_FOCUSED != 0) == (selected && !expanded));
             ensure!((state & STATE_SYSTEM_HASPOPUP != 0) == row.submenu());
@@ -83,10 +116,15 @@ pub(super) fn inspect(popup: &Popup, expanded: bool) -> AppResult<IAccessible> {
                 ensure!(state & STATE_SYSTEM_OFFSCREEN.0 != 0);
             }
         }
-        if let Some(i) = p.layout.selected
-            && !expanded
-        {
-            ensure!(number(reader.accFocus())? == (i + 1) as u32);
+        if let Some(i) = p.layout.selected {
+            ensure!(number(reader.accSelection())? == (i + 1) as u32);
+        }
+        if !expanded {
+            ensure!(number(reader.accFocus())? == p.layout.selected.map_or(0, |i| (i + 1) as u32));
+        } else {
+            ensure!(
+                reader.accFocus().map_err(error)?.vt() == windows::Win32::System::Variant::VT_EMPTY
+            );
         }
     }
     Ok(reader)
@@ -231,6 +269,41 @@ impl Session<'_> {
     }
 }
 
+/// Same popup, same loader: close the provider page when Left collapses it.
+pub(in crate::menu) fn exercise_reopen(
+    owner: HWND,
+    at: POINT,
+    rows: &[Row],
+    style: super::Style,
+    valid: &dyn Fn() -> bool,
+    png: &Path,
+    page: (&super::Loader<'_>, &dyn Fn(usize) -> AppResult<()>),
+) -> AppResult<Option<usize>> {
+    ensure!(crate::check::isolated() && valid());
+    let (load, close) = page;
+    let mut menu = Session::open(owner, at, rows, style)?
+        .with_loader(load)
+        .with_close(close);
+    let root = menu.stack[0].hwnd;
+    ensure!(menu.press_key(valid, VK_END)? == Continue(()));
+    capture(&menu, png)?;
+    for attempt in 0..2 {
+        ensure!(menu.press_key(valid, VK_RIGHT)? == Continue(()));
+        ensure!(menu.stack.len() == 2 && menu.stack[0].hwnd == root);
+        capture(&menu, &png.with_extension(format!("child-{attempt}.png")))?;
+        if attempt == 0 {
+            ensure!(menu.press_key(valid, VK_LEFT)? == Continue(()));
+            ensure!(menu.stack.len() == 1 && menu.stack[0].hwnd == root);
+        }
+    }
+    let Break(choice) = menu.press_key(valid, VK_RETURN)? else {
+        return Err("重新展开后未选择命令".into());
+    };
+    drop(menu);
+    ensure!(unsafe { GetFocus() } == owner && unsafe { GetCapture() }.is_invalid());
+    Ok(choice)
+}
+
 pub(super) fn drive(
     mut menu: Session,
     valid: &dyn Fn() -> bool,
@@ -313,4 +386,114 @@ pub(super) fn drive(
     drop(menu);
     ensure!(unsafe { GetFocus() } == owner && unsafe { GetCapture() }.is_invalid());
     Ok(choice)
+}
+
+#[test]
+#[ignore = "private non-input desktop, real MSAA and popup message pump"]
+fn private_input_access() -> AppResult<()> {
+    use super::Style;
+    use desktop_settings::Mode;
+    crate::fixture::project_target()?;
+    crate::settings::private_session(|owner| {
+        ensure!(crate::check::isolated());
+        unsafe {
+            let _ = ShowWindow(owner, SW_SHOWNORMAL);
+            if !IsWindowVisible(owner).as_bool() {
+                let _ = ShowWindow(owner, SW_SHOWNORMAL);
+            }
+            let _ = SetFocus(Some(owner));
+        }
+        let mut rows: Vec<_> = (0..160)
+            .map(|i| Row {
+                label: format!("项目 {i}(&A)"),
+                enabled: true,
+                command: Some(i),
+                ..Default::default()
+            })
+            .collect();
+        rows.push(Row {
+            label: "排序(&S)".into(),
+            enabled: true,
+            lazy: Some(77),
+            ..Default::default()
+        });
+        let loads = std::cell::Cell::new(0);
+        let closes = std::cell::Cell::new(0);
+        let load = |id| {
+            ensure!(id == 77);
+            loads.set(loads.get() + 1);
+            Ok(vec![Row {
+                label: "名称(&N)".into(),
+                enabled: true,
+                command: Some(200 + loads.get()),
+                radio: true,
+                checked: true,
+                default_item: true,
+                ..Default::default()
+            }])
+        };
+        let close = |id| {
+            ensure!(id == 77);
+            closes.set(closes.get() + 1);
+            Ok(())
+        };
+        let mut m = Session::open(owner, POINT { x: 30, y: 30 }, &rows, Style(Mode::Custom))?
+            .with_loader(&load)
+            .with_close(&close);
+        let root = inspect(&m.stack[0], false)?;
+        let center = |i| {
+            let r = m.stack[0].panel.layout.item(i);
+            Point {
+                x: (r.left + r.right) / 2,
+                y: (r.top + r.bottom) / 2,
+            }
+        };
+        let (a, b) = (center(0), center(1));
+        for (kind, at) in [
+            (WM_LBUTTONDOWN, a),
+            (WM_MOUSEMOVE, b),
+            (WM_MOUSEMOVE, a),
+            (WM_LBUTTONUP, a),
+        ] {
+            ensure!(m.pointer(0, kind, at)? == Continue(()));
+        }
+        for i in [1, 2] {
+            ensure!(m.press_key(&|| true, VK_A)? == Continue(()));
+            ensure!(m.stack[0].panel.layout.selected == Some(i));
+        }
+        unsafe { root.accSelect(SELFLAG_TAKEFOCUS as i32, &161.into()) }.map_err(error)?;
+        let pump = |m: &mut Session| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let (msg, flow) = m.step(&|| true)?;
+                if msg.is_some_and(|msg| msg.message == access::ACTION) {
+                    return Ok(flow);
+                }
+                ensure!(flow == Continue(()) && Instant::now() < deadline);
+            }
+        };
+        ensure!(pump(&mut m)? == Continue(()));
+        let location = m.stack[0].panel.layout.bounds(160);
+        ensure!(location.is_some());
+        for (n, key) in [(1, VK_ESCAPE), (2, VK_LEFT)] {
+            ensure!(m.press_key(&|| true, VK_RIGHT)? == Continue(()));
+            ensure!(m.stack.len() == 2 && loads.get() == n);
+            inspect(&m.stack[0], true)?;
+            let child = inspect(&m.stack[1], false)?;
+            ensure!(m.press_key(&|| true, key)? == Continue(()));
+            ensure!(m.stack.len() == 1 && closes.get() == n);
+            ensure!(m.stack[0].panel.layout.bounds(160) == location);
+            ensure!(number(unsafe { root.accFocus() })? == 161);
+            ensure!(unsafe { child.accDoDefaultAction(&1.into()) }.is_err());
+        }
+        unsafe { root.accDoDefaultAction(&161.into()) }.map_err(error)?;
+        ensure!(pump(&mut m)? == Continue(()) && m.stack.len() == 2);
+        let child = inspect(&m.stack[1], false)?;
+        unsafe { child.accDoDefaultAction(&1.into()) }.map_err(error)?;
+        ensure!(pump(&mut m)? == Break(Some(203)));
+        drop(m);
+        ensure!(unsafe { child.accDoDefaultAction(&1.into()) }.is_err());
+        ensure!(unsafe { GetFocus() } == owner && unsafe { GetCapture() }.is_invalid());
+        Ok(())
+    })
 }

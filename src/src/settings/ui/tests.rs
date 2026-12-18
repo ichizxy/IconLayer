@@ -407,7 +407,7 @@ fn with_owner(scenarios: fn(HWND) -> AppResult<()>) -> AppResult<()> {
 
 fn scenarios(owner: HWND) -> AppResult<()> {
     appearance_tree_search_scroll_and_commit(owner)?;
-    reopen_and_restore_across_scopes(owner)?;
+    reopen_and_restore_current_scope(owner)?;
     println!("mouse, Tab, Space, 101 rows, search, scope, reset, Save: ok");
     compact_work_area(owner)?;
     cancel_discards_the_draft(owner)?;
@@ -691,7 +691,7 @@ fn working_area_bounds() -> AppResult<()> {
             PLATE_TITLE,
             TREE,
             SEARCH,
-            NEW_FOLDER,
+            ADD_ITEM,
             GROUP,
             MOVE,
             MORE,
@@ -740,7 +740,7 @@ fn compact_work_area(owner: HWND) -> AppResult<()> {
     Ok(())
 }
 
-fn reopen_and_restore_across_scopes(owner: HWND) -> AppResult<()> {
+fn reopen_and_restore_current_scope(owner: HWND) -> AppResult<()> {
     let mut saved = Preferences {
         menu_organization: true,
         ..Default::default()
@@ -818,7 +818,7 @@ fn reopen_and_restore_across_scopes(owner: HWND) -> AppResult<()> {
     click(child(d.hwnd, RESET));
     click(child(d.hwnd, SAVE));
     assert_eq!(d.answer.get(), Some(true));
-    saved.hidden.clear();
+    saved.hidden.retain(|(s, _)| *s != MenuScope::Desktop);
     assert_eq!(d.run(owner)?, Some(saved));
     Ok(())
 }

@@ -70,21 +70,29 @@ impl Popup {
             if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                 return Err(error(windows::core::Error::from_thread()));
             }
-            CreateWindowExW(
-                ex,
-                name,
-                w!("右键菜单"),
-                WS_POPUP,
-                r.left,
-                r.top,
-                width,
-                height,
-                Some(owner),
-                None,
-                Some(class.hInstance),
-                None,
-            )
-            .map_err(error)?
+            let create = |flags| {
+                CreateWindowExW(
+                    flags,
+                    name,
+                    w!("右键菜单"),
+                    WS_POPUP,
+                    r.left,
+                    r.top,
+                    width,
+                    height,
+                    Some(owner),
+                    None,
+                    Some(class.hInstance),
+                    None,
+                )
+            };
+            match create(ex) {
+                Err(_) if ex.contains(WS_EX_LAYERED) => {
+                    ex &= !WS_EX_LAYERED;
+                    create(ex).map_err(error)?
+                }
+                result => result.map_err(error)?,
+            }
         };
         let mut tree = access::Tree::new(hwnd, &panel, title);
         tree.update(&panel, false);
@@ -98,14 +106,17 @@ impl Popup {
             hwnd,
             panel,
             view,
-            alpha: skin.alpha,
+            alpha: skin.alpha.filter(|_| ex.contains(WS_EX_LAYERED)),
         };
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*popup.view as *const View) as isize);
-            if let Some(alpha) = skin.alpha
+            if let Some(alpha) = popup.alpha
                 && SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA).is_err()
             {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED).0 as isize);
+                if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0 {
+                    return Err("无法切换到不透明菜单窗口".into());
+                }
                 popup.alpha = None;
             }
             if skin.radius > 0 {

@@ -80,6 +80,8 @@ fn native_tree_borrows_bitmaps_and_maps_only_enabled_leaves() -> AppResult<()> {
         assert_eq!(name, "复制(&C)\tCtrl+C");
         assert_eq!(item.hbmpItem, bitmap);
         assert!(item.fState.contains(MFS_CHECKED));
+        tree.active.extend([popup.0, child]);
+        tree.receipt = Some(tree.witness(child, item.wID)?);
         assert_eq!(tree.selected(item.wID)?, Some(0));
         assert!(read(child, 1)?.1.fType.contains(MFT_SEPARATOR));
         for pos in [2, 3] {
@@ -90,6 +92,7 @@ fn native_tree_borrows_bitmaps_and_maps_only_enabled_leaves() -> AppResult<()> {
         }
         let (name, item) = read(popup.0, 1)?;
         assert_eq!(name, "命令(&M)\tF6");
+        tree.receipt = Some(tree.witness(popup.0, item.wID)?);
         assert_eq!(tree.selected(item.wID)?, Some(usize::MAX));
         assert!(tree.pending.is_empty());
         assert_eq!(tree.selected(0)?, None);
@@ -122,6 +125,8 @@ fn only_opened_branch_loads_once_even_if_provider_pumps_messages() -> AppResult<
         let session = Session {
             owner,
             tree: RefCell::new(tree),
+            busy: Cell::default(),
+            close: &|_| Ok(()),
             load: &load,
         };
         let choice = session.track(|| {
@@ -135,7 +140,9 @@ fn only_opened_branch_loads_once_even_if_provider_pumps_messages() -> AppResult<
             let nested = unsafe { GetSubMenu(first, 0) };
             init(owner, nested);
             init(owner, nested);
-            read(nested, 0).unwrap().1.wID
+            let id = read(nested, 0).unwrap().1.wID;
+            selected(owner, WPARAM(id as _), LPARAM(nested.0 as _));
+            id
         })?;
         init(owner, other);
         assert_eq!(*calls.borrow(), [17, 42]);
@@ -155,6 +162,8 @@ fn loader_error_overrides_selection_and_rejects_late_callbacks() -> AppResult<()
         let session = Session {
             owner,
             tree: RefCell::new(tree),
+            busy: Cell::default(),
+            close: &|_| Ok(()),
             load: &|key| Err(format!("失败：{key}")),
         };
         let result = session.track(|| {
@@ -165,6 +174,266 @@ fn loader_error_overrides_selection_and_rejects_late_callbacks() -> AppResult<()
         assert_eq!(result, Err("失败：2".into()));
         assert!(ACTIVE.get().is_null());
         assert!(show(owner, POINT::default(), &[], session.load).is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn reopen_revokes_old_ids_and_keeps_selected_path() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let owner = HWND::default();
+        let mut tree = Tree::default();
+        let root = tree.build(&[branch(2)], true)?;
+        let first = read(root.0, 0)?.1.hSubMenu;
+        let closed = RefCell::new(Vec::new());
+        let session = Session {
+            owner,
+            tree: RefCell::new(tree),
+            busy: Cell::default(),
+            close: &|key| {
+                closed.borrow_mut().push(key);
+                init(owner, first);
+                Ok(())
+            },
+            load: &|key| {
+                Ok(match key {
+                    2 => vec![branch(3)],
+                    3 => vec![leaf(20 + closed.borrow().len())],
+                    _ => unreachable!(),
+                })
+            },
+        };
+        let choose = || {
+            init(owner, first);
+            let child = read(first, 0).unwrap().1.hSubMenu;
+            init(owner, child);
+            let id = read(child, 0).unwrap().1.wID;
+            selected(owner, WPARAM(id as _), LPARAM(child.0 as _));
+            uninit(owner, child);
+            uninit(owner, first);
+            id
+        };
+        let result = session.track(|| {
+            let stale = choose();
+            let fresh = choose();
+            assert!(session.tree.borrow_mut().selected(stale).is_err());
+            fresh
+        })?;
+        assert_eq!(result, Some(22));
+        assert_eq!(*closed.borrow(), [3, 2]);
+        Ok(())
+    })
+}
+
+#[test]
+fn identical_id_from_another_popup_is_not_a_receipt() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let owner = HWND::default();
+        let mut tree = Tree::default();
+        let root = tree.build(&[leaf(9)], true)?;
+        let copy = Tree::default().build(&[leaf(9)], true)?;
+        let session = Session {
+            owner,
+            tree: RefCell::new(tree),
+            busy: Cell::default(),
+            load: &|_| unreachable!(),
+            close: &|_| unreachable!(),
+        };
+        assert!(
+            session
+                .track(|| {
+                    init(owner, root.0);
+                    init(owner, copy.0);
+                    selected(owner, WPARAM(1), LPARAM(root.0.0 as _));
+                    assert!(session.tree.borrow().receipt.is_some());
+                    selected(owner, WPARAM(1), LPARAM(copy.0.0 as _));
+                    1
+                })
+                .is_err()
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn detached_display_requires_live_witness_and_unchanged_source() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        for case in [
+            "closed",
+            "lost",
+            "withdrawn",
+            "duplicate",
+            "disabled",
+            "reopened",
+            "conflict",
+        ] {
+            let owner = HWND::default();
+            let mut tree = Tree::default();
+            let root = tree.build(&[leaf(90), leaf(91)], true)?;
+            let copy = Tree::default().build(&[leaf(9)], true)?;
+            let data = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as _,
+                fMask: MIIM_DATA,
+                dwItemData: tree.binding(1)?.stamp,
+                ..Default::default()
+            };
+            unsafe { SetMenuItemInfoW(copy.0, 0, true, &data) }.map_err(error)?;
+            let session = Session {
+                owner,
+                tree: RefCell::new(tree),
+                busy: Cell::default(),
+                load: &|_| unreachable!(),
+                close: &|_| unreachable!(),
+            };
+            let result = session.track(|| {
+                init(owner, copy.0);
+                selected(owner, WPARAM(1), LPARAM(copy.0.0 as _));
+                assert!(session.tree.borrow().receipt.is_some());
+                if case == "disabled" {
+                    unsafe {
+                        let _ = EnableMenuItem(copy.0, 1, MF_GRAYED);
+                    }
+                }
+                if case != "lost" {
+                    uninit(owner, copy.0);
+                }
+                if case == "reopened" {
+                    init(owner, copy.0);
+                }
+                drop(copy);
+                match case {
+                    "withdrawn" => unsafe { DeleteMenu(root.0, 1, MF_BYCOMMAND).unwrap() },
+                    "duplicate" => unsafe {
+                        AppendMenuW(root.0, MF_STRING, 1, windows::core::w!("重复")).unwrap()
+                    },
+                    "conflict" => return 2,
+                    _ => {}
+                }
+                1
+            });
+            if case == "closed" {
+                assert_eq!(result?, Some(90));
+            } else {
+                assert!(result.is_err(), "{case}");
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn owner_draw_replacement_cannot_substitute_a_pair_of_matching_ids() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let mut tree = Tree::default();
+        let _root = tree.build(&[leaf(90), leaf(91)], true)?;
+        let copy = Tree::default().build(&[leaf(9), leaf(10)], true)?;
+        let item = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as _,
+            fMask: MIIM_DATA | MIIM_FTYPE | MIIM_STATE,
+            fType: MFT_OWNERDRAW,
+            fState: MFS_HILITE,
+            dwItemData: 42,
+            ..Default::default()
+        };
+        unsafe { SetMenuItemInfoW(copy.0, 0, true, &item) }.map_err(error)?;
+        assert!(tree.witness(copy.0, 1).is_err());
+        tree.active.push(copy.0);
+        assert!(tree.witness(copy.0, 1).is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn static_group_keeps_original_slots_after_visiting_dynamic_branch() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let owner = HWND::default();
+        let mut tree = Tree::default();
+        let group = Row {
+            label: "常用工具".into(),
+            folder: true,
+            enabled: true,
+            children: vec![leaf(90), Row::default(), leaf(91)],
+            ..Default::default()
+        };
+        let root = tree.build(&[group, branch(3)], true)?;
+        let original = read(root.0, 0)?.1.hSubMenu;
+        let other = read(root.0, 1)?.1.hSubMenu;
+        let copy = Tree::default().build(&[leaf(9)], true)?;
+        let data = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as _,
+            fMask: MIIM_DATA,
+            dwItemData: tree.binding(1)?.stamp,
+            ..Default::default()
+        };
+        unsafe { SetMenuItemInfoW(copy.0, 0, true, &data) }.map_err(error)?;
+        let session = Session {
+            owner,
+            tree: RefCell::new(tree),
+            busy: Cell::default(),
+            load: &|_| Ok(vec![leaf(40)]),
+            close: &|_| Ok(()),
+        };
+        let result = session.track(|| {
+            init(owner, original);
+            init(owner, copy.0);
+            uninit(owner, copy.0);
+            init(owner, other);
+            let stale = read(other, 0).unwrap().1.wID;
+            uninit(owner, other);
+            init(owner, copy.0);
+            assert!(session.tree.borrow().binding(stale).is_err());
+            selected(owner, WPARAM((0x8180 << 16) | 1), LPARAM(copy.0.0 as _));
+            uninit(owner, copy.0);
+            1
+        })?;
+        assert_eq!(result, Some(90));
+        Ok(())
+    })
+}
+
+#[test]
+fn closed_static_group_cannot_witness_a_late_selection_until_reopened() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let owner = HWND::default();
+        for reopen in [false, true] {
+            let mut tree = Tree::default();
+            let group = Row {
+                label: "常用工具".into(),
+                folder: true,
+                enabled: true,
+                children: vec![leaf(90)],
+                ..Default::default()
+            };
+            let root = tree.build(&[group, branch(3)], true)?;
+            let original = read(root.0, 0)?.1.hSubMenu;
+            let other = read(root.0, 1)?.1.hSubMenu;
+            let session = Session {
+                owner,
+                tree: RefCell::new(tree),
+                busy: Cell::default(),
+                load: &|_| Ok(vec![leaf(40)]),
+                close: &|_| Ok(()),
+            };
+            let result = session.track(|| {
+                init(owner, original);
+                uninit(owner, original);
+                init(owner, other);
+                if reopen {
+                    uninit(owner, other);
+                    init(owner, original);
+                }
+                selected(owner, WPARAM(1), LPARAM(original.0 as _));
+                if reopen {
+                    uninit(owner, original);
+                }
+                1
+            });
+            if reopen {
+                assert_eq!(result?, Some(90));
+            } else {
+                assert!(result.is_err());
+            }
+        }
         Ok(())
     })
 }

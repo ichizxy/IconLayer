@@ -5,6 +5,7 @@ pub(crate) mod containers;
 mod desktop_submenu;
 pub use crate::operations::create;
 mod files;
+mod launch;
 mod layout;
 mod manager;
 mod mirror;
@@ -111,6 +112,10 @@ impl Drop for RestoreRoute {
 
 impl Routing {
     fn track(self: &Rc<Self>, menu: HMENU, at: POINT) -> u32 {
+        self.track_at(menu, at, self.owner)
+    }
+
+    fn track_at(self: &Rc<Self>, menu: HMENU, at: POINT, popup_owner: HWND) -> u32 {
         let _restore = RestoreRoute(ROUTE.replace(Some(self.clone())));
         unsafe {
             TrackPopupMenuEx(
@@ -118,7 +123,7 @@ impl Routing {
                 (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
                 at.x,
                 at.y,
-                self.owner,
+                popup_owner,
                 None,
             )
         }
@@ -129,9 +134,12 @@ impl Routing {
 pub fn forward(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     if msg == WM_INITMENUPOPUP {
         mirror::init(owner, HMENU(w.0 as _));
+    } else if msg == WM_UNINITMENUPOPUP {
+        mirror::uninit(owner, HMENU(w.0 as _));
     }
     probe::message(owner, msg, w, l);
     if msg == WM_MENUSELECT {
+        mirror::selected(owner, w, l);
         if crate::check::isolated() {
             probe::integration::selected(owner, w, l);
         }
@@ -758,6 +766,88 @@ impl Request<'_> {
         report.invoke_empty(|| shell::invoke::empty_bin(dialog_owner))
     }
 
+    fn present(
+        &self,
+        catalog: &mut Catalog,
+        shell: &Native,
+        policy: &files::Policy,
+        validate: &dyn Fn() -> AppResult<()>,
+        check: &dyn Fn() -> AppResult<()>,
+        report: &mut Report,
+    ) -> AppResult<Option<usize>> {
+        let style = presenter::Style::for_mode(self.mode);
+        report.rows = catalog.rows.len();
+        validate()?;
+        report.provider = self.mode.name();
+        let valid = || check().is_ok();
+        let rows = std::mem::take(&mut catalog.rows);
+        let plan = if let Some((expected, png)) = probe::plan() {
+            let enabled = |action| {
+                catalog
+                    .choices
+                    .iter()
+                    .position(|&c| c == Choice::Application(action))
+                    .map(|id| manager::enabled(&rows, id))
+            };
+            use crate::operations::Command;
+            crate::check::operations::menu_state(
+                enabled(Action::File(Command::Paste)),
+                enabled(Action::File(Command::PasteLink)),
+                enabled(Action::Layout(crate::model::LayoutAction::Undo))
+                    .or_else(|| enabled(Action::File(Command::Undo)))
+                    .unwrap_or(false),
+            );
+            let target = expected
+                .map(|tag| {
+                    catalog
+                        .choices
+                        .iter()
+                        .position(|c| c.tag() == tag)
+                        .ok_or_else(|| format!("缺少可执行命令 {tag}"))
+                })
+                .transpose()?;
+            Some((target, png))
+        } else {
+            None
+        };
+        let selected = {
+            // A provider may pump window messages. Move the exclusive reference
+            // out of the cell, refusing reentry without a live RefCell borrow.
+            let source = std::cell::Cell::new(Some(catalog));
+            let load = |index| {
+                validate()?;
+                let catalog = source.take().ok_or("子菜单正在加载")?;
+                let result = catalog.load(index, self, shell, policy);
+                source.set(Some(catalog));
+                validate()?;
+                result
+            };
+            let close = |index| {
+                let catalog = source.take().ok_or("子菜单正在加载")?;
+                let result = catalog.close(index);
+                source.set(Some(catalog));
+                result
+            };
+            let _restore = RestoreRoute(ROUTE.replace(None));
+            match (style, &plan) {
+                (None, _) => {
+                    report.provider = "system_classic";
+                    mirror::show_session(self.owner, self.at, &rows, &load, &close)?
+                }
+                (Some(style), Some((target, png))) => presenter::exercise_session(
+                    self.owner, self.at, &rows, style, &valid, *target, png, &load, &close,
+                )?,
+                (Some(style), None) => presenter::show_session(
+                    self.owner, self.at, &rows, style, &valid, &load, &close,
+                )?,
+            }
+        };
+        if plan.is_some_and(|(target, _)| target != selected) {
+            return Err("检查返回非预定选择，拒绝执行".into());
+        }
+        Ok(selected)
+    }
+
     fn dispatch(
         &self,
         host: Host<'_>,
@@ -801,21 +891,66 @@ impl Request<'_> {
         } else {
             Some(self.dir.lock_directory()?)
         };
-        let organize = report.organize;
-        let original = |explicit| {
-            self.use_original(
-                operations.live(),
-                crate::check::isolated(),
-                organize,
-                explicit,
-            )
-        };
-        if original(false)? {
+        let organize = crate::settings::has_menu_rules(catalog::scope(self.items));
+        if self.use_original(operations.live(), crate::check::isolated(), organize, false)? {
             return self.original(
                 dialog_owner,
                 operations,
                 &arrangement,
                 &validate,
+                execute,
+                report,
+            );
+        }
+        if self.layer {
+            let focus = unsafe { GetFocus() };
+            let verify = || {
+                validate()?;
+                if unsafe { GetFocus() } != focus {
+                    return Err("菜单宿主已失去焦点".into());
+                }
+                Ok(())
+            };
+            let policy = files::Policy::shell(arrangement);
+            let rename = self.items.len() == 1
+                && operations.available(crate::operations::Command::Rename, self.items, self.dir);
+            let mut shell =
+                Native::query_original(self, rename, Some(policy.view.current), report, &verify)?;
+            report.flags = shell.flags;
+            report.stage = "projection";
+            files::prepare_bin(&mut shell, self, operations, shell::recycle::occupied)?;
+            shell.verify_desktop()?;
+            verify()?;
+            let mut catalog = Catalog::session(self, &shell, &policy)?;
+            verify()?;
+            let Some(id) = self.present(&mut catalog, &shell, &policy, &validate, check, report)?
+            else {
+                return Ok(());
+            };
+            report.stage = "selection";
+            verify()?;
+            let pick = catalog.finish(&shell, id)?;
+            verify()?;
+            if matches!(pick, original::Pick::Host(Choice::System)) {
+                drop(shell);
+                verify()?;
+                report.reason = "explicit_system";
+                return self.original(
+                    dialog_owner,
+                    operations,
+                    &policy.view,
+                    &verify,
+                    execute,
+                    report,
+                );
+            }
+            return self.finish_session(
+                shell,
+                Some(pick),
+                dialog_owner,
+                operations,
+                &policy.view,
+                &verify,
                 execute,
                 report,
             );
@@ -846,74 +981,14 @@ impl Request<'_> {
         // configured. A grouped native popup is only a Windows rendering
         // of the same verified projection as the other two styles.
         let style = presenter::Style::for_mode(self.mode);
-        let choice = if style.is_none() && !crate::settings::organized(catalog::scope(self.items)) {
+        let choice = if style.is_none() && !organize {
             report.provider = "system_classic";
             let selected = shell.track(self, Some(&policy), &validate)?;
             report.rows = unsafe { GetMenuItemCount(Some(shell.popup.0)) }.max(0) as usize;
             selected
         } else {
             let mut catalog = Catalog::new(self, &shell, &policy)?;
-            report.rows = catalog.rows.len();
-            validate()?;
-            report.provider = self.mode.name();
-            let valid = || check().is_ok();
-            let rows = std::mem::take(&mut catalog.rows);
-            let plan = if let Some((expected, png)) = probe::plan() {
-                let enabled = |action| {
-                    catalog
-                        .choices
-                        .iter()
-                        .position(|&c| c == Choice::Application(action))
-                        .map(|id| manager::enabled(&rows, id))
-                };
-                use crate::operations::Command;
-                crate::check::operations::menu_state(
-                    enabled(Action::File(Command::Paste)),
-                    enabled(Action::File(Command::PasteLink)),
-                    enabled(Action::Layout(crate::model::LayoutAction::Undo))
-                        .or_else(|| enabled(Action::File(Command::Undo)))
-                        .unwrap_or(false),
-                );
-                let target = expected
-                    .map(|tag| {
-                        catalog
-                            .choices
-                            .iter()
-                            .position(|c| c.tag() == tag)
-                            .ok_or_else(|| format!("缺少可执行命令 {tag}"))
-                    })
-                    .transpose()?;
-                Some((target, png))
-            } else {
-                None
-            };
-            let selected = {
-                let source = RefCell::new(&mut catalog);
-                let load = |index| {
-                    validate()?;
-                    let rows = source
-                        .try_borrow_mut()
-                        .map_err(|_| "子菜单正在加载")?
-                        .load(index, self, &shell, &policy)?;
-                    validate()?;
-                    Ok(rows)
-                };
-                match (style, &plan) {
-                    (None, _) => {
-                        report.provider = "system_classic";
-                        mirror::show(self.owner, self.at, &rows, &load)?
-                    }
-                    (Some(style), Some((target, png))) => presenter::exercise_lazy(
-                        self.owner, self.at, &rows, style, &valid, *target, png, &load,
-                    )?,
-                    (Some(style), None) => {
-                        presenter::show_lazy(self.owner, self.at, &rows, style, &valid, &load)?
-                    }
-                }
-            };
-            if plan.is_some_and(|(target, _)| target != selected) {
-                return Err("检查返回非预定选择，拒绝执行".into());
-            }
+            let selected = self.present(&mut catalog, &shell, &policy, &validate, check, report)?;
             if let Some(id) = selected {
                 validate()?;
                 let choice = catalog.resolve(&shell, id)?;
@@ -923,22 +998,12 @@ impl Request<'_> {
                 None
             }
         };
-        let choice = if matches!(choice, Some(Choice::System | Choice::Compatible)) {
+        let choice = if matches!(choice, Some(Choice::System)) {
             drop(projection.take());
             drop(shell);
             validate()?;
             report.provider = "system_classic";
             report.reason = "explicit_system";
-            if original(true)? {
-                return self.original(
-                    dialog_owner,
-                    operations,
-                    &policy.view,
-                    &validate,
-                    execute,
-                    report,
-                );
-            }
             shell = Native::bind(self, preview, &validate, report)?;
             child.set(shell.preview);
             files::prepare_bin(&mut shell, self, operations, shell::recycle::occupied)?;
@@ -966,7 +1031,8 @@ impl Request<'_> {
             probe::permit(choice)?;
         }
         match choice {
-            Choice::System | Choice::Compatible => return Err("重复的系统菜单请求".into()),
+            Choice::User(_) => return Err("预览不能启动用户菜单项".into()),
+            Choice::System => return Err("重复的系统菜单请求".into()),
             Choice::ExitDesktop => {
                 drop(projection);
                 drop(shell);

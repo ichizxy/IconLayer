@@ -296,7 +296,10 @@ fn old_ansi_placements_upgrade_only_for_unambiguous_rows() -> AppResult<()> {
             e.ansi = false;
         }
         let before = visibility::identify(scope, &visibility::Path::default(), &old);
-        let key = before[0].as_ref().unwrap().key.clone();
+        let anonymous = before[0].as_ref().unwrap();
+        assert!(!anonymous.persistent());
+        let key = "k23340747cb1a9228".to_owned();
+        assert_eq!(anonymous.key, format!("~{key}"));
         assert_eq!(key, visibility::standard(scope, "leaf:搜索工具", "").key);
         let current = visibility::standard(scope, "vendor.search-2", "").key;
         for mode in Mode::ALL {
