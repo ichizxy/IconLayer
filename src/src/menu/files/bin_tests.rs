@@ -4,6 +4,7 @@ use std::cell::Cell;
 use windows::core::{HRESULT, PSTR, implement, w};
 
 mod private;
+mod proxy;
 
 fn bin() -> Bound {
     Bound::item(format!("::{{{CLSID_RecycleBin:?}}}").into(), None)
@@ -67,7 +68,7 @@ impl IContextMenu_Impl for Verbs_Impl {
     }
     fn GetCommandString(
         &self,
-        _: usize,
+        offset: usize,
         kind: u32,
         _: *const u32,
         text: PSTR,
@@ -76,7 +77,7 @@ impl IContextMenu_Impl for Verbs_Impl {
         if let Some(callback) = &self.1 {
             callback();
         }
-        let word = HSTRING::from(self.0.get());
+        let word = HSTRING::from(if offset == 2 { "open" } else { self.0.get() });
         if kind != GCS_VERBW || word.len() >= max as usize {
             return Err(E_NOTIMPL.into());
         }
@@ -183,6 +184,78 @@ fn native_initialization_cannot_promote_an_untrusted_command() -> AppResult<()> 
         selection.closing(child);
         assert!(selection.resolve(&native, id).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn closed_popup_ignores_late_hover_but_not_revocation() -> AppResult<()> {
+    use original::{Pick, Selection};
+
+    for round in 0..60 {
+        let (native, _) = popup("refresh");
+        let root = native.popup.0;
+        let other = FIRST + 1;
+        unsafe { AppendMenuW(root, MF_STRING, other as _, w!("Other")) }.map_err(error)?;
+        let selection = Selection::new(&native, None)?;
+        unsafe {
+            RemoveMenu(root, FIRST, MF_BYCOMMAND).map_err(error)?;
+            AppendMenuW(root, MF_OWNERDRAW, FIRST as _, None).map_err(error)?;
+        }
+        let hover = |id: u32| {
+            selection.selected(
+                WPARAM(((MF_MOUSESELECT | MF_HILITE).0 << 16 | id) as _),
+                LPARAM(root.0 as _),
+            )
+        };
+        hover(other);
+        hover(FIRST);
+        selection.closing(root);
+        selection.closed(root);
+        // A skin forwards a pending hover after UNINIT, before it destroys
+        // the popup and returns the actual command from TrackPopupMenuEx.
+        match round {
+            0 => {
+                hover(other);
+                assert!(
+                    selection.resolve(&native, other).is_err(),
+                    "wrong returned ID"
+                );
+                continue;
+            }
+            1 => {
+                let _ = unsafe { EnableMenuItem(root, FIRST, MF_GRAYED) };
+                hover(other);
+                unsafe { DestroyMenu(root) }.map_err(error)?;
+                assert!(selection.resolve(&native, FIRST).is_err(), "disabled");
+                continue;
+            }
+            2 => {
+                selection.initialize(root, || Some(LRESULT(0)));
+                hover(other);
+                assert!(selection.resolve(&native, FIRST).is_err(), "reopened popup");
+                continue;
+            }
+            3 => {
+                selection.selected(
+                    WPARAM(((MF_GRAYED.0 << 16) | FIRST) as _),
+                    LPARAM(root.0 as _),
+                );
+                assert!(selection.resolve(&native, FIRST).is_err(), "revoked");
+                continue;
+            }
+            _ => hover(if round % 2 == 0 { FIRST } else { other }),
+        }
+        unsafe { DestroyMenu(root) }.map_err(error)?;
+        selection.selected(WPARAM(0xffff0000), LPARAM(0));
+        let Pick::Shell(command) = selection.resolve(&native, FIRST)? else {
+            panic!("expected provider command")
+        };
+        assert_eq!(command.offset, 0);
+        assert_eq!(command.verb.as_deref(), Some("refresh"));
+        command.verify(&native)?;
+        assert!(selection.resolve(&native, FIRST).is_err());
+    }
+
     Ok(())
 }
 

@@ -378,12 +378,48 @@ fn projected_file_command_keeps_shell_identity() -> AppResult<()> {
         revoked.closed(mirror.0);
         let _ = EnableMenuItem(mirror.0, 8, MF_BYCOMMAND | MF_ENABLED);
         assert!(revoked.resolve(&native, 8).is_err());
+        let root = native.popup.0;
+        // Both the source and the mirror can report withdrawal. A later
+        // re-enable must not erase the failure observed on either one.
+        for (from, disabled, flags, allow) in [
+            (root, Some(root), MF_GRAYED, false),
+            (root, None, MF_DISABLED, false),
+            (root, Some(mirror.0), MF_HILITE, false),
+            (mirror.0, Some(root), MF_HILITE, false),
+            (root, None, MF_POPUP | MF_GRAYED, true),
+            (mirror.0, None, MF_SEPARATOR | MF_GRAYED, true),
+        ] {
+            let s = select(mirror.0);
+            for menu in [mirror.0, root] {
+                s.closing(menu);
+                s.closed(menu);
+            }
+            if let Some(menu) = disabled {
+                let _ = EnableMenuItem(menu, 8, MF_BYCOMMAND | MF_GRAYED);
+            }
+            s.selected(WPARAM(((flags.0 << 16) | 8) as _), LPARAM(from.0 as _));
+            if let Some(menu) = disabled {
+                let _ = EnableMenuItem(menu, 8, MF_BYCOMMAND | MF_ENABLED);
+            }
+            assert_eq!(s.resolve(&native, 8).is_ok(), allow, "{flags:?}");
+        }
         let s = select(mirror.0);
         let moved = Selection::new(&native, None)?;
+        let moved_mirror = Selection::new(&native, None)?;
         RemoveMenu(native.popup.0, 8, MF_BYCOMMAND).map_err(error)?;
         AppendMenuW(child, MF_STRING, 8, w!("替换命令")).map_err(error)?;
         assert!(finish(s, mirror.0).is_err());
         assert!(picked.verify(&native).is_err());
+        // The visible mirror has closed. A provider callback on the new
+        // parent can still revoke its row, even without a selection message.
+        moved_mirror.selected(WPARAM(8), LPARAM(mirror.0.0 as _));
+        moved_mirror.closing(mirror.0);
+        moved_mirror.closed(mirror.0);
+        moved_mirror.closing(child);
+        let _ = EnableMenuItem(child, 8, MF_BYCOMMAND | MF_GRAYED);
+        moved_mirror.closed(child);
+        let _ = EnableMenuItem(child, 8, MF_BYCOMMAND | MF_ENABLED);
+        assert!(moved_mirror.resolve(&native, 8).is_err());
         // Reparenting before the highlight is presentation. Reparenting
         // after it (above) is not the command the user picked.
         moved.selected(WPARAM(8), LPARAM(child.0 as _));

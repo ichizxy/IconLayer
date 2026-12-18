@@ -1,0 +1,90 @@
+//! Exercise real TrackPopupMenuEx on our non-input desktop. Stop at
+//! selection: never invoke the live provider or send system-wide input.
+use super::*;
+
+const TIMER: usize = 0x7aba;
+thread_local! {
+    static STATE: Cell<(HMENU,u32,u32)> = Cell::default();
+}
+
+unsafe extern "system" fn tick(hwnd: HWND, _: u32, _: usize, _: u32) {
+    unsafe {
+        let (menu, id, ticks) = STATE.get();
+        STATE.set((menu, id, ticks + 1));
+        if ticks > 30 {
+            let _ = EndMenu();
+            return;
+        }
+        let Some(idx) = (0..GetMenuItemCount(Some(menu))).find(|&p| GetMenuItemID(menu, p) == id)
+        else {
+            let _ = EndMenu();
+            return;
+        };
+        let state = GetMenuState(menu, idx as _, MF_BYPOSITION);
+        if state == u32::MAX || state & (MF_DISABLED | MF_GRAYED).0 != 0 {
+            let _ = EndMenu();
+            return;
+        }
+        let key = if state & MFS_HILITE.0 != 0 {
+            VK_RETURN
+        } else {
+            VK_DOWN
+        };
+        let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key.0 as _), LPARAM(1));
+    }
+}
+
+#[test]
+#[ignore = "live desktop background on a private desktop; resolve only, no invocation"]
+fn private_refresh_sequence() -> AppResult<()> {
+    crate::fixture::project_target()?;
+    crate::check::menus::private(|| {
+        with_owner("rapid-refresh", |hwnd| {
+            let dir = Bound::directory(std::path::Path::new(&shell::desktop_directory(false)?))?;
+            let req = Request {
+                items: &[],
+                mode: Mode::Native,
+                owner: hwnd,
+                at: POINT { x: 60, y: 50 },
+                ..request(&dir)
+            };
+            for round in 0..54 {
+                let mut report = Report::default();
+                let native = Native::query_original(
+                    &req,
+                    false,
+                    Some(Default::default()),
+                    &mut report,
+                    &|| dir.validate(),
+                )?;
+                let menu = native.popup.0;
+                let submenu = desktop_submenu::Submenu::attach(menu)?;
+                let row = entries(&native)?
+                    .into_iter()
+                    .find(|r| r.raw.as_deref() == Some("refresh"))
+                    .ok_or("missing refresh")?;
+                if round == 0 {
+                    println!(
+                        "source={} shell_dll_loaded={}",
+                        report.source,
+                        unsafe { GetModuleHandleW(w!("shell.dll")) }.is_ok()
+                    );
+                }
+                STATE.set((menu, row.id, 0));
+                assert_ne!(unsafe { SetTimer(Some(hwnd), TIMER, 15, Some(tick)) }, 0);
+                let pick =
+                    native.track_original(&req, Some(submenu), &|| dir.validate(), &mut report);
+                unsafe { KillTimer(Some(hwnd), TIMER) }.map_err(error)?;
+                let Some(original::Pick::Shell(selected)) = pick? else {
+                    return Err(format!("round {round}: expected refresh"));
+                };
+                assert_eq!(selected.verb.as_deref(), Some("refresh"));
+                assert_eq!(selected.offset, native.offset(row.id)?);
+                selected.verify(&native)?;
+                assert_eq!(report.count, 0);
+            }
+            println!("refresh selections=54 invocations=0");
+            Ok(())
+        })
+    })
+}

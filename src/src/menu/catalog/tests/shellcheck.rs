@@ -2,6 +2,7 @@
 //! The current desktop probe requests only its background, never its items.
 use super::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+mod refresh;
 
 unsafe extern "system" fn owner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     forward(hwnd, msg, w, l).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, w, l) })
