@@ -53,6 +53,16 @@ pub(in crate::menu) fn grouped(
     png: &Path,
     load: &super::Loader<'_>,
 ) -> AppResult<Option<usize>> {
+    grouped_with_capture(req, rows, positions, Some(png), load)
+}
+
+pub(in crate::menu) fn grouped_with_capture(
+    req: &crate::menu::Request<'_>,
+    rows: &[Row],
+    positions: &[usize],
+    png: Option<&Path>,
+    load: &super::Loader<'_>,
+) -> AppResult<Option<usize>> {
     ensure!(crate::check::isolated());
     let style = Style::for_mode(req.mode).ok_or("非自绘菜单")?;
     let mut menu = Session::open(req.owner, req.at, rows, style)?.with_loader(load);
@@ -68,7 +78,9 @@ pub(in crate::menu) fn grouped(
         }
         let panel = &menu.stack[depth].panel;
         ensure!(panel.layout.selected == Some(index));
-        capture(&menu, &png.with_extension(format!("{}.png", depth + 1)))?;
+        if let Some(png) = png {
+            capture(&menu, &png.with_extension(format!("{}.png", depth + 1)))?;
+        }
         let r = panel.layout.bounds(index).ok_or("未显示指定菜单项")?;
         let point = crate::model::Point {
             x: (r.left + r.right) / 2,
@@ -81,10 +93,12 @@ pub(in crate::menu) fn grouped(
         }
     }
     ensure!(menu.stack.len() == positions.len() + 1);
-    capture(
-        &menu,
-        &png.with_extension(format!("{}.png", menu.stack.len())),
-    )?;
+    if let Some(png) = png {
+        capture(
+            &menu,
+            &png.with_extension(format!("{}.png", menu.stack.len())),
+        )?;
+    }
     for _ in positions {
         ensure!(menu.press_key(&|| true, VK_ESCAPE)? == Continue(()));
     }

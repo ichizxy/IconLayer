@@ -19,9 +19,69 @@ const PROVIDER: GUID = GUID::from_u128(0x23170f69_40c1_278a_1000_000100020000);
 const TEXT: &str = "sample.txt";
 const ZIP: &str = "sample.zip";
 
+pub(super) mod joint;
+
+#[test]
+#[ignore = "aggregate Shell selection only; requires -Preflight"]
+fn private_joint_preflight() -> AppResult<()> {
+    if std::env::var_os("ICONLAYER_TEST_7ZIP_PREFLIGHT").as_deref() != Some("1".as_ref()) {
+        eprintln!("SKIPPED: preflight gate required; invoked=0");
+        return Ok(());
+    }
+    crate::fixture::project_target()?;
+    crate::check::menus::process::private_test(|| {
+        with_owner("JointPreflight", |owner| {
+            let mut empty = [0u8; 22];
+            empty[..4].copy_from_slice(b"PK\x05\x06");
+            for (name, bytes, action) in [
+                (TEXT, b"fixture".as_slice(), Archive::CompressZip),
+                (ZIP, &empty[..], Archive::ExtractHere),
+            ] {
+                let root = crate::fixture::fresh_dir("joint-preflight")?;
+                let dir = Bound::directory(&root)?;
+                let _root = dir.lock_directory()?;
+                let path = root.join(name);
+                let _lease = create(&path, bytes)?;
+                let item = dir.child(&path)?;
+                for mode in Mode::ALL {
+                    for organized in [false, true] {
+                        let req = Request {
+                            owner,
+                            layer: false,
+                            dir: &dir,
+                            mode,
+                            at: POINT { x: 60, y: 50 },
+                            ..request(&item)
+                        };
+                        select(&req, organized, action, true, None)?;
+                        inventory(&root, &[name])?;
+                        println!("joint_preflight=1 invoked=0");
+                    }
+                }
+            }
+            Ok(())
+        })
+    })
+    .map_err(|_| "聚合预检失败".into())
+}
+
 #[test]
 #[ignore = "real 7-Zip Shell commands; requires ICONLAYER_TEST_7ZIP_ROUNDTRIP=1"]
 fn private_zip_roundtrip() -> AppResult<()> {
+    roundtrip(false)
+}
+
+#[test]
+#[ignore = "real aggregate Shell; requires explicit -Run -Aggregate"]
+fn private_aggregate_zip_roundtrip() -> AppResult<()> {
+    if std::env::var_os("ICONLAYER_TEST_7ZIP_AGGREGATE").as_deref() != Some("1".as_ref()) {
+        eprintln!("SKIPPED: aggregate gate required; invoked=0");
+        return Ok(());
+    }
+    roundtrip(true)
+}
+
+fn roundtrip(aggregate: bool) -> AppResult<()> {
     if std::env::var_os("ICONLAYER_TEST_7ZIP_ROUNDTRIP").as_deref() != Some("1".as_ref()) {
         eprintln!("SKIPPED: ICONLAYER_TEST_7ZIP_ROUNDTRIP=1 required; invoked=0");
         return Ok(());
@@ -32,7 +92,7 @@ fn private_zip_roundtrip() -> AppResult<()> {
             for mode in Mode::ALL {
                 for organized in [false, true] {
                     println!("mode={mode:?} organized={organized}");
-                    sample(owner, mode, organized)?;
+                    sample(owner, mode, organized, aggregate)?;
                     println!("zip_verified=1 extracted_verified=1");
                 }
             }
@@ -48,13 +108,33 @@ fn popup(
     policy: &files::Policy,
     organized: bool,
     expected: &Preflight,
+    target: Target,
 ) -> AppResult<original::Pick> {
     // Store captures outside the exact-inventory sample trees. Only this
     // isolated provider sees our generated basenames.
-    let png = crate::fixture::fresh_dir("zip-popup")?.join("select");
+    let png = if matches!(target, Target::Joint(..)) {
+        None
+    } else {
+        Some(crate::fixture::fresh_dir("zip-popup")?.join("select"))
+    };
+    let png = png.as_deref();
     let path = &expected.path;
     if req.mode == Mode::Native && !organized {
-        return probe::grouped::drive(req.owner, path, &png, || {
+        let check: Option<probe::grouped::RootCheck> = match target {
+            Target::Joint(_, branch) => {
+                let (root, count) = (shell.popup.0, shell.count);
+                Some(Box::new(move |menu, child| {
+                    if menu != root || child != branch.child {
+                        return Err("原生聚合菜单分支已改变".into());
+                    }
+                    branch.check_root(menu, count)?;
+                    println!("peer_visible_root=1");
+                    Ok(())
+                }))
+            }
+            _ => None,
+        };
+        return probe::grouped::drive_checked(req.owner, path, png, false, false, check, || {
             shell.track_original(
                 req,
                 None,
@@ -64,7 +144,6 @@ fn popup(
         })?
         .ok_or_else(|| "原始菜单未返回选择".into());
     }
-    let target = Target::Exact(expected.selected.named);
     let mut list = Catalog::session(req, shell, policy)?;
     let (page, parents) = branch(&list, shell, organized, target)?;
     let (&index, route) = path.split_last().ok_or("缺少预检路径")?;
@@ -88,11 +167,11 @@ fn popup(
         };
         if req.mode == Mode::Native {
             let close = |key| source.borrow_mut().close(key);
-            probe::grouped::drive(req.owner, path, &png, || {
+            probe::grouped::drive_with_capture(req.owner, path, png, false, false, || {
                 mirror::show_session(req.owner, req.at, &rows, &load, &close)
             })?
         } else {
-            presenter::management::grouped(req, &rows, path, &png, &load)?
+            presenter::management::grouped_with_capture(req, &rows, path, png, &load)?
         }
     }
     .ok_or("未选中扩展命令")?;
@@ -100,7 +179,15 @@ fn popup(
     list.finish(shell, token)
 }
 
-fn invoke(req: &Request<'_>, organized: bool, action: Archive) -> AppResult<()> {
+type Dispatch = fn(&Request<'_>, Native, original::Pick, bool) -> AppResult<()>;
+
+fn select(
+    req: &Request<'_>,
+    organized: bool,
+    action: Archive,
+    aggregate: bool,
+    dispatch: Option<Dispatch>,
+) -> AppResult<()> {
     println!("stage={action:?}");
     let [item] = req.items else {
         return Err("仅允许单个专用样本".into());
@@ -110,17 +197,34 @@ fn invoke(req: &Request<'_>, organized: bool, action: Archive) -> AppResult<()> 
     let init: IShellExtInit =
         unsafe { CoCreateInstance(&PROVIDER, None, CLSCTX_INPROC_SERVER) }.map_err(error)?;
     unsafe { init.Initialize(None, &data, None) }.map_err(error)?;
-    let shell = Native::query(req, init.cast().map_err(error)?)?;
+    let reference = Native::query(req, init.cast().map_err(error)?)?;
+    let (shell, proof) = if aggregate {
+        println!("joint_stage=reference");
+        let proof = joint::Proof::new(&reference, action)?;
+        println!("joint_stage=query");
+        let shell = Native::query_original(req, false, None, &mut Report::default(), &|| {
+            item.validate()
+        })?;
+        (shell, Some(proof))
+    } else {
+        (reference, None)
+    };
+    let target = if let Some(proof) = &proof {
+        println!("joint_stage=branch");
+        Target::Joint(action, proof.verify(&shell, None)?)
+    } else {
+        Target::Exact(action)
+    };
     let scope = visibility::scope(req.items);
     let session = Session::new(false, false);
     let mut prefs = session.current();
     prefs.menu_organization = organized;
     if organized {
         let rows = entries(&shell)?;
-        let mut pages = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.enabled && !r.child.is_invalid());
+        let mut pages = rows.iter().enumerate().filter(|(_, r)| match target {
+            Target::Joint(_, branch) => r.child == branch.child && r.enabled,
+            _ => r.enabled && !r.child.is_invalid(),
+        });
         let (index, _) = pages.next().ok_or("缺少扩展子菜单")?;
         assert!(pages.next().is_none());
         let top = visibility::identify(scope, &visibility::Path::root(req.items), &rows);
@@ -131,7 +235,6 @@ fn invoke(req: &Request<'_>, organized: bool, action: Archive) -> AppResult<()> 
     }
     session.commit(prefs)?;
     let policy = files::Policy::shell(Arrangement::default());
-    let target = Target::Exact(action);
     let verify_pick = |pick: &original::Pick, selected: Selected| -> AppResult<()> {
         let original::Pick::Shell(command) = pick else {
             return Err("非 Shell 命令".into());
@@ -143,11 +246,19 @@ fn invoke(req: &Request<'_>, organized: bool, action: Archive) -> AppResult<()> 
             archive(canonical(&shell.context, offset).as_deref()) == Some(action)
         });
         assert!(matching.next() == Some(command.offset) && matching.next().is_none());
+        if let (Some(proof), Target::Joint(_, branch)) = (&proof, target)
+            && proof.verify(&shell, Some(command.offset))? != branch
+        {
+            return Err("聚合分支已替换".into());
+        }
         command.verify(&shell)?;
         files::guard(&shell, command.offset, &policy)?;
         item.validate()
     };
     let pick = session.in_menu(|| -> AppResult<_> {
+        if aggregate {
+            println!("joint_stage=selection");
+        }
         assert_eq!(settings::organized(scope), organized);
         let expected = if req.mode == Mode::Native && !organized {
             direct(&shell, target)?
@@ -155,12 +266,43 @@ fn invoke(req: &Request<'_>, organized: bool, action: Archive) -> AppResult<()> 
             projected(&shell, req, &policy, organized, target)?
         };
         verify_pick(&expected.pick, expected.selected)?;
-        let pick = popup(req, &shell, &policy, organized, &expected)?;
+        if dispatch.is_none() {
+            if let Target::Joint(_, branch) = target {
+                branch.report();
+            }
+            return Ok(expected.pick);
+        }
+        if aggregate {
+            println!("joint_stage=popup");
+        }
+        let pick = popup(req, &shell, &policy, organized, &expected, target)?;
         verify_pick(&pick, expected.selected)?;
+        if let Target::Joint(_, branch) = target {
+            branch.report();
+            let loaded = unsafe { GetModuleHandleW(w!("shell.dll")) }.is_ok();
+            println!("shell_dll_loaded={loaded}");
+            println!("aggregate_branch_verified=1 peer_present=1");
+        }
         println!("popup_selection_verified=1");
         Ok(pick)
     })?;
+    if let Some(run) = dispatch {
+        run(req, shell, pick, aggregate)?;
+    }
+    Ok(())
+}
+
+fn invoke(
+    req: &Request<'_>,
+    shell: Native,
+    pick: original::Pick,
+    aggregate: bool,
+) -> AppResult<()> {
+    let item = &req.items[0];
     let mut report = Report::default();
+    if aggregate {
+        println!("joint_stage=dispatch");
+    }
     req.finish_session(
         shell,
         Some(pick),
@@ -251,7 +393,7 @@ fn check_zip(bytes: &[u8], size: usize) {
     assert!(central + 46 + TEXT.len() + word(central + 30) + word(central + 32) == end);
 }
 
-fn sample(owner: HWND, mode: Mode, organized: bool) -> AppResult<()> {
+fn sample(owner: HWND, mode: Mode, organized: bool, aggregate: bool) -> AppResult<()> {
     let root = crate::fixture::fresh_dir("zip-roundtrip")?;
     let dir = Bound::directory(&root)?;
     let _root = dir.lock_directory()?;
@@ -267,7 +409,7 @@ fn sample(owner: HWND, mode: Mode, organized: bool) -> AppResult<()> {
             at: POINT { x: 60, y: 50 },
             ..request(item)
         };
-        invoke(&req, organized, action)
+        select(&req, organized, action, aggregate, Some(invoke))
     };
     let source = dir.child(&text)?;
     inventory(&root, &[TEXT])?;

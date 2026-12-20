@@ -3,12 +3,14 @@
 use super::*;
 
 const STEP: usize = 0x5254;
+pub(in crate::menu) type RootCheck = Box<dyn Fn(HMENU, HMENU) -> AppResult<()>>;
 struct Route {
+    check_root: Option<RootCheck>,
     owner: HWND,
     menu: Cell<HMENU>,
     positions: Vec<usize>,
     depth: Cell<usize>,
-    png: PathBuf,
+    png: Option<PathBuf>,
     start: Instant,
     finished: Cell<bool>,
     escape: bool,
@@ -45,7 +47,12 @@ impl Route {
             }
             .map_err(error)
         };
-        let png = self.png.with_extension(format!("{}.png", depth + 1));
+        let snapshot = || {
+            if let Some(png) = &self.png {
+                capture(hwnd, &png.with_extension(format!("{}.png", depth + 1)))?;
+            }
+            Ok::<_, String>(())
+        };
         if depth == 0 && self.reopen.get() {
             self.root.set(menu);
             self.root_window.set(hwnd);
@@ -53,7 +60,7 @@ impl Route {
             return Err("折叠后原生根窗口已改变".into());
         }
         let Some(&pos) = self.positions.get(depth) else {
-            capture(hwnd, &png)?;
+            snapshot()?;
             self.finished.set(true);
             if self.escape {
                 return key(VK_ESCAPE);
@@ -75,13 +82,20 @@ impl Route {
         if !item.fState.contains(MFS_HILITE) {
             return key(VK_DOWN);
         }
+        if depth == 0
+            && let Some(check) = &self.check_root
+        {
+            check(menu, item.hSubMenu)?;
+        }
         if depth == 1 && self.reopen.replace(false) {
-            capture(hwnd, &self.png.with_extension("first.png"))?;
+            if let Some(png) = &self.png {
+                capture(hwnd, &png.with_extension("first.png"))?;
+            }
             self.depth.set(0);
             self.menu.set(self.root.get());
             return key(VK_LEFT);
         }
-        capture(hwnd, &png)?;
+        snapshot()?;
         let child = item.hSubMenu;
         if !child.is_invalid() {
             self.depth.set(depth + 1);
@@ -128,15 +142,39 @@ pub(super) fn drive_popup<T>(
     reopen: bool,
     show: impl FnOnce() -> AppResult<T>,
 ) -> AppResult<T> {
+    drive_with_capture(owner, positions, Some(png), escape, reopen, show)
+}
+
+pub(in crate::menu) fn drive_with_capture<T>(
+    owner: HWND,
+    positions: &[usize],
+    png: Option<&Path>,
+    escape: bool,
+    reopen: bool,
+    show: impl FnOnce() -> AppResult<T>,
+) -> AppResult<T> {
+    drive_checked(owner, positions, png, escape, reopen, None, show)
+}
+
+pub(in crate::menu) fn drive_checked<T>(
+    owner: HWND,
+    positions: &[usize],
+    png: Option<&Path>,
+    escape: bool,
+    reopen: bool,
+    check_root: Option<RootCheck>,
+    show: impl FnOnce() -> AppResult<T>,
+) -> AppResult<T> {
     assert!(crate::check::isolated());
     let test = Rc::new(Route {
+        check_root,
         reopen: Cell::new(reopen),
         root: Cell::default(),
         root_window: Cell::default(),
         escape,
         owner,
         positions: positions.to_vec(),
-        png: png.into(),
+        png: png.map(Path::to_owned),
         start: Instant::now(),
         menu: Cell::default(),
         depth: Cell::default(),

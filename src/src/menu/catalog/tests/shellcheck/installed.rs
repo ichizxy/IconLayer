@@ -1,5 +1,4 @@
-//! Aggregate providers stop at a simulated selection. Only the opt-in
-//! single-provider roundtrip displays a popup and dispatches its result.
+//! Only the explicitly gated roundtrip tests may dispatch a command.
 use super::*;
 use crate::settings;
 use std::io::Write;
@@ -7,41 +6,11 @@ mod roundtrip;
 
 const GROUP: &str = "Fixture commands";
 
-// Never recursively clean the work tree or remove unexpected entries.
-struct Repo(std::path::PathBuf);
-
-impl Drop for Repo {
-    fn drop(&mut self) {
-        let mut failed = false;
-        for result in std::iter::once(std::fs::remove_file(self.0.join("HEAD"))).chain(
-            ["refs/tags", "refs/heads", "refs", "objects", ""]
-                .map(|name| std::fs::remove_dir(self.0.join(name))),
-        ) {
-            failed |= result.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
-        }
-        if failed {
-            eprintln!("fixture_repo_cleanup_failed");
-            assert!(std::thread::panicking(), "临时仓库清理失败");
-        }
-    }
-}
-
 #[test]
 #[ignore = "installed 7-Zip; private desktop, disposable repository, selection only"]
 fn private_installed_reopen() -> AppResult<()> {
     private("installed-reopen", |base, out| {
-        // Empty work tree without inheriting the enclosing repository,
-        // running Git, installing templates or changing any user settings.
-        let git = out.join(".git");
-        std::fs::create_dir(&git).map_err(|e| e.to_string())?;
-        let _repo = Repo(git.clone());
-        (|| -> std::io::Result<()> {
-            for name in ["objects", "refs", "refs/heads", "refs/tags"] {
-                std::fs::create_dir(git.join(name))?;
-            }
-            std::fs::write(git.join("HEAD"), b"ref: refs/heads/main\n")
-        })()
-        .map_err(|e| e.to_string())?;
+        let _repo = FixtureRepo::create(out)?;
         let file = create::in_directory(create::Kind::Text("txt"), base.dir)?;
         let path = out.join("empty.zip");
         // Empty end-of-central-directory record, no entries or comment.
@@ -108,6 +77,7 @@ enum Target {
     Compress,
     Extract,
     Exact(Archive),
+    Joint(Archive, roundtrip::joint::Branch),
 }
 
 impl Target {
@@ -166,7 +136,7 @@ fn choose<T: Copy>(
     match target {
         Target::Compress => unique(Archive::CompressZip).or_else(|| unique(Archive::Compress7z)),
         Target::Extract => unique(Archive::ExtractHere),
-        Target::Exact(action) => unique(action),
+        Target::Exact(action) | Target::Joint(action, _) => unique(action),
     }
     .ok_or_else(|| "缺少唯一的目标规范动作".into())
 }
@@ -231,7 +201,7 @@ fn branch(
     let mut roots = list.rows.as_slice();
     if let Some((pos, group)) = group {
         assert_eq!(group.children.len(), 1);
-        if matches!(target, Target::Exact(_)) {
+        if matches!(target, Target::Exact(_) | Target::Joint(..)) {
             path.push(pos);
             roots = &group.children;
         } else {
@@ -248,8 +218,24 @@ fn branch(
             .filter(|r| r.enabled())
             .map(|r| r.label.as_str()),
     );
+    // The presenter exposes labels but not handles. Use the live label
+    // only to navigate; independently verify the returned Shell binding.
+    let route = if let Target::Joint(_, branch) = target {
+        branch.check_projection(list, shell)?;
+        let child = branch.child;
+        let row = entries(shell)?
+            .into_iter()
+            .find(|r| r.child == child)
+            .ok_or("聚合分支已失效")?;
+        Some(row.name)
+    } else {
+        None
+    };
     let mut pages = roots.iter().enumerate().filter_map(|(pos, r)| {
-        (r.enabled() && target.page(&r.label))
+        let matches = route
+            .as_ref()
+            .map_or_else(|| target.page(&r.label), |s| s == &r.label);
+        (r.enabled() && matches)
             .then_some(r.lazy)
             .flatten()
             .map(|page| (pos, page))
@@ -332,13 +318,20 @@ fn direct(shell: &Native, target: Target) -> AppResult<Preflight> {
         let mut last: Option<([usize; 2], Selected)> = None;
         for round in 0..2 {
             let rows = entries(shell)?;
+            if let Target::Joint(_, branch) = target {
+                branch.check_root(root, shell.count)?;
+            }
             if round == 0 {
                 entrances(rows.iter().filter(|r| r.enabled).map(|r| r.name.as_str()));
             }
-            let mut pages = rows
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.enabled && !r.child.is_invalid() && target.page(&r.name));
+            let mut pages = rows.iter().enumerate().filter(|(_, r)| {
+                r.enabled
+                    && !r.child.is_invalid()
+                    && match target {
+                        Target::Joint(_, branch) => r.child == branch.child,
+                        _ => target.page(&r.name),
+                    }
+            });
             let (pos, row) = pages.next().ok_or("未找到原始压缩子菜单")?;
             assert!(pages.next().is_none());
             let popup = pos | ((MF_POPUP.0 as usize) << 16);

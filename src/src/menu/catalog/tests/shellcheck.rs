@@ -5,6 +5,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 mod installed;
 mod refresh;
 mod reopen;
+mod search_git;
 
 unsafe extern "system" fn owner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_MENUSELECT {
@@ -205,6 +206,40 @@ pub(super) fn private(
         assert!(path.read_dir().map_err(|e| e.to_string())?.next().is_none());
         Ok(())
     })
+}
+
+// Never recursively clean the work tree or remove unexpected entries.
+struct FixtureRepo(std::path::PathBuf);
+
+impl FixtureRepo {
+    // Isolate the work tree without running Git or installing templates.
+    fn create(out: &std::path::Path) -> AppResult<Self> {
+        let git = out.join(".git");
+        std::fs::create_dir(&git).map_err(|e| e.to_string())?;
+        let repo = Self(git);
+        for name in ["objects", "refs", "refs/heads", "refs/tags"] {
+            std::fs::create_dir(repo.0.join(name)).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(repo.0.join("HEAD"), b"ref: refs/heads/main\n")
+            .map_err(|e| e.to_string())?;
+        Ok(repo)
+    }
+}
+
+impl Drop for FixtureRepo {
+    fn drop(&mut self) {
+        let mut failed = false;
+        for result in std::iter::once(std::fs::remove_file(self.0.join("HEAD"))).chain(
+            ["refs/tags", "refs/heads", "refs", "objects", ""]
+                .map(|name| std::fs::remove_dir(self.0.join(name))),
+        ) {
+            failed |= result.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
+        }
+        if failed {
+            eprintln!("fixture_repo_cleanup_failed");
+            assert!(std::thread::panicking(), "临时仓库清理失败");
+        }
+    }
 }
 
 pub(super) fn with_owner(name: &str, test: impl FnOnce(HWND) -> AppResult<()>) -> AppResult<()> {
