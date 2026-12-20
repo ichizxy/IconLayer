@@ -13,6 +13,8 @@ use observe::Snapshot;
 
 mod fixture;
 mod observe;
+#[cfg(test)]
+mod refresh;
 
 #[derive(Clone, Copy)]
 struct Route {

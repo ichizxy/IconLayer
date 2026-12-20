@@ -3,10 +3,12 @@
 use super::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 mod refresh;
+mod reopen;
 
 unsafe extern "system" fn owner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_MENUSELECT {
         refresh::observe(w, l);
+        reopen::observe(w, l);
     }
     forward(hwnd, msg, w, l).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, w, l) })
 }

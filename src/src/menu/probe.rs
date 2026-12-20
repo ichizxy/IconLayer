@@ -306,7 +306,7 @@ pub fn exercise(
     Ok(())
 }
 
-fn windows() -> Vec<HWND> {
+pub(super) fn windows() -> Vec<HWND> {
     unsafe extern "system" fn collect(hwnd: HWND, arg: LPARAM) -> BOOL {
         let mut class = [0u16; 32];
         unsafe {

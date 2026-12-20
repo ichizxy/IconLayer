@@ -1,7 +1,7 @@
 use super::*;
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
 
-fn leaf(id: usize) -> Row {
+pub(super) fn leaf(id: usize) -> Row {
     Row {
         label: "复制(&C)".into(),
         accelerator: "Ctrl+C",
@@ -322,6 +322,37 @@ fn detached_display_requires_live_witness_and_unchanged_source() -> AppResult<()
 }
 
 #[test]
+fn stamped_skin_survives_dead_sibling_but_not_a_live_conflict() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let mut tree = Tree::default();
+        let _root = tree.build(&[leaf(90)], true)?;
+        let copy = Tree::default().build(&[leaf(9), branch(7), branch(8)], true)?;
+        let dead = read(copy.0, 1)?.1.hSubMenu;
+        let live = read(copy.0, 2)?.1.hSubMenu;
+        let item = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as _,
+            fMask: MIIM_DATA | MIIM_FTYPE,
+            fType: MFT_OWNERDRAW,
+            dwItemData: tree.binding(1)?.stamp,
+            ..Default::default()
+        };
+        unsafe {
+            SetMenuItemInfoW(copy.0, 0, true, &item).map_err(error)?;
+            DestroyMenu(dead).map_err(error)?;
+        }
+        tree.active.push(copy.0);
+        tree.receipt = Some(tree.witness(copy.0, 1)?);
+        assert_eq!(tree.selected(1)?, Some(90));
+        unsafe { AppendMenuW(live, MF_OWNERDRAW, 1, None) }.map_err(error)?;
+        assert!(tree.selected(1).is_err());
+        assert!(tree.witness(copy.0, 1).is_err());
+        tree.active.push(dead);
+        assert!(tree.witness(dead, 1).is_err());
+        Ok(())
+    })
+}
+
+#[test]
 fn owner_draw_replacement_cannot_substitute_a_pair_of_matching_ids() -> AppResult<()> {
     crate::check::menus::private(|| {
         let mut tree = Tree::default();
@@ -434,6 +465,58 @@ fn closed_static_group_cannot_witness_a_late_selection_until_reopened() -> AppRe
                 assert!(result.is_err());
             }
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn recursive_leaf_requires_current_highlight_identity_and_availability() {
+    let leaf = MENUITEMINFOW {
+        wID: 3,
+        dwItemData: 97,
+        fType: MFT_OWNERDRAW,
+        fState: MFS_HILITE,
+        ..Default::default()
+    };
+    assert!(Tree::confirm_leaf(leaf, 3, 97, true).is_ok());
+    for invalid in [
+        MENUITEMINFOW { wID: 4, ..leaf },
+        MENUITEMINFOW {
+            dwItemData: 98,
+            ..leaf
+        },
+        MENUITEMINFOW {
+            fState: MFS_ENABLED,
+            ..leaf
+        },
+        MENUITEMINFOW {
+            fState: MFS_DISABLED | MFS_HILITE,
+            ..leaf
+        },
+        MENUITEMINFOW {
+            fType: MFT_SEPARATOR | MFT_OWNERDRAW,
+            ..leaf
+        },
+        MENUITEMINFOW {
+            hSubMenu: HMENU(std::ptr::dangling_mut()),
+            ..leaf
+        },
+    ] {
+        assert!(Tree::confirm_leaf(invalid, 3, 97, true).is_err());
+    }
+}
+
+#[test]
+fn mirror_parent_rejects_live_conflicts_and_disabled_edges() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let mut tree = Tree::default();
+        let popup = tree.build(&[branch(1), leaf(2)], true)?;
+        let child = unsafe { GetSubMenu(popup.0, 0) };
+        let parent = |id| crate::menu::layout::mirror_parent(popup.0, child, id);
+        assert_eq!(parent(2)?, 0);
+        assert!(parent(1).is_err());
+        let _ = unsafe { EnableMenuItem(popup.0, 0, MF_BYPOSITION | MF_GRAYED) };
+        assert!(parent(2).is_err());
         Ok(())
     })
 }

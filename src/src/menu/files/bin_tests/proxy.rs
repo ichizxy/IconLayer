@@ -1,4 +1,4 @@
-//! Inert provider and private HMENUs only. Stop at the confirmation intent.
+//! Inert provider, private HMENUs and simulated confirmation only.
 use super::*;
 use original::{Pick, Selection};
 
@@ -29,6 +29,92 @@ fn select(s: &Selection, menu: HMENU) {
 fn close(s: &Selection, menu: HMENU) {
     s.closing(menu);
     s.closed(menu);
+}
+
+#[test]
+fn bin_safety_100_selections() -> AppResult<()> {
+    let item = bin();
+    let stale = Bound::item("invalid".into(), None);
+    let req = request(&item);
+    let live = Operations::new(req.owner, true)?;
+    let denied = Operations::new(req.owner, false)?;
+    for proxy in [false, true] {
+        for case in [
+            "empty",
+            "disabled",
+            "withdrawn",
+            "dismissed",
+            "denied",
+            "stale",
+            "success",
+            "cancelled",
+            "failed",
+            "unknown",
+        ] {
+            let mut calls = 0;
+            for _ in 0..5 {
+                let (mut native, _) = popup("empty");
+                let root = native.popup.0;
+                native.count = 3;
+                unsafe { AppendMenuW(root, MF_STRING, OPEN as _, w!("Open")) }.map_err(error)?;
+                prepare_bin(&mut native, &req, &live, || Some(case != "empty"))?;
+                assert_eq!(read(&native)?.1, case != "empty");
+                let s = Selection::new(&native, None)?;
+                let display = proxy.then(mirror).transpose()?;
+                let menu = display.as_ref().map_or(root, |m| m.0);
+                select(&s, menu);
+                s.closing(menu);
+                match case {
+                    "withdrawn" => {
+                        unsafe { RemoveMenu(menu, EMPTY_BIN, MF_BYCOMMAND) }.map_err(error)?
+                    }
+                    "disabled" => {
+                        assert_ne!(unsafe { EnableMenuItem(menu, EMPTY_BIN, MF_GRAYED) }.0, -1)
+                    }
+                    _ => {}
+                }
+                s.closed(menu);
+                drop(display);
+                let target = request(if case == "stale" { &stale } else { &item });
+                let ops = if case == "denied" { &denied } else { &live };
+                let (hr, count, expected) = match case {
+                    "success" => (S_OK, 1, "dispatched"),
+                    "cancelled" => (E_ABORT, 1, "cancelled"),
+                    "failed" => (E_ACCESSDENIED, 1, "failed_or_unknown"),
+                    "unknown" => (E_FAIL, 1, "failed_or_unknown"),
+                    "dismissed" => (S_OK, 0, "cancelled"),
+                    _ => (S_OK, 0, "refused"),
+                };
+                let mut report = Report::default();
+                let before = calls;
+                let result = (|| -> AppResult<()> {
+                    if case == "dismissed" {
+                        assert_eq!(native.selected(0, None, None)?, None);
+                        return Ok(());
+                    }
+                    let picked = s.resolve(&native, EMPTY_BIN);
+                    assert_eq!(
+                        picked.is_err(),
+                        matches!(case, "empty" | "disabled" | "withdrawn")
+                    );
+                    assert!(matches!(picked?, Pick::Host(Choice::EmptyBin)));
+                    verify_empty(&native, &target, ops, || Some(true))?;
+                    report.invoke_empty(|| {
+                        calls += 1;
+                        hr.ok()
+                    })
+                })();
+                assert_eq!((calls - before, report.count), (count, count), "{case}");
+                assert_eq!(report.outcome(result.is_ok()), expected, "{case}");
+                if case == "dismissed" {
+                    continue;
+                }
+                assert!(s.resolve(&native, EMPTY_BIN).is_err(), "{case}");
+            }
+            println!("proxy={proxy} case={case} sessions=5 mock_calls={calls}");
+        }
+    }
+    Ok(())
 }
 
 fn data(menu: HMENU, value: usize) -> AppResult<()> {

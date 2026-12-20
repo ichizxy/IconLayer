@@ -1,11 +1,12 @@
 //! Inert Shell provider. UI tests stop at verified choices; only the
-//! adapter test calls this recording stub (never a real provider).
+//! adapter and matrix tests call this recording stub (never a real provider).
 use super::*;
 mod background;
 mod collected;
 mod grouped;
 mod integrity;
 mod invocation;
+mod matrix;
 mod organized;
 mod shelf;
 mod shellcheck;
@@ -21,6 +22,7 @@ struct Counts {
     calls: Cell<u32>,
     last: RefCell<Option<invocation::Call>>,
     changed: Cell<bool>,
+    accept: Cell<bool>,
 }
 
 #[implement(IContextMenu2)]
@@ -35,6 +37,9 @@ impl IContextMenu_Impl for ProviderFixture_Impl {
         self.1
             .last
             .replace(unsafe { invocation::Call::capture(info) });
+        if self.1.accept.get() {
+            return Ok(());
+        }
         Err(E_NOTIMPL.into())
     }
     fn GetCommandString(

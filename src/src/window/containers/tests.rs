@@ -708,6 +708,87 @@ fn collect_and_reveal(animate: bool) -> AppResult<()> {
 }
 
 #[test]
+fn container_context_routes_panel_and_stored_file_separately() -> AppResult<()> {
+    check::menus::process::private_test(|| {
+        for shape in [Shape::Grid, Shape::Dock] {
+            let root = fixture::fresh_dir("sync")?;
+            let primary = root.join("primary");
+            let public = root.join("public");
+            for dir in [&primary, &public] {
+                std::fs::create_dir(dir).map_err(|e| e.to_string())?;
+            }
+            // Same leaf in both roots: a filename-only lookup is insufficient.
+            let other = item(&primary)?;
+            let file = item(&public)?;
+            let app = Window::isolated_roots(&primary, &public, vec![])?;
+            show_private(&app);
+            let (panel, grip, icon, id) = {
+                let mut s = app.state.borrow_mut();
+                let index = |item: &Item| {
+                    s.items
+                        .iter()
+                        .position(|i| i.source == item.source)
+                        .unwrap()
+                };
+                let (prior, id) = (index(&other), index(&file));
+                let mut ws = Workspace::default();
+                let panel = ws.create(
+                    shape,
+                    "资料",
+                    crate::shelf::Placement {
+                        screen: s.layout.monitors[0].id.clone(),
+                        x: 220,
+                        y: 100,
+                        width: 320,
+                        height: 180,
+                    },
+                )?;
+                let tab = ws.panel(panel).unwrap().active;
+                ws.move_items(s.desktop.layout_items(), &[id], Some(tab), 0)?;
+                s.install_test_shelf(&root, ws, false)?;
+                s.desktop.select_item(prior);
+                let d = &s.desktop;
+                let grip = center(d.board.frames()[0].grip);
+                let icon = center(d.icon_frame(id).icon);
+                assert_eq!(s.panel_at(grip), Some(panel));
+                assert_eq!(s.panel_at(icon), None);
+                assert_eq!(d.board.hit(icon).unwrap().part, Part::Item(id));
+                (panel, grip, icon, id)
+            };
+            for (point, owner, expected) in [(grip, Some(panel), &other), (icon, None, &file)] {
+                send(app.hwnd, WM_RBUTTONDOWN, 2, point);
+                {
+                    let s = app.state.borrow();
+                    assert_eq!(s.press.as_ref().unwrap().panel, owner);
+                    if owner.is_none() {
+                        assert_eq!(s.desktop.pressed(), Some(id));
+                    }
+                }
+                cancel_menu(&app, || send(app.hwnd, WM_RBUTTONUP, 0, point))?;
+                let targets = app.state.borrow().targets();
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].source, expected.source);
+                let parent = targets[0].parent_directory()?;
+                assert_eq!(
+                    parent.source,
+                    if owner.is_some() { &primary } else { &public }.as_os_str()
+                );
+                eprintln!(
+                    "{shape:?} panel={owner:?} selection={:?} parent={:?}",
+                    std::path::Path::new(&targets[0].source)
+                        .strip_prefix(&root)
+                        .unwrap(),
+                    std::path::Path::new(&parent.source)
+                        .strip_prefix(&root)
+                        .unwrap()
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn cancelling_more_on_a_lower_panel_preserves_order_storage_and_redo() -> AppResult<()> {
     check::menus::process::private_test(|| {
         let root = fixture::fresh_dir("host-more")?;

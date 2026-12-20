@@ -39,6 +39,10 @@ struct Tree {
     receipt: Option<Receipt>,
     active: Vec<HMENU>,
     trace: bool,
+    visits: Vec<receipt::Visit>,
+    hovered: Option<receipt::Edge>,
+    reopened: Option<receipt::Edge>,
+    event: u64,
     open: Vec<Page>,
     pending: Vec<(HMENU, usize)>,
     failure: Option<String>,
@@ -138,7 +142,7 @@ impl Tree {
             return Ok(None);
         }
         let receipt = self.receipt.as_ref().ok_or("菜单选择无法复核")?;
-        if receipt.path.id != id || !receipt.valid(self) {
+        if receipt.path.id != id || !receipt.ready() || !receipt.valid(self) {
             return Err("菜单选择无法复核".into());
         }
         Ok(Some(self.binding(id)?.token))
@@ -161,6 +165,14 @@ impl Session<'_> {
     fn track(&self, run: impl FnOnce() -> u32) -> AppResult<Option<usize>> {
         if !ACTIVE.get().is_null() {
             return Err("已有菜单正在显示".into());
+        }
+        {
+            let mut tree = self.tree.borrow_mut();
+            tree.visits.clear();
+            tree.hovered = None;
+            tree.reopened = None;
+            tree.receipt = None;
+            tree.active.clear();
         }
         struct Reset;
         impl Drop for Reset {
@@ -210,7 +222,11 @@ impl Session<'_> {
     fn expand(&self, menu: HMENU) -> AppResult<()> {
         {
             let mut tree = self.tree.borrow_mut();
+            tree.event += 1;
             tree.receipt = None;
+            tree.reopened = tree.hovered.take().filter(|edge| {
+                edge.2 == menu && !tree.active.contains(&menu) && !unsafe { IsMenu(menu) }.as_bool()
+            });
             if !tree.active.contains(&menu) {
                 tree.active.push(menu);
             }
@@ -274,14 +290,43 @@ pub(super) fn selected(owner: HWND, w: WPARAM, l: LPARAM) {
         return;
     }
     let menu = HMENU(l.0 as _);
+    let id = (w.0 & 0xffff) as u32;
     let mut tree = session.tree.borrow_mut();
-    tree.receipt = (flags & (MF_POPUP | MF_SEPARATOR | MF_DISABLED | MF_GRAYED).0 as usize == 0
-        && !tree
-            .open
-            .iter()
-            .any(|page| page.collapsed && page.menu == menu))
-    .then(|| tree.witness(menu, (w.0 & 0xffff) as u32).ok())
-    .flatten();
+    tree.event += 1;
+    tree.receipt = None;
+    tree.hovered = None;
+    if flags & (MF_POPUP | MF_SEPARATOR | MF_DISABLED | MF_GRAYED).0 as usize != 0 {
+        tree.reopened = None;
+        if flags & MF_POPUP.0 as usize != 0 && tree.active.contains(&menu) {
+            let child = unsafe { GetSubMenu(menu, id as i32) };
+            tree.hovered = Some(receipt::Edge(menu, id as i32, child));
+        }
+        return;
+    }
+    if tree
+        .open
+        .iter()
+        .any(|page| page.collapsed && page.menu == menu)
+    {
+        return;
+    }
+    if unsafe { IsMenu(menu) }.as_bool() {
+        tree.receipt = tree.witness(menu, id).ok();
+    } else if tree.reopened.is_some_and(|edge| edge.2 == menu)
+        && flags & (MF_OWNERDRAW | MF_HILITE).0 as usize == (MF_OWNERDRAW | MF_HILITE).0 as usize
+    {
+        let event = tree.event;
+        drop(tree);
+        let Some(parent) = receipt::visible_parent(owner) else {
+            return;
+        };
+        tree = session.tree.borrow_mut();
+        if tree.event != event {
+            return;
+        }
+        tree.receipt = tree.reopened_leaf(parent, menu, id).ok();
+        tree.log("reopened", id, tree.receipt.is_some());
+    }
     if tree.trace {
         use std::io::Write;
         let _ = writeln!(
@@ -302,6 +347,15 @@ pub(super) fn uninit(owner: HWND, menu: HMENU) {
         return;
     }
     let mut tree = session.tree.borrow_mut();
+    tree.event += 1;
+    tree.remember(menu);
+    tree.reopened = None;
+    if tree
+        .hovered
+        .is_some_and(|edge| edge.0 == menu || edge.2 == menu)
+    {
+        tree.hovered = None;
+    }
     tree.active.retain(|&h| h != menu);
     if let Some(mut receipt) = tree.receipt.take() {
         if receipt.valid(&tree) {

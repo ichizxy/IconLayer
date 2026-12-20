@@ -406,6 +406,20 @@ pub(super) fn root_leaf(menu: HMENU, id: u32) -> AppResult<bool> {
     display_leaf(menu, id, false)
 }
 
+// The detached display must have no reachable competing command. The
+// missing page is allowed only as an enabled, direct child of the live root.
+pub(super) fn mirror_parent(root: HMENU, child: HMENU, id: u32) -> AppResult<u32> {
+    let tree = Tree::read_display(root, true)?;
+    require(!tree.items.iter().any(|i| i.id == id))?;
+    let edge = tree
+        .items
+        .iter()
+        .find(|i| i.child == child)
+        .ok_or("菜单父项已失效")?;
+    require(edge.enabled && edge.parent == root)?;
+    Ok(edge.pos)
+}
+
 pub(super) fn display_leaf(menu: HMENU, id: u32, skin: bool) -> AppResult<bool> {
     let tree = Tree::read_display(menu, skin)?;
     tree.trace_slot("display", menu, menu, id);

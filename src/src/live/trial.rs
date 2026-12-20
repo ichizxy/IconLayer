@@ -140,12 +140,14 @@ fn desktop_matches(private: bool) -> AppResult<()> {
 }
 
 fn initial(scope: Scope) -> AppResult<Host> {
+    initial_with(scope, |_, _| {})
+}
+
+fn initial_with(scope: Scope, rejected: impl FnOnce(Host, NativeStatus)) -> AppResult<Host> {
     let host = Host::find(scope)?;
-    if !host.confirmed()
-        || find_child(host.view, scope.layer()).is_some()
-        || !Kernel::idle(scope)
-        || !responsive(host)
-    {
+    let status = native_status(host);
+    if status != NativeStatus::Ready {
+        rejected(host, status);
         return Err("原层被占用、遮断或输入未释放".into());
     }
     Ok(host)
@@ -265,11 +267,65 @@ fn host_observation(host: Host, phase: &str, timeout: Duration) -> AppResult<()>
     Ok(())
 }
 
+// Snapshot after rejection, never an alternate authorization check. Report only
+// fixed reason codes: no window handles, property values or desktop contents.
+fn preflight_rejected(host: Host, status: NativeStatus) {
+    let mut reasons = Vec::new();
+    if status == NativeStatus::Unconfirmed || status == NativeStatus::LayerPresent {
+        let mut flag = |failed, reason: &'static str| {
+            if failed && !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        };
+        let scope = host.scope;
+        flag(!host.valid(), "host_changed");
+        flag(marker(host.native, scope) != 0, "native_marker");
+        flag(!host.cutover_mark().is_invalid(), "cutover_marker");
+        match host.image_owner() {
+            None => flag(true, "image_key_unavailable"),
+            Some(owner) => flag(owner != 0, "image_marker"),
+        }
+        flag(
+            !unsafe { GetPropW(host.native, scope.old_tag()) }.is_invalid(),
+            "legacy_marker",
+        );
+        flag(unsafe { IsIconic(host.root) }.as_bool(), "root_minimized");
+        for (window, disabled, hidden, uncovered) in [
+            (host.root, "root_disabled", "root_hidden", "root_coverage"),
+            (host.view, "view_disabled", "view_hidden", "view_coverage"),
+            (
+                host.native,
+                "native_disabled",
+                "native_hidden",
+                "native_coverage",
+            ),
+        ] {
+            flag(!unsafe { IsWindowEnabled(window) }.as_bool(), disabled);
+            flag(!unsafe { IsWindowVisible(window) }.as_bool(), hidden);
+            flag(!covers_work([window]), uncovered);
+        }
+        flag(!visible(host.native), "native_style_hidden");
+        let mut previous = None;
+        while let Ok(child) =
+            unsafe { FindWindowExW(Some(host.view), previous, scope.layer(), None) }
+        {
+            flag(true, "layer_present");
+            flag(visible(child), "layer_visible");
+            flag(marker(child, scope) != 0, "layer_marker");
+            flag(!Binding::input_released(child), "layer_input_unreleased");
+            previous = Some(child);
+        }
+    }
+    println!(
+        r#"{{"trial":"preflight","native_status":"{status:?}","observed_flags":{reasons:?}}}"#
+    );
+}
+
 pub(crate) fn preflight() -> AppResult<()> {
     let result = (|| {
         desktop_matches(false)?;
         let _pin = samples::executable()?;
-        let host = initial(Scope::Desktop)?;
+        let host = initial_with(Scope::Desktop, preflight_rejected)?;
         host_observation(host, "preflight", Duration::ZERO)?;
         Witness::plan(host)?.log("preflight", host.native)
     })();

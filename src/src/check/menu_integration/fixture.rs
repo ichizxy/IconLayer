@@ -69,6 +69,32 @@ fn paths() -> io::Result<(PathBuf, Vec<File>)> {
 }
 
 impl Fixture {
+    #[cfg(test)]
+    pub(super) fn archive_witness(&mut self, round: usize) -> AppResult<()> {
+        use windows::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
+        self.check()?;
+        verify!(self.files.len() == INITIAL + 1);
+        let witness = self.files.pop().unwrap();
+        let lease = self.locks.pop().unwrap();
+        let archive = self.screens.join(format!("refresh-{round}.log"));
+        // Reopen for rename, but only move the original leased identity,
+        // by handle and without replacing an existing destination.
+        let move_file = || -> io::Result<()> {
+            let id = fixed::info(&lease, false)?;
+            drop(lease);
+            let file = File::options()
+                .access_mode((DELETE | FILE_READ_ATTRIBUTES).0)
+                .share_mode(FILE_SHARE_READ.0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(witness.source)?;
+            fixed::require(fixed::info(&file, false)? == id)?;
+            crate::storage::handle::Rename::exclusive(&archive).apply(&file)?;
+            Ok(())
+        };
+        move_file().map_err(|e| format!("归档刷新见证失败：{e}"))?;
+        self.check()
+    }
+
     pub fn new() -> AppResult<Self> {
         let (root, locks) = paths().map_err(|e| format!("检查目录不可用：{e}"))?;
         let mut fixture = Self {
