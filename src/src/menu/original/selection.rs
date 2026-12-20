@@ -7,11 +7,17 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 mod bin;
+#[cfg(test)]
+mod delayed;
 use bin::Bin;
 
 #[derive(Clone)]
 enum Binding {
-    Shell { offset: u32, verb: Option<String> },
+    Shell {
+        offset: u32,
+        verb: Option<String>,
+        delayed_data: Option<usize>,
+    },
     Empty(Bin),
     Desktop(Choice),
 }
@@ -21,13 +27,18 @@ impl Binding {
         let verb = catalog::canonical(context, offset);
         // Even when no safe presentation slot could be attached, never
         // dispatch an empty-bin offset, including a lazily populated one.
-        (verb.as_deref() != Some("empty") && verb.as_deref() != Some("emptyrecyclebin"))
-            .then_some(Self::Shell { offset, verb })
+        (verb.as_deref() != Some("empty") && verb.as_deref() != Some("emptyrecyclebin")).then_some(
+            Self::Shell {
+                offset,
+                verb,
+                delayed_data: None,
+            },
+        )
     }
 
     fn verify(&self, context: &IContextMenu) -> AppResult<()> {
         let changed = match self {
-            Self::Shell { offset, verb } => catalog::canonical(context, *offset) != *verb,
+            Self::Shell { offset, verb, .. } => catalog::canonical(context, *offset) != *verb,
             Self::Empty(bin) => !bin.bound(context),
             Self::Desktop(_) => false,
         };
@@ -43,6 +54,7 @@ impl Binding {
 }
 
 type Commands = HashMap<u32, Option<(Lineage, Binding)>>;
+type Pending = HashMap<u32, (Lineage, usize, Binding)>;
 
 pub(in crate::menu) struct Selection {
     root: HMENU,
@@ -50,9 +62,10 @@ pub(in crate::menu) struct Selection {
     count: u32,
     menus: RefCell<HashSet<usize>>,
     commands: RefCell<Commands>,
-    pending: RefCell<HashMap<u32, Binding>>,
+    pending: RefCell<Pending>,
     init_revision: Cell<u64>,
     highlight: RefCell<Option<AppResult<Receipt>>>,
+    checking: RefCell<Vec<Participants>>,
     retired: RefCell<HashSet<usize>>,
     revision: Cell<u64>,
     finished: Cell<bool>,
@@ -68,12 +81,12 @@ impl Selection {
         let snapshot = Lineage::snapshot(root)?;
         let mut commands = HashMap::new();
         let mut pending = HashMap::new();
-        for id in snapshot.disabled_root {
+        for (id, (path, data)) in snapshot.disabled {
             if let Ok(offset) = native.offset(id)
                 && let Some(binding) =
                     Binding::shell(&native.context, offset).filter(Binding::named)
             {
-                pending.insert(id, binding);
+                pending.insert(id, (path, data, binding));
             }
         }
         for (id, path) in snapshot.paths {
@@ -104,6 +117,7 @@ impl Selection {
             pending: RefCell::new(pending),
             init_revision: Cell::default(),
             highlight: RefCell::default(),
+            checking: RefCell::default(),
             retired: RefCell::default(),
             revision: Cell::default(),
             finished: Cell::default(),
@@ -135,6 +149,14 @@ impl Selection {
         self.trace("init", menu, 0);
         if self.retired.borrow_mut().remove(&(menu.0 as usize)) {
             // A reopened popup (or a reused handle) needs a fresh witness.
+            if self
+                .checking
+                .borrow()
+                .iter()
+                .any(|p| related(menu, p.root, p.mirror, &p.original, &p.shown))
+            {
+                self.revision.set(self.revision.get().wrapping_add(1));
+            }
             let mut highlight = self.highlight.borrow_mut();
             if let Some(Ok(receipt)) = highlight.as_ref()
                 && receipt.related(menu)
@@ -145,48 +167,77 @@ impl Selection {
         let revision = self.init_revision.get().wrapping_add(1);
         self.init_revision.set(revision);
         let trusted = self.menus.borrow().contains(&(menu.0 as usize))
-            && (menu != self.root || !self.pending.borrow().is_empty());
+            && (menu != self.root
+                || self
+                    .pending
+                    .borrow()
+                    .values()
+                    .any(|(p, ..)| p.parent == menu));
         let before = trusted.then(|| Lineage::snapshot(self.root).ok()).flatten();
+        // Reserve this page's candidates before dispatch. A failed or
+        // reentrant INIT cannot retry an ambiguous transition.
+        let pending = self
+            .pending
+            .borrow_mut()
+            .extract_if(|_, (path, ..)| path.parent == menu)
+            .collect();
         let result = dispatch()?;
         if let Some(before) = before
             && before.menus.contains(&(menu.0 as usize))
             && self.init_revision.get() == revision
         {
-            self.initialized(menu, before, revision);
+            self.initialized(menu, before, revision, pending);
         }
         Some(result)
     }
 
     // Only a provider-initialized branch may contribute new offsets. Never
     // promote IDs from an arbitrary mirror or overwrite a previous binding.
-    fn initialized(&self, menu: HMENU, before: layout::Snapshot, revision: u64) {
+    fn initialized(&self, menu: HMENU, before: layout::Snapshot, revision: u64, pending: Pending) {
         let Ok(snapshot) = Lineage::snapshot(self.root) else {
             return;
         };
         if !snapshot.menus.contains(&(menu.0 as usize)) {
             return;
         }
-        if menu == self.root {
-            // Root INIT may enable a previously disabled command (e.g.
-            // paste), but cannot introduce new root offsets.
-            let pending = self.pending.take();
-            for (id, binding) in pending {
-                if before.disabled_root.contains(&id)
-                    && let Some(Some(path)) = snapshot.paths.get(&id)
-                    && path.parent == menu
-                    && binding.verify(&self.context).is_ok()
-                    && self.init_revision.get() == revision
-                {
-                    self.commands
-                        .borrow_mut()
-                        .insert(id, Some((path.clone(), binding)));
+        let mut additions = Commands::new();
+        let mut still_disabled = Pending::new();
+        for (id, (path, data, mut binding)) in pending {
+            let Some((prior, prior_data)) = before.disabled.get(&id) else {
+                continue;
+            };
+            if prior != &path || (menu != self.root && *prior_data != data) {
+                continue;
+            }
+            if snapshot
+                .disabled
+                .get(&id)
+                .is_some_and(|(p, d)| *p == path && *d == data)
+            {
+                if binding.verify(&self.context).is_ok() {
+                    still_disabled.insert(id, (path, data, binding));
+                }
+                continue;
+            }
+            if snapshot.paths.get(&id).and_then(Option::as_ref) != Some(&path) {
+                continue;
+            }
+            if menu != self.root {
+                if snapshot.enabled_data.get(&id) != Some(&data) {
+                    continue;
+                }
+                if let Binding::Shell { delayed_data, .. } = &mut binding {
+                    *delayed_data = Some(data);
                 }
             }
-            return;
+            if binding.verify(&self.context).is_ok() {
+                additions.insert(id, Some((path, binding)));
+            }
         }
-        let mut additions = Commands::new();
+        // Root INIT can enable paste, but cannot introduce new offsets.
         for (id, path) in snapshot.paths {
-            if !(FIRST..FIRST + self.count).contains(&id)
+            if menu == self.root
+                || !(FIRST..FIRST + self.count).contains(&id)
                 || before.paths.contains_key(&id)
                 || self.commands.borrow().contains_key(&id)
             {
@@ -200,7 +251,31 @@ impl Selection {
         // GetCommandString can also cause a nested INIT. Commit only the
         // uncontested branch's new handles and offsets.
         if self.init_revision.get() == revision {
-            if let Ok(children) = layout::attached_menus(menu) {
+            // GetCommandString may have removed or replaced a grey row.
+            if !still_disabled.is_empty()
+                && let Ok(current) = Lineage::snapshot(self.root)
+            {
+                still_disabled.retain(|id, (path, data, _)| {
+                    current
+                        .disabled
+                        .get(id)
+                        .is_some_and(|(p, d)| p == path && d == data)
+                });
+                self.pending.borrow_mut().extend(still_disabled);
+            }
+            additions.retain(|_, command| match command {
+                Some((
+                    path,
+                    Binding::Shell {
+                        delayed_data: Some(data),
+                        ..
+                    },
+                )) => path.verify_enabled_slot(self.root, *data).is_ok(),
+                _ => true,
+            });
+            if menu != self.root
+                && let Ok(children) = layout::attached_menus(menu)
+            {
                 self.menus
                     .borrow_mut()
                     .extend(children.difference(&before.menus).copied());
@@ -274,7 +349,14 @@ impl Selection {
             .flatten()
             .ok_or("菜单命令已失效")?;
         let named = binding.named();
+        let delayed_data = match &binding {
+            Binding::Shell { delayed_data, .. } => *delayed_data,
+            _ => None,
+        };
         let shown = Lineage::witness(self.root, parent, id, named)?;
+        if let Some(data) = delayed_data {
+            path.verify_enabled_slot(self.root, data)?;
+        }
         // Desktop commands stay on their actual management branch. The
         // confirmation slot has separate proof for a skin-owned popup.
         if let Binding::Empty(bin) = &mut binding {
@@ -291,6 +373,7 @@ impl Selection {
             binding,
             display: Display {
                 named,
+                delayed_data,
                 root: self.root,
                 shown,
                 parent,
@@ -334,7 +417,10 @@ impl Selection {
                 }
                 receipt.verify(self.root)
             };
-            if let Err(e) = verify() {
+            self.checking.borrow_mut().push(receipt.participants());
+            let result = verify();
+            self.checking.borrow_mut().pop();
+            if let Err(e) = result {
                 self.trace(
                     if before {
                         "reject-closing"
@@ -380,7 +466,7 @@ impl Selection {
             .verify(self.root)
             .inspect_err(|_| self.trace("reject-return", receipt.display.parent, id))?;
         match receipt.binding {
-            Binding::Shell { offset, verb } => {
+            Binding::Shell { offset, verb, .. } => {
                 let selected = Selected {
                     offset,
                     verb,
@@ -414,14 +500,41 @@ struct Receipt {
     checked_radio: bool,
 }
 
+// A skin may reparent a row, then present it in a detached mirror.
+// Keep both routes available even while COM has reentered the session.
+struct Participants {
+    root: HMENU,
+    mirror: HMENU,
+    original: Lineage,
+    shown: Lineage,
+}
+
+fn related(menu: HMENU, root: HMENU, mirror: HMENU, original: &Lineage, shown: &Lineage) -> bool {
+    menu == root
+        || menu == mirror
+        || [original, shown]
+            .iter()
+            .any(|path| path.parent == menu || path.under(menu))
+}
+
 impl Receipt {
-    // A skin may reparent a row, then present it in a detached mirror.
-    // Each participant can revoke it; only the display can witness its close.
     fn related(&self, menu: HMENU) -> bool {
-        menu == self.display.root
-            || menu == self.path.parent
-            || menu == self.display.shown.parent
-            || menu == self.display.parent
+        related(
+            menu,
+            self.display.root,
+            self.display.parent,
+            &self.path,
+            &self.display.shown,
+        )
+    }
+
+    fn participants(&self) -> Participants {
+        Participants {
+            root: self.display.root,
+            mirror: self.display.parent,
+            original: self.path.clone(),
+            shown: self.display.shown.clone(),
+        }
     }
 
     fn check_slot(&self, root: HMENU) -> AppResult<()> {
@@ -439,6 +552,7 @@ impl Receipt {
 
 struct Display {
     named: bool,
+    delayed_data: Option<usize>,
     root: HMENU,
     shown: Lineage,
     parent: HMENU,
@@ -448,6 +562,9 @@ struct Display {
 
 impl Display {
     fn verify(&self) -> AppResult<()> {
+        if let Some(data) = self.delayed_data {
+            self.shown.verify_enabled_slot(self.root, data)?;
+        }
         if !self.closed {
             if Lineage::witness(self.root, self.parent, self.shown.id, self.named)? != self.shown {
                 return Err("菜单命令绑定已改变".into());
@@ -479,6 +596,11 @@ pub(in crate::menu) struct Selected {
 }
 
 impl Selected {
+    #[cfg(test)]
+    pub(in crate::menu) fn is_root(&self, native: &Native) -> bool {
+        self.path.parent == native.popup.0
+    }
+
     pub(in crate::menu) fn verify(&self, native: &Native) -> AppResult<()> {
         if native.popup.0 != self.display.root
             || native.context != self.context

@@ -1,14 +1,16 @@
-//! Inert Shell provider. UI tests stop at verified choices; only the
-//! adapter and matrix tests call this recording stub (never a real provider).
+//! Shared recording stub. The effects matrix uses its own unregistered
+//! provider, which writes only to exclusive fixture directories.
 use super::*;
 mod background;
 mod collected;
+mod effects;
 mod grouped;
 mod integrity;
 mod invocation;
 mod matrix;
 mod organized;
 mod shelf;
+mod shell_rename;
 mod shellcheck;
 use crate::{operations::Operations, settings::Session};
 use std::cell::Cell;

@@ -154,6 +154,7 @@ struct Item {
     id: u32,
     enabled: bool,
     plain: bool,
+    data: usize,
 }
 impl Item {
     fn same_target(self, other: Self) -> bool {
@@ -239,7 +240,7 @@ impl Tree {
         for pos in 0..count as u32 {
             let mut data = MENUITEMINFOW {
                 cbSize: size_of::<MENUITEMINFOW>() as _,
-                fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU,
+                fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_DATA,
                 ..Default::default()
             };
             unsafe { GetMenuItemInfoW(parent, pos, true, &mut data) }.map_err(error)?;
@@ -255,6 +256,7 @@ impl Tree {
                 id: data.wID,
                 enabled: enabled && (data.fState.0 & (MFS_GRAYED | MFS_DISABLED).0 == 0),
                 plain: !data.fType.contains(MFT_OWNERDRAW),
+                data: data.dwItemData,
             };
             self.items.push(item);
             if !item.leaf() {
@@ -296,7 +298,8 @@ pub(super) struct Lineage {
 pub(super) struct Snapshot {
     pub menus: HashSet<usize>,
     pub paths: HashMap<u32, Option<Lineage>>,
-    pub disabled_root: HashSet<u32>,
+    pub disabled: HashMap<u32, (Lineage, usize)>,
+    pub enabled_data: HashMap<u32, usize>,
 }
 
 impl Lineage {
@@ -328,23 +331,40 @@ impl Lineage {
     pub fn snapshot(root: HMENU) -> AppResult<Snapshot> {
         let tree = Tree::read(root)?;
         let mut paths = HashMap::new();
-        let mut disabled_root = HashSet::new();
+        let mut disabled = HashMap::new();
+        let mut enabled_data = HashMap::new();
         for item in &tree.items {
             let path = (item.enabled && item.leaf())
                 .then(|| Self::read(&tree, root, item.parent, item.id))
                 .transpose()?;
             if paths.insert(item.id, path).is_some() {
                 paths.insert(item.id, None);
-                disabled_root.remove(&item.id);
-            } else if item.parent == root && item.leaf() && !item.enabled {
-                disabled_root.insert(item.id);
+                disabled.remove(&item.id);
+                enabled_data.remove(&item.id);
+            } else if item.enabled && item.leaf() && item.plain && item.parent != root {
+                enabled_data.insert(item.id, item.data);
+            } else if item.leaf()
+                && !item.enabled
+                && (item.parent == root || item.plain)
+                && let Ok(path) = Self::read(&tree, root, item.parent, item.id)
+            {
+                // A disabled ancestor is not evidence of a disabled leaf.
+                disabled.insert(item.id, (path, item.data));
             }
         }
         Ok(Snapshot {
             menus: tree.seen,
             paths,
-            disabled_root,
+            disabled,
+            enabled_data,
         })
+    }
+
+    pub fn verify_enabled_slot(&self, root: HMENU, data: usize) -> AppResult<()> {
+        let tree = Tree::read(root)?;
+        let item = tree.available(self.id)?;
+        require(item.plain && item.data == data)?;
+        require(&Self::read(&tree, root, item.parent, self.id)? == self)
     }
 
     pub fn under(&self, menu: HMENU) -> bool {
@@ -825,6 +845,7 @@ fn reserved_replaced_and_lazy_commands_require_proof() {
         id: 11,
         enabled: true,
         plain: true,
+        data: 0,
     };
     let leaf = Item {
         parent: branch,
