@@ -129,7 +129,11 @@ fn only_opened_branch_loads_once_even_if_provider_pumps_messages() -> AppResult<
             close: &|_| Ok(()),
             load: &load,
         };
+        let key = std::ptr::from_ref(&session) as usize;
+        assert!(!active(key));
         let choice = session.track(|| {
+            assert!(active(key));
+            assert!(!active(key.wrapping_add(1)));
             init(owner, root.0);
             init(HWND(std::ptr::dangling_mut()), first);
             assert!(calls.borrow().is_empty());
@@ -144,6 +148,7 @@ fn only_opened_branch_loads_once_even_if_provider_pumps_messages() -> AppResult<
             selected(owner, WPARAM(id as _), LPARAM(nested.0 as _));
             id
         })?;
+        assert!(!active(key));
         init(owner, other);
         assert_eq!(*calls.borrow(), [17, 42]);
         assert_eq!(choice, Some(83));

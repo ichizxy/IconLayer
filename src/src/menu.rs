@@ -832,7 +832,13 @@ impl Request<'_> {
             match (style, &plan) {
                 (None, _) => {
                     report.provider = "system_classic";
-                    mirror::show_session(self.owner, self.at, &rows, &load, &close)?
+                    mirror::show_hosted(
+                        shell.popup_host(self, validate),
+                        self.at,
+                        &rows,
+                        &load,
+                        &close,
+                    )?
                 }
                 (Some(style), Some((target, png))) => presenter::exercise_session(
                     self.owner, self.at, &rows, style, &valid, *target, png, &load, &close,

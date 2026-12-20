@@ -1,6 +1,6 @@
 //! Native presentation of an organized catalog. USER32 owns the interaction,
 //! never the Shell menu: only the catalog knows how to resolve a selection.
-use super::{Popup, presenter::Row};
+use super::{Popup, original::owner::PopupHost, presenter::Row};
 use crate::{AppResult, shell::error};
 use std::cell::{Cell, RefCell};
 use windows::{
@@ -36,6 +36,7 @@ struct Tree {
     // Only enabled leaves have a nonzero USER32 ID, one-based in this vector.
     commands: Vec<Option<Binding>>,
     root: HMENU,
+    popup_owner: HWND,
     receipt: Option<Receipt>,
     active: Vec<HMENU>,
     trace: bool,
@@ -150,6 +151,8 @@ impl Tree {
 }
 
 struct Session<'a> {
+    // Window receiving forwarded notifications, not necessarily the HWND
+    // that USER32 associates with the menu loop.
     owner: HWND,
     tree: RefCell<Tree>,
     load: &'a Loader<'a>,
@@ -161,8 +164,21 @@ thread_local! {
     static ACTIVE: Cell<*const ()> = const { Cell::new(std::ptr::null()) };
 }
 
+pub(super) fn active(key: usize) -> bool {
+    key != 0 && ACTIVE.get() as usize == key && super::ROUTE.with_borrow(Option::is_none)
+}
+
 impl Session<'_> {
+    #[cfg(test)]
     fn track(&self, run: impl FnOnce() -> u32) -> AppResult<Option<usize>> {
+        self.track_on(PopupHost::surface(self.owner), |_| run())
+    }
+
+    fn track_on(
+        &self,
+        host: PopupHost<'_>,
+        run: impl FnOnce(HWND) -> u32,
+    ) -> AppResult<Option<usize>> {
         if !ACTIVE.get().is_null() {
             return Err("已有菜单正在显示".into());
         }
@@ -180,11 +196,14 @@ impl Session<'_> {
                 ACTIVE.set(std::ptr::null());
             }
         }
-        let id = {
+        let session = std::ptr::from_ref(self).cast();
+        let binding = super::original::owner::Binding::Mirror(session as usize);
+        let id = host.track(binding, |popup_owner| {
             let _reset = Reset;
-            ACTIVE.set(std::ptr::from_ref(self).cast());
-            run()
-        };
+            self.tree.borrow_mut().popup_owner = popup_owner;
+            ACTIVE.set(session);
+            run(popup_owner)
+        })?;
         let selected = self.tree.borrow_mut().selected(id);
         self.tree.borrow().log("return", id, selected.is_ok());
         let selected = selected?;
@@ -258,7 +277,7 @@ impl Session<'_> {
 }
 
 pub(super) fn init(owner: HWND, menu: HMENU) {
-    // SAFETY: only track installs this shared pointer, on this thread and
+    // SAFETY: only track_on installs this shared pointer, on this thread and
     // strictly inside its borrow of Session. Reset runs even on unwinding.
     let Some(session) = (unsafe { ACTIVE.get().cast::<Session<'_>>().as_ref() }) else {
         return;
@@ -316,8 +335,9 @@ pub(super) fn selected(owner: HWND, w: WPARAM, l: LPARAM) {
         && flags & (MF_OWNERDRAW | MF_HILITE).0 as usize == (MF_OWNERDRAW | MF_HILITE).0 as usize
     {
         let event = tree.event;
+        let popup_owner = tree.popup_owner;
         drop(tree);
-        let Some(parent) = receipt::visible_parent(owner) else {
+        let Some(parent) = receipt::visible_parent(popup_owner) else {
             return;
         };
         tree = session.tree.borrow_mut();
@@ -388,6 +408,17 @@ pub(super) fn show_session(
     load: &Loader<'_>,
     close: &dyn Fn(usize) -> AppResult<()>,
 ) -> AppResult<Option<usize>> {
+    show_hosted(PopupHost::surface(owner), at, rows, load, close)
+}
+
+pub(super) fn show_hosted(
+    host: PopupHost<'_>,
+    at: POINT,
+    rows: &[Row],
+    load: &Loader<'_>,
+    close: &dyn Fn(usize) -> AppResult<()>,
+) -> AppResult<Option<usize>> {
+    let owner = host.surface;
     if unsafe { GetWindowThreadProcessId(owner, None) != GetCurrentThreadId() } {
         return Err("菜单窗口无效或不属于当前线程".into());
     }
@@ -400,13 +431,13 @@ pub(super) fn show_session(
         close,
         busy: Cell::default(),
     };
-    session.track(|| unsafe {
+    session.track_on(host, |popup_owner| unsafe {
         TrackPopupMenuEx(
             root.0,
             (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
             at.x,
             at.y,
-            owner,
+            popup_owner,
             None,
         )
         .0 as u32

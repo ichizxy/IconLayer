@@ -4,7 +4,7 @@ use super::*;
 use crate::operations::{Command, Operations};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
-mod owner;
+pub(super) mod owner;
 mod selection;
 mod view;
 pub(super) use selection::{Selected, Selection};
@@ -130,7 +130,10 @@ impl Native {
         validate()?;
         let root = self.popup.0;
         report.rows = unsafe { GetMenuItemCount(Some(root)) }.max(0) as usize;
-        let id = owner::track(self, req, &route, validate)?;
+        let id = self.popup_host(req, validate).track(
+            owner::Binding::Original(Rc::as_ptr(&route) as usize),
+            |hwnd| route.track_at(root, req.at, hwnd),
+        )?;
         if id == 0 {
             return Ok(None);
         }

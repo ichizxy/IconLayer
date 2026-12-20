@@ -2,21 +2,46 @@
 //! still owns message handling, selection proof and command dispatch.
 use super::*;
 
-const CWM_GETISHELLBROWSER: u32 = WM_USER + 7;
+pub(in crate::menu) const CWM_GETISHELLBROWSER: u32 = WM_USER + 7;
 
 fn local_query(sender: u32, w: WPARAM, l: LPARAM, reply: LRESULT) -> bool {
     sender == ISMEX_NOSEND && w.0 == 0 && l.0 == 0 && reply.0 == 0
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::menu) enum Binding {
+    Original(usize),
+    Mirror(usize),
+}
+
+impl Binding {
+    fn key(self) -> usize {
+        match self {
+            Self::Original(key) | Self::Mirror(key) => key,
+        }
+    }
+}
+
 fn active_surface(hwnd: HWND, key: usize) -> Option<HWND> {
-    let route = ROUTE.with_borrow(Clone::clone)?;
-    (Rc::as_ptr(&route) as usize == key && unsafe { IsChild(route.owner, hwnd) }.as_bool())
-        .then_some(route.owner)
+    let (binding, surface) = SESSION.with_borrow(|s| {
+        s.as_ref()
+            .filter(|s| s.hwnd == hwnd && s.binding.key() == key)
+            .map(|s| (s.binding, s.surface))
+    })?;
+    let active = match binding {
+        Binding::Original(key) => ROUTE.with_borrow(|r| {
+            r.as_ref()
+                .is_some_and(|route| route.owner == surface && Rc::as_ptr(route) as usize == key)
+        }),
+        Binding::Mirror(key) => mirror::active(key),
+    };
+    (active && unsafe { IsChild(surface, hwnd) }.as_bool()).then_some(surface)
 }
 
 struct Session {
     hwnd: HWND,
-    key: usize,
+    surface: HWND,
+    binding: Binding,
     browser: IShellBrowser,
 }
 thread_local! {
@@ -53,7 +78,7 @@ unsafe extern "system" fn procedure(
         let borrowed = if local_query(sender, w, l, reply) && active_surface(hwnd, id).is_some() {
             SESSION.with_borrow(|s| {
                 s.as_ref()
-                    .filter(|s| s.hwnd == hwnd && s.key == id)
+                    .filter(|s| s.hwnd == hwnd && s.binding.key() == id)
                     .map(|s| LRESULT(s.browser.as_raw() as isize))
             })
         } else {
@@ -83,70 +108,103 @@ unsafe extern "system" fn procedure(
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
 
-pub(super) fn track(
-    native: &Native,
-    req: &Request<'_>,
-    route: &Rc<Routing>,
-    validate: &dyn Fn() -> AppResult<()>,
-) -> AppResult<u32> {
-    let root = native.popup.0;
-    let Some(Desktop::Local(view)) = &native.desktop else {
-        return Ok(route.track(root, req.at));
-    };
-    if !req.layer || !req.items.is_empty() {
-        return Ok(route.track(root, req.at));
+pub(in crate::menu) struct PopupHost<'a> {
+    pub(in crate::menu) surface: HWND,
+    local: Option<LocalView<'a>>,
+}
+
+struct LocalView<'a> {
+    view: &'a shell::view::View,
+    validate: &'a dyn Fn() -> AppResult<()>,
+}
+
+impl Native {
+    pub(in crate::menu) fn popup_host<'a>(
+        &'a self,
+        req: &Request<'_>,
+        validate: &'a dyn Fn() -> AppResult<()>,
+    ) -> PopupHost<'a> {
+        let mut host = PopupHost::surface(req.owner);
+        if req.layer
+            && req.items.is_empty()
+            && let Some(Desktop::Local(view)) = &self.desktop
+        {
+            host.local = Some(LocalView { view, validate });
+        }
+        host
     }
-    let trace = std::env::var_os("ICON_LAYER_MENU_TRACE").as_deref() == Some("1".as_ref());
-    // A view without a browser service can still supply a valid background
-    // menu. Keep the original surface route only before the first popup.
-    let surface = || {
-        native.verify_desktop()?;
+}
+
+impl PopupHost<'_> {
+    pub(in crate::menu) fn surface(surface: HWND) -> Self {
+        Self {
+            surface,
+            local: None,
+        }
+    }
+
+    pub(in crate::menu) fn track(
+        self,
+        binding: Binding,
+        run: impl FnOnce(HWND) -> u32,
+    ) -> AppResult<u32> {
+        let Some(LocalView { view, validate }) = self.local else {
+            return Ok(run(self.surface));
+        };
+        let trace = std::env::var_os("ICON_LAYER_MENU_TRACE").as_deref() == Some("1".as_ref());
+        // A view without a browser service can still supply a valid background
+        // menu. Keep the original surface route only before the first popup.
+        let key = binding.key();
+        let owner = view.desktop_popup_owner(self.surface)?;
+        let Some((hwnd, browser)) = owner.filter(|(hwnd, _)| {
+            unsafe { SetWindowSubclass(*hwnd, Some(procedure), key, trace as usize) }.as_bool()
+        }) else {
+            view.folder_view()?;
+            validate()?;
+            if trace {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "native-menu owner=surface");
+            }
+            return Ok(run(self.surface));
+        };
+        let bridge = Bridge(
+            hwnd,
+            key,
+            SESSION.replace(Some(Session {
+                hwnd,
+                surface: self.surface,
+                binding,
+                browser,
+            })),
+        );
         validate()?;
+        let focus = unsafe { GetFocus() };
         if trace {
             use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "native-menu owner=surface");
+            let mut class = [0u16; 128];
+            let n = unsafe { GetClassNameW(hwnd, &mut class) };
+            let _ = writeln!(
+                std::io::stderr(),
+                "native-menu owner=local-view class={}",
+                String::from_utf16_lossy(&class[..n as usize])
+            );
         }
-        Ok(route.track(root, req.at))
-    };
-    let Some((hwnd, browser)) = view.desktop_popup_owner(req.owner)? else {
-        return surface();
-    };
-    let key = Rc::as_ptr(route) as usize;
-    if !unsafe { SetWindowSubclass(hwnd, Some(procedure), key, trace as usize) }.as_bool() {
-        return surface();
+        let id = run(hwnd);
+        drop(bridge);
+        if trace {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "native-menu local-view focus_same={} capture_free={}",
+                unsafe { GetFocus() } == focus,
+                unsafe { GetCapture() }.is_invalid()
+            );
+        }
+        if id != 0 && view.desktop_popup_owner(self.surface)?.map(|v| v.0) != Some(hwnd) {
+            return Err("桌面菜单视图已改变".into());
+        }
+        Ok(id)
     }
-    let bridge = Bridge(
-        hwnd,
-        key,
-        SESSION.replace(Some(Session { hwnd, key, browser })),
-    );
-    validate()?;
-    let focus = unsafe { GetFocus() };
-    if trace {
-        use std::io::Write;
-        let mut class = [0u16; 128];
-        let n = unsafe { GetClassNameW(hwnd, &mut class) };
-        let _ = writeln!(
-            std::io::stderr(),
-            "native-menu owner=local-view class={}",
-            String::from_utf16_lossy(&class[..n as usize])
-        );
-    }
-    let id = route.track_at(root, req.at, hwnd);
-    drop(bridge);
-    if trace {
-        use std::io::Write;
-        let _ = writeln!(
-            std::io::stderr(),
-            "native-menu local-view focus_same={} capture_free={}",
-            unsafe { GetFocus() } == focus,
-            unsafe { GetCapture() }.is_invalid()
-        );
-    }
-    if id != 0 && view.desktop_popup_owner(req.owner)?.map(|v| v.0) != Some(hwnd) {
-        return Err("桌面菜单视图已改变".into());
-    }
-    Ok(id)
 }
 
 #[cfg(test)]
