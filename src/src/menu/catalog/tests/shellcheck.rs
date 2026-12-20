@@ -2,6 +2,7 @@
 //! The current desktop probe requests only its background, never its items.
 use super::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+mod installed;
 mod refresh;
 mod reopen;
 
