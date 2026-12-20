@@ -283,6 +283,138 @@ fn art(path: &Path) -> AppResult<()> {
 }
 
 #[test]
+fn archive_native_surface_roundtrip_and_conflict() -> AppResult<()> {
+    use crate::window::archives::Host;
+    use crate::{
+        model::NativeLayout,
+        settings::Archives,
+        shelf::{Store, Workspace, placement},
+    };
+    crate::check::menus::private(|| {
+        let root = crate::fixture::fresh_dir("archive-host")?;
+        let mut items = vec![];
+        for name in ["旅行相册", "书签", "草稿"] {
+            let path = root.join("desktop").join(name);
+            fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+            items.push(Item {
+                name: name.into(),
+                source: path.into(),
+            });
+        }
+        let mut app = Window::new(items, false)?;
+        app.0.settings = Session::fixture(root.clone());
+        let layout = Rect {
+            left: 0,
+            top: 0,
+            right: 1600,
+            bottom: 960,
+        };
+        {
+            let mut s = app.state.borrow_mut();
+            let mut images = Images::stock()?;
+            images.replace((0..3).map(|i| s.bind(i)).collect(), &[None; 3]);
+            images.use_custom_icons(Ok(root.clone()));
+            s.images = images;
+            s.desktop = Desktop::listed_native(
+                s.desktop.layout_items().to_vec(),
+                NativeLayout {
+                    points: vec![
+                        Some(Point { x: 333, y: 215 }),
+                        Some(Point { x: 120, y: 72 }),
+                        Some(Point { x: 122, y: 198 }),
+                    ],
+                    icon: 72,
+                    step: Point { x: 132, y: 126 },
+                    grid: false,
+                    auto: false,
+                },
+            )?;
+            s.resize(Layout {
+                bounds: layout,
+                monitors: vec![Monitor {
+                    id: "archive".into(),
+                    dpi: 144,
+                    work: layout,
+                }],
+            })?;
+            s.desktop.select_item(0);
+        }
+        let source = root.join("fixture.png");
+        art(&source)?;
+        invoke(&app, Step::Apply(source))?;
+        let mut style = app.settings.current();
+        style.icons.global.radius = 17;
+        app.apply_settings(&app.settings.current(), style.clone())?;
+        let (workspace, icon) = {
+            let mut s = app.state.borrow_mut();
+            let mut ws = placement::first_run(&s.desktop, &s.layout.monitors)?;
+            let panel = ws.panels[0].id;
+            let tab = ws.add_tab(panel, "归档")?;
+            ws.move_items(s.desktop.layout_items(), &[2, 1], Some(tab), 0)?;
+            ws.panel_mut(panel).unwrap().locked = true;
+            s.install_test_shelf(&root, ws.clone(), false)?;
+            (ws, s.desktop.icon_frame(0).icon)
+        };
+        let host = Host::fixture(&app, &root);
+        let expected = capture(&app, &root, "saved")?;
+        host.save()?;
+        let entry = host.list()?.remove(0);
+        assert_eq!((entry.icons, entry.custom, entry.panels), (3, 1, 2));
+        invoke(&app, Step::Restore)?;
+        let artwork_path = root.join("IconLayer/icons.bin");
+        let empty_artwork = fs::read(&artwork_path).unwrap();
+        app.apply_settings(
+            &style,
+            Appearance {
+                size: Some(crate::model::IconSize::Small),
+                ..Appearance::default()
+            },
+        )?;
+        app.state
+            .borrow_mut()
+            .desktop
+            .set_workspace(Workspace::default());
+        assert_ne!(app.state.borrow().desktop.icon_frame(0).icon, icon);
+        assert!(host.load("invalid").is_err());
+        assert_eq!(host.list()?.len(), 1);
+        Host::fixture(&app, &root).load(&entry.id)?;
+        {
+            let s = app.state.borrow();
+            assert_eq!(s.desktop.icon_frame(0).icon, icon);
+            assert_eq!(s.desktop.icon_size(), None);
+            assert_eq!(s.desktop.board.workspace(), &workspace);
+            assert_eq!(s.desktop.board.owner(1), s.desktop.board.owner(2));
+            assert!(s.desktop.board.owner(1).is_some());
+        }
+        assert_eq!(app.settings.current().icons, style.icons);
+        app.state.borrow_mut().desktop.select_item(0);
+        assert_eq!(capture(&app, &root, "restored")?, expected);
+        let backup = host.list()?.into_iter().find(|e| e.backup).unwrap();
+        assert_eq!((backup.custom, backup.panels), (0, 0));
+        // A concurrent artwork update fails *after* shelf and settings writes.
+        // Both the live state and the persisted preferences must roll back.
+        fs::write(&artwork_path, &empty_artwork).unwrap();
+        assert!(Host::fixture(&app, &root).load(&backup.id).is_err());
+        assert_eq!(host.list()?.len(), 2);
+        assert_eq!(host.list()?[0].id, backup.id);
+        assert_eq!(Store::isolated(&root)?.record(), Some(&workspace));
+        assert_eq!(app.settings.current().icons, style.icons);
+        let stored = Session::fixture(root.clone()).current();
+        assert_eq!(stored.icons, style.icons);
+        assert_eq!(stored.size, None);
+        assert!(fs::read(&artwork_path).unwrap() == empty_artwork);
+        let mut concurrent = workspace.clone();
+        concurrent.panels[0].locked = !concurrent.panels[0].locked;
+        Store::isolated(&root)?.save(&concurrent)?;
+        assert!(Host::fixture(&app, &root).load(&backup.id).is_err());
+        assert_eq!(host.list()?[0].id, backup.id);
+        assert_eq!(Store::isolated(&root)?.record(), Some(&concurrent));
+        assert_eq!(capture(&app, &root, "conflict")?, expected);
+        Ok(())
+    })
+}
+
+#[test]
 fn custom_icon_editor_surface_roundtrip_at_144dpi() -> AppResult<()> {
     crate::check::menus::private(|| {
         let root = crate::fixture::fresh_dir("icon-roundtrip")?;

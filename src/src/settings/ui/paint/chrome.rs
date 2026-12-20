@@ -81,6 +81,8 @@ impl Canvas<'_> {
             ""
         } else if id == APPEAR {
             "\u{e771}"
+        } else if id == ARCHIVES {
+            "\u{e81c}" // History
         } else if id == THEME {
             "\u{e790}"
         } else {

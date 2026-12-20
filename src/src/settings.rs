@@ -36,6 +36,23 @@ pub(crate) fn startup_mode() -> menu::Mode {
     Preferences::default().mode
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ArchiveInfo {
+    pub id: String,
+    pub created: String,
+    pub icons: usize,
+    pub custom: usize,
+    pub panels: usize,
+    pub backup: bool,
+}
+
+pub(crate) trait Archives {
+    /// Newest first.
+    fn list(&self) -> AppResult<Vec<ArchiveInfo>>;
+    fn save(&self) -> AppResult<()>;
+    fn load(&self, id: &str) -> AppResult<()>;
+}
+
 pub(crate) struct Session {
     catalog: Rc<RefCell<catalog::Catalog>>,
     store: RefCell<Option<AppResult<store::Store>>>,
@@ -130,6 +147,7 @@ impl Session {
             current,
             catalog::directory(&self.catalog),
             IconTargets::default(),
+            None,
         )
     }
     pub(crate) fn edit_desktop(
@@ -137,8 +155,15 @@ impl Session {
         owner: HWND,
         current: &Preferences,
         targets: IconTargets,
+        archives: Option<&dyn Archives>,
     ) -> AppResult<Option<Preferences>> {
-        ui::show(owner, current, catalog::directory(&self.catalog), targets)
+        ui::show(
+            owner,
+            current,
+            catalog::directory(&self.catalog),
+            targets,
+            archives,
+        )
     }
 
     pub(crate) fn commit(&self, mut prefs: Preferences) -> AppResult<()> {
@@ -149,6 +174,37 @@ impl Session {
             store.save(&next)?;
         }
         self.catalog.borrow_mut().apply(prefs);
+        Ok(())
+    }
+
+    /// The effective size can be a temporary capacity fallback. Compensate
+    /// with the stored choice, never the projected one. The second error
+    /// field tells the host whether the recovery point is still needed.
+    pub(crate) fn commit_archive(
+        &self,
+        next: &Preferences,
+        finish: impl FnOnce() -> AppResult<()>,
+    ) -> Result<(), (String, bool)> {
+        let mut storage = self.store.borrow_mut();
+        if let Some(store) = storage.as_mut() {
+            let store = store.as_mut().map_err(|e| (e.clone(), false))?;
+            let prior = store.record().cloned().unwrap_or_default();
+            let saved = Preferences {
+                size: next.size,
+                icons: next.icons.clone(),
+                ..prior.clone()
+            };
+            let changed = saved != prior;
+            if changed {
+                store.save(&saved).map_err(|e| (e, false))?;
+            }
+            if let Err(error) = finish() {
+                return Err((error, changed && store.save(&prior).is_err()));
+            }
+        } else {
+            finish().map_err(|e| (e, false))?;
+        }
+        self.catalog.borrow_mut().apply(next.clone());
         Ok(())
     }
 

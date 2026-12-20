@@ -16,6 +16,7 @@ use windows::{
     core::{HSTRING, PCWSTR, w},
 };
 
+mod archive;
 mod drag;
 mod edit;
 mod fonts;
@@ -64,6 +65,7 @@ fn invalidate(hwnd: HWND) {
 }
 
 struct Dialog {
+    archives: Option<archive::Page>,
     hwnd: HWND,
     caption: frame::CaptionDrag,
     directory: Directory,
@@ -88,17 +90,34 @@ pub(super) fn show(
     current: &Preferences,
     directory: Directory,
     targets: IconTargets,
+    archives: Option<&dyn super::Archives>,
 ) -> AppResult<Option<Preferences>> {
-    let dialog = open(owner, current, directory, Placement::monitor(None)?)?;
+    let dialog = open_editor(
+        owner,
+        current,
+        directory,
+        Placement::monitor(None)?,
+        archives.is_some(),
+    )?;
     let _ = dialog.targets.set(targets);
-    dialog.run(owner)
+    dialog.pump(owner, archives)
 }
 
+#[cfg(test)]
 fn open(
     owner: HWND,
     current: &Preferences,
     directory: Directory,
     place: Placement,
+) -> AppResult<Box<Dialog>> {
+    open_editor(owner, current, directory, place, false)
+}
+fn open_editor(
+    owner: HWND,
+    current: &Preferences,
+    directory: Directory,
+    place: Placement,
+    available: bool,
 ) -> AppResult<Box<Dialog>> {
     unsafe {
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
@@ -112,6 +131,7 @@ fn open(
     let fonts = fonts::Families::load(current.label_font.family.as_deref())?;
     let hwnd = place.create(owner)?;
     let dialog = Box::new(Dialog {
+        archives: available.then(|| archive::Page::new(current)),
         hwnd,
         caption: frame::CaptionDrag::default(),
         draft: RefCell::new(current.clone()),
@@ -192,7 +212,9 @@ impl Dialog {
     fn controls(&self, p: &Preferences) -> AppResult<()> {
         let menus = self.directory.initial.is_some();
         self.motion.set_design(p.mode.design());
-        for id in appearance() {
+        for id in appearance().flat_map(|id| {
+            std::iter::once(id).chain((id == MENUS && self.archives.is_some()).then_some(ARCHIVES))
+        }) {
             let on = match id {
                 FAMILY_TITLE..=PLATE_TITLE | RENDERER_TITLE => {
                     self.add(WC_STATIC, id, WINDOW_STYLE(SS_CENTERIMAGE.0) | WS_GROUP)?;
@@ -292,6 +314,9 @@ impl Dialog {
             SAVE,
             WS_TABSTOP | WS_GROUP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
         )?;
+        if self.archives.is_some() {
+            self.create_archives()?;
+        }
         self.add(WC_BUTTON, CANCEL, WS_TABSTOP)?;
         self.arrange()?;
         self.recolor();
@@ -304,7 +329,10 @@ impl Dialog {
         let mut client = RECT::default();
         unsafe { GetClientRect(self.hwnd, &mut client) }.map_err(error)?;
         let dpi = self.look.borrow().layout.dpi;
-        let layout = Layout::fit(dpi, client.right, client.bottom, frame::HEADER);
+        let mut layout = Layout::fit(dpi, client.right, client.bottom, frame::HEADER);
+        if self.archives.is_some() {
+            layout = layout.with_archives();
+        }
         let _old = if dpi != layout.dpi {
             Some(self.look.replace(Look::new(layout, &self.draft.borrow())?))
         } else {
@@ -312,12 +340,15 @@ impl Dialog {
             None
         };
         let font = self.look.borrow().body.0;
-        for id in controls() {
+        for id in self.control_ids() {
             let ctrl = child(self.hwnd, id);
             let r = native(layout.bounds(id));
             let height = r.bottom - r.top;
             send(ctrl, WM_SETFONT, font.0 as usize, 0);
             match id {
+                HISTORY => {
+                    send(ctrl, LB_SETITEMHEIGHT, 0, layout.px(56) as isize);
+                }
                 OPACITY | RADIUS => {
                     send(ctrl, TBM_SETTHUMBLENGTH, layout.px(18) as _, 0);
                 }
@@ -396,7 +427,7 @@ impl Dialog {
         send(tree, TVM_SETTEXTCOLOR, 0, theme::rgb(a.ink).0 as isize);
         // Theme changes repaint in place; no HWND is moved by the switch.
         invalidate(self.hwnd);
-        for id in controls() {
+        for id in self.control_ids() {
             invalidate(child(self.hwnd, id));
         }
     }
@@ -451,12 +482,17 @@ impl Dialog {
     }
 
     fn show_control(&self, id: i32) {
-        let visible = visible(
-            id,
-            self.page.get(),
-            self.look.borrow().design,
-            self.draft.borrow().menu_organization,
-        );
+        let visible = if self.page.get() == ARCHIVES && matches!(id, SAVE | HISTORY..=CONFIRM_LOAD)
+        {
+            self.archive_visible(id)
+        } else {
+            visible(
+                id,
+                self.page.get(),
+                self.look.borrow().design,
+                self.draft.borrow().menu_organization,
+            )
+        };
         unsafe {
             let _ = ShowWindow(
                 child(self.hwnd, id),
@@ -467,7 +503,8 @@ impl Dialog {
 
     fn page(&self, page: i32) -> AppResult<()> {
         self.page.set(page);
-        for id in controls() {
+        self.archive_page(page)?;
+        for id in self.control_ids() {
             self.show_control(id);
         }
         if self.editing_tree() {
@@ -486,7 +523,7 @@ impl Dialog {
     fn select(&self) {
         let layout = self.look.borrow().layout;
         for ids in [
-            APPEAR..=MENUS,
+            APPEAR..=self.last_tab(),
             DAY..=NIGHT,
             SYSTEM..=LARGE,
             PLAIN..=DARK,
@@ -498,7 +535,7 @@ impl Dialog {
             if let Some(id) = ids.clone().find(|&id| checked(self.hwnd, id)) {
                 let enabled = unsafe { IsWindowEnabled(child(self.hwnd, id)) }.as_bool();
                 let r = native(layout.bounds(id));
-                if layout.sidebar() && matches!(id, APPEAR..=MENUS) {
+                if layout.sidebar() && matches!(id, APPEAR..=ARCHIVES) {
                     self.motion.select_side(ids, r, enabled);
                 } else {
                     self.motion.select(ids, r, enabled);
@@ -518,6 +555,9 @@ impl Dialog {
     }
 
     fn command(&self, id: i32, code: u32) -> AppResult<()> {
+        if self.archive_command(id, code)? {
+            return Ok(());
+        }
         match (id, code) {
             (ICONS, BN_CLICKED) => {
                 self.load_targets()?;
@@ -530,7 +570,7 @@ impl Dialog {
             (ADJUST, BN_CLICKED) => self.adjust()?,
             (ICON_RESET..=PICK, BN_CLICKED) => self.style_command(id),
             (SAVE | CANCEL, BN_CLICKED) => self.finish(id == SAVE),
-            (APPEAR..=MENUS, BN_CLICKED) if self.page.get() != id => self.page(id)?,
+            (APPEAR..=ARCHIVES, BN_CLICKED) if self.page.get() != id => self.page(id)?,
             (FIRST_THEME..=LAST_THEME | DAY | NIGHT, BN_CLICKED) => self.change_mode(id)?,
             (SYSTEM..=LARGE, BN_CLICKED) => {
                 self.draft.borrow_mut().size = SIZES[(id - SYSTEM) as usize].0;
@@ -597,7 +637,7 @@ impl Dialog {
             _ => {}
         }
         if code == BN_CLICKED
-            && matches!(id, APPEAR..=MENUS | FIRST_THEME..=LAST_THEME | DAY | NIGHT | SYSTEM..=SHOW_LABELS | WALLPAPER_BLUR | WINDOWS_MENU..=DESKTOP_SUBMENU)
+            && matches!(id, APPEAR..=ARCHIVES | FIRST_THEME..=LAST_THEME | DAY | NIGHT | SYSTEM..=SHOW_LABELS | WALLPAPER_BLUR | WINDOWS_MENU..=DESKTOP_SUBMENU)
         {
             self.select();
         }
@@ -620,6 +660,11 @@ impl Dialog {
             return false;
         }
         let key = VIRTUAL_KEY(msg.wParam.0 as u16);
+        if key == VK_RETURN && self.page.get() == ARCHIVES && msg.hwnd == child(self.hwnd, HISTORY)
+        {
+            send(child(self.hwnd, LOAD_ARCHIVE), BM_CLICK, 0, 0);
+            return true;
+        }
         if self.editing_tree() && self.tree_key(msg.hwnd, key) {
             return true;
         }
@@ -638,7 +683,9 @@ impl Dialog {
                 }
                 return true;
             }
-            self.finish(false);
+            if let Err(e) = self.command(CANCEL, BN_CLICKED) {
+                self.failed(e);
+            }
             return true;
         }
         unsafe {
@@ -658,7 +705,7 @@ impl Dialog {
                             self.page.get()
                         } - APPEAR
                             + step)
-                            .rem_euclid(MENUS - APPEAR + 1)
+                            .rem_euclid(self.last_tab() - APPEAR + 1)
                 };
                 send(child(self.hwnd, tab), BM_CLICK, 0, 0);
                 let target = child(
@@ -681,10 +728,24 @@ impl Dialog {
         false
     }
 
+    #[cfg(test)]
     fn run(&self, owner: HWND) -> AppResult<Option<Preferences>> {
+        self.pump(owner, None)
+    }
+    fn pump(
+        &self,
+        owner: HWND,
+        archives: Option<&dyn super::Archives>,
+    ) -> AppResult<Option<Preferences>> {
         unsafe {
             let mut msg = MSG::default();
             while self.answer.get().is_none() && IsWindow(Some(owner)).as_bool() {
+                if let Some(host) = archives {
+                    self.service_archives(host)?;
+                    if self.answer.get().is_some() {
+                        break;
+                    }
+                }
                 // No HWND filter: COM, the tray and the surface's recovery
                 // timer must keep working throughout this nested pump.
                 match GetMessageW(&mut msg, None, 0, 0).0 {
@@ -855,10 +916,17 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         ) as isize);
                     }
                 }
-                WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT
+                WM_DRAWITEM if w.0 == HISTORY as usize && l.0 != 0 => {
+                    if let Err(e) = d.paint_archive(&*(l.0 as *const DRAWITEMSTRUCT)) {
+                        d.failed(e);
+                    }
+                    return LRESULT(1);
+                }
+                WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX
                     if matches!(
                         GetDlgCtrlID(HWND(l.0 as _)),
-                        NOTICE | SEARCH | FAMILY_TITLE..=PLATE_TITLE | RENDERER_TITLE
+                        HISTORY | STATUS | NOTICE | SEARCH | FAMILY_TITLE
+                            ..=PLATE_TITLE | RENDERER_TITLE
                     ) =>
                 {
                     let dc = HDC(w.0 as _);

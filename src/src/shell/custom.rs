@@ -1,7 +1,7 @@
 //! Custom pixels use the same generation, preview queue, LRU and overlay
 //! pipeline as Shell artwork. No file reads or resizing in the paint path.
 use super::*;
-use crate::icon::{Change, Cleanup, Confirmed, Pending, SIDE};
+use crate::icon::{Change, CheckedIcons, Cleanup, Confirmed, Pending, SIDE};
 
 pub(super) fn load(
     key: Key,
@@ -100,13 +100,36 @@ impl Images {
             .ok_or_else(|| "暂时无法确认回收站状态，请刷新后重试".into())
     }
 
-    pub(crate) fn preview_icon(&self, id: usize) -> AppResult<(Option<bool>, Option<Image>)> {
-        let store = self
-            .custom
+    fn icon_store(&self) -> AppResult<&Store> {
+        self.custom
             .as_ref()
             .ok_or("仅支持日常桌面")?
             .as_ref()
-            .map_err(Clone::clone)?;
+            .map_err(Clone::clone)
+    }
+
+    pub(crate) fn archive_icons(&self) -> AppResult<(Vec<u8>, usize)> {
+        self.icon_store()?.archive()
+    }
+
+    pub(crate) fn validate_icon_archive<'a>(&self, bytes: &'a [u8]) -> AppResult<CheckedIcons<'a>> {
+        self.icon_store()?.validate_archive(bytes)
+    }
+
+    pub(crate) fn restore_icons(&mut self, checked: CheckedIcons<'_>) -> AppResult<()> {
+        let affected = self
+            .custom
+            .as_mut()
+            .ok_or("仅支持日常桌面")?
+            .as_mut()
+            .map_err(|e| e.clone())?
+            .restore_archive(checked, &self.sources)?;
+        self.invalidate_icons(affected);
+        Ok(())
+    }
+
+    pub(crate) fn preview_icon(&self, id: usize) -> AppResult<(Option<bool>, Option<Image>)> {
+        let store = self.icon_store()?;
         let full = self.occupancy(id)?;
         let art = store.artwork(id, &self.sources[id], full);
         Ok((full, art.map(|a| a.scaled(SIDE)).transpose()?))
@@ -125,12 +148,7 @@ impl Images {
         if self.occupancy(id)? != full {
             return Err("回收站状态已改变，请重新选择".into());
         }
-        self.custom
-            .as_ref()
-            .ok_or("仅支持日常桌面")?
-            .as_ref()
-            .map_err(Clone::clone)?
-            .prepare(id, &self.sources, full, change)
+        self.icon_store()?.prepare(id, &self.sources, full, change)
     }
 
     #[cfg(test)]
@@ -160,8 +178,13 @@ impl Images {
             .as_mut()
             .map_err(|e| e.clone())?;
         let affected = store.apply(id, &self.sources, pending, cleanup)?;
+        self.invalidate_icons(affected);
+        Ok(())
+    }
+
+    fn invalidate_icons(&mut self, affected: std::collections::HashSet<usize>) {
         if affected.is_empty() {
-            return Ok(());
+            return;
         }
 
         // Reject every older reply, including an in-flight thumbnail at a
@@ -178,6 +201,5 @@ impl Images {
             watch.rebind(&self.sources);
             self.rescan_bin(false);
         }
-        Ok(())
     }
 }

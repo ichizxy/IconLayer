@@ -55,7 +55,7 @@ impl State {
         Ok(())
     }
 
-    fn set_appearance(&mut self, prefs: &Appearance) {
+    pub(super) fn set_appearance(&mut self, prefs: &Appearance) {
         self.canvas.icons = std::sync::Arc::new(prefs.icons.clone());
         self.canvas.label_style = prefs.label_style;
         self.images.set_badges(prefs.badges);
@@ -236,9 +236,16 @@ impl Surface {
         self.check_operation(revision)?;
         let current = self.settings.current();
         let targets = crate::settings::IconTargets::from_desktop(&self.state.borrow().desktop);
+        let archives = archives::Host::daily(self, revision);
         let answer = self.with_editor(|| {
-            self.settings
-                .edit_desktop(self.dialog_owner(), &current, targets)
+            self.settings.edit_desktop(
+                self.dialog_owner(),
+                &current,
+                targets,
+                archives
+                    .as_ref()
+                    .map(|a| a as &dyn crate::settings::Archives),
+            )
         });
         if !self.activity.closed()
             && let Some(next) = answer?

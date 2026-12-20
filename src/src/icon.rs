@@ -12,11 +12,8 @@ pub(crate) use tests::fill_fixture;
 use crate::{AppResult, model::ObjectKey, pixels::Image, shell::recycle, snapshot::Bound};
 pub(crate) use cleanup::{Cleanup, Confirmed};
 use desktop_core::artwork;
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
-pub(crate) use store::Store;
+use std::collections::{HashMap, HashSet};
+pub(crate) use store::{Artwork, CheckedIcons, Store};
 
 pub(crate) fn supported(item: &Bound) -> bool {
     item.version.is_some_and(|v| v.local())
@@ -37,11 +34,6 @@ pub(crate) struct Pending {
     version: Option<crate::snapshot::Stamp>,
     clean_only: bool,
 }
-
-// The immutable payload can travel with a thumbnail job. Decoding, resizing
-// and applying Shell overlays all happen on the existing image STA.
-#[derive(Clone)]
-pub(crate) struct Artwork(Arc<[u8]>);
 
 impl Artwork {
     pub(crate) fn scaled(&self, size: i32) -> AppResult<Image> {

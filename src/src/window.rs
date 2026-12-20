@@ -2,6 +2,7 @@
 //! Take a snapshot of the intent, release the model borrow, then call Windows.
 mod access;
 mod appearance;
+mod archives;
 mod commands;
 mod containers;
 mod event;

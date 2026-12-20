@@ -18,6 +18,24 @@ fn narrow_navigation_leaves_a_drag_target() {
     }
 }
 
+#[test]
+fn archive_controls_fit_at_every_navigation_breakpoint() {
+    for w in 380..=672 {
+        let l = Layout::fit(96, w, 312, HEADER).with_archives();
+        if !l.sidebar() {
+            assert!(l.at(ARCHIVES).right + DRAG_GAP <= w - CLOSE_SPACE);
+        } else {
+            assert!(l.preview().top >= l.at(ARCHIVES).bottom);
+        }
+        let targets = (APPEAR..=ARCHIVES)
+            .chain([HISTORY, STATUS, CREATE_ARCHIVE, LOAD_ARCHIVE, CANCEL])
+            .map(|id| (id, l.bounds(id)))
+            .collect::<Vec<_>>();
+        disjoint(l, &targets);
+        assert!(!l.bounds(LOAD_ARCHIVE).overlaps(l.bounds(CONFIRM_LOAD)));
+    }
+}
+
 fn disjoint(l: Layout, targets: &[(i32, Rect)]) {
     for (i, &(id, r)) in targets.iter().enumerate() {
         assert!(

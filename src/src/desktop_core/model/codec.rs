@@ -110,6 +110,20 @@ impl Reader<'_> {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<(u64, LayoutRecord)> {
+    read_layout(bytes, false)
+}
+
+/// Native archives may inherit Explorer auto-arrange without a local sort.
+/// Preview slots must still have a reproducible sort when auto is enabled.
+pub fn decode_archive(bytes: &[u8]) -> Result<LayoutRecord> {
+    let (generation, record) = read_layout(bytes, true)?;
+    if generation != 1 || version(bytes) != Some(VERSION) {
+        return Err(INVALID.into());
+    }
+    Ok(record)
+}
+
+fn read_layout(bytes: &[u8], native: bool) -> Result<(u64, LayoutRecord)> {
     let (payload, crc) = bytes.split_last_chunk::<4>().ok_or(INVALID)?;
     if crc32fast::hash(payload) != u32::from_le_bytes(*crc) {
         return Err(INVALID.into());
@@ -147,7 +161,7 @@ pub fn decode(bytes: &[u8]) -> Result<(u64, LayoutRecord)> {
             8 => Some(Sort::ModifiedAscending),
             _ => return Err(INVALID.into()),
         };
-        if flags > 7 || view.auto && (!view.grid || view.sort.is_none()) {
+        if flags > 7 || view.auto && !native && (!view.grid || view.sort.is_none()) {
             return Err(INVALID.into());
         }
     }

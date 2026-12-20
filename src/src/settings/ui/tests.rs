@@ -2,6 +2,7 @@
 //! cursor movement, clipboard, real shell items or preference store.
 use super::*;
 use crate::pixels::Dib;
+mod archives;
 mod design;
 mod lettering;
 mod organize;

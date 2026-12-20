@@ -297,6 +297,51 @@ impl Look {
         })
     }
 
+    pub fn archive_row(
+        &self,
+        draw: &DRAWITEMSTRUCT,
+        row: &super::super::ArchiveInfo,
+    ) -> AppResult<()> {
+        let r = draw.rcItem;
+        let w = (r.right - r.left) * 96 / self.layout.dpi;
+        let selected = draw.itemState.0 & ODS_SELECTED.0 != 0;
+        self.surface(draw.hDC, r, |c| {
+            let a = c.layer.colors;
+            c.fill(rect(0, 0, w + 2, 58), a.paper, 0);
+            if selected {
+                c.fill(rect(0, 1, w, 55), mix(a.paper, a.accent, 36), c.radius());
+                c.fill(rect(0, 13, 3, 43), a.accent, 2);
+            }
+            c.text(
+                rect(14, 4, w - 8, 29),
+                &row.created,
+                &self.heading,
+                a.ink,
+                DT_LEFT,
+            );
+            if row.backup {
+                c.text(
+                    rect(14, 4, w - 14, 29),
+                    "自动备份",
+                    &self.body,
+                    a.muted,
+                    DT_RIGHT,
+                );
+            }
+            c.text(
+                rect(14, 28, w - 6, 51),
+                &row.details(),
+                &self.body,
+                a.ink,
+                DT_LEFT,
+            );
+            if draw.itemState.0 & ODS_FOCUS.0 != 0 {
+                c.layer
+                    .focus(native(self.layout.scale(rect(1, 1, w - 1, 55))), false);
+            }
+        })
+    }
+
     pub fn button(&self, draw: &NMCUSTOMDRAW, dialog: &Dialog) -> bool {
         let id = draw.hdr.idFrom as i32;
         if id == frame::CLOSE {
@@ -354,7 +399,7 @@ impl Look {
             let sidebar = self.layout.sidebar();
             let a = c.layer.colors;
             let base = match id {
-                APPEAR..=MENUS if sidebar => a.soft,
+                APPEAR..=ARCHIVES if sidebar => a.soft,
                 FIRST_THEME..=LAST_THEME
                 | DAY
                 | NIGHT
@@ -370,7 +415,7 @@ impl Look {
             };
             c.layer.fill(draw.rc, base, 0);
             match id {
-                APPEAR..=MENUS => c.nav(draw.rc, state, id, dialog),
+                APPEAR..=ARCHIVES => c.nav(draw.rc, state, id, dialog),
                 ADD_ITEM..=MORE => {
                     if state.heat > 0. && enabled {
                         c.fill(
@@ -425,7 +470,7 @@ impl Look {
                         | DESKTOP_SUBMENU => {
                             Button::Switch(dialog.motion.toggle(id, active, enabled))
                         }
-                        SAVE => Button::Primary,
+                        SAVE | LOAD_ARCHIVE | CONFIRM_LOAD => Button::Primary,
                         RESET | ICON_RESET => Button::Link,
                         _ => Button::Secondary,
                     };
@@ -434,8 +479,10 @@ impl Look {
                 }
             }
             if state.focused {
-                c.layer
-                    .focus(theme::inset(draw.rc, self.layout.px(squeeze)), id == SAVE);
+                c.layer.focus(
+                    theme::inset(draw.rc, self.layout.px(squeeze)),
+                    matches!(id, SAVE | LOAD_ARCHIVE | CONFIRM_LOAD),
+                );
             }
         })
         .is_ok()

@@ -2,6 +2,12 @@
 use crate::{Design, IconSize, LabelStyle, Theme};
 
 // Stable control IDs; keep each radio group contiguous in both ID and tab order.
+pub const ARCHIVES: i32 = 13;
+pub const HISTORY: i32 = 110;
+pub const STATUS: i32 = 111;
+pub const CREATE_ARCHIVE: i32 = 112;
+pub const LOAD_ARCHIVE: i32 = 113;
+pub const CONFIRM_LOAD: i32 = 114;
 pub const SAVE: i32 = 1;
 pub const CANCEL: i32 = 2;
 pub const APPEAR: i32 = 10;
@@ -83,6 +89,10 @@ pub fn label(id: i32) -> &'static str {
         APPEAR => "外观",
         THEME => "主题",
         MENUS => "右键菜单",
+        ARCHIVES => "桌面存档",
+        CREATE_ARCHIVE => "保存存档",
+        LOAD_ARCHIVE => "加载存档",
+        CONFIRM_LOAD => "确认加载",
         NATIVE => "Windows 风格",
         FIRST_THEME..=LAST_THEME => Theme::ALL[(id - FIRST_THEME) as usize].label(),
         DAY => "白天",
@@ -160,6 +170,8 @@ pub fn controls() -> impl Iterator<Item = i32> {
 /// Notices and their recovery action are shown after rebuilding the tree.
 pub fn visible(id: i32, page: i32, design: Design, organize: bool) -> bool {
     match id {
+        HISTORY..=CONFIRM_LOAD => page == ARCHIVES,
+        SAVE => page != ARCHIVES,
         ICONS => page == APPEAR,
         ICON_SCOPE..=ADJUST => page == ICONS,
         SYSTEM..=PLATE_TITLE => page == APPEAR,

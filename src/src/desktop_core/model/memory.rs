@@ -84,6 +84,10 @@ pub struct LayoutRecord {
 }
 
 impl LayoutRecord {
+    pub fn count(&self) -> usize {
+        self.rows.len()
+    }
+
     pub fn view(&self) -> View {
         self.view
     }
@@ -259,6 +263,13 @@ impl Desktop {
             return Err("位置记录没有对应的项目清单".into());
         }
         self.change_size(record.view.size)?;
+        self.restore_rows(record);
+        self.project(None);
+        self.sync_board();
+        Ok(())
+    }
+
+    pub(super) fn restore_rows(&mut self, record: &LayoutRecord) {
         self.cancel();
         self.clear_history();
         self.view = record.view;
@@ -276,9 +287,6 @@ impl Desktop {
             });
         }
         self.anchor = self.focus;
-        self.project(None);
-        self.sync_board();
-        Ok(())
     }
 
     pub(super) fn retry_pending(&mut self, prior: &Self, rank: &[usize], order: &mut [usize]) {

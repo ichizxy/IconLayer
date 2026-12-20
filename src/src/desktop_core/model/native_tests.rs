@@ -38,6 +38,39 @@ fn exact(d: &Desktop, id: usize, p: Point) {
 }
 
 #[test]
+fn archive_recalibrates_origin_and_only_reserves_matching_identities() -> Result<(), String> {
+    let p = point(379, 229);
+    let q = point(721, 377);
+    let mut d = import(native(vec![Some(p), Some(q)], true, true), vec![panel(2)]);
+    d.select_item(0);
+    let bytes = codec::encode(&d.archive_layout()?, 1)?;
+    assert!(codec::decode(&bytes).is_err());
+    let record = codec::decode_archive(&bytes)?;
+    let mut next = Desktop::listed_native(
+        vec![row(8, "item-1"), row(9, "new"), row(0, "renamed")],
+        native(
+            vec![
+                Some(point(62, 50)),
+                Some(point(62, 200)),
+                Some(point(62, 350)),
+            ],
+            true,
+            false,
+        ),
+    )?;
+    next.reflow(vec![panel(3)])?;
+    next.restore_archive(&record, None)?;
+    exact(&next, 2, p);
+    assert_eq!(next.focus(), Some(2));
+    assert_eq!(next.icon_size(), None);
+    assert_eq!(next.view(), d.view());
+    assert_ne!(next.icon_frame(0).icon, d.icon_frame(1).icon);
+    assert_eq!(next.archive_layout()?.count(), 3);
+    nonoverlap(&next);
+    Ok(())
+}
+
+#[test]
 fn compact_gap_tracks_move_history_arrangement_and_title_metrics() -> Result<(), String> {
     let panels = || {
         vec![

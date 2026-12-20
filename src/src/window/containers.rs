@@ -40,6 +40,15 @@ fn session(value: &mut Option<AppResult<Session>>) -> AppResult<&mut Session> {
 }
 
 impl Session {
+    pub(super) fn replace_archive(&mut self, workspace: &Workspace) -> AppResult<()> {
+        self.store.save(workspace)
+    }
+
+    pub(super) fn reset_history(&mut self) {
+        self.journal = Journal::default();
+        self.wheel = None;
+    }
+
     fn history(&self) -> History {
         self.journal.history()
     }

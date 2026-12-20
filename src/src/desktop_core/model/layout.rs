@@ -893,6 +893,92 @@ impl Desktop {
         }
     }
 
+    /// Record the image origin, not the label or a panel's temporary frame.
+    /// Native pitch and grid origin are calibrated afresh on each launch;
+    /// the archive stores work-relative pixels in col/row, plus edge overflow.
+    pub fn archive_layout(&self) -> Result<LayoutRecord, String> {
+        if self.native.is_none() {
+            return Err("仅支持原生桌面布局".into());
+        }
+        let mut record = LayoutRecord {
+            view: self.view,
+            rows: Vec::with_capacity(self.items.len()),
+            focus: None,
+        };
+        for &id in &self.priority {
+            let Some(key) = &self.items[id].key else {
+                continue;
+            };
+            let c = self.cells[id];
+            let grid = &self.grids[c.screen];
+            if grid.screen.id.starts_with("transient:") {
+                return Err("无法确定显示器身份，请先检查显示设置".into());
+            }
+            let rect = grid.icon(c);
+            let mut h = Home::new(&grid.screen, c);
+            let r = h.work;
+            h.col = rect.left.clamp(r.left, r.right - 1) - r.left;
+            h.row = rect.top.clamp(r.top, r.bottom - 1) - r.top;
+            h.dx = rect.left - r.left - h.col;
+            h.dy = rect.top - r.top - h.row;
+            if h.dx.unsigned_abs() > 4096 || h.dy.unsigned_abs() > 4096 {
+                return Err("图标超出显示范围".into());
+            }
+            if self.focus == Some(id) {
+                record.focus = Some(key.clone());
+            }
+            record.rows.push((key.clone(), h));
+        }
+        Ok(record)
+    }
+
+    /// Apply to a staged native desktop only. Missing monitors and new items
+    /// use the native gap filler after all matching positions are reserved.
+    pub fn restore_archive(
+        &mut self,
+        record: &LayoutRecord,
+        size: Option<IconSize>,
+    ) -> Result<(), String> {
+        let measured = self
+            .native
+            .as_ref()
+            .ok_or("需要原生桌面布局")?
+            .measured_size();
+        if size.is_some_and(|v| v != record.view.size) {
+            return Err("图标尺寸与布局不一致".into());
+        }
+        self.restore_rows(record);
+        self.resize_grids(size.unwrap_or(measured), size.is_none());
+        for home in &mut self.homes {
+            let Some(h) = home else { continue };
+            let Some(index) = self.grids.iter().position(|g| g.screen.id == h.screen) else {
+                *home = None;
+                continue;
+            };
+            let grid = &self.grids[index];
+            let r = grid.screen.work;
+            if h.col >= r.right - r.left || h.row >= r.bottom - r.top {
+                *home = None;
+                continue;
+            }
+            let point = Point {
+                x: r.left + h.col + h.dx,
+                y: r.top + h.row + h.dy,
+            };
+            let cell = grid.at_image(index, point);
+            *home = Some(Home::new(&grid.screen, cell));
+        }
+        let cells = self
+            .native
+            .as_mut()
+            .unwrap()
+            .place(&self.grids, &mut self.homes)?;
+        self.replace_cells(cells);
+        self.update_order();
+        self.sync_board();
+        Ok(())
+    }
+
     // Project saved preferences onto available monitors, reserving all exact
     // fits before resolving collisions. Projection is never a user move.
     pub(super) fn project(&mut self, previous: Option<(&Self, &[Option<usize>])>) {

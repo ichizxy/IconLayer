@@ -43,6 +43,7 @@ pub struct Layout {
     pub w: i32,
     pub h: i32,
     header: i32,
+    archives: bool,
 }
 
 impl Layout {
@@ -62,9 +63,14 @@ impl Layout {
             w: x * 96 / dpi,
             h: y * 96 / dpi,
             header,
+            archives: false,
         }
     }
 
+    pub fn with_archives(mut self) -> Self {
+        self.archives = true;
+        self
+    }
     pub fn px(self, dip: i32) -> i32 {
         (dip * self.dpi + 48) / 96
     }
@@ -177,7 +183,10 @@ impl Layout {
         let gap = self.gap();
         if self.sidebar() {
             let bottom = self.footer() - gap;
-            let min_top = self.nav(MENUS).bottom + gap;
+            let min_top = self
+                .nav(if self.archives { ARCHIVES } else { MENUS })
+                .bottom
+                + gap;
             return rect(14, (bottom - 198).max(min_top), self.rail() - 14, bottom);
         }
         let card = self.lettering();
@@ -254,11 +263,27 @@ impl Layout {
 
     fn nav(self, id: i32) -> DipRect {
         if self.sidebar() {
-            let y = self.header + 6 + (id - APPEAR) * 42;
-            return rect(10, y, self.rail() - 11, y + 42);
+            let row = if self.archives {
+                ((self.footer() - self.header - 74) / 4).clamp(32, 42)
+            } else {
+                42
+            };
+            let y = self.header + 6 + (id - APPEAR) * row;
+            return rect(10, y, self.rail() - 11, y + row);
         }
         let pad = (self.tabs() - 32) / 2;
         let (x, width) = self.nav_span();
+        if self.archives {
+            let span = self.w - CLOSE_SPACE - DRAG_GAP - x;
+            let step = (span - 56) / 4;
+            let left = x + (id - APPEAR) * step + if id == ARCHIVES { 28 } else { 0 };
+            return rect(
+                left,
+                pad,
+                left + step + if id >= MENUS { 28 } else { 0 },
+                self.tabs() - pad,
+            );
+        }
         let slot = (width - 30) / 3;
         let left = x + (id - APPEAR) * slot;
         let right = if id == MENUS { x + width } else { left + slot };
@@ -266,7 +291,7 @@ impl Layout {
     }
 
     pub fn nav_icons(self) -> bool {
-        self.sidebar() || self.w >= 436
+        self.sidebar() || self.w >= if self.archives { 460 } else { 436 }
     }
 
     pub fn size_title(self) -> DipRect {
@@ -397,7 +422,12 @@ impl Layout {
         let mid = (self.footer() + self.h) / 2;
         match id {
             // Adjacent native hit targets are the viewports of one rail.
-            APPEAR..=MENUS => self.nav(id),
+            APPEAR..=ARCHIVES => self.nav(id),
+            HISTORY => rect(m, self.tabs() + 10, end, self.footer() - 64),
+            STATUS => rect(m, self.footer() - 56, end, self.footer() - 4),
+            // Keep confirmation away from Load so a double click cannot restore.
+            CREATE_ARCHIVE | CONFIRM_LOAD => self.at(ICONS),
+            LOAD_ARCHIVE => self.at(SAVE),
             FIRST_THEME..=LAST_THEME
             | RENDERER_TITLE..=CUSTOM_MENU
             | DAY
