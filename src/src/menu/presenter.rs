@@ -7,6 +7,8 @@ pub(in crate::menu) mod management;
 mod paint;
 mod probe;
 pub(in crate::menu) use probe::exercise_reopen;
+#[cfg(test)]
+pub(in crate::menu) use probe::route;
 mod scenarios;
 mod window;
 use crate::AppResult;

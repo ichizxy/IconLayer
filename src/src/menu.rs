@@ -829,7 +829,35 @@ impl Request<'_> {
                 result
             };
             let _restore = RestoreRoute(ROUTE.replace(None));
+            #[cfg(test)]
+            let matrix = crate::check::operations::matrix_rule();
+            #[cfg(test)]
+            if let Some(grouped) = matrix {
+                if !crate::check::isolated() || self.layer || policy.live {
+                    return Err("文件矩阵仅限隔离预览".into());
+                }
+                if rows.iter().any(|r| r.folder && !r.children.is_empty()) != grouped {
+                    return Err("文件矩阵整理分组状态不符".into());
+                }
+            }
             match (style, &plan) {
+                #[cfg(test)]
+                (None, Some((Some(target), png))) if matrix == Some(true) => {
+                    report.provider = "system_classic";
+                    let mut path = Vec::new();
+                    if !presenter::route(&rows, *target, &mut path) {
+                        return Err("文件矩阵未找到可用目标".into());
+                    }
+                    probe::grouped::drive(self.owner, &path, png, || {
+                        mirror::show_hosted(
+                            shell.popup_host(self, validate),
+                            self.at,
+                            &rows,
+                            &load,
+                            &close,
+                        )
+                    })?
+                }
                 (None, _) => {
                     report.provider = "system_classic";
                     mirror::show_hosted(

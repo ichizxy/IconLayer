@@ -193,7 +193,7 @@ pub(super) fn capture(menu: &Session, path: &Path) -> AppResult<()> {
     Ok(())
 }
 
-fn route(rows: &[Row], target: usize, path: &mut Vec<usize>) -> bool {
+pub(in crate::menu) fn route(rows: &[Row], target: usize, path: &mut Vec<usize>) -> bool {
     for (i, row) in rows.iter().enumerate().filter(|(_, row)| row.enabled()) {
         path.push(i);
         if row.command == Some(target) || route(&row.children, target, path) {

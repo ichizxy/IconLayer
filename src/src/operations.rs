@@ -29,6 +29,11 @@ use desktop_core::command::{FileOperation, ResultItem};
 type Validate<'a> = &'a dyn Fn() -> AppResult<()>;
 type Running<'a> = Session<'a, history::Step>;
 
+#[cfg(test)]
+pub(crate) fn shortcut_target(path: &Path) -> AppResult<std::path::PathBuf> {
+    transfer::read_link(path)
+}
+
 fn local_path(path: &Path) -> bool {
     let mut parts = path.components();
     matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))

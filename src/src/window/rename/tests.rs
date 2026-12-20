@@ -1,4 +1,21 @@
 use super::*;
+
+impl Surface {
+    pub(crate) fn preview_rules(&self, enabled: bool) -> AppResult<()> {
+        use crate::settings::MenuScope::*;
+        assert!(crate::check::isolated() && !self.files.live());
+        let mut prefs = self.settings.current();
+        prefs.menu_organization = enabled;
+        for scope in [Desktop, File, Multiple, Folder] {
+            let verb = if scope == Desktop { "paste" } else { "copy" };
+            let key = desktop_settings::catalog::identity::standard(scope, verb, "").key;
+            let roots = std::slice::from_ref(&key);
+            let folder = prefs.create_folder(scope, roots, None, "文件验证")?;
+            prefs.move_node(scope, roots, &key, Some(&folder), None)?;
+        }
+        self.settings.commit(prefs)
+    }
+}
 use crate::{
     check, fixture,
     model::{NativeLayout, Rect},

@@ -1,6 +1,12 @@
 //! The desktop receives real window messages. Only this STA's private
 //! keyboard array is changed. No physical input, clipboard or Recycle Bin.
 use super::*;
+#[cfg(test)]
+mod matrix;
+#[cfg(test)]
+pub(crate) fn matrix_rule() -> Option<bool> {
+    TRACE.with_borrow(|t| t.as_ref().and_then(|t| t.matrix))
+}
 use crate::operations::Command::*;
 use crate::{
     fixture,
@@ -17,6 +23,8 @@ use windows::Win32::{
 
 #[derive(Default)]
 struct Trace {
+    #[cfg(test)]
+    matrix: Option<bool>,
     calls: Vec<Command>,
     paste_enabled: Option<bool>,
     paste_link: Option<bool>,
