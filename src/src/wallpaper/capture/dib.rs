@@ -11,6 +11,16 @@ use windows::{
 // Noncanonical high byte so an opaque frame can't contain the marker.
 const UNWRITTEN: u32 = 0x57c3_d251;
 
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct PrintSample {
+    pub elapsed: std::time::Duration,
+    pub printed: bool,
+    pub unwritten: usize,
+    pub uniform: bool,
+    pub white: bool,
+}
+
 pub(super) struct Buffer {
     leaf: HWND,
     dc: HDC,
@@ -18,6 +28,8 @@ pub(super) struct Buffer {
     previous: HGDIOBJ,
     bits: *mut u32,
     len: usize,
+    #[cfg(test)]
+    pub(super) sample: PrintSample,
 }
 
 impl Buffer {
@@ -46,6 +58,8 @@ impl Buffer {
                 previous: HGDIOBJ::default(),
                 bits: bits.cast(),
                 len: (w * h) as usize,
+                #[cfg(test)]
+                sample: PrintSample::default(),
             };
             if buffer.dc.is_invalid() || bits.is_null() {
                 return Err(E_FAIL.into());
@@ -62,9 +76,19 @@ impl Buffer {
     }
 
     pub(super) fn read(&mut self, reduce: impl FnOnce(&[u32]) -> bool) -> Result<bool> {
+        #[cfg(test)]
+        let start = std::time::Instant::now();
         let printed = unsafe {
             PrintWindow(self.leaf, self.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
         };
+        #[cfg(test)]
+        {
+            self.sample = PrintSample {
+                elapsed: start.elapsed(),
+                printed,
+                ..Default::default()
+            };
+        }
         if !unsafe { GdiFlush().as_bool() } {
             return Err(E_FAIL.into());
         }
@@ -73,12 +97,11 @@ impl Buffer {
         let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, self.len) };
         let result = if !printed || !complete(pixels) {
             #[cfg(test)]
-            eprintln!(
-                "PrintWindow rejected: printed={printed}, unwritten={}/{}, uniform_rgb={}",
-                pixels.iter().filter(|&&p| p == UNWRITTEN).count(),
-                pixels.len(),
-                pixels.iter().all(|&p| (p ^ pixels[0]) & 0x00ff_ffff == 0)
-            );
+            {
+                self.sample.unwritten = pixels.iter().filter(|&&p| p == UNWRITTEN).count();
+                self.sample.uniform = pixels.iter().all(|&p| (p ^ pixels[0]) & 0x00ff_ffff == 0);
+                self.sample.white = self.sample.uniform && pixels[0] & 0x00ff_ffff == 0x00ff_ffff;
+            }
             Err(E_FAIL.into())
         } else {
             Ok(reduce(pixels))
