@@ -3,10 +3,10 @@ use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::*,
-        System::{Com::CoCreateGuid, LibraryLoader::GetModuleHandleW, StationsAndDesktops::*},
+        System::LibraryLoader::GetModuleHandleW,
         UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
     },
-    core::{HSTRING, w},
+    core::w,
 };
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
@@ -150,6 +150,7 @@ const SPLIT: i32 = (SIDE + 1) / 2;
 
 thread_local! {
     static PAINTED: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
+    static PRINTED: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
 }
 
 unsafe extern "system" fn paint(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -168,9 +169,15 @@ unsafe extern "system" fn paint(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let lower = if mode == 0 { BLACKNESS } else { WHITENESS };
             let top = PatBlt(dc, 0, 0, SIDE, SPLIT, upper).as_bool();
             let bottom = PatBlt(dc, 0, SPLIT, SIDE, SIDE - SPLIT, lower).as_bool();
+            // Finish both bands on this thread before releasing the paint DC
+            // or returning the print DC to the caller.
+            let flushed = GdiFlush().as_bool();
+            let painted = (top && bottom && flushed).then_some(mode);
             if msg == WM_PAINT {
                 let ended = EndPaint(h, &ps).as_bool();
-                PAINTED.set((top && bottom && ended).then_some(mode));
+                PAINTED.set(if ended { painted } else { None });
+            } else {
+                PRINTED.set(painted);
             }
             return LRESULT(0);
         }
@@ -181,6 +188,7 @@ unsafe extern "system" fn paint(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 fn paint_player(leaf: HWND, mode: isize) {
     unsafe {
         PAINTED.set(None);
+        PRINTED.set(None);
         SetWindowLongPtrW(leaf, GWLP_USERDATA, mode);
         assert!(RedrawWindow(Some(leaf), None, None, RDW_UPDATENOW | RDW_INVALIDATE).as_bool());
         assert_eq!(
@@ -189,46 +197,66 @@ fn paint_player(leaf: HWND, mode: isize) {
             "player did not paint both bands"
         );
         assert!(GdiFlush().as_bool());
-        windows::Win32::Graphics::Dwm::DwmFlush().expect("flush player surface");
     }
 }
 
-// A newly created surface may still print as a solid color after WM_PAINT
-// and DwmFlush. Probe the inverted bands before allocating any sample state.
-fn wait_for_player(leaf: HWND, bounds: RECT) -> Result<()> {
+fn wait_for_bands(
+    leaf: HWND,
+    bounds: RECT,
+    phase: &str,
+    mode: isize,
+    limit: Duration,
+) -> Result<()> {
     let mut probe = dib::Buffer::new(leaf, bounds)?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let start = Instant::now();
+    let deadline = start + limit;
+    let upper = if mode == 1 { 0 } else { 0x00ff_ffff };
+    let mut attempts = 0;
     loop {
-        paint_player(leaf, 1);
+        attempts += 1;
+        paint_player(leaf, mode);
+        let read_at = Instant::now();
         let ready = probe.read(|pixels| {
             let (top, bottom) = pixels.split_at((SIDE * SPLIT) as usize);
-            top.iter().all(|p| p & 0x00ff_ffff == 0)
-                && bottom.iter().all(|p| p & 0x00ff_ffff == 0x00ff_ffff)
+            top.iter().all(|p| p & 0x00ff_ffff == upper)
+                && bottom
+                    .iter()
+                    .all(|p| p & 0x00ff_ffff == (upper ^ 0x00ff_ffff))
         });
-        assert!(
-            Instant::now() < deadline,
-            "private player surface not ready: {ready:?}"
-        );
+        let done = Instant::now();
+        if attempts == 1 || matches!(ready, Ok(true)) || done >= deadline {
+            eprintln!(
+                "{phase}: attempt={attempts} read={:?} elapsed={:?} wm_print={:?} bands={ready:?}",
+                done - read_at,
+                done - start,
+                PRINTED.get()
+            );
+        }
+        // A synchronous PrintWindow can return correct pixels too late.
+        assert!(done < deadline, "{phase} exceeded {limit:?}: {ready:?}");
         if matches!(ready, Ok(true)) {
             return Ok(());
         }
+        thread::sleep(Duration::from_millis(16));
+        assert!(Instant::now() < deadline, "{phase} timed out: {ready:?}");
     }
 }
 
-fn exercise() -> Result<()> {
-    let class = w!("IconLayer.Test.PrintLeaf");
-    let instance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
-    let wc = WNDCLASSW {
-        lpfnWndProc: Some(paint),
-        hInstance: instance,
-        lpszClassName: class,
-        ..Default::default()
-    };
-    assert_ne!(unsafe { RegisterClassW(&wc) }, 0);
+const CLASS: windows::core::PCWSTR = w!("IconLayer.Test.PrintLeaf");
+
+fn with_surface(instance: HINSTANCE, run: impl FnOnce(HWND) -> Result<()>) -> Result<()> {
+    struct Parent(HWND);
+    impl Drop for Parent {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+    // PrintWindow may copy the redirected surface instead of sending
+    // WM_PRINT. Keep it paintable even on the private desktop.
     let parent = unsafe {
         CreateWindowExW(
             WS_EX_NOACTIVATE,
-            class,
+            CLASS,
             None,
             WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
             0,
@@ -241,10 +269,11 @@ fn exercise() -> Result<()> {
             None,
         )?
     };
+    let owner = Parent(parent);
     let leaf = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            class,
+            CLASS,
             None,
             WS_CHILD | WS_VISIBLE,
             0,
@@ -257,7 +286,6 @@ fn exercise() -> Result<()> {
             None,
         )?
     };
-    let b = rect(-13, -12, -13 + SIDE, -12 + SIDE);
     unsafe {
         assert!(
             RedrawWindow(
@@ -269,7 +297,35 @@ fn exercise() -> Result<()> {
             .as_bool()
         );
     }
-    wait_for_player(leaf, b)?;
+    run(leaf)?;
+    drop(owner);
+    assert!(!unsafe { IsWindow(Some(parent)).as_bool() });
+    assert!(!unsafe { IsWindow(Some(leaf)).as_bool() });
+    Ok(())
+}
+
+fn exercise() -> Result<()> {
+    let instance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(paint),
+        hInstance: instance,
+        lpszClassName: CLASS,
+        ..Default::default()
+    };
+    assert_ne!(unsafe { RegisterClassW(&wc) }, 0);
+    let b = rect(-13, -12, -13 + SIDE, -12 + SIDE);
+    // Cold PrintWindow can stall on a private desktop. Require real pixels
+    // before destroying this fixture; the child process bounds a hung call.
+    with_surface(instance, |leaf| {
+        wait_for_bands(leaf, b, "cold PrintWindow", 0, Duration::from_secs(20))
+    })?;
+    with_surface(instance, |leaf| exercise_player(leaf, b))?;
+    unsafe { UnregisterClassW(CLASS, Some(instance))? };
+    Ok(())
+}
+
+fn exercise_player(leaf: HWND, b: RECT) -> Result<()> {
+    wait_for_bands(leaf, b, "player first frame", 1, Duration::from_secs(2))?;
     let mut desktop = area::Desktop::new(b)?;
     let mut t = Tile {
         buffer: dib::Buffer::new(leaf, b).expect("create player capture DIB"),
@@ -300,31 +356,25 @@ fn exercise() -> Result<()> {
     );
     assert_eq!(t.due - resume, ACTIVE);
     assert!(sample(&mut t, 2).is_err()); // Solid white.
-    unsafe {
-        DestroyWindow(parent)?;
-        UnregisterClassW(class, Some(instance))?;
-    }
-    assert!(!unsafe { IsWindow(Some(leaf)).as_bool() });
     Ok(())
 }
 
 #[test]
-fn private_player_print_changes_then_backs_off_and_rejects_stale_content() -> Result<()> {
-    let name = HSTRING::from(format!("IconLayer-Print-{:?}", unsafe { CoCreateGuid()? }));
-    let flags = DESKTOP_CREATEWINDOW.0 | DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0;
-    let desktop =
-        unsafe { CreateDesktopW(&name, None, None, DESKTOP_CONTROL_FLAGS(0), flags, None)? };
-    let handle = desktop.0 as usize;
-    let result = thread::spawn(move || {
-        unsafe { SetThreadDesktop(HDESK(handle as _))? };
+fn private_player_print_changes_then_backs_off_and_rejects_stale_content() -> crate::AppResult<()> {
+    let player = || {
         // Keep the private player's bands and the capture DIB in physical
         // pixels. A virtualized 17px surface blends the band boundary.
         let previous =
             unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         assert!(!previous.0.is_null());
-        exercise()
-    })
-    .join();
-    unsafe { CloseDesktop(desktop)? };
-    result.unwrap()
+        exercise().map_err(crate::shell::error)
+    };
+    // Isolate the player's UI helpers from earlier tests. Outside the
+    // project target the process harness would create a runtime cache;
+    // keep those runs file-free on a dedicated private STA instead.
+    if crate::fixture::project_target().is_ok() {
+        crate::check::menus::process::private_test(player)
+    } else {
+        crate::check::menus::private(player)
+    }
 }
