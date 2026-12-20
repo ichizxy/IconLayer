@@ -89,6 +89,7 @@ impl Provider {
 }
 
 struct Routing {
+    local: Option<catalog::LocalGuard>,
     owner: HWND,
     provider: Provider,
     group: Option<manager::Group>,
@@ -132,6 +133,18 @@ impl Routing {
 }
 
 pub fn forward(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    if matches!(
+        msg,
+        WM_INITMENUPOPUP | WM_UNINITMENUPOPUP | WM_MENUSELECT | WM_MENUCHAR
+    ) || (matches!(msg, WM_DRAWITEM | WM_MEASUREITEM) && w.0 == 0)
+    {
+        let route = ROUTE.with_borrow(Clone::clone);
+        if let Some(route) = route.filter(|r| r.owner == owner)
+            && let Some(local) = &route.local
+        {
+            return local.forward(&route, msg, w, l);
+        }
+    }
     if msg == WM_INITMENUPOPUP {
         mirror::init(owner, HMENU(w.0 as _));
     } else if msg == WM_UNINITMENUPOPUP {
@@ -428,6 +441,7 @@ impl Native {
                     filter
                 });
         let route = Rc::new(Routing {
+            local: None,
             owner,
             provider: Provider::new(&self.context),
             group: Some(group),
@@ -828,6 +842,12 @@ impl Request<'_> {
                 source.set(Some(catalog));
                 result
             };
+            let local = |index, trigger| {
+                let catalog = source.take().ok_or("子菜单正在加载")?;
+                let result = catalog.local(index, self, shell, trigger, validate);
+                source.set(Some(catalog));
+                result
+            };
             let _restore = RestoreRoute(ROUTE.replace(None));
             #[cfg(test)]
             let matrix = crate::check::operations::matrix_rule();
@@ -872,7 +892,7 @@ impl Request<'_> {
                     self.owner, self.at, &rows, style, &valid, *target, png, &load, &close,
                 )?,
                 (Some(style), None) => presenter::show_session(
-                    self.owner, self.at, &rows, style, &valid, &load, &close,
+                    self.owner, self.at, &rows, style, &valid, &load, &close, &local,
                 )?,
             }
         };

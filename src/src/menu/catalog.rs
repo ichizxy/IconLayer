@@ -7,8 +7,9 @@ mod bin;
 mod native;
 mod organization;
 mod project;
+pub(super) use project::LocalGuard;
 #[cfg(test)]
-mod tests;
+pub(in crate::menu) mod tests;
 mod visibility;
 pub(super) use bin::{EMPTY_BIN, EmptyBin};
 pub(super) use native::Filter;
@@ -285,6 +286,7 @@ struct Entry {
     child: HMENU,
     bitmap: HBITMAP,
     special: bool,
+    callback: bool,
     separator: bool,
     enabled: bool,
     checked: bool,
@@ -339,6 +341,9 @@ impl Entry {
                 HBITMAP::default()
             },
             special,
+            callback: bitmap == HBMMENU_CALLBACK.0 as usize
+                && !truncated
+                && !info.fType.contains(MFT_OWNERDRAW),
             separator,
             enabled: info.fState.0 & (MFS_GRAYED | MFS_DISABLED).0 == 0,
             checked: info.fState.contains(MFS_CHECKED),

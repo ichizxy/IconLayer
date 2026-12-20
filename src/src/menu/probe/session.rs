@@ -218,6 +218,7 @@ fn run(req: &Request<'_>, png: &Path, case: Case, host: Host, attempt: usize) ->
         &[0]
     };
     let route = Rc::new(Routing {
+        local: None,
         owner: req.owner,
         provider: Provider::new(&native.context),
         group: None,

@@ -440,6 +440,27 @@ impl Selection {
         self.highlight.replace(highlight);
     }
 
+    pub(in crate::menu) fn local_bound(&self, parent: HMENU, id: u32) -> bool {
+        let command = self.commands.borrow().get(&id).cloned().flatten();
+        let Some((path, binding @ Binding::Shell { verb: Some(_), .. })) = command else {
+            return false;
+        };
+        path.parent == parent
+            && binding.verify(&self.context).is_ok()
+            && self
+                .witness(parent, id)
+                .is_ok_and(|r| r.display.shown == path)
+    }
+
+    // A local popup cannot substitute a detached mirror or a root accelerator.
+    pub(in crate::menu) fn local_closed(&self, parent: HMENU, id: u32) -> bool {
+        self.retired.borrow().contains(&(parent.0 as usize))
+            && matches!(self.highlight.borrow().as_ref(), Some(Ok(r))
+                if r.path.id == id && r.path.parent == parent && r.display.parent == parent
+                    && r.display.closed && r.display.shown == r.path
+                    && matches!(r.binding, Binding::Shell { .. }))
+    }
+
     pub(in crate::menu) fn resolve(&self, native: &Native, id: u32) -> AppResult<Pick> {
         self.trace("return", self.root, id);
         if self.finished.replace(true)

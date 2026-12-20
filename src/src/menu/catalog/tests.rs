@@ -11,20 +11,32 @@ mod matrix;
 mod organized;
 mod shelf;
 mod shell_rename;
-mod shellcheck;
+pub(in crate::menu) mod shellcheck;
 use crate::{operations::Operations, settings::Session};
 use std::cell::Cell;
 use windows::core::{HRESULT, HSTRING, implement, w};
 
+#[derive(Clone, Copy, Debug)]
+pub(in crate::menu) enum Mutation {
+    Append,
+    Replace,
+    Reenter(HWND),
+}
+
 #[derive(Default)]
-struct Counts {
+pub(in crate::menu) struct Counts {
+    pub(in crate::menu) events: RefCell<Vec<(u32, HMENU)>>,
+    pub(in crate::menu) positions: RefCell<Vec<isize>>,
+    pub(in crate::menu) measured: Cell<u32>,
+    pub(in crate::menu) drawn: Cell<u32>,
+    pub(in crate::menu) transient: Cell<Option<Mutation>>,
     root: Cell<u32>,
     branch: Cell<u32>,
     closed: Cell<u32>,
-    calls: Cell<u32>,
+    pub(in crate::menu) calls: Cell<u32>,
     last: RefCell<Option<invocation::Call>>,
     changed: Cell<bool>,
-    accept: Cell<bool>,
+    pub(in crate::menu) accept: Cell<bool>,
 }
 
 #[implement(IContextMenu2)]
@@ -72,11 +84,43 @@ impl IContextMenu_Impl for ProviderFixture_Impl {
     }
 }
 
+impl ProviderFixture_Impl {
+    fn set_leaf_id(&self, id: u32) -> windows::core::Result<()> {
+        unsafe {
+            SetMenuItemInfoW(
+                self.0,
+                0,
+                true,
+                &MENUITEMINFOW {
+                    cbSize: size_of::<MENUITEMINFOW>() as _,
+                    fMask: MIIM_ID,
+                    wID: id,
+                    ..Default::default()
+                },
+            )
+        }
+    }
+}
+
 impl IContextMenu2_Impl for ProviderFixture_Impl {
-    fn HandleMenuMsg(&self, msg: u32, w: WPARAM, _: LPARAM) -> windows::core::Result<()> {
+    fn HandleMenuMsg(&self, msg: u32, w: WPARAM, l: LPARAM) -> windows::core::Result<()> {
         let counts = &self.1;
+        if matches!(msg, WM_INITMENUPOPUP | WM_UNINITMENUPOPUP) {
+            counts.events.borrow_mut().push((msg, HMENU(w.0 as _)));
+        }
         match msg {
             WM_INITMENUPOPUP if w.0 == self.0.0 as usize => {
+                counts.positions.borrow_mut().push(l.0);
+                match counts.transient.get() {
+                    Some(Mutation::Append) => unsafe {
+                        AppendMenuW(self.0, MF_STRING, 5, w!("Temporary"))?;
+                    },
+                    Some(Mutation::Replace) => self.set_leaf_id(5)?,
+                    Some(Mutation::Reenter(owner)) => unsafe {
+                        SendMessageW(owner, WM_INITMENUPOPUP, Some(w), Some(l));
+                    },
+                    None => {}
+                }
                 counts.branch.set(counts.branch.get() + 1);
                 if unsafe { GetMenuItemCount(Some(self.0)) } == 0 {
                     unsafe {
@@ -86,14 +130,31 @@ impl IContextMenu2_Impl for ProviderFixture_Impl {
                 }
             }
             WM_INITMENUPOPUP => counts.root.set(counts.root.get() + 1),
-            WM_UNINITMENUPOPUP => counts.closed.set(counts.closed.get() + 1),
+            WM_UNINITMENUPOPUP => {
+                if w.0 == self.0.0 as usize {
+                    match counts.transient.get() {
+                        Some(Mutation::Append) => unsafe {
+                            DeleteMenu(self.0, 1, MF_BYPOSITION)?;
+                        },
+                        Some(Mutation::Replace) => self.set_leaf_id(3)?,
+                        _ => {}
+                    }
+                }
+                counts.closed.set(counts.closed.get() + 1);
+            }
+            WM_MEASUREITEM if w.0 == 0 && l.0 != 0 => {
+                counts.measured.set(counts.measured.get() + 1);
+            }
+            WM_DRAWITEM if w.0 == 0 && l.0 != 0 => {
+                counts.drawn.set(counts.drawn.get() + 1);
+            }
             _ => {}
         }
         Ok(())
     }
 }
 
-fn menu() -> AppResult<(Native, Rc<Counts>)> {
+pub(in crate::menu) fn menu() -> AppResult<(Native, Rc<Counts>)> {
     let counters = Rc::new(Counts::default());
     let popup = Popup(unsafe { CreatePopupMenu() }.map_err(error)?);
     let child = unsafe { CreatePopupMenu() }.map_err(error)?;
@@ -133,7 +194,7 @@ fn branch_verb(menu: HMENU, position: u32, id: u32) -> AppResult<()> {
     unsafe { SetMenuItemInfoW(menu, position, true, &info) }.map_err(error)
 }
 
-fn request(item: &Bound) -> Request<'_> {
+pub(in crate::menu) fn request(item: &Bound) -> Request<'_> {
     Request {
         owner: HWND::default(),
         items: std::slice::from_ref(item),

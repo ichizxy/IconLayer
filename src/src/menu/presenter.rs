@@ -43,6 +43,21 @@ pub struct Row {
     pub command: Option<usize>,
 }
 
+pub(in crate::menu) enum Local {
+    Paint,
+    Cancel,
+    Return(crate::model::Point),
+    Dismiss,
+    Selected(usize),
+}
+#[derive(Clone, Copy)]
+pub(in crate::menu) struct Trigger {
+    pub parent: HWND,
+    pub rect: crate::model::Rect,
+}
+#[cfg(test)]
+pub(in crate::menu) use scenarios::mixed::sample;
+type LocalPopup<'a> = dyn Fn(usize, Trigger) -> AppResult<Local> + 'a;
 type Loader<'a> = dyn Fn(usize) -> AppResult<Vec<Row>> + 'a;
 
 fn no_children(_: usize) -> AppResult<Vec<Row>> {
@@ -95,7 +110,9 @@ pub fn show_lazy(
     valid: &dyn Fn() -> bool,
     load: &Loader<'_>,
 ) -> AppResult<Option<usize>> {
-    show_session(owner, at, rows, style, valid, load, &|_| Ok(()))
+    show_session(owner, at, rows, style, valid, load, &|_| Ok(()), &|_, _| {
+        Ok(Local::Paint)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -107,13 +124,15 @@ pub(super) fn show_session(
     valid: &dyn Fn() -> bool,
     load: &Loader<'_>,
     close: &dyn Fn(usize) -> AppResult<()>,
+    local: &LocalPopup<'_>,
 ) -> AppResult<Option<usize>> {
     if !valid() {
         return Ok(None);
     }
     let mut menu = input::Session::open(owner, at, rows, style)?
         .with_loader(load)
-        .with_close(close);
+        .with_close(close)
+        .with_local(local);
     loop {
         if let std::ops::ControlFlow::Break(choice) = menu.step(valid)?.1 {
             return Ok(choice);

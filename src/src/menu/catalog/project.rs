@@ -1,9 +1,11 @@
 //! Lazily project one popup at a time. All handles, offsets, command tokens
 //! and menu bitmaps are borrowed from one query, never cached across clicks.
 use super::*;
+mod local;
 use crate::settings::{self, MenuEntry, MenuOrigin, MenuScope};
 use desktop_settings::organization::MAX_NATIVE_DEPTH;
 use file_policy::menu::{self as file_menu, Provider as FileVerb};
+pub(in crate::menu) use local::LocalGuard;
 use std::collections::{HashMap, HashSet};
 use visibility::{Path, hidden, standard};
 
@@ -132,6 +134,7 @@ struct Pick {
 #[derive(Default)]
 pub(super) struct Projection {
     selection: Option<original::Selection>,
+    local_pick: Option<(usize, u32)>,
     frames: Vec<Frame>,
     retired: HashSet<usize>,
     stale_pages: HashSet<usize>,
@@ -242,6 +245,18 @@ impl Catalog {
         shell: &Native,
         id: usize,
     ) -> AppResult<original::Pick> {
+        if let Some((token, command)) = self.projection.local_pick {
+            if id != token {
+                return Err("菜单选择已失效".into());
+            }
+            self.projection.unwind(0);
+            return self
+                .projection
+                .selection
+                .take()
+                .ok_or("缺少原始菜单会话")?
+                .resolve(shell, command);
+        }
         let choice = self.resolve(shell, id)?;
         let (parent, command) = match choice {
             Choice::Native { offset, .. } => {

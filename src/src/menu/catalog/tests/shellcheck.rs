@@ -242,7 +242,10 @@ impl Drop for FixtureRepo {
     }
 }
 
-pub(super) fn with_owner(name: &str, test: impl FnOnce(HWND) -> AppResult<()>) -> AppResult<()> {
+pub(in crate::menu) fn with_owner(
+    name: &str,
+    test: impl FnOnce(HWND) -> AppResult<()>,
+) -> AppResult<()> {
     assert!(crate::check::isolated());
     let class_name = HSTRING::from(format!("RustIconLayer.{name}"));
     let hwnd = unsafe {

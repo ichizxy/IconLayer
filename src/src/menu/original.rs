@@ -117,6 +117,7 @@ impl Native {
         report.flags = self.flags;
         report.stage = "track";
         let route = Rc::new(Routing {
+            local: None,
             owner: req.owner,
             provider: Provider::new(&self.context),
             group: None,

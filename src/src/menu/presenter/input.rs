@@ -38,6 +38,7 @@ pub(super) struct Session<'a> {
     pub stack: Vec<Popup>,
     pub skin: Skin,
     pub work: Rect,
+    local: &'a super::LocalPopup<'a>,
     load: &'a Loader<'a>,
     close: &'a dyn Fn(usize) -> AppResult<()>,
     hover: Option<(Instant, Hover)>,
@@ -89,6 +90,7 @@ impl<'a> Session<'a> {
             skin,
             work,
             load: &super::no_children,
+            local: &|_, _| Ok(super::Local::Paint),
             close: &|_| Ok(()),
             hover: None,
             empty_hover: None,
@@ -98,6 +100,11 @@ impl<'a> Session<'a> {
             wheel: 0,
             checked: Instant::now(),
         })
+    }
+
+    pub fn with_local(mut self, local: &'a super::LocalPopup<'a>) -> Self {
+        self.local = local;
+        self
     }
 
     pub fn with_loader(mut self, load: &'a Loader<'a>) -> Self {
@@ -166,6 +173,40 @@ impl<'a> Session<'a> {
             // popup reference across it or use results from a stale session.
             if !valid() || !self.active()? {
                 return Ok(Break(None));
+            }
+            {
+                let rect = self.stack[level].panel.layout.item(i);
+                let local = (self.local)(
+                    id,
+                    super::Trigger {
+                        parent: self.stack[level].hwnd,
+                        rect,
+                    },
+                )?;
+                if !valid() || !self.active()? {
+                    return Ok(Break(None));
+                }
+                match local {
+                    super::Local::Selected(token) => return Ok(Break(Some(token))),
+                    super::Local::Dismiss => return Ok(Break(None)),
+                    super::Local::Return(point) => {
+                        self.cancel_pointer();
+                        self.held = None;
+                        self.empty_hover = None;
+                        if let Hit::Item(j) = self.stack[level].panel.layout.hit(point) {
+                            self.move_to(level, j)?;
+                        }
+                        return Ok(Continue(()));
+                    }
+                    super::Local::Cancel => {
+                        self.cancel_pointer();
+                        self.held = None;
+                        self.empty_hover = Some((self.stack[level].hwnd, i));
+                        self.select(level, Some(i), true)?;
+                        return Ok(Continue(()));
+                    }
+                    super::Local::Paint => {}
+                }
             }
             let result = (self.load)(id);
             if !valid() || !self.active()? {
