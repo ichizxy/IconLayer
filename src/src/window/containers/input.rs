@@ -36,7 +36,7 @@ impl State {
 }
 
 impl Surface {
-    pub(super) fn workspace_point(&self, mut at: POINT) -> AppResult<Point> {
+    pub(in crate::window) fn workspace_point(&self, mut at: POINT) -> AppResult<Point> {
         unsafe { ScreenToClient(self.hwnd, &mut at) }
             .ok()
             .map_err(error)?;

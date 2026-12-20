@@ -145,6 +145,7 @@ fn query(owner: HWND, target: &str, items: &[OsString]) -> AppResult<()> {
 
 fn ready(view: &IShellView, before: &Snapshot) -> AppResult<()> {
     let now = record("targets.ready", snapshot(view)).ok_or("B: snapshot")?;
+    report_positions("targets.ready", &before.positions, &now.positions);
     verify!(
         now.empty_confirmed
             && now.state == before.state
@@ -167,27 +168,27 @@ fn samples(owner: HWND, view: &IShellView, before: &Snapshot) -> AppResult<()> {
     let a = desktop.join(format!("{name}.txt"));
     let b = tmp.join(format!("{name}.txt"));
     ready(view, before)?;
-    let leases = (directory(&desktop, &name)?, file(&a)?, file(&b)?);
-    let folder = dir.as_os_str().to_owned();
-    let first = a.as_os_str().to_owned();
-    let second = b.as_os_str().to_owned();
-    for (target, items) in [
-        ("desktop_file", vec![first.clone()]),
-        ("desktop_folder", vec![folder.clone()]),
-        ("same_parent", vec![first.clone(), folder]),
-        ("cross_parent", vec![first, second.clone()]),
-        ("non_desktop", vec![second]),
-    ] {
-        ready(view, before)?;
-        query(owner, target, &items)?;
-    }
-    drop(leases);
-    let gone = [a, b, dir]
-        .iter()
-        .all(|p| matches!(p.try_exists(), Ok(false)));
-    println!(r#"{{"sample_paths_absent":{gone}}}"#);
-    verify!(gone);
-    Ok(())
+    check_samples(
+        [dir.as_path(), a.as_path(), b.as_path()],
+        || {
+            let _leases = (directory(&desktop, &name)?, file(&a)?, file(&b)?);
+            let folder = dir.as_os_str().to_owned();
+            let first = a.as_os_str().to_owned();
+            let second = b.as_os_str().to_owned();
+            for (target, items) in [
+                ("desktop_file", vec![first.clone()]),
+                ("desktop_folder", vec![folder.clone()]),
+                ("same_parent", vec![first.clone(), folder]),
+                ("cross_parent", vec![first, second.clone()]),
+                ("non_desktop", vec![second]),
+            ] {
+                ready(view, before)?;
+                query(owner, target, &items)?;
+            }
+            Ok(())
+        },
+        sample_absent,
+    )
 }
 
 pub(super) fn run(view: &IShellView, before: &Snapshot) -> AppResult<()> {
@@ -229,6 +230,25 @@ pub(super) fn run(view: &IShellView, before: &Snapshot) -> AppResult<()> {
         )?;
         samples(owner, view, before)
     })();
-    unsafe { DestroyWindow(owner) }.map_err(|_| "B: owner cleanup")?;
-    result
+    finish_query(result, unsafe { DestroyWindow(owner) })
+}
+
+fn finish_query(result: AppResult<()>, cleanup: WinResult<()>) -> AppResult<()> {
+    let destroyed = record("targets.DestroyWindow", cleanup);
+    result?;
+    destroyed.ok_or_else(|| "B: owner cleanup".into())
+}
+
+#[test]
+fn owner_cleanup_failure_preserves_query_error() {
+    let failed = || Err(windows::core::Error::from(E_FAIL));
+    assert_eq!(
+        finish_query(Err("original".into()), failed()),
+        Err("original".into())
+    );
+    assert_eq!(
+        finish_query(Ok(()), failed()),
+        Err("B: owner cleanup".into())
+    );
+    assert_eq!(finish_query(Ok(()), Ok(())), Ok(()));
 }

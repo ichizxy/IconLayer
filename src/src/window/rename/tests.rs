@@ -810,6 +810,67 @@ fn menu_rename_keeps_the_bound_item_after_selection_changes() -> AppResult<()> {
 }
 
 #[test]
+fn popup_create_keeps_each_anchor_through_cancel_and_rename() -> AppResult<()> {
+    use crate::command::{Action, Request};
+
+    fixture::project_target()?;
+    check::menus::process::private_test(|| {
+        let dir = fixture::fresh_dir("popup-create")?;
+        let app = preview(&dir, &[("other.txt", "other.txt")])?;
+        let original = app.state.borrow().desktop.icon_frame(0).icon;
+        for (slot, initial, key, expected) in [
+            (4, "新建文件夹", VK_ESCAPE, "新建文件夹"),
+            (3, "新建文件夹 (2)", VK_RETURN, "第二个"),
+        ] {
+            let ctx = app.shelf_context();
+            let (root, anchor, mut at) = {
+                let s = app.state.borrow();
+                // The original icon can occupy slot 4 on a four-row grid.
+                let anchor = s
+                    .desktop
+                    .grid_centers()
+                    .filter(|&p| s.desktop.hit(p).is_none())
+                    .nth(slot)
+                    .ok_or("缺少空白测试格位")?;
+                let at = POINT {
+                    x: anchor.x - s.layout.bounds.left,
+                    y: anchor.y - s.layout.bounds.top,
+                };
+                (s.root(), anchor, at)
+            };
+            unsafe { ClientToScreen(app.hwnd, &mut at) }
+                .ok()
+                .map_err(error)?;
+            INPUT.set(Some(Input {
+                initial,
+                selected: initial.encode_utf16().count(),
+                typed: "第二个",
+                key: Some(key),
+            }));
+            let action = Action::New(menu::create::Kind::Folder);
+            let request = Request::bind(action, &root, &[], ctx.revision);
+            app.perform(Mode::Menu, || app.dispatch(request, Some((ctx, at))));
+            app.check_error()?;
+            if let Some(e) = app.last_error.take() {
+                return Err(e);
+            }
+            assert!(INPUT.take().is_none());
+            assert_eq!(unsafe { GetFocus() }, app.hwnd);
+            let s = app.state.borrow();
+            let id = s.desktop.focus().ok_or("新建后无焦点")?;
+            assert!(s.desktop.selection().eq([id]));
+            assert_eq!(s.desktop.context_point(), Some(anchor));
+            assert_eq!(s.items[id].source, dir.join(expected));
+            assert!(dir.join(expected).is_dir());
+            assert_eq!(s.desktop.icon_frame(0).icon, original);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        assert!(dir.join("新建文件夹").is_dir());
+        Ok(())
+    })
+}
+
+#[test]
 fn label_edit_in_a_private_window() -> AppResult<()> {
     fixture::project_target()?;
     check::menus::process::private_test(|| {

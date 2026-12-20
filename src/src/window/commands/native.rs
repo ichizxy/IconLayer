@@ -12,6 +12,7 @@ type Popup = (containers::Context, POINT);
 
 struct Native<'a, F> {
     surface: &'a Surface,
+    create_at: Option<Point>,
     open: F,
 }
 
@@ -86,8 +87,21 @@ impl Surface {
         if crate::check::isolated() {
             menu::probe::integration::commit(request.action, self.state.borrow().items.len());
         }
+        // Capture only this popup's workspace point. A keyboard shortcut
+        // or a later Shell notification has no placement authority.
+        let create_at = match shelf {
+            Some((ctx, at))
+                if matches!(request.action, Action::New(_))
+                    && ctx.revision == request.revision
+                    && self.state.borrow().root() == *request.dir =>
+            {
+                Some(self.workspace_point(at)?)
+            }
+            _ => None,
+        };
         let mut native = Native {
             surface: self,
+            create_at,
             open,
         };
         request
@@ -154,7 +168,7 @@ impl<F: FnMut(&Bound, u64) -> AppResult<shell::Invocation>> Services<Bound> for 
             }
             View::Shelf(command, (ctx, at), items) => host.shelf_action(command, ctx, items, at),
             View::Rename(item) => host.edit_existing(item, revision),
-            View::EditCreated(item) => host.edit_created(item, revision),
+            View::EditCreated(item) => host.edit_created(item, revision, self.create_at.take()),
         }
     }
 

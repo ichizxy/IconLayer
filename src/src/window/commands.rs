@@ -79,7 +79,7 @@ impl Surface {
         false
     }
 
-    fn edit_created(&self, created: &Bound, revision: u64) -> AppResult<()> {
+    fn edit_created(&self, created: &Bound, revision: u64, at: Option<Point>) -> AppResult<()> {
         let frame = {
             let mut s = self.state.borrow_mut();
             let (id, _) = s
@@ -93,6 +93,16 @@ impl Surface {
                             .is_some_and(|(a, b)| a.same_file(&b))
                 })
                 .ok_or("已创建；当前视图尚未显示新项目，请刷新")?;
+            // Position the verified row before panel avoidance and selection.
+            // A drag-like placement would otherwise clear an active sort.
+            if let Some(at) = at
+                && !s.desktop.view().auto
+                && s.desktop.view().sort.is_none()
+                && s.desktop.board.owner(id).is_none()
+                && s.desktop.in_work_area(at)
+            {
+                s.desktop.place_created(&[(id, at)]);
+            }
             s.desktop.select_created(id)?;
             // Only the validated new object gets this anchor, even when
             // there is no exposed cell. Hidden files stay unselected.

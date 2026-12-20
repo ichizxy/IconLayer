@@ -72,10 +72,76 @@ pub(super) fn run() -> AppResult<()> {
     Ok(())
 }
 
+type Positions = BTreeMap<Vec<u8>, (i32, i32)>;
+
+// Raw PIDLs can change independently of the occupied positions. Keep
+// multiplicity: two icons can share a position.
+#[derive(Debug, PartialEq)]
+struct PositionDelta {
+    removed: usize,
+    added: usize,
+    moved: usize,
+    same_multiset: bool,
+}
+
+fn position_delta(before: &Positions, after: &Positions) -> PositionDelta {
+    let mut removed = 0;
+    let mut moved = 0;
+    for (key, old) in before {
+        match after.get(key) {
+            None => removed += 1,
+            Some(new) if new != old => moved += 1,
+            _ => (),
+        }
+    }
+    let sorted = |positions: &Positions| {
+        let mut values: Vec<_> = positions.values().copied().collect();
+        values.sort_unstable();
+        values
+    };
+    PositionDelta {
+        removed,
+        added: after.len() - (before.len() - removed),
+        moved,
+        same_multiset: sorted(before) == sorted(after),
+    }
+}
+
+fn report_positions(stage: &str, before: &Positions, after: &Positions) {
+    let delta = position_delta(before, after);
+    println!(
+        r#"{{"position_stage":"{stage}","removed_keys":{},"added_keys":{},"moved_common_keys":{},"same_position_multiset":{}}}"#,
+        delta.removed, delta.added, delta.moved, delta.same_multiset
+    );
+}
+
+#[test]
+fn position_changes_distinguish_rekey_swap_and_overlap() {
+    let map = |entries: [(u8, i32); 3]| Positions::from(entries.map(|(k, x)| (vec![k], (x, 0))));
+    let before = map([(1, 1), (2, 1), (3, 2)]);
+    for (after, removed, added, moved, same_multiset) in [
+        (before.clone(), 0, 0, 0, true),
+        (map([(1, 1), (2, 1), (4, 2)]), 1, 1, 0, true),
+        (map([(1, 2), (2, 1), (3, 1)]), 0, 0, 2, true),
+        (map([(1, 2), (2, 1), (3, 2)]), 0, 0, 1, false),
+        (Positions::new(), 3, 0, 0, false),
+    ] {
+        assert_eq!(
+            position_delta(&before, &after),
+            PositionDelta {
+                removed,
+                added,
+                moved,
+                same_multiset
+            }
+        );
+    }
+}
+
 // Compare in-memory child PIDLs, never names or enumeration indices.
 struct Snapshot {
     empty_confirmed: bool,
-    positions: BTreeMap<Vec<u8>, (i32, i32)>,
+    positions: Positions,
     selection: Vec<Vec<u8>>,
     state: (i32, i32, u32, Vec<SORTCOLUMN>),
     list_visible: bool,
@@ -211,6 +277,44 @@ unsafe extern "system" fn event(
     }
 }
 
+// The operation owns the leases. Even a partial acquisition or early Err
+// releases them before the checks. Never delete anything by pathname.
+fn check_samples<T>(
+    paths: impl IntoIterator<Item = T>,
+    operation: impl FnOnce() -> AppResult<()>,
+    mut absent: impl FnMut(T) -> bool,
+) -> AppResult<()> {
+    let result = operation();
+    let mut gone = true;
+    for path in paths {
+        gone &= absent(path);
+    }
+    println!(r#"{{"sample_paths_absent":{gone}}}"#);
+    result?;
+    verify!(gone);
+    Ok(())
+}
+
+fn sample_absent(path: &std::path::Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
+}
+
+#[test]
+fn failed_operation_still_checks_every_sample_and_keeps_error() {
+    let mut checked = Vec::new();
+    let result = check_samples(
+        [1, 2, 3],
+        || Err("original".into()),
+        |id| {
+            checked.push(id);
+            false
+        },
+    );
+    assert_eq!(checked, [1, 2, 3]);
+    assert_eq!(result, Err("original".into()));
+    assert!(check_samples([1], || Ok(()), |_| false).is_err());
+}
+
 fn popup(dual: &IShellFolderViewDual, view: &IShellView, before: &Snapshot) -> AppResult<()> {
     use std::{
         fs::File,
@@ -224,55 +328,63 @@ fn popup(dual: &IShellFolderViewDual, view: &IShellView, before: &Snapshot) -> A
         .join(&sample);
     // Never adopt a pre-existing file. Kernel cleanup is tied to this object,
     // not to the pathname, including if the worker dies during the COM call.
-    let _lease = File::options()
-        .write(true)
-        .create_new(true)
-        .share_mode(FILE_SHARE_READ.0)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
-        .open(&path)
-        .map_err(|_| "A: 临时样本创建失败")?;
-    unsafe {
-        let folder = record("Folder", dual.Folder()).ok_or("A: Folder")?;
-        let item =
-            record("ParseName", folder.ParseName(&sample.as_str().into())).ok_or("A: ParseName")?;
-        let actual = record("Path", item.Path()).ok_or("A: Path")?;
-        verify!(path.as_os_str().encode_wide().eq(actual.iter().copied()));
-        let ready = record("ready", snapshot(view)).ok_or("A: ready")?;
-        verify!(
-            ready.empty_confirmed
-                && ready.state == before.state
-                && before
-                    .positions
-                    .iter()
-                    .all(|(id, p)| ready.positions.get(id) == Some(p))
-        );
-        let hook = SetWinEventHook(
-            EVENT_SYSTEM_MENUPOPUPSTART,
-            EVENT_SYSTEM_DIALOGSTART,
-            None,
-            Some(event),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT,
-        );
-        verify!(!hook.is_invalid());
-        let result = dual.PopupItemMenu(&item, &VARIANT::from(240i32), &VARIANT::from(240i32));
-        // Drain out-of-context notifications queued during the synchronous RPC.
-        let start = Instant::now();
-        let mut msg = MSG::default();
-        while start.elapsed() < Duration::from_secs(2) {
-            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let released = UnhookWinEvent(hook).as_bool();
-        if let Some(command) = record("PopupItemMenu", result) {
-            println!(r#"{{"returned_text":{}}}"#, !command.is_empty());
-        } else {
-            return Err("A: 委托结果不明，不重试".into());
-        }
-        verify!(released);
-    }
-    Ok(())
+    check_samples(
+        [path.as_path()],
+        || {
+            let _lease = File::options()
+                .write(true)
+                .create_new(true)
+                .share_mode(FILE_SHARE_READ.0)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+                .open(&path)
+                .map_err(|_| "A: 临时样本创建失败")?;
+            unsafe {
+                let folder = record("Folder", dual.Folder()).ok_or("A: Folder")?;
+                let item = record("ParseName", folder.ParseName(&sample.as_str().into()))
+                    .ok_or("A: ParseName")?;
+                let actual = record("Path", item.Path()).ok_or("A: Path")?;
+                verify!(path.as_os_str().encode_wide().eq(actual.iter().copied()));
+                let ready = record("ready", snapshot(view)).ok_or("A: ready")?;
+                report_positions("ready", &before.positions, &ready.positions);
+                verify!(
+                    ready.empty_confirmed
+                        && ready.state == before.state
+                        && before
+                            .positions
+                            .iter()
+                            .all(|(id, p)| ready.positions.get(id) == Some(p))
+                );
+                let hook = SetWinEventHook(
+                    EVENT_SYSTEM_MENUPOPUPSTART,
+                    EVENT_SYSTEM_DIALOGSTART,
+                    None,
+                    Some(event),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                verify!(!hook.is_invalid());
+                let result =
+                    dual.PopupItemMenu(&item, &VARIANT::from(240i32), &VARIANT::from(240i32));
+                // Drain out-of-context notifications queued during the synchronous RPC.
+                let start = Instant::now();
+                let mut msg = MSG::default();
+                while start.elapsed() < Duration::from_secs(2) {
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let released = UnhookWinEvent(hook).as_bool();
+                if let Some(command) = record("PopupItemMenu", result) {
+                    println!(r#"{{"returned_text":{}}}"#, !command.is_empty());
+                } else {
+                    return Err("A: 委托结果不明，不重试".into());
+                }
+                verify!(released);
+            }
+            Ok(())
+        },
+        sample_absent,
+    )
 }
 
 pub(super) fn dedicated() -> AppResult<()> {
@@ -326,9 +438,14 @@ pub(super) fn dedicated() -> AppResult<()> {
         "observe" => Ok(()),
         _ => unreachable!(),
     };
+    result.and(compare_after(before))
+}
+
+fn compare_after(before: Option<Snapshot>) -> AppResult<()> {
     let fresh = record("reacquire", shell::desktop_view()).ok_or("A: reacquire")?;
     let after = record("after", snapshot(&fresh)).ok_or("A: after")?;
     let before = before.ok_or("A: before")?;
+    report_positions("after", &before.positions, &after.positions);
     println!(
         r#"{{"same_positions":{},"same_selection":{},"same_view_state":{},"same_visibility":{},"same_foreground":{},"same_focus":{}}}"#,
         before.positions == after.positions,
@@ -338,5 +455,5 @@ pub(super) fn dedicated() -> AppResult<()> {
         before.foreground == after.foreground,
         before.focus == after.focus
     );
-    result
+    Ok(())
 }
