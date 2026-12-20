@@ -2,10 +2,10 @@
 //! Read the real view on the DPI-aware STA, never a preview's folder view.
 use super::Pidl;
 use crate::{AppResult, model::Point};
-use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+use std::{collections::HashMap, ffi::OsString, os::windows::ffi::OsStringExt};
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, HWND, POINT, S_FALSE},
+        Foundation::{E_INVALIDARG, HWND, POINT, S_FALSE, S_OK},
         System::Com::*,
         UI::{
             Accessibility::{AccessibleObjectFromWindow, IAccessible},
@@ -14,7 +14,7 @@ use windows::{
             WindowsAndMessaging::{FindWindowExW, OBJID_CLIENT},
         },
     },
-    core::{Interface, w},
+    core::{HRESULT, Interface, w},
 };
 
 pub(crate) struct Layout {
@@ -43,23 +43,35 @@ fn desktop() -> windows::core::Result<(HWND, IFolderView2)> {
     }
 }
 
+fn has_next(hr: HRESULT, present: bool, remaining: usize) -> AppResult<bool> {
+    match hr {
+        S_OK if present && remaining > 0 => Ok(true),
+        S_FALSE if !present && remaining == 0 => Ok(false),
+        S_OK | S_FALSE => Err(CHANGED.into()),
+        _ => Err(format!("无法读取原生桌面下一项 ({:#010X})", hr.0)),
+    }
+}
+
 fn positions(view: &IFolderView2) -> AppResult<Vec<Position>> {
     let mut items = Vec::new();
     unsafe {
-        if view.ItemCount(SVGIO_ALLVIEW).map_err(error("项目数"))? == 0 {
-            return Ok(items);
+        let count = || view.ItemCount(SVGIO_ALLVIEW).map_err(error("项目数"));
+        let expected = count()?;
+        let limit = usize::try_from(expected).map_err(|_| CHANGED)?;
+        if expected == 0 {
+            return complete(items, expected, count()?);
         }
         let ids: IEnumIDList = view.Items(SVGIO_ALLVIEW).map_err(error("枚举"))?;
         loop {
             let mut child = [std::ptr::null_mut()];
             let result = ids.Next(&mut child, None);
-            if result == S_FALSE {
+            // Own any allocation before checking even a failing HRESULT.
+            let pidl = Pidl(child[0]);
+            if !has_next(result, !pidl.ptr().is_null(), limit - items.len())? {
                 break;
             }
-            result.ok().map_err(error("下一项"))?;
             // This view's parent is the Shell namespace root. The very same
             // PIDL supplies both identity and position, including virtual items.
-            let pidl = Pidl(child[0]);
             let pos = view
                 .GetItemPosition(pidl.ptr())
                 .map_err(error("图标位置"))?;
@@ -72,11 +84,33 @@ fn positions(view: &IFolderView2) -> AppResult<Vec<Position>> {
                 point: Point { x: pos.x, y: pos.y },
             });
         }
+        complete(items, expected, count()?)
+    }
+}
+
+const CHANGED: &str = "无法确认原生桌面坐标，请在图标排列稳定后重试";
+
+fn complete(items: Vec<Position>, expected: i32, actual: i32) -> AppResult<Vec<Position>> {
+    if expected != actual || usize::try_from(expected) != Ok(items.len()) {
+        return Err(CHANGED.into());
     }
     Ok(items)
 }
 
-const CHANGED: &str = "无法确认原生桌面坐标，请在图标排列稳定后重试";
+// An unchanged point multiset can hide replacements and swaps. Match each
+// parsing name exactly once on both sides of the anonymous MSAA read.
+fn stable_positions(before: &[Position], after: &[Position]) -> AppResult<()> {
+    let mut remaining: HashMap<_, _> = before.iter().map(|p| (&p.parsing, &p.point)).collect();
+    if remaining.len() != before.len() || after.len() != before.len() {
+        return Err(CHANGED.into());
+    }
+    for p in after {
+        if p.parsing.is_empty() || remaining.remove(&p.parsing) != Some(&p.point) {
+            return Err(CHANGED.into());
+        }
+    }
+    Ok(())
+}
 
 // MSAA provides physical item rectangles even when the list is hidden.
 // Read only anonymous geometry. No names, selection, or list-view messages.
@@ -164,7 +198,9 @@ pub(crate) fn read() -> AppResult<Layout> {
         return Err("原生桌面不是可识别的图标视图".into());
     }
     let mut items = positions(&view)?;
-    to_screen(&mut items, screen_images(list, step, icon)?)?;
+    let images = screen_images(list, step, icon)?;
+    stable_positions(&items, &positions(&view)?)?;
+    to_screen(&mut items, images)?;
     Ok(Layout {
         items,
         icon,
@@ -172,6 +208,53 @@ pub(crate) fn read() -> AppResult<Layout> {
         grid: flags & FWF_SNAPTOGRID.0 as u32 != 0,
         auto: flags & FWF_AUTOARRANGE.0 as u32 != 0,
     })
+}
+
+#[test]
+fn next_requires_exact_status_pointer_and_count() {
+    assert_eq!(has_next(S_OK, true, 1), Ok(true));
+    assert_eq!(has_next(S_FALSE, false, 0), Ok(false));
+    assert!(has_next(S_OK, false, 1).is_err());
+    assert!(has_next(S_OK, true, 0).is_err());
+    assert!(has_next(S_FALSE, true, 0).is_err());
+    assert!(has_next(S_FALSE, false, 1).is_err());
+    for present in [false, true] {
+        for hr in [HRESULT(2), E_INVALIDARG] {
+            let err = has_next(hr, present, 1).unwrap_err();
+            assert!(err.contains(&format!("{:#010X}", hr.0)));
+        }
+    }
+}
+
+#[test]
+fn stable_view_requires_complete_unique_bindings() {
+    let item = |key: &str, x| Position {
+        parsing: key.into(),
+        point: Point { x, y: 10 },
+    };
+    let original = || vec![item("A", 1), item("B", 2), item("C", 2)];
+    let before = original();
+    let mut reordered = original();
+    reordered.reverse();
+    stable_positions(&before, &reordered).unwrap();
+    stable_positions(&[], &[]).unwrap();
+
+    for mut changed in [
+        [item("A", 2), item("B", 1), item("C", 2)],
+        [item("A", 1), item("B", 2), item("D", 2)],
+        [item("A", 1), item("B", 2), item("B", 2)],
+    ] {
+        // Geometry alone accepts both snapshots for exactly the same images.
+        let images = vec![(102, 20), (101, 20), (102, 20)];
+        to_screen(&mut original(), images.clone()).unwrap();
+        stable_positions(&before, &changed).unwrap_err();
+        stable_positions(&changed, &before).unwrap_err();
+        to_screen(&mut changed, images).unwrap();
+    }
+    stable_positions(&before, &before[..2]).unwrap_err();
+    assert!(complete(original(), 4, 4).is_err());
+    assert!(complete(original(), 3, 4).is_err());
+    assert!(complete(Vec::new(), 0, 1).is_err());
 }
 
 #[test]

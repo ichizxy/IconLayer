@@ -834,7 +834,24 @@ fn popup_create_keeps_each_anchor_through_cancel_and_rename() -> AppResult<()> {
     check::menus::process::private_test(|| {
         let dir = fixture::fresh_dir("popup-create")?;
         let app = preview(&dir, &[("other.txt", "other.txt")])?;
-        let original = app.state.borrow().desktop.icon_frame(0).icon;
+        let mut positions = vec![("other.txt", app.state.borrow().desktop.icon_frame(0).icon)];
+        let verify = |expected: &[(&str, Rect)], focused: Option<&str>| {
+            let s = app.state.borrow();
+            assert_eq!(s.items.len(), expected.len());
+            for &(leaf, icon) in expected {
+                let id = s.desktop.hit(center(icon)).expect("missing icon");
+                assert!(s.items[id].source == dir.join(leaf));
+                assert_eq!(s.desktop.icon_frame(id).icon, icon);
+            }
+            let id = focused.map(|leaf| {
+                s.items
+                    .iter()
+                    .position(|item| item.source == dir.join(leaf))
+                    .unwrap()
+            });
+            assert_eq!(s.desktop.focus(), id);
+            assert!(s.desktop.selection().eq(id));
+        };
         for (slot, initial, key, expected) in [
             (4, "新建文件夹", VK_ESCAPE, "新建文件夹"),
             (3, "新建文件夹 (2)", VK_RETURN, "第二个"),
@@ -877,12 +894,22 @@ fn popup_create_keeps_each_anchor_through_cancel_and_rename() -> AppResult<()> {
             let id = s.desktop.focus().ok_or("新建后无焦点")?;
             assert!(s.desktop.selection().eq([id]));
             assert_eq!(s.desktop.context_point(), Some(anchor));
-            assert_eq!(s.items[id].source, dir.join(expected));
+            assert!(s.items[id].source == dir.join(expected));
             assert!(dir.join(expected).is_dir());
-            assert_eq!(s.desktop.icon_frame(0).icon, original);
+            positions.push((expected, s.desktop.icon_frame(id).icon));
+            drop(s);
+            verify(&positions, Some(expected));
+            crate::window::refresh::reverse_relist(&app)?;
+            verify(&positions, Some(expected));
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
         assert!(dir.join("新建文件夹").is_dir());
+        for removed in ["新建文件夹", "第二个"] {
+            fs::remove_dir(dir.join(removed)).map_err(|e| e.to_string())?;
+            positions.retain(|&(leaf, _)| leaf != removed);
+            app.rescan(true)?;
+            verify(&positions, (removed != "第二个").then_some("第二个"));
+        }
         Ok(())
     })
 }

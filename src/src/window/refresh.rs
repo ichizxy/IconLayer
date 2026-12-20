@@ -229,6 +229,56 @@ impl Surface {
 }
 
 #[cfg(test)]
+pub(super) fn reverse_relist(app: &Window) -> AppResult<()> {
+    // Force a different order even on filesystems that enumerate deterministically.
+    let (mut source, ticket) = {
+        let mut s = app.state.borrow_mut();
+        let current = s.snapshot(false);
+        let readers = s.refresh.readers();
+        let Action::Start(ticket) = s
+            .refresh
+            .policy
+            .plan(current, true, readers, Request::Refresh)
+        else {
+            panic!("expected a forced refresh");
+        };
+        s.refresh.policy.started();
+        (s.source.clone(), ticket)
+    };
+    let mut rows = source.read();
+    let (generation, parsing) = {
+        let mut s = app.state.borrow_mut();
+        assert_eq!(rows.len(), s.items.len());
+        assert!(rows.len() >= 2);
+        rows.sort_by_key(|row| {
+            std::cmp::Reverse(
+                s.items
+                    .iter()
+                    .position(|i| i.source == row.item.source)
+                    .unwrap(),
+            )
+        });
+        assert!(
+            rows.iter()
+                .rev()
+                .zip(&s.items)
+                .all(|(r, i)| r.item.source == i.source)
+        );
+        // Previous::merge restores known names to their prior order. Make one
+        // cached parsing name stale so transition cannot skip the relist.
+        let parsing = rows.last().unwrap().parsing.clone();
+        s.parsing[0].push("-stale");
+        assert!(s.parsing[0] != parsing);
+        (s.generation, parsing)
+    };
+    app.install_read(Read { source, rows }, ticket, None)?;
+    let s = app.state.borrow();
+    assert_eq!(s.generation, generation.wrapping_add(1));
+    assert!(s.parsing[0] == parsing);
+    Ok(())
+}
+
+#[cfg(test)]
 fn queue_due(state: &mut State) {
     state.schedule();
     // Advance just the catalog clock past coalescing without stalling the STA.

@@ -1,4 +1,6 @@
 //! Probe A and explicit desktop diagnostics. No replay or InvokeCommand.
+#[cfg(test)]
+mod identity;
 mod targets;
 mod watch;
 use crate::{AppResult, shell};
@@ -107,12 +109,33 @@ fn position_delta(before: &Positions, after: &Positions) -> PositionDelta {
     }
 }
 
-fn report_positions(stage: &str, before: &Positions, after: &Positions) {
+fn report_positions(stage: &str, before: &Positions, after: &Positions) -> PositionDelta {
     let delta = position_delta(before, after);
     println!(
         r#"{{"position_stage":"{stage}","removed_keys":{},"added_keys":{},"moved_common_keys":{},"same_position_multiset":{}}}"#,
         delta.removed, delta.added, delta.moved, delta.same_multiset
     );
+    delta
+}
+
+impl PositionDelta {
+    // During setup new samples are allowed, but every original PIDL must remain.
+    fn require_originals(&self, restored: bool) -> AppResult<()> {
+        let keys = self.removed != 0 || (restored && self.added != 0);
+        match (keys, self.moved != 0) {
+            (false, false) => Ok(()),
+            (true, false) => Err("子 PIDL 字节键集合变化，无法确认原图标位置".into()),
+            (false, true) => Err("相同子 PIDL 字节键的图标坐标变化".into()),
+            (true, true) => Err("子 PIDL 字节键集合变化，且共有键的图标坐标变化".into()),
+        }
+    }
+
+    fn check_after(&self, action: &str) -> AppResult<()> {
+        match action {
+            "observe" | "watch" | "restart" => Ok(()),
+            _ => self.require_originals(true),
+        }
+    }
 }
 
 #[test]
@@ -181,6 +204,27 @@ fn explicit_selection(view: &IShellView, folder: &IFolderView2, enumerated: usiz
     }
 }
 
+// ItemCount and Items are separate RPCs. Never treat an enumerator prefix
+// as the complete desktop, even if the count returns to its initial value.
+fn check_enumeration(expected: i32, current: i32, exhausted: bool) -> WinResult<()> {
+    if expected < 0 || current != expected || !exhausted {
+        println!(
+            r#"{{"enumeration_count":{expected},"current_count":{current},"exhausted":{exhausted}}}"#
+        );
+        return Err(E_FAIL.into());
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_growing_or_shrinking_view_and_unread_tail_after_count_recovers() {
+    assert!(check_enumeration(94, 94, true).is_ok());
+    assert!(check_enumeration(94, 94, false).is_err());
+    assert!(check_enumeration(94, 95, true).is_err());
+    assert!(check_enumeration(94, 93, true).is_err());
+    assert!(check_enumeration(0, 1, true).is_err());
+}
+
 fn snapshot(view: &IShellView) -> WinResult<Snapshot> {
     unsafe {
         let hwnd = view.GetWindow()?;
@@ -193,14 +237,17 @@ fn snapshot(view: &IShellView) -> WinResult<Snapshot> {
         for kind in [SVGIO_ALLVIEW, SVGIO_SELECTION] {
             let count = folder.ItemCount(kind)?;
             if count == 0 {
+                check_enumeration(count, folder.ItemCount(kind)?, true)?;
                 continue;
             }
             let ids: IEnumIDList = folder.Items(kind)?;
             for _ in 0..count {
                 let mut child = [std::ptr::null_mut()];
-                ids.Next(&mut child, None).ok()?;
+                let hr = ids.Next(&mut child, None);
                 let id = child[0];
-                if id.is_null() {
+                if hr != S_OK || id.is_null() {
+                    CoTaskMemFree(Some(id.cast()));
+                    hr.ok()?;
                     return Err(E_FAIL.into());
                 }
                 let key = std::slice::from_raw_parts(id.cast::<u8>(), ILGetSize(Some(id)) as usize)
@@ -216,6 +263,15 @@ fn snapshot(view: &IShellView) -> WinResult<Snapshot> {
                     selection.push(key);
                 }
             }
+            let mut extra = [std::ptr::null_mut()];
+            let hr = ids.Next(&mut extra, None);
+            CoTaskMemFree(Some(extra[0].cast()));
+            hr.ok()?;
+            check_enumeration(
+                count,
+                folder.ItemCount(kind)?,
+                hr == S_FALSE && extra[0].is_null(),
+            )?;
         }
         selection.sort();
         let mut mode = FOLDERVIEWMODE::default();
@@ -345,15 +401,9 @@ fn popup(dual: &IShellFolderViewDual, view: &IShellView, before: &Snapshot) -> A
                 let actual = record("Path", item.Path()).ok_or("A: Path")?;
                 verify!(path.as_os_str().encode_wide().eq(actual.iter().copied()));
                 let ready = record("ready", snapshot(view)).ok_or("A: ready")?;
-                report_positions("ready", &before.positions, &ready.positions);
-                verify!(
-                    ready.empty_confirmed
-                        && ready.state == before.state
-                        && before
-                            .positions
-                            .iter()
-                            .all(|(id, p)| ready.positions.get(id) == Some(p))
-                );
+                report_positions("ready", &before.positions, &ready.positions)
+                    .require_originals(false)?;
+                verify!(ready.empty_confirmed && ready.state == before.state);
                 let hook = SetWinEventHook(
                     EVENT_SYSTEM_MENUPOPUPSTART,
                     EVENT_SYSTEM_DIALOGSTART,
@@ -438,14 +488,14 @@ pub(super) fn dedicated() -> AppResult<()> {
         "observe" => Ok(()),
         _ => unreachable!(),
     };
-    result.and(compare_after(before))
+    result.and(compare_after(&action, before))
 }
 
-fn compare_after(before: Option<Snapshot>) -> AppResult<()> {
+fn compare_after(action: &str, before: Option<Snapshot>) -> AppResult<()> {
     let fresh = record("reacquire", shell::desktop_view()).ok_or("A: reacquire")?;
     let after = record("after", snapshot(&fresh)).ok_or("A: after")?;
     let before = before.ok_or("A: before")?;
-    report_positions("after", &before.positions, &after.positions);
+    let delta = report_positions("after", &before.positions, &after.positions);
     println!(
         r#"{{"same_positions":{},"same_selection":{},"same_view_state":{},"same_visibility":{},"same_foreground":{},"same_focus":{}}}"#,
         before.positions == after.positions,
@@ -455,5 +505,37 @@ fn compare_after(before: Option<Snapshot>) -> AppResult<()> {
         before.foreground == after.foreground,
         before.focus == after.focus
     );
-    Ok(())
+    delta.check_after(action)
+}
+
+#[test]
+fn restoration_requires_every_original_identity_at_its_position_after_sample_cleanup() {
+    let a = (vec![1], (-1920, 20));
+    let b = (vec![2], (0, 20));
+    let before = Positions::from([a.clone(), b.clone()]);
+    let mut during = Positions::from([b.clone(), (vec![3], b.1), a.clone()]);
+    let ready = position_delta(&before, &during);
+    assert!(ready.require_originals(false).is_ok());
+    assert!(ready.check_after("targets").is_err());
+    during.remove(&vec![3]);
+    assert!(
+        position_delta(&before, &during)
+            .check_after("targets")
+            .is_ok()
+    );
+    for after in [
+        Positions::from([a.clone()]),
+        Positions::from([a.clone(), (vec![3], b.1)]),
+        Positions::from([(vec![1], b.1), (vec![2], a.1)]),
+        Positions::from([a, (vec![2], (0, 21))]),
+    ] {
+        let delta = position_delta(&before, &after);
+        assert!(delta.require_originals(false).is_err());
+        for action in ["targets", "popup"] {
+            assert!(delta.check_after(action).is_err());
+        }
+        for action in ["observe", "watch", "restart"] {
+            assert!(delta.check_after(action).is_ok());
+        }
+    }
 }

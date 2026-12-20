@@ -35,6 +35,17 @@ $job.ExitCode
 
 targets 的 query_hr 是 QueryContextMenu 的原始 HRESULT，成功低位为命令编号跨度。root_rows 是本地 HMENU 根行数，enabled_nonseparator 包括启用的子菜单入口，owner_draw 是根层自绘标记数。bound 为假时不再查询该对象。未初始化分支、不弹窗、不派发；第三方独立接管后无法用本地返回值保证取消，因此不做自动背景弹窗。退出 0 也需核对各目标的绑定、查询和前后比较，不能据此判定能执行。
 
+### 位置差异与退出码
+
+**本轮禁止在真实桌面新增文件或目录，不运行 targets、popup。** 以下为探针契约，后文实机记录沿用当时版本。
+
+各阶段均与初始快照比较。枚举不完整或前后计数不一致时快照失败。成功读取后：
+
+- `observe`、`watch`、`restart` 只报告位置差异，不因差异返回失败。
+- `targets` 在创建样本前、每组样本查询前和清理前分别输出 `targets.before_samples`、`targets.before_<target>`、`targets.before_cleanup`；`popup` 在创建后、调用前输出 `ready`。这些阶段允许新增键，但原键必须全部保留且坐标不变，视图设置须不变、选区须确认为空。两者最终重取视图（`after`），增键、缺键或共有键移位均返回失败。退出 0 仍须逐项核对选区、视图设置、可见性、前台和焦点。
+
+`removed_keys`、`added_keys` 比较子 PIDL 字节，换键不等于移位；`moved_common_keys` 只统计共有键的坐标变化。即使 `same_position_multiset=true`，也不能排除图标互换。隔离测试 11 项通过（`work/super-agent/menu-p0/position-final.log`）：本机 Shell 在同一文件句柄下调整文件大小后返回不同的键；套用固定合成坐标，结果为缺键 1、新增 1、共有键移位 0。
+
 ## 本批观测与场景矩阵
 
 私有实测：首次无菜单循环时，从空选区切换为单选后 ItemCount 未达 1（view_host/items.rs:268）。在 A 挂载后复用既有过滤消息泵 400 ms，再做完整身份检查，不放宽断言。上述命令通过，退出 0，PID 19596、TID 11412。终端关键输出摘录：

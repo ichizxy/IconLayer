@@ -143,17 +143,10 @@ fn query(owner: HWND, target: &str, items: &[OsString]) -> AppResult<()> {
     Ok(())
 }
 
-fn ready(view: &IShellView, before: &Snapshot) -> AppResult<()> {
+fn ready(view: &IShellView, before: &Snapshot, stage: &str) -> AppResult<()> {
     let now = record("targets.ready", snapshot(view)).ok_or("B: snapshot")?;
-    report_positions("targets.ready", &before.positions, &now.positions);
-    verify!(
-        now.empty_confirmed
-            && now.state == before.state
-            && before
-                .positions
-                .iter()
-                .all(|(k, p)| now.positions.get(k) == Some(p))
-    );
+    report_positions(stage, &before.positions, &now.positions).require_originals(false)?;
+    verify!(now.empty_confirmed && now.state == before.state);
     Ok(())
 }
 
@@ -167,7 +160,7 @@ fn samples(owner: HWND, view: &IShellView, before: &Snapshot) -> AppResult<()> {
     let dir = desktop.join(&name);
     let a = desktop.join(format!("{name}.txt"));
     let b = tmp.join(format!("{name}.txt"));
-    ready(view, before)?;
+    ready(view, before, "targets.before_samples")?;
     check_samples(
         [dir.as_path(), a.as_path(), b.as_path()],
         || {
@@ -182,10 +175,10 @@ fn samples(owner: HWND, view: &IShellView, before: &Snapshot) -> AppResult<()> {
                 ("cross_parent", vec![first, second.clone()]),
                 ("non_desktop", vec![second]),
             ] {
-                ready(view, before)?;
+                ready(view, before, &format!("targets.before_{target}"))?;
                 query(owner, target, &items)?;
             }
-            Ok(())
+            ready(view, before, "targets.before_cleanup")
         },
         sample_absent,
     )
