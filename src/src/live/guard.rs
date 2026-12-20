@@ -14,6 +14,8 @@ use windows::{
 };
 
 const TIMEOUT: u32 = 5_000;
+const UNKNOWN_LEASE: &str =
+    "无法确认接管标记归属，未更改窗口。请用原安装的 IconLayer.exe --restore 恢复。";
 
 struct Image {
     identity: String,
@@ -412,7 +414,7 @@ pub fn watch(args: &[OsString]) -> AppResult<()> {
             let _harness = Kernel::sibling(owner)?;
             let scope = Scope::Probe(owner);
             let host = Host::find(scope)?;
-            if visible(host.root) || marker(host.root, scope) != owner {
+            if visible(host.root) || marker(host.root, scope) != owner as usize {
                 return Err("缺少隔离宿主授权".into());
             }
             match role.to_str() {
@@ -443,12 +445,14 @@ pub fn activate_existing() -> AppResult<bool> {
 
 pub(super) fn activate_in(scope: Scope) -> AppResult<bool> {
     let host = Host::find(scope)?;
-    let owner = marker(host.native, scope);
+    let owner = u32::try_from(marker(host.native, scope)).map_err(|_| UNKNOWN_LEASE)?;
     if Kernel::idle(scope) {
         // If both processes died, retire only a matching orphan. Never use
         // request_restore here: a concurrent launch must not be stopped.
         if owner != 0 {
             restore_orphan(scope)?;
+        } else if !host.unclaimed() {
+            return Err(UNKNOWN_LEASE.into());
         }
         if !visible(host.native) {
             return Err(
@@ -512,7 +516,12 @@ fn restore_orphan(scope: Scope) -> AppResult<()> {
     // on a stale, specifically tagged list; an unmarked hidden list stays hidden.
     let _exclusive = Signals::create(scope)?;
     let host = Host::find(scope)?;
-    let owner = marker(host.native, scope);
+    // A concurrent legacy claim makes even a valid v3 seal ambiguous.
+    // Check before showing the list or retiring any part of the seal.
+    if host.has_legacy_claim() {
+        return Err("原图标层仍有旧版接管标记，未更改窗口。请用原版本恢复桌面。".into());
+    }
+    let owner = u32::try_from(marker(host.native, scope)).map_err(|_| UNKNOWN_LEASE)?;
     if owner != 0 {
         let b = Binding {
             host,
@@ -521,9 +530,9 @@ fn restore_orphan(scope: Scope) -> AppResult<()> {
         };
         // A matching half-written or half-retired seal on an already
         // visible original permits cleanup only, never an extra ShowWindow.
-        let partial = visible(host.native) && b.sealed() && host.cutover_mark().is_invalid();
+        let partial = visible(host.native) && b.sealed() && !host.has_cutover();
         if !b.armed() && !partial {
-            return Err("原对象、会话或恢复程序身份不符，未更改窗口".into());
+            return Err(UNKNOWN_LEASE.into());
         }
         if !visible(host.native) {
             if !b.armed() || !unsafe { ShowWindowAsync(host.native, SW_SHOWNOACTIVATE) }.as_bool() {

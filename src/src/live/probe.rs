@@ -292,7 +292,7 @@ fn loop_outcomes(scope: Scope, host: Host) -> AppResult<()> {
             "message loop startup",
         )?;
         require!(!ended(&worker) && !visible(host.native));
-        require!(marker(host.native, scope) == worker.id());
+        require!(marker(host.native, scope) == worker.id() as usize);
         match case {
             "external_stop" => request("external_stop_requester", 0)?,
             "guard_abandoned" => interrupt_guard(host.root)?,
@@ -439,7 +439,7 @@ pub fn check_recovery() -> AppResult<()> {
         drop(session);
         let refused = request("foreign_owner_orphan", 1).is_ok();
         let untouched = !visible(native.0)
-            && marker(native.0, scope) == foreign
+            && marker(native.0, scope) == foreign as usize
             && Host::find(scope)?.cutover_mark().0 == native.0.0;
         println!(
             r#"{{"case":"foreign_owner_retry","expected_untouched":true,"actual_untouched":{untouched}}}"#
@@ -453,7 +453,7 @@ pub fn check_recovery() -> AppResult<()> {
             request("orphan_without_image_seal", 1)?;
             require!(
                 !visible(native.0)
-                    && marker(native.0, scope) == id()
+                    && marker(native.0, scope) == id() as usize
                     && Host::find(scope)?.cutover_mark().0 == native.0.0
             );
             unsafe { SetPropW(native.0, &key, Some(owner)) }.map_err(error)?;
@@ -742,7 +742,7 @@ pub fn check_recovery() -> AppResult<()> {
         require!(!visible(replacement.0) && marker(replacement.0, scope) == 0);
         tag(replacement.0, scope)?;
         request("stale_owner_without_cutover", 1)?;
-        require!(!visible(replacement.0) && marker(replacement.0, scope) == id());
+        require!(!visible(replacement.0) && marker(replacement.0, scope) == id() as usize);
         unsafe {
             let _ = ShowWindow(replacement.0, SW_SHOWNOACTIVATE);
         }

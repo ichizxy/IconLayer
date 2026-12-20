@@ -185,8 +185,8 @@ fn visible(window: HWND) -> bool {
     unsafe { GetWindowLongW(window, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 }
 }
 
-fn marker(window: HWND, scope: Scope) -> u32 {
-    unsafe { GetPropW(window, scope.tag()).0 as u32 }
+fn marker(window: HWND, scope: Scope) -> usize {
+    unsafe { GetPropW(window, scope.tag()).0 as usize }
 }
 
 fn tag(window: HWND, scope: Scope) -> AppResult<()> {
@@ -405,16 +405,26 @@ impl Host {
         unsafe { GetPropW(self.native, self.scope.cutover()) }
     }
 
+    // GetPropW uses NULL alone for absence. INVALID_HANDLE_VALUE is
+    // unexpected property data, not permission to overwrite a claim.
+    fn has_cutover(self) -> bool {
+        !self.cutover_mark().0.is_null()
+    }
+
+    fn has_legacy_claim(self) -> bool {
+        unsafe { !GetPropW(self.native, self.scope.old_tag()).0.is_null() }
+    }
+
     fn image_owner(self) -> Option<u32> {
         let key = guard::owner_key(self.native).ok()?;
-        Some(unsafe { GetPropW(self.native, &key) }.0 as u32)
+        u32::try_from(unsafe { GetPropW(self.native, &key) }.0 as usize).ok()
     }
 
     fn unclaimed(self) -> bool {
         marker(self.native, self.scope) == 0
-            && self.cutover_mark().is_invalid()
+            && !self.has_cutover()
             && self.image_owner() == Some(0)
-            && unsafe { GetPropW(self.native, self.scope.old_tag()) }.is_invalid()
+            && !self.has_legacy_claim()
     }
 }
 
@@ -432,7 +442,8 @@ impl Binding {
         let h = self.host;
         pid(h.native) == h.process
             && is_class(h.native, h.scope.native())
-            && marker(h.native, h.scope) == self.owner
+            && marker(h.native, h.scope) == self.owner as usize
+            && !h.has_legacy_claim()
     }
 
     // A reservation is not permission to reveal the list. Only arm the
@@ -442,7 +453,8 @@ impl Binding {
         let h = self.host;
         if !self.managed_native()
             || !h.clean()
-            || !h.cutover_mark().is_invalid()
+            || h.has_cutover()
+            || h.has_legacy_claim()
             || h.image_owner() != Some(0)
         {
             return Err("原图标层已变化，取消切换".into());
@@ -452,7 +464,7 @@ impl Binding {
             SetPropW(h.native, &key, Some(HANDLE(self.owner as _))).map_err(error)?;
             probe::interrupt("probe-crash-seal");
             if let Err(e) = SetPropW(h.native, h.scope.cutover(), Some(HANDLE(h.native.0))) {
-                if self.managed_native() && h.image_owner() == Some(self.owner) {
+                if self.sealed() {
                     let _ = RemovePropW(h.native, &key);
                 }
                 return Err(error(e));
@@ -469,14 +481,14 @@ impl Binding {
     }
 
     fn sealed(self) -> bool {
-        self.managed_native() && self.host.image_owner() == Some(self.owner)
+        self.host.image_owner() == Some(self.owner) && self.managed_native()
     }
 
     fn managed_layer(self) -> bool {
         let scope = self.host.scope;
         pid(self.layer) == self.owner
             && is_class(self.layer, scope.layer())
-            && marker(self.layer, scope) == self.owner
+            && marker(self.layer, scope) == self.owner as usize
     }
 
     fn intact(self) -> bool {
@@ -553,20 +565,23 @@ impl Binding {
                 let _ = RemovePropW(h.native, h.scope.cutover());
                 probe::interrupt("probe-crash-clear");
             }
-            if h.cutover_mark().is_invalid()
-                && self.sealed()
+            if !h.has_cutover()
                 && visible(h.native)
                 && let Ok(key) = guard::owner_key(h.native)
+                && self.sealed()
             {
                 let _ = RemovePropW(h.native, &key);
                 probe::interrupt("probe-crash-unseal");
             }
-            if h.cutover_mark().is_invalid() && h.image_owner() == Some(0) && self.managed_native()
-            {
+            if !h.has_cutover() && h.image_owner() == Some(0) && self.managed_native() {
                 let _ = RemovePropW(h.native, h.scope.tag());
                 probe::interrupt("probe-crash-retired");
             }
-            if self.managed_layer() && !visible(self.layer) && Self::input_released(self.layer) {
+            if self.managed_layer()
+                && !visible(self.layer)
+                && Self::input_released(self.layer)
+                && !h.has_legacy_claim()
+            {
                 let _ = RemovePropW(self.layer, h.scope.tag());
             }
         }

@@ -109,7 +109,9 @@ pub(super) fn copy_and_retry(scope: Scope) -> AppResult<()> {
     drop(session);
     request("partial_hidden", 1)?;
     require!(
-        !visible(h.native) && h.image_owner() == Some(id()) && marker(h.native, scope) == id()
+        !visible(h.native)
+            && h.image_owner() == Some(id())
+            && marker(h.native, scope) == id() as usize
     );
     unsafe {
         let _ = ShowWindow(h.native, SW_SHOWNOACTIVATE);
@@ -117,11 +119,128 @@ pub(super) fn copy_and_retry(scope: Scope) -> AppResult<()> {
     }
     request("partial_foreign", 1)?;
     require!(
-        visible(h.native) && h.image_owner() == Some(id()) && marker(h.native, scope) == id() ^ 1
+        visible(h.native)
+            && h.image_owner() == Some(id())
+            && marker(h.native, scope) == id() as usize ^ 1
     );
     unsafe { SetPropW(h.native, scope.tag(), Some(HANDLE(id() as _))) }.map_err(error)?;
     request("partial_visible", 0)?;
     require!(h.confirmed());
+    drop(layer);
+    active_conflict(scope)?;
+    #[cfg(target_pointer_width = "64")]
+    oversized_properties(h)?;
+    restart_with_markers(h)
+}
+
+fn active_conflict(scope: Scope) -> AppResult<()> {
+    let layer = window(LAYER, None)?;
+    let session = Session::start(scope, layer.0, reveal)?;
+    let binding = session.binding;
+    let h = binding.host;
+    let intact = || {
+        h.has_legacy_claim()
+            && marker(h.native, scope) == id() as usize
+            && h.image_owner() == Some(id())
+            && h.cutover_mark().0 == h.native.0
+            && binding.managed_layer()
+    };
+    unsafe { SetPropW(h.native, scope.old_tag(), Some(HANDLE(id() as _))) }.map_err(error)?;
+    request("active_legacy_claim", 1)?;
+    require!(intact() && !visible(h.native));
+    require!(session.shutdown().is_err());
+    drop(session);
+    require!(intact() && !visible(h.native));
+    // Even if the other claimant reveals the original, do not retire our tags.
+    unsafe {
+        let _ = ShowWindow(h.native, SW_SHOWNOACTIVATE);
+    }
+    binding.retire();
+    require!(intact() && visible(h.native));
+    unsafe { RemovePropW(h.native, scope.old_tag()) }.map_err(error)?;
+    drop(layer);
+    request("active_conflict_removed", 0)?;
+    require!(h.confirmed());
+    Ok(())
+}
+
+#[cfg(target_pointer_width = "64")]
+fn oversized_properties(h: Host) -> AppResult<()> {
+    let scope = h.scope;
+    let key = guard::owner_key(h.native)?;
+    let owner = HANDLE(id() as _);
+    for low in [0, id()] {
+        let raw = (1usize << 32) | low as usize;
+        let malformed = HANDLE(raw as _);
+        unsafe { SetPropW(h.native, scope.tag(), Some(malformed)) }.map_err(error)?;
+        require!(guard::activate_in(scope).is_err() && marker(h.native, scope) == raw);
+        unsafe {
+            RemovePropW(h.native, scope.tag()).map_err(error)?;
+            SetPropW(h.native, &key, Some(malformed)).map_err(error)?;
+            if low != 0 {
+                SetPropW(h.native, scope.tag(), Some(owner)).map_err(error)?;
+            }
+        }
+        require!(guard::activate_in(scope).is_err() && h.image_owner().is_none());
+        unsafe {
+            require!(RemovePropW(h.native, &key).map_err(error)? == malformed);
+            if low != 0 {
+                require!(RemovePropW(h.native, scope.tag()).map_err(error)? == owner);
+            }
+        }
+        require!(h.confirmed());
+    }
+    println!(r#"{{"case":"oversized_properties","zero_and_owner_refused":true}}"#);
+    Ok(())
+}
+
+fn restart_with_markers(h: Host) -> AppResult<()> {
+    let scope = h.scope;
+    let key = guard::owner_key(h.native)?;
+    let owner = HANDLE(id() as _);
+    // Without the native reservation, neither remaining property proves
+    // ownership. Reject before startup opens the user's stores.
+    unsafe { SetPropW(h.native, &key, Some(owner)) }.map_err(error)?;
+    require!(guard::activate_in(scope).is_err() && h.image_owner() == Some(id()));
+    unsafe {
+        RemovePropW(h.native, &key).map_err(error)?;
+        SetPropW(h.native, scope.cutover(), Some(HANDLE((-1isize) as _))).map_err(error)?;
+    }
+    require!(guard::activate_in(scope).is_err() && h.cutover_mark().0 as isize == -1);
+    unsafe {
+        SetPropW(h.native, scope.cutover(), Some(HANDLE(h.native.0))).map_err(error)?;
+    }
+    require!(guard::activate_in(scope).is_err() && h.cutover_mark().0 == h.native.0);
+
+    // A different installation sees the native and cutover marks but
+    // cannot resolve this installation's seal, even on a visible list.
+    tag(h.native, scope)?;
+    require!(
+        guard::activate_in(scope).is_err()
+            && visible(h.native)
+            && marker(h.native, scope) == id() as usize
+            && h.cutover_mark().0 == h.native.0
+    );
+    unsafe {
+        SetPropW(h.native, &key, Some(owner)).map_err(error)?;
+        SetPropW(h.native, scope.old_tag(), Some(owner)).map_err(error)?;
+        let _ = ShowWindow(h.native, SW_HIDE);
+    }
+    request("conflicting_legacy_claim", 1)?;
+    require!(
+        !visible(h.native)
+            && marker(h.native, scope) == id() as usize
+            && h.image_owner() == Some(id())
+            && h.cutover_mark().0 == h.native.0
+    );
+    unsafe {
+        RemovePropW(h.native, scope.old_tag()).map_err(error)?;
+        let _ = ShowWindow(h.native, SW_SHOWNOACTIVATE);
+    }
+    require!(!guard::activate_in(scope)? && h.confirmed());
+    println!(
+        r#"{{"case":"visible_orphan_restart","unverified_refused":true,"verified_retired":true}}"#
+    );
     Ok(())
 }
 

@@ -280,15 +280,12 @@ fn preflight_rejected(host: Host, status: NativeStatus) {
         let scope = host.scope;
         flag(!host.valid(), "host_changed");
         flag(marker(host.native, scope) != 0, "native_marker");
-        flag(!host.cutover_mark().is_invalid(), "cutover_marker");
+        flag(host.has_cutover(), "cutover_marker");
         match host.image_owner() {
             None => flag(true, "image_key_unavailable"),
             Some(owner) => flag(owner != 0, "image_marker"),
         }
-        flag(
-            !unsafe { GetPropW(host.native, scope.old_tag()) }.is_invalid(),
-            "legacy_marker",
-        );
+        flag(host.has_legacy_claim(), "legacy_marker");
         flag(unsafe { IsIconic(host.root) }.as_bool(), "root_minimized");
         for (window, disabled, hidden, uncovered) in [
             (host.root, "root_disabled", "root_hidden", "root_coverage"),

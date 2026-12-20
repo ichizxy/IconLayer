@@ -171,7 +171,8 @@ impl Watch {
                 || !b.managed_native()
                 || !host.clean()
                 || !responsive(host)
-                || !host.cutover_mark().is_invalid()
+                || host.has_cutover()
+                || host.has_legacy_claim()
                 || host.image_owner() != Some(0)
                 || !Binding::input_released(layer)
                 || unsafe { FindWindowExW(Some(host.view), Some(layer), host.scope.layer(), None) }
