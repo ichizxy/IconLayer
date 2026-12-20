@@ -9,12 +9,38 @@ use crate::{
 use std::fs;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
+#[cfg(test)]
+mod composition;
 pub(crate) mod process;
 
 thread_local! {
     // Unlike isolated(), this is true only after our private thread has
     // successfully attached to a new, non-input desktop.
     static PRIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static KEYS: std::cell::RefCell<Option<Vec<VIRTUAL_KEY>>> = const { std::cell::RefCell::new(None) };
+}
+
+// Sent messages don't update the queue's key state, and a queue refresh
+// can overwrite SetKeyboardState. Scope a complete snapshot to this STA.
+#[cfg(test)]
+pub(crate) fn with_keys<T>(down: &[VIRTUAL_KEY], dispatch: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Vec<VIRTUAL_KEY>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KEYS.set(self.0.take());
+        }
+    }
+
+    assert!(PRIVATE.get() && isolated());
+    let _restore = Restore(KEYS.replace(Some(down.to_vec())));
+    dispatch()
+}
+
+#[cfg(test)]
+pub(crate) fn key_down(key: VIRTUAL_KEY) -> bool {
+    KEYS.with_borrow(|keys| keys.as_ref().map(|keys| keys.contains(&key)))
+        .unwrap_or_else(|| unsafe { GetKeyState(key.0 as i32) } < 0)
 }
 
 // Parallel libtest fixtures can exhaust Windows desktop heap. The launcher

@@ -925,13 +925,26 @@ fn label_edit_in_a_private_window() -> AppResult<()> {
     })
 }
 
+// Drive the owner's actual idle guard with each input snapshot.
+fn warning_tick(app: &Window, down: Option<VIRTUAL_KEY>) -> AppResult<()> {
+    assert!(check::isolated() && !app.files.live());
+    check::menus::with_keys(down.as_slice(), || {
+        let watched = [VK_RETURN, VK_SPACE, VK_LBUTTON, VK_RBUTTON];
+        let actual = watched.map(check::menus::key_down);
+        let expected = watched.map(|key| down == Some(key));
+        assert_eq!(actual, expected, "private warning key state");
+        check::send_owned(app.hwnd, WM_TIMER, 1, 0);
+    });
+    app.check_error()
+}
+
 fn confirm_extension_changes() -> AppResult<()> {
     let evidence = fixture::fresh_dir("inline-rename-warning")?;
-    for (answer, new, key) in [
-        (Answer::Reject, "abc.md", Some(VK_RETURN)),
-        (Answer::Close, "abc", None),
-        (Answer::Invalidate, "abc.md", Some(VK_RETURN)),
-        (Answer::Accept, "abc.md", None),
+    for (answer, new, key, held) in [
+        (Answer::Reject, "abc.md", Some(VK_RETURN), VK_RETURN),
+        (Answer::Close, "abc", None, VK_RBUTTON),
+        (Answer::Invalidate, "abc.md", Some(VK_RETURN), VK_SPACE),
+        (Answer::Accept, "abc.md", None, VK_LBUTTON),
     ] {
         let dir = fixture::fresh_dir("inline-rename-extension")?;
         let app = preview(&dir, &[("abc.txt", "abc.txt"), ("other.txt", "other.txt")])?;
@@ -957,16 +970,16 @@ fn confirm_extension_changes() -> AppResult<()> {
             CAPTURE.set(Some(evidence.join("prompt.png")));
         }
         PROMPT.set(Some(answer));
-        check::send_owned(app.hwnd, WM_TIMER, 1, 0);
-        app.check_error()?;
+        warning_tick(&app, Some(held))?;
+        assert!(app.pending_rename.borrow().is_some());
+        assert!(PROMPT.get().is_some() && PROMPT_RESULT.with_borrow(Option::is_none));
+        warning_tick(&app, None)?;
         PROMPT_RESULT.take().ok_or_else(|| {
             format!(
-                "warning not presented: {answer:?}, pending={}, activity={:?}, error={:?}, held={:?}",
+                "warning not presented after releasing {held:?}: {answer:?}, pending={}, activity={:?}, error={:?}",
                 app.pending_rename.borrow().is_some(),
                 app.activity,
                 app.last_error.borrow(),
-                [VK_RETURN, VK_SPACE, VK_LBUTTON, VK_RBUTTON]
-                    .map(|k| unsafe { GetKeyState(k.0 as i32) } < 0)
             )
         })??;
         let accepted = matches!(answer, Answer::Accept);
@@ -978,6 +991,10 @@ fn confirm_extension_changes() -> AppResult<()> {
             b"abc.txt"
         );
         assert!(app.pending_rename.borrow().is_none());
+        println!(
+            r#"{{"rename":"idle_warning","deferred_vk":{},"released":true,"answer":"{answer:?}","committed":{accepted}}}"#,
+            held.0
+        );
         println!("PASS extension warning: {answer:?}; target={new}, committed={accepted}");
     }
     Ok(())

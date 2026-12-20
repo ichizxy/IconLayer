@@ -167,12 +167,16 @@ impl Surface {
     // DOWN/UP pair, or repeat the very Enter that finished editing. The
     // owner's idle timer runs after normal input, with the popup torn down.
     pub(super) fn confirm_pending_rename(&self) {
+        #[cfg(test)]
+        use crate::check::menus::key_down;
+        #[cfg(not(test))]
+        let key_down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) } < 0;
         if self.pending_rename.borrow().is_none()
             || self.state.borrow().press.is_some()
             || self.controller.active()
             || [VK_RETURN, VK_SPACE, VK_LBUTTON, VK_RBUTTON]
-                .iter()
-                .any(|key| unsafe { GetKeyState(key.0 as i32) } < 0)
+                .into_iter()
+                .any(key_down)
         {
             return;
         }

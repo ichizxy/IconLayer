@@ -83,9 +83,10 @@ fn xy(x: i32, y: i32) -> isize {
 
 // Repeated messages with one fixed cursor sample don't catch flooding DWM.
 // Feed distinct points within a frame and across frames. On the private
-// desktop GetCursorPos is unavailable, so supply signed client coordinates.
+// desktop the driver supplies signed client coordinates, not a live cursor.
 fn burst(t: &Trace, start: RECT, (gx, gy): (i32, i32)) -> AppResult<()> {
     use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow};
 
     let h = t.hwnd;
     assert!(t.drag.test_point.get().is_none());
@@ -101,8 +102,14 @@ fn burst(t: &Trace, start: RECT, (gx, gy): (i32, i32)) -> AppResult<()> {
             }
             SendMessageW(h, msg, Some(WPARAM(w)), Some(LPARAM(xy(p.x, p.y))));
         };
-        let bounds = || -> AppResult<RECT> {
+        let bounds = |phase: &str| -> AppResult<RECT> {
             let mut r = RECT::default();
+            GetWindowRect(h, &mut r).map_err(error)?;
+            println!(
+                r#"{{"caption":"dwm_begin","phase":"{phase}","hwnd_origin":[{},{}]}}"#,
+                r.left, r.top
+            );
+            let query = Instant::now();
             DwmGetWindowAttribute(
                 h,
                 DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -110,10 +117,21 @@ fn burst(t: &Trace, start: RECT, (gx, gy): (i32, i32)) -> AppResult<()> {
                 size_of::<RECT>() as _,
             )
             .map_err(error)?;
+            println!(
+                r#"{{"caption":"dwm_end","phase":"{phase}","query_us":{},"dwm_origin":[{},{}]}}"#,
+                query.elapsed().as_micros(),
+                r.left,
+                r.top
+            );
             Ok(r)
         };
-        // Don't charge creation and the preceding DPI reflows to the drag.
-        assert_eq!(bounds()?, start);
+        // The two synchronous DPI changes have not yielded to a message
+        // pump yet. Finish pending paints before asking DWM for a baseline.
+        println!(r#"{{"caption":"paint_after_dpi"}}"#);
+        RedrawWindow(Some(h), None, None, RDW_ALLCHILDREN | RDW_UPDATENOW)
+            .ok()
+            .map_err(error)?;
+        assert_eq!(bounds("initial")?, start);
         send(WM_NCLBUTTONDOWN, HTCAPTION as _, 0);
         assert_eq!(GetCapture(), h);
         for dx in (1..=192).chain((17..192).rev()) {
@@ -138,7 +156,7 @@ fn burst(t: &Trace, start: RECT, (gx, gy): (i32, i32)) -> AppResult<()> {
             pump();
         }
         let waited = Instant::now();
-        let composed = bounds()?;
+        let composed = bounds("trailing_frame")?;
         assert_eq!((composed.left, composed.top), (start.left + 17, start.top));
         println!(
             "367 distinct MOVE including reversal: 2 HWND moves, DWM bounds in {:?}",
@@ -177,7 +195,7 @@ fn burst(t: &Trace, start: RECT, (gx, gy): (i32, i32)) -> AppResult<()> {
         while released.elapsed() < Duration::from_millis(100) {
             pump();
         }
-        assert_eq!(bounds()?, start);
+        assert_eq!(bounds("release")?, start);
         let offsets: Vec<_> = t
             .moves
             .take()
@@ -303,6 +321,7 @@ pub(in crate::settings) fn track(
     run: impl FnOnce() -> AppResult<bool>,
 ) -> AppResult<()> {
     assert!(crate::check::isolated());
+    println!(r#"{{"caption":"capture_and_dpi"}}"#);
     let mut r = RECT::default();
     let (gx, gy) = grab;
     let post =
@@ -462,6 +481,7 @@ pub(in crate::settings) fn track(
             CLOSE as _,
             GetDlgItem(Some(hwnd), CLOSE).map_err(error)?.0 as _,
         )?;
+        println!(r#"{{"caption":"modal_pump"}}"#);
         assert!(run()?);
         let moves = trace.moves.take();
         println!(

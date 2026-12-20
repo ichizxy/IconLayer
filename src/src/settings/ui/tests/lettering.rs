@@ -287,11 +287,21 @@ fn private_theme_preview() -> AppResult<()> {
         choose_design(&d, Design::Day);
         let day = card(DEFAULT_THEME)?;
         pick(NIGHT);
+        let night_radio = child(d.hwnd, NIGHT);
+        assert_eq!(unsafe { GetFocus() }, night_radio);
         let night = card(DEFAULT_THEME)?;
         assert!(day != night);
         pick(NATIVE);
         assert!(night != card(DEFAULT_THEME)?);
         pick(DEFAULT_THEME);
+        assert!(checked(d.hwnd, DEFAULT_THEME) && checked(d.hwnd, NIGHT));
+        assert_eq!(d.draft.borrow().mode, Mode::Custom);
+        // Match the first night capture: WM_PRINT draws a focus ring on
+        // the focused card when Windows shows keyboard cues.
+        unsafe {
+            let _ = SetFocus(Some(night_radio));
+        }
+        assert_eq!(unsafe { GetFocus() }, night_radio);
         assert!(night == card(DEFAULT_THEME)?);
         pick(APPEAR);
         assert!(preview(&d)? != original);

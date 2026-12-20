@@ -82,14 +82,10 @@ pub(crate) fn workers() -> impl Iterator<Item = Worker> {
         worker(INPUT, input),
         worker(SINGLE, input),
         worker(LABELS, |name, _| {
-            crate::check::input::dense::run(&folder(name)?, || {
-                launch(name, "labels_reader", LABEL_CLIENT)
-            })
+            crate::check::input::dense::run(&folder(name)?, || launch(name, LABEL_CLIENT))
         }),
         worker(ACCESS, |name, _| {
-            crate::check::accessibility::host(&folder(name)?, || {
-                launch(name, "accessibility", CLIENT)
-            })
+            crate::check::accessibility::host(&folder(name)?, || launch(name, CLIENT))
         }),
         worker(CLIENT, reader),
         worker(LABEL_CLIENT, reader),
@@ -99,7 +95,7 @@ pub(crate) fn workers() -> impl Iterator<Item = Worker> {
         worker(DENSE, layout),
         worker(PREVIEWS, |name, _| {
             crate::check::layout::previews::owners(&folder(name)?, || {
-                let peer = launch(name, "previews", PEER)?;
+                let peer = launch(name, PEER)?;
                 match wait(peer, "previews", 12_000)? {
                     (0, false) => Ok(()),
                     (code, _) => Err(format!("并行预览子进程退出码 {code}")),
@@ -121,7 +117,9 @@ pub(crate) fn workers() -> impl Iterator<Item = Worker> {
     }))
 }
 
-fn folder(name: &str) -> AppResult<std::path::PathBuf> {
+const PREFIX: &str = "IconLayer-Sync-";
+
+fn desktop_id(name: &str) -> AppResult<&str> {
     let id = name.strip_prefix(PREFIX).ok_or("私有桌面标识无效")?;
     if id.len() != 36
         || !id.bytes().enumerate().all(|(i, c)| {
@@ -134,14 +132,18 @@ fn folder(name: &str) -> AppResult<std::path::PathBuf> {
     {
         return Err("私有桌面标识无效".into());
     }
+    Ok(id)
+}
+
+fn folder(name: &str) -> AppResult<std::path::PathBuf> {
+    let id = desktop_id(name)?;
     Ok(crate::fixture::target()?.join(format!("layout-{id}")))
 }
-const PREFIX: &str = "IconLayer-Sync-";
 
 fn perf_root(name: &str) -> AppResult<std::path::PathBuf> {
     // Same validated GUID as this private desktop. No paths from argv.
-    folder(name)?;
-    Ok(crate::fixture::target()?.join(format!("sync-{}", &name[PREFIX.len()..])))
+    let id = desktop_id(name)?;
+    Ok(crate::fixture::target()?.join(format!("sync-{id}")))
 }
 
 fn startup_desktop() -> AppResult<Option<String>> {
@@ -189,7 +191,14 @@ pub(crate) fn child(entry: Worker) -> AppResult<()> {
     let worker = entry.flag;
     let name = startup_desktop()?.ok_or("缺少私有桌面")?;
     if matches!(worker, DND | TRANSFER) {
-        folder(&name)?; // require the launcher's exact GUID form
+        desktop_id(&name)?; // require the launcher's exact GUID form
+    }
+    // These two clients are joined by the accessibility host, not wait().
+    // Announce from the client so its host can start supervising immediately.
+    match worker {
+        LABEL_CLIENT => private_process("labels_reader", std::process::id()),
+        CLIENT => private_process("accessibility", std::process::id()),
+        _ => {}
     }
     let apartment = Apartment::enter()?;
     isolate();
@@ -233,7 +242,11 @@ fn stream(io: &impl AsRawHandle) -> AppResult<OwnedHandle> {
     }
 }
 
-fn launch(name: &str, area: &str, worker: &str) -> AppResult<OwnedHandle> {
+fn private_process(area: &str, pid: u32) {
+    println!(r#"{{"{area}":"private_process","pid":{pid}}}"#);
+}
+
+fn launch(name: &str, worker: &str) -> AppResult<OwnedHandle> {
     let exe = HSTRING::from(
         std::env::current_exe()
             .map_err(|_| "无法定位验证程序")?
@@ -290,30 +303,100 @@ fn launch(name: &str, area: &str, worker: &str) -> AppResult<OwnedHandle> {
         DeleteProcThreadAttributeList(list);
         spawn.map_err(error)?;
         let _ = CloseHandle(process.hThread);
-        println!(
-            r#"{{"{area}":"private_process","pid":{}}}"#,
-            process.dwProcessId
-        );
         Ok(OwnedHandle::from_raw_handle(process.hProcess.0))
+    }
+}
+
+// Read peak RSS while the worker still has an address space. No sampling
+// thread; a stuck worker is measured by its launcher before termination.
+#[cfg(test)]
+fn unit_usage(process: HANDLE, stage: &str) -> String {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    let mut mem = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    unsafe {
+        let pid = GetProcessId(process);
+        let cpu = GetProcessTimes(
+            process,
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+            &mut kernel,
+            &mut user,
+        )
+        .map(|()| ((ticks(kernel) + ticks(user)) / 10).to_string())
+        .unwrap_or_else(|_| "null".into());
+        let peak = GetProcessMemoryInfo(process, &raw mut mem, mem.cb)
+            .map(|()| mem.PeakWorkingSetSize.to_string())
+            .unwrap_or_else(|_| "null".into());
+        format!(
+            r#"{{"unit":"worker_usage","stage":"{stage}","pid":{pid},"cpu_us":{cpu},"peak_working_set_bytes":{peak}}}"#
+        )
     }
 }
 
 fn wait(child: OwnedHandle, area: &str, timeout_ms: u32) -> AppResult<(u32, bool)> {
     let process = HANDLE(child.as_raw_handle());
+    let started = std::time::Instant::now();
     unsafe {
         let status = WaitForSingleObject(process, timeout_ms);
+        let pid = GetProcessId(process);
         let timeout = status == WAIT_TIMEOUT;
-        if timeout {
-            sync_stage("timeout_124");
-            TerminateProcess(process, 124).map_err(error)?;
-            if WaitForSingleObject(process, 3000) != WAIT_OBJECT_0 {
-                return Err("私有检查进程未回收".into());
+        #[cfg(test)]
+        let mut usage = None;
+        // A log pipe can block or break. Keep all launcher output, including
+        // sync_stage's flush, after a signalled wait on this exact child.
+        let reaped = if status != WAIT_OBJECT_0 {
+            let wait_ms = started.elapsed().as_millis();
+            let stage = if timeout {
+                "timeout_124"
+            } else {
+                "wait_failed"
+            };
+            #[cfg(test)]
+            {
+                usage = Some(unit_usage(process, stage));
             }
-        } else if status != WAIT_OBJECT_0 {
-            return Err("等待私有检查进程失败".into());
+            let reap = std::time::Instant::now();
+            // The child can exit between the timeout and TerminateProcess.
+            // Always check the same handle for a signal, even on that race.
+            let termination = TerminateProcess(process, 124);
+            if WaitForSingleObject(process, 3000) != WAIT_OBJECT_0 {
+                let reason = termination.err().map(error).unwrap_or_default();
+                return Err(format!(
+                    r#"私有检查进程未回收：{pid} {reason}
+{{"{area}":"reap_failed","pid":{pid},"stage":"{stage}"}}"#
+                ));
+            }
+            Some((stage, wait_ms, reap.elapsed().as_micros()))
+        } else {
+            None
+        };
+        #[cfg(test)]
+        let joined_us = started.elapsed().as_micros();
+        private_process(area, pid);
+        if let Some((stage, wait_ms, reap_us)) = reaped {
+            println!(
+                r#"{{"{area}":"{stage}","pid":{pid},"limit_ms":{timeout_ms},"wait_ms":{wait_ms}}}"#
+            );
+            sync_stage(stage);
+            #[cfg(test)]
+            if let Some(usage) = usage {
+                println!("{usage}");
+            }
+            println!(r#"{{"{area}":"worker_reaped","pid":{pid},"reap_us":{reap_us}}}"#);
+            if !timeout {
+                return Err("等待私有检查进程失败".into());
+            }
         }
         let mut code = 0;
         GetExitCodeProcess(process, &mut code).map_err(error)?;
+        #[cfg(test)]
+        println!(r#"{{"unit":"worker_join","pid":{pid},"elapsed_us":{joined_us}}}"#);
         println!(r#"{{"{area}":"worker_exit","exit":{code},"timeout":{timeout}}}"#);
         sync_stage("worker_joined");
         Ok((code, timeout))
@@ -473,12 +556,15 @@ fn run_workers(
     }
     .map_err(error)
     .map_err(WorkerFailure::Launch)?;
-    // Don't report a successful CloseDesktop if the OS did not signal
-    // process termination. Always close after an ordinary launch failure.
+    // Release our desktop handle on every path. A close alone is not
+    // proof of worker exit: retain and propagate any wait/reap failure.
     let mut result = Ok(());
     for &worker in workers {
-        result = match launch(name, area, worker) {
-            Ok(process) => match wait(process, area, timeout).map_err(WorkerFailure::Internal)? {
+        result = match launch(name, worker)
+            .map_err(WorkerFailure::Launch)
+            .and_then(|process| wait(process, area, timeout).map_err(WorkerFailure::Internal))
+        {
+            Ok(exit) => match exit {
                 (_, true) => Err(WorkerFailure::Timeout),
                 (0, false) => Ok(()),
                 (code, false)
@@ -499,7 +585,7 @@ fn run_workers(
                 }
                 (code, false) => Err(WorkerFailure::Exit(code)),
             },
-            Err(e) => Err(WorkerFailure::Launch(e)),
+            Err(e) => Err(e),
         };
         if result.is_err() {
             break;
@@ -508,6 +594,10 @@ fn run_workers(
     unsafe { CloseDesktop(desktop) }
         .map_err(error)
         .map_err(WorkerFailure::Internal)?;
+    // An internal wait error may mean the process was never signalled.
+    if matches!(result, Err(WorkerFailure::Internal(_))) {
+        return result;
+    }
     if area == "desktop-transfer" {
         println!(r#"{{"desktop-transfer":"desktop_closed"}}"#);
     }
@@ -524,12 +614,24 @@ pub(crate) fn private_test(test: impl FnOnce() -> AppResult<()>) -> AppResult<()
     let (case, _slot) = super::test_desktop_slot(&thread)?;
     let event_name = |name: &str| HSTRING::from(format!(r"Local\{name}.{case}"));
     if let Some(name) = startup_desktop()? {
-        folder(&name)?;
+        desktop_id(&name)?;
         let done = unsafe {
             let event = OpenEventW(EVENT_MODIFY_STATE, false, &event_name(&name)).map_err(error)?;
             OwnedHandle::from_raw_handle(event.0)
         };
-        super::private_sta(test, |_| {})?;
+        let started = std::time::Instant::now();
+        let result = super::private_sta(test, |stage| {
+            println!(
+                r#"{{"unit":"teardown","stage":"{stage}","elapsed_us":{}}}"#,
+                started.elapsed().as_micros()
+            );
+        });
+        if result.is_ok() {
+            super::composition::retire();
+        }
+        let usage = unit_usage(unsafe { GetCurrentProcess() }, "before_exit");
+        println!("{usage}");
+        result?;
         return unsafe { SetEvent(HANDLE(done.as_raw_handle())) }.map_err(error);
     }
 
