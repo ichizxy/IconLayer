@@ -1,5 +1,8 @@
 //! Only an explicit selection from the live desktop can reach this boundary.
 //! Neither an edited preference nor the current right-click target is an input.
+#[cfg(test)]
+mod process_tests;
+
 use super::*;
 use desktop_settings::UserAction;
 use windows::{

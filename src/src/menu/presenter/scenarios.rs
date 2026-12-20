@@ -1,6 +1,8 @@
 //! Only the presentation index is returned in these scenarios. No index is
 //! ever passed to a command provider. All input is local to the fixture STA.
 #[cfg(test)]
+mod mixed;
+#[cfg(test)]
 mod stress;
 
 use super::{
