@@ -204,6 +204,45 @@ pub(in crate::menu) fn route(rows: &[Row], target: usize, path: &mut Vec<usize>)
     false
 }
 
+#[cfg(test)]
+pub(super) use crate::check::menus::with_keys;
+
+// The standalone check command runs outside the test harness. Set only
+// its private STA's modifiers for this input and restore them on error too.
+#[cfg(not(test))]
+pub(super) fn with_keys<T>(
+    down: &[VIRTUAL_KEY],
+    send: impl FnOnce() -> AppResult<T>,
+) -> AppResult<T> {
+    ensure!(crate::check::isolated());
+    let mut old = [0; 256];
+    unsafe { GetKeyboardState(&mut old) }.map_err(error)?;
+    let mut keys = old;
+    for key in [
+        VK_SHIFT,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_CONTROL,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_MENU,
+        VK_LMENU,
+        VK_RMENU,
+    ] {
+        keys[key.0 as usize] &= 0x7f;
+    }
+    for key in down {
+        keys[key.0 as usize] |= 128;
+    }
+    if keys == old {
+        return send();
+    }
+    unsafe { SetKeyboardState(&keys) }.map_err(error)?;
+    let result = send();
+    unsafe { SetKeyboardState(&old) }.map_err(error)?;
+    result
+}
+
 impl Session<'_> {
     pub(super) fn post(
         &mut self,
@@ -246,13 +285,10 @@ impl Session<'_> {
         valid: &dyn Fn() -> bool,
         key: VIRTUAL_KEY,
     ) -> AppResult<Flow> {
-        self.post(
-            valid,
-            self.stack.last().unwrap().hwnd,
-            WM_KEYDOWN,
-            key.0 as usize,
-            1,
-        )
+        let hwnd = self.stack.last().unwrap().hwnd;
+        with_keys(&[], || {
+            self.post(valid, hwnd, WM_KEYDOWN, key.0 as usize, 1)
+        })
     }
 
     pub(super) fn pointer(&mut self, level: usize, kind: u32, point: Point) -> AppResult<Flow> {
@@ -316,32 +352,21 @@ pub(super) fn drive(
         // Submit to the actual, visible popup with a *different* row focused.
         ensure!(menu.press_key(valid, VK_HOME)? == Continue(()));
         capture(&menu, png)?;
-        let (key, ctrl, alt) = match cmd {
-            Rename => (VK_F2, false, false),
-            Undo => (VK_Z, true, false),
-            Redo => (VK_Y, true, false),
-            PasteLink => (VK_V, true, true),
+        let (key, modifiers): (_, &[VIRTUAL_KEY]) = match cmd {
+            Rename => (VK_F2, &[]),
+            Undo => (VK_Z, &[VK_CONTROL]),
+            Redo => (VK_Y, &[VK_CONTROL]),
+            PasteLink => (VK_V, &[VK_CONTROL, VK_MENU]),
             _ => return Err("无效菜单按键".into()),
         };
-        let mut old = [0; 256];
-        unsafe { GetKeyboardState(&mut old) }.map_err(error)?;
-        let mut keys = [0; 256];
-        if ctrl {
-            keys[VK_CONTROL.0 as usize] = 128;
-        }
-        if alt {
-            keys[VK_MENU.0 as usize] = 128;
-        }
         let w = menu.stack[0].hwnd;
+        let alt = modifiers.contains(&VK_MENU);
         let msg = if alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
         let bits = if alt { 1 | (1 << 29) } else { 1 };
-        unsafe { SetKeyboardState(&keys) }.map_err(error)?;
-        let input = (|| -> AppResult<Flow> {
+        let flow = with_keys(modifiers, || {
             ensure!(menu.post(valid, w, msg, key.0 as usize, bits | (1 << 30))? == Continue(()));
             menu.post(valid, w, msg, key.0 as usize, bits)
-        })();
-        unsafe { SetKeyboardState(&old) }.map_err(error)?;
-        let flow = input?;
+        })?;
         if select.is_none() {
             ensure!(flow == Continue(()));
             menu.press_key(valid, VK_ESCAPE)?

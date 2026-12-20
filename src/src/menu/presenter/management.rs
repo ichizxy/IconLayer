@@ -6,8 +6,8 @@ use super::{
 };
 use crate::{
     AppResult,
+    check::menus::with_keys,
     menu::{Action, Catalog, Choice},
-    shell::error,
 };
 use std::{
     ops::ControlFlow::{Break, Continue},
@@ -66,8 +66,23 @@ pub(in crate::menu) fn grouped_with_capture(
     ensure!(crate::check::isolated());
     let style = Style::for_mode(req.mode).ok_or("非自绘菜单")?;
     let mut menu = Session::open(req.owner, req.at, rows, style)?.with_loader(load);
+    menu.trace_route(positions);
+    let result = walk(&mut menu, positions, png);
+    menu.trace_finish(result.is_err());
+    result
+}
+
+fn walk(menu: &mut Session, positions: &[usize], png: Option<&Path>) -> AppResult<Option<usize>> {
     for (depth, &index) in positions.iter().enumerate() {
         ensure!(menu.stack.len() == depth + 1);
+        menu.trace_target(depth, index);
+        ensure!(
+            menu.stack[depth]
+                .panel
+                .rows
+                .get(index)
+                .is_some_and(Row::enabled)
+        );
         let preceding = menu.stack[depth].panel.rows[..index]
             .iter()
             .filter(|r| r.enabled())
@@ -79,7 +94,7 @@ pub(in crate::menu) fn grouped_with_capture(
         let panel = &menu.stack[depth].panel;
         ensure!(panel.layout.selected == Some(index));
         if let Some(png) = png {
-            capture(&menu, &png.with_extension(format!("{}.png", depth + 1)))?;
+            capture(menu, &png.with_extension(format!("{}.png", depth + 1)))?;
         }
         let r = panel.layout.bounds(index).ok_or("未显示指定菜单项")?;
         let point = crate::model::Point {
@@ -95,7 +110,7 @@ pub(in crate::menu) fn grouped_with_capture(
     ensure!(menu.stack.len() == positions.len() + 1);
     if let Some(png) = png {
         capture(
-            &menu,
+            menu,
             &png.with_extension(format!("{}.png", menu.stack.len())),
         )?;
     }
@@ -107,21 +122,63 @@ pub(in crate::menu) fn grouped_with_capture(
 }
 
 fn settings_key(menu: &mut Session) -> AppResult<super::input::Flow> {
-    let mut original = [0; 256];
-    unsafe { GetKeyboardState(&mut original) }.map_err(error)?;
-    let mut keys = [0; 256];
-    keys[VK_CONTROL.0 as usize] = 128;
-    keys[VK_MENU.0 as usize] = 128;
-    unsafe { SetKeyboardState(&keys) }.map_err(error)?;
     let hwnd = menu.stack.last().unwrap().hwnd;
-    let result = menu.post(
-        &|| true,
-        hwnd,
-        WM_SYSKEYDOWN,
-        VK_M.0 as usize,
-        1 | (1 << 29),
-    );
-    unsafe { SetKeyboardState(&original) }.map_err(error)?;
+    with_keys(&[VK_CONTROL, VK_MENU], || {
+        menu.post(
+            &|| true,
+            hwnd,
+            WM_SYSKEYDOWN,
+            VK_M.0 as usize,
+            1 | (1 << 29),
+        )
+    })
+}
+
+/// Re-enter a static route in the same popup, then accept or unwind it.
+pub(in crate::menu) fn round_trip(
+    owner: HWND,
+    at: POINT,
+    style: Style,
+    rows: &[Row],
+    path: &[usize],
+    cancel: bool,
+) -> AppResult<Option<usize>> {
+    ensure!(crate::check::isolated());
+    let mut menu = Session::open(owner, at, rows, style)?;
+    menu.trace_route(path);
+    let result = (|| {
+        for (depth, &index) in path.iter().enumerate() {
+            ensure!(menu.stack.len() == depth + 1);
+            menu.trace_target(depth, index);
+            if depth == 0 {
+                ensure!(menu.press_key(&|| true, VK_HOME)? == Continue(()));
+            }
+            ensure!(menu.stack[depth].panel.layout.selected == Some(index));
+            if depth + 1 < path.len() {
+                for (key, levels) in [
+                    (VK_RIGHT, depth + 2),
+                    (VK_LEFT, depth + 1),
+                    (VK_RIGHT, depth + 2),
+                ] {
+                    ensure!(menu.press_key(&|| true, key)? == Continue(()));
+                    ensure!(menu.stack.len() == levels);
+                    ensure!(menu.stack[depth].panel.layout.selected == Some(index));
+                }
+            }
+        }
+        if cancel {
+            for level in (1..path.len()).rev() {
+                ensure!(menu.press_key(&|| true, VK_ESCAPE)? == Continue(()));
+                ensure!(menu.stack.len() == level);
+            }
+        }
+        let key = if cancel { VK_ESCAPE } else { VK_RETURN };
+        let Break(selected) = menu.press_key(&|| true, key)? else {
+            return Err("预期菜单关闭".to_owned());
+        };
+        Ok(selected)
+    })();
+    menu.trace_finish(result.is_err());
     result
 }
 

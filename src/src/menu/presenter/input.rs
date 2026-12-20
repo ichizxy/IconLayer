@@ -24,9 +24,21 @@ use windows::Win32::{
     UI::{Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod trace;
+
+#[cfg(test)]
+use crate::check::menus::key_down;
+#[cfg(not(test))]
+fn key_down(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(key.0 as i32) < 0 }
+}
+
 pub(super) type Flow = ControlFlow<Option<usize>>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hover {
     Expand(usize, usize),
     Change(usize, usize),
@@ -44,12 +56,17 @@ pub(super) struct Session<'a> {
     hover: Option<(Instant, Hover)>,
     // An empty lazy branch can be retried explicitly or on pointer re-entry.
     empty_hover: Option<(HWND, usize)>,
+    // The screen pixel at the last keyboard action belongs to the keyboard
+    // even if a submenu or a scrolled row appears under the pointer.
+    keyboard_at: Option<Point>,
     travel: Travel,
     press: Option<(HWND, usize, u32)>,
     // Even a cancelled click owns its release outside the popup.
     held: Option<u32>,
     wheel: i32,
     checked: Instant,
+    #[cfg(test)]
+    trace: Option<trace::Trace>,
 }
 
 pub(super) fn screen(layout: &Layout, at: POINT) -> AppResult<&Monitor> {
@@ -94,11 +111,14 @@ impl<'a> Session<'a> {
             close: &|_| Ok(()),
             hover: None,
             empty_hover: None,
+            keyboard_at: None,
             travel: Travel::default(),
             press: None,
             held: None,
             wheel: 0,
             checked: Instant::now(),
+            #[cfg(test)]
+            trace: None,
         })
     }
 
@@ -191,6 +211,7 @@ impl<'a> Session<'a> {
                     super::Local::Dismiss => return Ok(Break(None)),
                     super::Local::Return(point) => {
                         self.cancel_pointer();
+                        self.keyboard_at = None;
                         self.held = None;
                         self.empty_hover = None;
                         if let Hit::Item(j) = self.stack[level].panel.layout.hit(point) {
@@ -269,8 +290,14 @@ impl<'a> Session<'a> {
         self.travel = Travel::default();
     }
 
-    fn key(&mut self, msg: &MSG, valid: &dyn Fn() -> bool) -> AppResult<Flow> {
+    fn keyboard_input(&mut self, at: POINT) {
         self.cancel_pointer();
+        self.wheel = 0;
+        self.keyboard_at = Some(Point { x: at.x, y: at.y });
+    }
+
+    fn key(&mut self, msg: &MSG, valid: &dyn Fn() -> bool) -> AppResult<Flow> {
+        self.keyboard_input(msg.pt);
         let level = self.stack.len() - 1;
         let panel = &self.stack[level].panel;
         let key = VIRTUAL_KEY(msg.wParam.0 as u16);
@@ -292,10 +319,9 @@ impl<'a> Session<'a> {
         {
             return Ok(Continue(()));
         }
-        let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) } < 0;
-        let ctrl = down(VK_CONTROL);
+        let ctrl = key_down(VK_CONTROL);
         let system = matches!(msg.message, WM_SYSKEYDOWN | WM_SYSCHAR);
-        let alt = down(VK_MENU) || (system && msg.lParam.0 & (1 << 29) != 0);
+        let alt = key_down(VK_MENU) || (system && msg.lParam.0 & (1 << 29) != 0);
         if matches!(msg.message, WM_CHAR | WM_SYSCHAR) {
             if !ctrl
                 && (!system || alt)
@@ -310,7 +336,7 @@ impl<'a> Session<'a> {
         // is not authority to bind a key. Highlighting overrides the default.
         let keys = Mods {
             ctrl,
-            shift: down(VK_SHIFT),
+            shift: key_down(VK_SHIFT),
         };
         if let Some(shortcut) = shortcuts::popup(key, keys, alt, system) {
             if panel.rows.iter().any(|r| r.folder) {
@@ -462,11 +488,33 @@ impl<'a> Session<'a> {
         Ok(Continue(()))
     }
 
-    fn mouse(&mut self, level: usize, msg: &MSG, valid: &dyn Fn() -> bool) -> AppResult<Flow> {
+    fn mouse_point(&self, level: usize, msg: &MSG) -> Point {
         let mut p = Point {
             x: msg.lParam.0 as i16 as i32,
             y: (msg.lParam.0 >> 16) as i16 as i32,
         };
+        if msg.message != WM_MOUSEWHEEL {
+            let area = self.stack[level].panel.layout.area;
+            p.x += area.left;
+            p.y += area.top;
+        }
+        p
+    }
+
+    fn mouse(&mut self, level: usize, msg: &MSG, valid: &dyn Fn() -> bool) -> AppResult<Flow> {
+        let p = self.mouse_point(level, msg);
+        // USER32 can re-hit-test stationary pixels on window changes.
+        // Compare in screen coordinates across the entire popup stack, not
+        // by HWND, row index or a fresh (possibly newer) cursor query.
+        if msg.message == WM_MOUSEMOVE && self.keyboard_at == Some(p) {
+            return Ok(Continue(()));
+        }
+        if matches!(
+            msg.message,
+            WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_RBUTTONDOWN
+        ) {
+            self.keyboard_at = None;
+        }
         if msg.message == WM_MOUSEWHEEL {
             let level = self
                 .stack
@@ -482,8 +530,6 @@ impl<'a> Session<'a> {
             return Ok(Continue(()));
         }
         let panel = &self.stack[level].panel;
-        p.x += panel.layout.area.left;
-        p.y += panel.layout.area.top;
         let hit = panel.layout.hit(p);
         if msg.message == WM_MOUSEMOVE {
             if self
@@ -605,7 +651,12 @@ impl<'a> Session<'a> {
             return Ok((None, Break(None)));
         }
         if !queued {
-            if let flow @ Break(_) = self.timer(valid)? {
+            #[cfg(test)]
+            let before = self.trace_before(None);
+            let flow = self.timer(valid)?;
+            #[cfg(test)]
+            self.trace_after(before);
+            if flow.is_break() {
                 return Ok((None, flow));
             }
             let result =
@@ -650,6 +701,8 @@ impl<'a> Session<'a> {
                 return Ok((Some(msg), Break(None)));
             }
         }
+        #[cfg(test)]
+        let before = self.trace_before(Some(&msg));
         let flow = match msg.message {
             WM_QUIT => {
                 unsafe {
@@ -666,6 +719,12 @@ impl<'a> Session<'a> {
                 self.mouse(level, &msg, valid)?
             }
             WM_MOUSEMOVE if ours => {
+                if self
+                    .keyboard_at
+                    .is_some_and(|p| (p.x, p.y) != (msg.pt.x, msg.pt.y))
+                {
+                    self.keyboard_at = None;
+                }
                 self.empty_hover = None;
                 self.cancel_pointer();
                 Continue(())
@@ -688,7 +747,7 @@ impl<'a> Session<'a> {
                 Continue(())
             }
             access::ACTION if let Some(level) = level => {
-                self.cancel_pointer();
+                self.keyboard_input(msg.pt);
                 let i = msg.wParam.0;
                 if self.stack[level]
                     .panel
@@ -714,6 +773,8 @@ impl<'a> Session<'a> {
                 Continue(())
             }
         };
+        #[cfg(test)]
+        self.trace_after(before);
         if let Break(Some(_)) = flow
             && (!valid() || !self.active()?)
         {

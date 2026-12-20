@@ -100,6 +100,79 @@ fn private_organized_session() -> AppResult<()> {
 }
 
 #[test]
+fn private_refresh_navigation() -> AppResult<()> {
+    crate::check::menus::process::private_test(|| {
+        shellcheck::with_owner("RefreshNavigation", |owner| {
+            let scope = MenuScope::Desktop;
+            let key = visibility::standard(scope, "refresh", "").key;
+            let roots = std::slice::from_ref(&key);
+            let session = Session::new(false, false);
+            let mut prefs = session.current();
+            let tools = prefs.create_folder(scope, roots, None, "常用工具")?;
+            let nested = prefs.create_folder(scope, roots, Some(&tools), "更多")?;
+            prefs.move_node(scope, roots, &key, Some(&nested), None)?;
+            prefs.set_menu_style(scope, &key, Some("刷新桌面"), None)?;
+            let at = POINT { x: 60, y: 60 };
+            for organized in [false, true] {
+                prefs.menu_organization = organized;
+                session.commit(prefs.clone())?;
+                session.in_menu(|| -> AppResult<()> {
+                    // Exercise the real rule projection and both popup loops,
+                    // but never hand the selected token to a dispatcher.
+                    let mut catalog = Catalog::default();
+                    let mut source = organization::Rows::default();
+                    source.push(key.clone(), catalog.app("刷新", "", Action::Refresh));
+                    let rows = source.finish(true, scope, &mut catalog, owner, false);
+                    let path: &[usize] = if organized {
+                        assert_eq!(rows[0].label, "常用工具");
+                        let more = &rows[0].children[0];
+                        assert_eq!(more.label, "更多");
+                        assert_eq!(more.children[0].label, "刷新桌面");
+                        &[0, 0, 0]
+                    } else {
+                        assert_eq!(rows[0].label, "刷新");
+                        &[0]
+                    };
+                    for mode in Mode::ALL {
+                        for cancel in [true, false] {
+                            let selected = if let Some(style) = presenter::Style::for_mode(mode) {
+                                presenter::management::round_trip(
+                                    owner, at, style, &rows, path, cancel,
+                                )?
+                            } else {
+                                let positions = if cancel {
+                                    &path[..path.len() - 1]
+                                } else {
+                                    path
+                                };
+                                probe::grouped::drive_with_capture(
+                                    owner,
+                                    positions,
+                                    None,
+                                    false,
+                                    organized,
+                                    || {
+                                        mirror::show(owner, at, &rows, &|_| {
+                                            Err("非预期的动态分支".into())
+                                        })
+                                    },
+                                )?
+                            };
+                            assert_eq!(
+                                selected.map(|i| catalog.choices[i]),
+                                (!cancel).then_some(Choice::Application(Action::Refresh))
+                            );
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+    })
+}
+
+#[test]
 fn user_actions_are_session_local_and_paused_for_every_scope() -> AppResult<()> {
     crate::check::menus::private(|| {
         let out = crate::fixture::fresh_dir("organized-scope")?;

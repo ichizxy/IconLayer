@@ -374,7 +374,11 @@ fn cascade(owner: HWND, work: Rect, rows: &[Row]) -> AppResult<()> {
 fn keyboard(owner: HWND, at: POINT, rows: &[Row]) -> AppResult<()> {
     let post = |m: &mut Session, message, key: VIRTUAL_KEY, flags: isize| {
         let hwnd = m.stack.last().unwrap().hwnd;
-        m.post(&|| true, hwnd, message, key.0 as usize, flags | 1)
+        // WM_SYSKEYDOWN carries Alt in bit 29; exercise that path without
+        // relying on a latched modifier in the thread's keyboard state.
+        super::probe::with_keys(&[], || {
+            m.post(&|| true, hwnd, message, key.0 as usize, flags | 1)
+        })
     };
     let repeat = 1 << 30;
     let alt = 1 << 29;
