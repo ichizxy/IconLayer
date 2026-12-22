@@ -314,7 +314,7 @@ pub(crate) fn run(single: bool) -> AppResult<()> {
                     .window
                     .state
                     .borrow()
-                    .items
+                    .items()
                     .iter()
                     .position(|i| i.source == path)
                     .ok_or("missing renamed file")?;

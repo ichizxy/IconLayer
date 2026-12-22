@@ -81,7 +81,7 @@ pub(super) fn native_pair(app: &Window, origin: i32, grid: bool) -> AppResult<La
     let mut s = app.state.borrow_mut();
     s.resize(layout.clone())?;
     let rows = s
-        .items
+        .items()
         .iter()
         .enumerate()
         .map(|(i, item)| s.bind(i).layout_item(&item.name, &item.source))
@@ -89,7 +89,7 @@ pub(super) fn native_pair(app: &Window, origin: i32, grid: bool) -> AppResult<La
     let mut desktop = Desktop::listed_native(
         rows,
         NativeLayout {
-            points: (0..s.items.len())
+            points: (0..s.items().len())
                 .map(|i| Some(point(origin + 20 + i as i32 * 115, 7)))
                 .collect(),
             icon: 74,
@@ -98,7 +98,7 @@ pub(super) fn native_pair(app: &Window, origin: i32, grid: bool) -> AppResult<La
             auto: false,
         },
     )?;
-    layout.reflow(&s.items, false, &mut desktop)?;
+    layout.reflow(s.items(), false, &mut desktop)?;
     s.desktop = desktop;
     Ok(layout)
 }

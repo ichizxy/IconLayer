@@ -8,7 +8,9 @@ mod runtime;
 pub mod witness;
 pub(crate) use interactive::{ShellSamples, shortcut};
 pub use receiver::{receipt, receive, verify};
-pub(crate) use runtime::{app_folder, evidence, local_data, preview_data, project_target, target};
+pub(crate) use runtime::{
+    app_folder, evidence, evidence_path, local_data, preview_data, project_target, target,
+};
 
 use crate::{AppResult, Item, pixels::Image};
 use std::{fs, path::PathBuf};
@@ -21,8 +23,9 @@ pub fn fresh_dir(prefix: &str) -> AppResult<PathBuf> {
         .map_err(|e| e.to_string())?
         .as_millis();
     let base = format!("{prefix}-{}-{stamp}", std::process::id());
+    let root = target()?;
     for n in 0..100 {
-        let path = target()?.join(if n == 0 {
+        let path = root.join(if n == 0 {
             base.clone()
         } else {
             format!("{base}-{n}")
@@ -124,6 +127,19 @@ fn previews_with_the_same_pid_are_independent() -> AppResult<()> {
     let (first, _) = Samples::create()?;
     let (next, _) = Samples::create()?;
     assert_ne!(first.dir, next.dir);
+    if let Ok(build) = project_target() {
+        assert_eq!(target()?, build.join("unit"));
+        assert_eq!(
+            build.parent().unwrap().join(evidence(&first.dir)),
+            first.dir
+        );
+        assert_eq!(
+            evidence_path(&build.join("capture/menu.png"))?,
+            "target/capture/menu.png"
+        );
+        assert!(evidence_path(&build.join("../outside")).is_err());
+        assert!(evidence(build.parent().unwrap()).is_empty());
+    }
     let previous = first.dir.clone();
     drop(first);
     assert!(!previous.exists() && next.dir.join(LONG).is_file());

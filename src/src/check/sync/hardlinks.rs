@@ -58,7 +58,7 @@ impl Link {
 
 fn observe(p: &Probe, link: &Link, version: Stamp) -> (bool, bool, bool, u32) {
     let mut state = p.window.state.borrow_mut();
-    let Some(id) = state.items.iter().position(|i| i.source == link.name) else {
+    let Some(id) = state.items().iter().position(|i| i.source == link.name) else {
         return (false, false, false, 0);
     };
     let f = state.desktop.icon_frame(id);

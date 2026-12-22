@@ -18,7 +18,7 @@ thread_local! {
 }
 
 pub(super) fn observe(pid: u32) -> LRESULT {
-    if crate::check::isolated()
+    if crate::session::isolated()
         && let Ok(handle) = guard::Kernel::sibling(pid)
     {
         GUARD.set(Some(handle));

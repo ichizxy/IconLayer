@@ -1,7 +1,7 @@
 //! Standalone package smoke test. No Shell dispatch, COM apartment, desktop
 //! or profile lookup. Only an explicitly allocated test workspace is valid.
 use super::{Samples, fresh_dir, receipt, receiver, runtime, verify};
-use crate::{AppResult, fixture::fixed, menu, snapshot::Bound, window::Window};
+use crate::{AppResult, fixture::fixed, menu, session::TEST_ROOT, snapshot::Bound, window::Window};
 use std::{
     env,
     ffi::OsString,
@@ -53,11 +53,11 @@ fn receiver_check() -> AppResult<()> {
         child
     };
     let invalid = launch(&exe)
-        .env(runtime::TEST_ROOT, cwd.join("不存在"))
+        .env(TEST_ROOT, cwd.join("不存在"))
         .output()
         .map_err(io_error)?;
     if invalid.status.code() != Some(1)
-        || !String::from_utf8_lossy(&invalid.stderr).contains(runtime::TEST_ROOT)
+        || !String::from_utf8_lossy(&invalid.stderr).contains(TEST_ROOT)
         || report.exists()
     {
         return Err("不可用的测试根未被拒绝".into());

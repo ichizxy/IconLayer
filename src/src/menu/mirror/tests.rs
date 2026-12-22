@@ -35,6 +35,43 @@ fn read(menu: HMENU, pos: u32) -> AppResult<(String, MENUITEMINFOW)> {
 }
 
 #[test]
+fn lazy_mirror_preserves_stale_item_after_open() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let root = crate::fixture::fresh_dir("sync")?;
+        let path = root.join("item.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let bound = crate::snapshot::Bound::capture(&path)?;
+        let owner = HWND::default();
+        let mut tree = Tree::default();
+        let popup = tree.build(&[branch(7)], true)?;
+        let child = read(popup.0, 0)?.1.hSubMenu;
+        let session = Session {
+            owner,
+            tree: RefCell::new(tree),
+            busy: Cell::default(),
+            close: &|_| Ok(()),
+            load: &|key| {
+                assert_eq!(key, 7);
+                bound.validate()?;
+                Ok(vec![leaf(1)])
+            },
+        };
+        let result = session.track_on(PopupHost::surface(owner), |_| {
+            assert!(bound.valid());
+            std::fs::rename(&path, root.join("original.txt")).unwrap();
+            std::fs::write(&path, b"replacement").unwrap();
+            init(owner, child);
+            0
+        });
+        let failure = result.unwrap_err();
+        assert_eq!(failure, bound.validate().unwrap_err());
+        assert!(session.tree.borrow().commands.is_empty());
+        assert_eq!(failure.diagnostic_code(), "stale_item");
+        Ok(())
+    })
+}
+
+#[test]
 fn native_tree_borrows_bitmaps_and_maps_only_enabled_leaves() -> AppResult<()> {
     crate::check::menus::private(|| {
         let bitmap = unsafe { CreateBitmap(16, 16, 1, 32, None) };
@@ -169,7 +206,7 @@ fn loader_error_overrides_selection_and_rejects_late_callbacks() -> AppResult<()
             tree: RefCell::new(tree),
             busy: Cell::default(),
             close: &|_| Ok(()),
-            load: &|key| Err(format!("失败：{key}")),
+            load: &|key| Err(format!("失败：{key}").into()),
         };
         let result = session.track(|| {
             init(owner, first);
@@ -178,7 +215,11 @@ fn loader_error_overrides_selection_and_rejects_late_callbacks() -> AppResult<()
         });
         assert_eq!(result, Err("失败：2".into()));
         assert!(ACTIVE.get().is_null());
-        assert!(show(owner, POINT::default(), &[], session.load).is_err());
+        assert!(
+            show(owner, POINT::default(), &[], &|key| (session.load)(key)
+                .map_err(Into::into))
+            .is_err()
+        );
         Ok(())
     })
 }

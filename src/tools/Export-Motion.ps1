@@ -162,7 +162,7 @@ try {
         foreach ($line in $log) {
             # libtest can prefix the first design with "test ... ... ".
             if ($line -cmatch '(?:^|\s)design=(\w+)$') { $reported += $Matches[1] }
-            if (!$Palette -and $line -cmatch '^motion_capture=(target/motion-[0-9]+-[0-9]+(-[0-9]+)?)$') {
+            if (!$Palette -and $line -cmatch '^motion_capture=(target/unit/motion-[0-9]+-[0-9]+(-[0-9]+)?)$') {
                 $run = (Resolve-Path -LiteralPath $Matches[1]).ProviderPath
             } elseif ($Palette) {
                 Write-Verbose $line

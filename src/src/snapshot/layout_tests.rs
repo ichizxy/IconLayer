@@ -5,17 +5,14 @@ use crate::model::{Desktop, LayoutItem, LayoutRecord, LayoutStore, Mods, Point, 
 use std::path::PathBuf;
 
 fn roots() -> (PathBuf, PathBuf, PathBuf, Source) {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = fixture::fresh_dir("sync-layout").unwrap();
     let a = root.join("primary");
     let b = root.join("public");
     fs::create_dir(&a).unwrap();
     fs::create_dir(&b).unwrap();
     let source = Source::isolated(&a, &b, vec![]).unwrap();
-    println!(
-        "layout_identity_fixture=target/{}",
-        root.file_name().unwrap().to_string_lossy()
-    );
+    println!("layout_identity_fixture={}", fixture::evidence(&root));
     (root, a, b, source)
 }
 

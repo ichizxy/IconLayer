@@ -11,7 +11,7 @@ const DISPLAY: Visibility = Visibility {
 
 #[test]
 fn automatic_comparison_checks_late_aliases_and_does_not_follow_redirection() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let dir = fixture::fresh_dir("sync")?;
     let primary = dir.join("primary");
     let public = dir.join("public");
@@ -120,9 +120,9 @@ fn stale_directory_pair_must_not_mask_a_write_through_another_name() -> AppResul
         assert!(Bound::item(path.into(), Some(after)).validate().is_err());
         let pass = fresh && label && hide && show && unavailable && replaced;
         let status = if pass { "pass" } else { "fail" };
-        let evidence = dir.file_name().unwrap().to_string_lossy();
+        let evidence = fixture::evidence(&dir);
         println!(
-            r#"{{"sync":"stale-directory-pair","link_created_after_scan":{late},"expected":{{"bytes":4,"hint":true,"hide":true,"show":true,"absent_unbound":true,"replacement_fresh":true}},"actual":{{"bytes":{},"hinted_bytes":{},"hint":{label},"hide":{hide},"show":{show},"absent_unbound":{unavailable},"replacement_fresh":{replaced}}},"status":"{status}","evidence":"target/{evidence}"}}"#,
+            r#"{{"sync":"stale-directory-pair","link_created_after_scan":{late},"expected":{{"bytes":4,"hint":true,"hide":true,"show":true,"absent_unbound":true,"replacement_fresh":true}},"actual":{{"bytes":{},"hinted_bytes":{},"hint":{label},"hide":{hide},"show":{show},"absent_unbound":{unavailable},"replacement_fresh":{replaced}}},"status":"{status}","evidence":"{evidence}"}}"#,
             no_hint.version.unwrap().size,
             hinted.version.unwrap().size,
         );
@@ -138,7 +138,7 @@ fn stale_directory_pair_must_not_mask_a_write_through_another_name() -> AppResul
 #[test]
 fn rescan_leaves_parent_and_child_names_reusable() -> AppResult<()> {
     use std::os::windows::fs::OpenOptionsExt;
-    crate::check::isolate();
+    crate::session::isolate();
     let dir = fixture::fresh_dir("sync")?;
     let _lease = Bound::directory(&dir)?.lock_directory()?;
     let primary = dir.join("primary");
@@ -176,9 +176,9 @@ fn rescan_leaves_parent_and_child_names_reusable() -> AppResult<()> {
     fs::rename(&primary, &moved).unwrap();
     assert!(moved.join("A.txt").is_file() && !primary.exists());
     assert!(!old.valid() && !source.root.valid());
-    let evidence = dir.file_name().unwrap().to_string_lossy();
+    let evidence = fixture::evidence(&dir);
     println!(
-        r#"{{"sync":"rescan-no-retained-handle","status":"pass","expected":"exclusive open, rewrite, replacement, reuse, parent rename","actual":"all succeeded; old binding invalid","evidence":"target/{evidence}"}}"#
+        r#"{{"sync":"rescan-no-retained-handle","status":"pass","expected":"exclusive open, rewrite, replacement, reuse, parent rename","actual":"all succeeded; old binding invalid","evidence":"{evidence}"}}"#
     );
     Ok(())
 }

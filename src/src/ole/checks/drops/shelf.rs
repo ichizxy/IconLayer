@@ -40,7 +40,7 @@ fn drag(app: &SurfaceWindow, to: Point, keys: MODIFIERKEYS_FLAGS, end: End) -> A
         assert!(d.dragging());
         let before = d.board.workspace().clone();
         let src = usize::from(matches!(end, End::DifferentSource));
-        (s.items[src].source.clone(), before)
+        (s.items()[src].source.clone(), before)
     };
     let hit = app.state.hit(client(to), true);
     let Hit::Shelf {
@@ -176,7 +176,7 @@ fn shelf_drop_follows_stationary_edge_scroll() -> AppResult<()> {
         let tab = workspace.panel(dock).unwrap().active;
         let edge = {
             let mut s = app.state.borrow_mut();
-            let ids = (1..s.items.len()).collect::<Vec<_>>();
+            let ids = (1..s.items().len()).collect::<Vec<_>>();
             workspace.move_items(s.desktop.layout_items(), &ids, Some(tab), 0)?;
             s.install_test_shelf(&root, workspace, false)?;
             let content = s.desktop.board.frames()[0].content;
@@ -313,7 +313,7 @@ fn shelf_drop_is_layout_only() -> AppResult<()> {
             rows[0].key = None;
             let map = [Some(0), Some(1)];
             let mut next = s.desktop.relisted(rows, &map)?;
-            layout.reflow(&s.items, false, &mut next)?;
+            layout.reflow(s.items(), false, &mut next)?;
             let d = &mut s.desktop;
             d.replace(next, &map)?;
             let mut workspace = d.board.workspace().clone();

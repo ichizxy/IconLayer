@@ -78,8 +78,8 @@ fn cycles(owner: HWND, at: POINT, styles: &[Style]) -> AppResult<()> {
             .count();
         ensure!(rises < 8 || samples[10][field] <= samples[0][field]);
     }
-    for field in 2..5 {
-        ensure!(samples[10][field] <= samples[0][field]);
+    for (end, start) in samples[10][2..].iter().zip(&samples[0][2..]) {
+        ensure!(end <= start);
     }
     Ok(())
 }
@@ -164,7 +164,7 @@ fn crossing(owner: HWND, at: POINT, styles: &[Style]) -> AppResult<()> {
 fn private_popup_stress() -> AppResult<()> {
     crate::fixture::project_target()?;
     crate::settings::private_session(|owner| {
-        ensure!(crate::check::isolated());
+        ensure!(crate::session::isolated());
         unsafe {
             let _ = ShowWindow(owner, SW_SHOWNORMAL);
             if !IsWindowVisible(owner).as_bool() {

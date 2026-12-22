@@ -77,7 +77,10 @@ pub(crate) fn dynamic(
     dir: &Path,
     right: impl FnOnce() -> AppResult<()>,
 ) -> AppResult<()> {
-    if !crate::check::isolated() || !tracker::preview(owner) || active() || NEW_ROWS.get().is_some()
+    if !crate::session::isolated()
+        || !tracker::preview(owner)
+        || active()
+        || NEW_ROWS.get().is_some()
     {
         return Err("需要独占的隔离预览".into());
     }
@@ -113,7 +116,7 @@ pub(crate) fn drive(
     plan: Plan,
     trigger: impl FnOnce() -> AppResult<()>,
 ) -> AppResult<Option<View>> {
-    if !crate::check::isolated()
+    if !crate::session::isolated()
         || active()
         || CHECK.with_borrow(Option::is_some)
         || !tracker::preview(owner)

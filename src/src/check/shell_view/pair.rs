@@ -127,7 +127,7 @@ impl Pair {
         };
         p.window.state.borrow_mut().single_click = false;
         let owner = p.window.hwnd;
-        verify!(crate::check::isolated() && local(owner));
+        verify!(crate::session::isolated() && local(owner));
         let retry = p.show()?;
         verify!(unsafe { IsWindowVisible(owner) }.as_bool());
         println!(r#"{{"preview_visible":true,"startup_show_retry":{retry}}}"#);

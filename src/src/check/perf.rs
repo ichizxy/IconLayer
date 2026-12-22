@@ -10,7 +10,6 @@ mod workload;
 
 use super::{Probe, menus::process};
 use crate::{AppResult, fixture, snapshot::Bound};
-pub(crate) use measure::{scanned, submitted};
 use std::{
     fs::{self, File},
     io::{Read, Write},

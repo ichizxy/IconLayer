@@ -36,7 +36,8 @@ impl Host for Surface {
 
     fn initialize(&self) -> AppResult<()> {
         let hwnd = self.hwnd;
-        let clipboard = self.controls == Controls::Interactive && self.state.borrow().source.layer;
+        let clipboard =
+            self.controls == Controls::Interactive && self.state.borrow().source().layer;
         if unsafe { SetTimer(Some(hwnd), TIMER, self.service_policy.period_ms.get(), None) } == 0 {
             return Err("无法启动窗口计时器".into());
         }
@@ -78,7 +79,7 @@ impl Host for Surface {
 }
 
 impl Surface {
-    pub(super) fn heartbeat(&self) -> AppResult<()> {
+    pub(super) fn heartbeat(&self) -> HostResult<()> {
         let scope = match self.controls {
             Controls::Interactive => Scope::Interactive,
             Controls::Review => Scope::ObserveAndImages,
@@ -95,10 +96,10 @@ impl Surface {
 }
 
 impl Ports for Surface {
-    type Error = String;
+    type Error = HostError;
 
     // Child windows do not always see WM_DISPLAYCHANGE.
-    fn observe(&self) -> AppResult<()> {
+    fn observe(&self) -> HostResult<()> {
         if let Some(trial) = &self.trial {
             trial.verify()?;
             if trial.layered() && self.state.borrow().layout != Layout::physical()? {
@@ -108,7 +109,7 @@ impl Ports for Surface {
         self.observe_session()
     }
 
-    fn review_images(&self) -> AppResult<()> {
+    fn review_images(&self) -> HostResult<()> {
         // A cross-DPI drag can request a different Shell icon size.
         if self.state.borrow_mut().images.poll() {
             self.redraw();
@@ -116,7 +117,7 @@ impl Ports for Surface {
         Ok(())
     }
 
-    fn retry_frames(&self) -> AppResult<()> {
+    fn retry_frames(&self) -> HostResult<()> {
         self.wallpaper.retry();
         if self.shelf_pulse.missed() {
             self.resume_wallpaper();
@@ -125,22 +126,22 @@ impl Ports for Surface {
         Ok(())
     }
 
-    fn finish_pending(&self) -> AppResult<()> {
+    fn finish_pending(&self) -> HostResult<()> {
         self.finish_external_drop();
         self.save_layout()?;
         self.confirm_pending_rename();
         Ok(())
     }
 
-    fn clipboard(&self) -> AppResult<()> {
-        if self.state.borrow().source.layer {
+    fn clipboard(&self) -> HostResult<()> {
+        if self.state.borrow().source().layer {
             self.files.ownership_changed();
             self.refresh_cut();
         }
         Ok(())
     }
 
-    fn poll_sources(&self) -> AppResult<()> {
+    fn poll_sources(&self) -> HostResult<()> {
         if self.watch.borrow_mut().as_mut().is_some_and(Watch::changed) {
             self.publish(Event::DirectoryChanged)?;
         }
@@ -148,7 +149,7 @@ impl Ports for Surface {
             let mut state = self.state.borrow_mut();
             (
                 state.images.poll(),
-                state.rescan_due(self.healthy(&state.source)),
+                state.rescan_due(self.healthy(state.source())),
             )
         };
         if images {
@@ -182,7 +183,7 @@ fn only_the_service_timer_observes_expired_sessions_in_enabled_views() -> AppRes
             app.0.controls = controls;
             app.0.heartbeat_epoch -= Duration::from_secs(1);
             assert_eq!(timer(&app, containers::FRAME_TIMER)?, Some(LRESULT(0)));
-            assert_eq!(timer(&app, TIMER).unwrap_err(), expired);
+            assert_eq!(timer(&app, TIMER).unwrap_err().message(), expired);
         }
         app.0.controls = Controls::Interactive;
         app.0.heartbeat_epoch -= Duration::from_secs(1);
@@ -193,7 +194,7 @@ fn only_the_service_timer_observes_expired_sessions_in_enabled_views() -> AppRes
             .activity
             .quiet(Quiet::Editor, || timer(&app, TIMER))
             .unwrap();
-        assert_eq!(nested.unwrap_err(), expired);
+        assert_eq!(nested.unwrap_err().message(), expired);
         app.state.borrow_mut().session = None;
         app.check_error()
     })
@@ -236,7 +237,8 @@ fn private_window_keeps_observing_during_pauses_and_revokes_once() -> AppResult<
         let expired = app.state.borrow().session().err().unwrap();
         assert_eq!(
             app.message(msg.message, msg.wParam, msg.lParam)
-                .unwrap_err(),
+                .unwrap_err()
+                .message(),
             expired
         );
         app.state.borrow_mut().session = None;

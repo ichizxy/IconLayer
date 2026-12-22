@@ -37,6 +37,43 @@ fn test_policy(choose: &dyn Fn(Question) -> AppResult<Choice>) -> TransferHost<'
 }
 
 #[test]
+fn volume_probe_preserves_stale_item_without_writing() -> AppResult<()> {
+    let (ops, root, dir) = fixture()?;
+    let path = root.join("source.txt");
+    let held = root.join("old.txt");
+    let source = put(&path, b"original")?;
+    let offer = ops.private_offer(std::slice::from_ref(&source), true)?;
+    let queried = Cell::new(false);
+    let result = ops.run_paste(
+        &offer,
+        &dir,
+        false,
+        &|| Ok(()),
+        TransferHost {
+            volume: &|item| {
+                if item == &source {
+                    // After the parent check, before the volume handle opens.
+                    assert!(!queried.replace(true));
+                    fs::rename(&path, &held).map_err(io)?;
+                    put(&path, b"replacement")?;
+                }
+                transfer::volume(item)
+            },
+            review: &|_| panic!("a stale cut must not reach approval"),
+            retire: refuse,
+        },
+    );
+    assert!(queried.get());
+    assert_eq!(fs::read(&path).map_err(io)?, b"replacement");
+    assert_eq!(fs::read(&held).map_err(io)?, b"original");
+    assert_eq!(fs::read_dir(root.join("target")).map_err(io)?.count(), 0);
+    let failure = result.unwrap_err();
+    assert_eq!(failure.message(), source.validate().unwrap_err().message());
+    assert_eq!(failure.diagnostic_code(), "stale_item");
+    Ok(())
+}
+
+#[test]
 fn spare_names_never_displace_an_original_in_either_order() -> AppResult<()> {
     let _sta = crate::shell::Apartment::enter()?;
     for reverse in [false, true] {

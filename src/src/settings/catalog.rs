@@ -2,7 +2,7 @@
 //! catalog only. Labels (which may contain file names) live in memory only.
 use super::*;
 pub(super) use desktop_settings::catalog::{Catalog, Directory};
-use desktop_settings::catalog::{MenuRules, MenuVisit};
+use desktop_settings::catalog::{MenuRules, MenuVisit, identity::default_entries};
 
 // A popup's context expires with its command. A tray open must not inherit
 // the last object, and a nested shell callback can have another owner.
@@ -151,6 +151,6 @@ pub(super) fn directory(session: &Rc<RefCell<Catalog>>) -> Directory {
         let visit = active.as_ref().filter(|v| Rc::ptr_eq(&v.catalog, session));
         session
             .borrow()
-            .directory(visit.map(|v| &v.popup), menu::default_entries())
+            .directory(visit.map(|v| &v.popup), default_entries())
     })
 }

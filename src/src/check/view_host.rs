@@ -1,8 +1,8 @@
 //! Single-use ExplorerBrowser, only on the check's private STA.
 //! Never expose the control, a path argument or a navigation callback to
 //! production. The original preview remains the sole popup owner.
-use super::isolated;
 use crate::AppResult;
+use crate::session::isolated;
 use std::{
     cell::Cell,
     path::{Path, PathBuf},

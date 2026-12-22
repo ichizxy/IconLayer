@@ -8,7 +8,7 @@ mod reopen;
 
 use super::{
     AppResult, Bound, File, Probe, fixture, fs,
-    measure::{Event, Frame, event, frame, pump_timer, us, wait},
+    measure::{Event, event, pump_timer, wait},
     process,
 };
 use crate::{
@@ -21,7 +21,10 @@ use crate::{
     screens,
     shelf::{Layout, PanelId, Placement, Workspace},
     shell::Kind,
-    window::Window,
+    window::{
+        Window,
+        metrics::{Frame, frame, us},
+    },
 };
 use std::{
     fmt::Write,
@@ -94,8 +97,8 @@ fn install(
     let monitors = &layout.monitors;
     let mut s = p.window.state.borrow_mut();
     let size = (s.canvas.dib.w, s.canvas.dib.h);
-    println!("surface={size:?}, items={}", s.items.len());
-    verify!(s.items.len() == count);
+    println!("surface={size:?}, items={}", s.items().len());
+    verify!(s.items().len() == count);
     let bounds = s.canvas.bounds;
     let (screen, [a, b, d], y, blank) = if adaptive {
         // Keep both grids, the bottom Dock and a blank strip on one display.
@@ -119,7 +122,7 @@ fn install(
         };
         (i, [16, width - 396, (width - 720) / 2], 36, blank)
     } else {
-        verify!(size == (5120, 1440) && s.items.len() == COUNT);
+        verify!(size == (5120, 1440) && s.items().len() == COUNT);
         verify!(
             monitors.len() == 2
                 && monitors

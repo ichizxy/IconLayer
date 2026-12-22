@@ -281,7 +281,10 @@ fn private_theme_preview() -> AppResult<()> {
                 assert!(contains(color), "{design:?}: shelf icon {color:x}");
             }
             pick(CUSTOM_MENU);
-            assert!(pixels == card(FIRST_THEME + design.theme() as i32)?, "renderer changed {design:?} card");
+            assert!(
+                pixels == card(FIRST_THEME + design.theme() as i32)?,
+                "renderer changed {design:?} card"
+            );
             pick(WINDOWS_MENU);
         }
         choose_design(&d, Design::Day);

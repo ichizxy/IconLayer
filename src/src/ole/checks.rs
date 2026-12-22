@@ -50,7 +50,7 @@ fn screen(hwnd: HWND, pos: Point) -> AppResult<POINTL> {
 impl Controller {
     pub(crate) fn verify_shield(&self, input: &OsString) -> AppResult<()> {
         let hwnd = self.0.hwnd;
-        require!(crate::check::isolated() && self.0.blocked && self.0.registered.get());
+        require!(crate::session::isolated() && self.0.blocked && self.0.registered.get());
         require!(unsafe { IsWindowVisible(hwnd) }.as_bool());
         require!(
             unsafe { RegisterDragDrop(hwnd, &self.0.target) }

@@ -101,11 +101,11 @@ fn cut_ids_use_view_order_exact_names_and_full_versions() -> AppResult<()> {
         name: String::new(),
         source: source.to_owned(),
     });
-    let stamps = items.each_ref().map(|item| snapshot::stamp(&item.source));
-    assert_eq!(stamps[0], stamps[1]);
-    assert_ne!(stamps[2], b.version);
-    assert_eq!(cut_ids(&[c, b, a], &items, &stamps), [0, 3]);
-    assert!(cut_ids(&[], &items, &stamps).is_empty());
+    let listing = snapshot::Listing::collect(items.map(snapshot::Entry::from_item));
+    assert_eq!(listing.version(0), listing.version(1));
+    assert_ne!(listing.version(2), b.version);
+    assert_eq!(cut_ids(&[c, b, a], &listing), [0, 3]);
+    assert!(cut_ids(&[], &listing).is_empty());
     Ok(())
 }
 
@@ -169,7 +169,7 @@ fn recycle_receipt() -> AppResult<()> {
 }
 
 pub fn check() -> AppResult<()> {
-    if !crate::check::isolated()
+    if !crate::session::isolated()
         || std::env::args_os().nth(1).as_deref()
             != Some(std::ffi::OsStr::new(crate::check::menus::process::FILES))
     {

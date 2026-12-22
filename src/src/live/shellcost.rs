@@ -89,13 +89,14 @@ fn measure(index: usize, count: usize) -> AppResult<()> {
     if cfg!(debug_assertions) {
         return Err("release required".into());
     }
-    check::isolate();
-    let evidence = format!(
+    crate::session::isolate();
+    let name = format!(
         "sync-shellcost-{}-{}",
         id(),
         UNIX_EPOCH.elapsed().unwrap().as_nanos()
     );
-    let root = fixture::target()?.join(&evidence);
+    let root = fixture::target()?.join(name);
+    let evidence = fixture::evidence(&root);
     let _locks = check::perf::prepare(&check::perf::JOBS[index], &root)?;
     let a = root.join("primary");
     let b = root.join("public");
@@ -140,7 +141,7 @@ fn measure(index: usize, count: usize) -> AppResult<()> {
         }
         assert!(hints.is_empty() && previous.len() == count);
         println!(
-            r#"{{"scenario":"N8-v1","pid":{},"round":{round},"expected":{count},"actual":{},"bind_us":{},"shell_us":{},"stamp_us":{},"roots_us":{},"shell_cpu_us":{},"roots_cpu_us":{},"status":"pass","evidence":"target/{evidence}"}}"#,
+            r#"{{"scenario":"N8-v1","pid":{},"round":{round},"expected":{count},"actual":{},"bind_us":{},"shell_us":{},"stamp_us":{},"roots_us":{},"shell_cpu_us":{},"roots_cpu_us":{},"status":"pass","evidence":"{evidence}"}}"#,
             id(),
             previous.len(),
             bind.as_micros(),

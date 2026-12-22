@@ -27,9 +27,9 @@ impl<'a> Host<'a> {
     pub(super) fn daily(surface: &'a Surface, revision: u64) -> Option<Self> {
         let enabled = {
             let state = surface.state.borrow();
-            state.source.layer && state.shelf.is_some()
+            state.source().layer && state.shelf.is_some()
         };
-        (enabled && crate::storage::personal()).then(|| Self {
+        (enabled && crate::session::personal()).then(|| Self {
             surface,
             revision,
             root: crate::fixture::local_data(),
@@ -38,7 +38,7 @@ impl<'a> Host<'a> {
 
     #[cfg(test)]
     pub(super) fn fixture(surface: &'a Surface, root: &std::path::Path) -> Self {
-        assert!(crate::check::isolated());
+        assert!(crate::session::isolated());
         assert_eq!(
             root.parent(),
             Some(crate::fixture::target().unwrap().as_path())
@@ -56,7 +56,7 @@ impl<'a> Host<'a> {
         let app = self.surface;
         let (lease, expected) = {
             let s = app.state.borrow();
-            (s.session()?, s.source.layer.then(|| s.layout.clone()))
+            (s.session()?, s.source().layer.then(|| s.layout.clone()))
         };
         if let Some(expected) = expected {
             lease.ok_or("桌面会话已结束")?.check()?;
@@ -65,8 +65,7 @@ impl<'a> Host<'a> {
             }
         }
         let s = app.state.borrow();
-        if app.activity.closed() || s.suspended || s.revision != self.revision || s.press.is_some()
-        {
+        if app.activity.closed() || s.suspended || s.revision != self.revision || s.mouse().held() {
             return Err("桌面已改变，请重新打开设置".into());
         }
         s.shelf

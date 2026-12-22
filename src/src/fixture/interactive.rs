@@ -61,7 +61,7 @@ impl ShellSamples {
         let child_lease = crate::snapshot::Bound::directory(&folder)?.lock_directory()?;
         let link = dir.join("测试启动.lnk");
         shortcut(&link, &exe, &folder)?;
-        if crate::check::isolated() {
+        if crate::session::isolated() {
             super::witness::arm(&exe, &link, &folder)?;
         }
         let a = dir.join("甲 乙.txt");

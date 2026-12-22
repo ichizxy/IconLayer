@@ -193,8 +193,10 @@ fn one_click_groups_explicit_products_only_preserving_order_and_hidden_items() -
     let roots = directory.roots(File);
     assert_eq!(roots, (1..=12).chain([15]).map(key).collect::<Vec<_>>());
 
-    let mut p = Preferences::default();
-    p.menu_organization = true;
+    let mut p = Preferences {
+        menu_organization: true,
+        ..Default::default()
+    };
     let manual = p.create_folder(File, &roots, None, "常用")?;
     p.move_node(File, &roots, &key(11), Some(&manual), None)?;
     p.hidden.insert((File, key(4)));
@@ -311,7 +313,7 @@ fn reject_malformed_tree_and_non_opaque_keys_on_read_and_write() -> AppResult<()
 
 #[test]
 fn reopen_an_old_file_without_leaking_the_catalog_or_overwriting_a_newer_layout() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("settings-tree")?;
     let dir = root.join("IconLayer");
     fs::create_dir(&dir).unwrap();
@@ -325,7 +327,7 @@ fn reopen_an_old_file_without_leaking_the_catalog_or_overwriting_a_newer_layout(
     let session = open();
     let stale = open();
     let mut p = session.current();
-    assert_eq!(p.mode, menu::Mode::Custom);
+    assert_eq!(p.mode, Mode::Custom);
     assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
     let entry = entry(1, "打开 private.txt");
     session.in_menu(|| observe_menu(&[entry]));

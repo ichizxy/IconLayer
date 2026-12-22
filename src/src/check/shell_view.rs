@@ -45,7 +45,7 @@ fn check_model(p: &Probe<'_>, pair: &Pair, ids: &[usize]) -> AppResult<()> {
     verify!(!state.single_click && state.desktop.selection().eq(ids.iter().copied()));
     verify!(
         state
-            .items
+            .items()
             .iter()
             .map(|item| Path::new(&item.source))
             .eq(pair.paths.iter().map(|p| p.as_path()))
@@ -198,7 +198,7 @@ fn drive(
 }
 
 pub(super) fn measure_interfaces() -> AppResult<()> {
-    verify!(super::isolated());
+    verify!(crate::session::isolated());
     let pair = Pair::new(Study::Source)?;
     let p = pair.preview()?;
     let host = Host::new(p.window.hwnd, &pair.root, &pair.paths)?;
@@ -211,7 +211,7 @@ pub(super) fn measure_interfaces() -> AppResult<()> {
 }
 
 fn survey() -> AppResult<()> {
-    verify!(super::isolated());
+    verify!(crate::session::isolated());
     let pair = Pair::new(Study::Source)?;
     let p = pair.preview()?;
     let before = compare(&p, &pair, None, "unmounted", &[])?;

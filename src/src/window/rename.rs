@@ -24,7 +24,7 @@ pub(super) fn confirm_extension(owner: HWND, item: &Bound, next: &str) -> AppRes
     let text =
         format!("更改文件扩展名可能会导致文件不可用。\n\n确定要将“{leaf}”重命名为“{next}”吗？");
     #[cfg(not(test))]
-    if crate::check::isolated() {
+    if crate::session::isolated() {
         return Err("缺少扩展名确认测试计划".into());
     }
     #[cfg(test)]
@@ -220,7 +220,7 @@ impl Surface {
                 s.desktop.screen(frame.id).physical_dpi.max(96),
                 s.desktop.native_title_width(),
                 s.desktop.label_font().clone(),
-                edit_name(leaf, &s.items[frame.id].name, directory),
+                edit_name(leaf, &s.items()[frame.id].name, directory),
             )
         };
         let font = Font::for_label(&label_font, dpi, native_width.is_some())?;
@@ -272,7 +272,7 @@ impl Surface {
             }
             let mut repeated_enter = false;
             let mut fresh_input = false;
-            if crate::check::isolated() {
+            if crate::session::isolated() {
                 drive_check(self.hwnd, hwnd)?;
             }
             loop {
@@ -335,7 +335,7 @@ impl Surface {
                     PostQuitMessage(msg.wParam.0 as i32);
                     return Ok(None);
                 }
-                if crate::check::isolated()
+                if crate::session::isolated()
                     && msg.hwnd == hwnd
                     && (matches!(msg.message, WM_PASTE | WM_CUT | WM_COPY | WM_CONTEXTMENU)
                         || (if msg.message == WM_CHAR {
@@ -356,13 +356,13 @@ impl Surface {
                         continue;
                     }
                     fresh_input = true;
-                    if crate::check::isolated() && !repeated_enter {
+                    if crate::session::isolated() && !repeated_enter {
                         return Err("重命名未隔离前一菜单的按键重复".into());
                     }
                     if composition.state.confirm_or_cancel(hwnd, key) {
                         continue;
                     }
-                    if crate::check::isolated() && matches!(key, VK_RETURN | VK_ESCAPE) {
+                    if crate::session::isolated() && matches!(key, VK_RETURN | VK_ESCAPE) {
                         crate::check::input::before_close(hwnd)?;
                         #[cfg(test)]
                         tests::before_close(self, hwnd)?;

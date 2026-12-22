@@ -3,7 +3,6 @@ use super::*;
 use crate::settings::{self, MenuEntry, MenuScope};
 use desktop_settings::catalog::identity::{self, Kind};
 pub(super) use identity::{Path, file_verb, standard};
-pub(crate) use identity::{default_entries, history_keys};
 
 pub(in crate::menu) fn scope(items: &[Bound]) -> MenuScope {
     match items {
@@ -217,7 +216,7 @@ mod tests {
         assert_ne!(nested[0].as_ref().unwrap().key, a.key);
         assert_eq!(nested[0].as_ref().unwrap().key, "~k3f504ef4cc07297f");
         assert_eq!(nested[0].as_ref().unwrap().trail, ["A & B"]);
-        for item in default_entries() {
+        for item in identity::default_entries() {
             assert_eq!(item.key.len(), 17);
             assert!(
                 item.key.starts_with('k') && item.key[1..].bytes().all(|b| b.is_ascii_hexdigit())

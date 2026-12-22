@@ -281,7 +281,9 @@ fn private_shelf_popup_choices() -> AppResult<()> {
                     let path = [root as usize, if count == 0 { 2 } else { 0 }, index];
                     let png = out.join(format!("raw-{complete}-{action:?}"));
                     let selected = probe::grouped::drive(owner, &path, &png, || {
-                        shell.track_inner(&req, Some(&policy), &|| Ok(()), complete)
+                        shell
+                            .track_inner(&req, Some(&policy), &|| Ok(()), complete)
+                            .map_err(String::from)
                     })?;
                     assert_eq!(selected, want);
                     assert_eq!(counts.root.get(), 1); // no Shelf callback into the provider

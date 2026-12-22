@@ -201,7 +201,7 @@ fn row(tiles: &[Image]) -> Image {
 }
 
 fn inspect(report: &mut Report, items: &[Item]) -> AppResult<()> {
-    let native = crate::reference::compare(&items[FOLDER], &report.dir);
+    let native = super::reference::compare(&items[FOLDER], &report.dir);
     report.check(
         "native-144",
         "SysListView32 equal bounds; RGB delta <=2 and MAE <4 on both rows",
@@ -227,7 +227,7 @@ fn inspect(report: &mut Report, items: &[Item]) -> AppResult<()> {
     p.ready()?;
     p.capture("preview.png")?;
     p.no_error()?;
-    let preview_matches = p.window.state.borrow().items == items;
+    let preview_matches = p.window.state.borrow().items() == items;
     drop(p);
     report.check(
         "private-hwnd",
@@ -248,7 +248,7 @@ fn inspect(report: &mut Report, items: &[Item]) -> AppResult<()> {
 }
 
 pub(crate) fn run(simulate_no_overlay: bool) -> AppResult<()> {
-    verify!(super::isolated());
+    verify!(crate::session::isolated());
     let dir = fixture::fresh_dir("visual")?;
     let _lease = Bound::directory(&dir)?.lock_directory()?;
     let f = ShellSamples::create(false)?;

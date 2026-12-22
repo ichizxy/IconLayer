@@ -73,7 +73,7 @@ impl Probe<'_> {
         verify!(s.desktop.dragging() && s.desktop.selection().eq(selected.iter().copied()));
         Ok(selected
             .iter()
-            .map(|&id| s.items[id].source.clone())
+            .map(|&id| s.items()[id].source.clone())
             .collect())
     }
 
@@ -129,7 +129,7 @@ impl Probe<'_> {
             .window
             .state
             .borrow()
-            .items
+            .items()
             .iter()
             .map(|i| snapshot::stamp(&i.source))
             .collect();
@@ -137,7 +137,8 @@ impl Probe<'_> {
         let client = self.client(to);
         let s = &self.window.state;
         verify!(
-            s.hit(client, true) == crate::ole::Hit::Shell(s.borrow().items[target].source.clone())
+            s.hit(client, true)
+                == crate::ole::Hit::Shell(s.borrow().items()[target].source.clone())
         );
         self.window
             .controller
@@ -152,7 +153,7 @@ impl Probe<'_> {
                 && self.frames().iter().all(|f| !f.ghost)
         );
         for &id in ids {
-            verify!(snapshot::stamp(&s.borrow().items[id].source) == before[id]);
+            verify!(snapshot::stamp(&s.borrow().items()[id].source) == before[id]);
         }
         verify!(center(self.frame(ids[0]).icon) == start && center(self.frame(target).icon) == to);
         println!(

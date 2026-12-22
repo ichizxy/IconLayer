@@ -7,6 +7,7 @@ mod guard;
 mod probe;
 pub(crate) mod trial;
 
+use crate::failure::Stop;
 use crate::{
     AppResult, Item,
     model::Rect,
@@ -664,14 +665,14 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn attach(window: &crate::window::Window) -> AppResult<Self> {
-        if crate::check::isolated() {
+    pub fn attach(window: &crate::window::Window) -> Result<Self, Stop> {
+        if crate::session::isolated() {
             return Err("隔离会话不能接管真实桌面".into());
         }
         Self::attach_in(Scope::Desktop, window)
     }
 
-    fn attach_in(scope: Scope, window: &crate::window::Window) -> AppResult<Self> {
+    fn attach_in(scope: Scope, window: &crate::window::Window) -> Result<Self, Stop> {
         Self::start_bound(
             scope,
             window.hwnd,
@@ -686,7 +687,7 @@ impl Session {
         layer: HWND,
         show: impl FnOnce(HWND) -> AppResult<()>,
     ) -> AppResult<Self> {
-        Self::start_with(scope, layer, show, |_| Ok(()))
+        Self::start_with(scope, layer, show, |_| Ok(())).map_err(Into::into)
     }
 
     fn start_with(
@@ -694,7 +695,7 @@ impl Session {
         layer: HWND,
         show: impl FnOnce(HWND) -> AppResult<()>,
         before_hide: impl FnOnce(&Session) -> AppResult<()>,
-    ) -> AppResult<Self> {
+    ) -> Result<Self, Stop> {
         Self::start_bound(scope, layer, show, None, before_hide)
     }
 
@@ -704,7 +705,7 @@ impl Session {
         show: impl FnOnce(HWND) -> AppResult<()>,
         trial: Option<&trial::Permit>,
         before_hide: impl FnOnce(&Session) -> AppResult<()>,
-    ) -> AppResult<Self> {
+    ) -> Result<Self, Stop> {
         let signals = Signals::create(scope)?;
         let host = Host::find(scope)?;
         if let Some(permit) = trial {
@@ -775,10 +776,7 @@ impl Session {
             session.signals.settled.signal()
         };
         if let Err(reason) = cutover() {
-            return Err(match session.shutdown() {
-                Ok(()) => reason,
-                Err(e) => format!("未能确认原图标层恢复：{e}。{reason}"),
-            });
+            return Err(Stop::after_cutover(reason, session.shutdown()));
         }
         Ok(session)
     }

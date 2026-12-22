@@ -70,7 +70,7 @@ struct Watch {
 
 impl Watch {
     fn prepare(case: Case) -> AppResult<Self> {
-        if case.private() != check::isolated() {
+        if case.private() != crate::session::isolated() {
             return Err("试验域不匹配".into());
         }
         desktop_matches(case.private())?;
@@ -224,7 +224,7 @@ impl Watch {
             if !self.gate.active.set() && elapsed > Duration::from_secs(3) {
                 return Err("挂靠后试验窗口未就绪".into());
             }
-            if self.gate.active.set() && check::isolated() {
+            if self.gate.active.set() && crate::session::isolated() {
                 match self.case {
                     Case::Emergency => {
                         run.request_at = Some(run.ms());

@@ -99,7 +99,7 @@ impl Surface {
         if let (Some((started, generation)), Some(submit)) = (sample, submit)
             && current()
         {
-            crate::check::perf::submitted(started, submit, generation, frame.dc);
+            super::metrics::submitted(started, submit, generation, frame.dc);
         }
         if !self.state.borrow_mut().canvas.submitted(frame) {
             self.redraw();

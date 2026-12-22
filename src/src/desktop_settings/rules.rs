@@ -153,11 +153,11 @@ impl Preferences {
         };
         rule.validate(key)?;
         if folder_key(key)
-            && !self
+            && self
                 .organization
                 .trees
                 .get_mut(&scope)
-                .is_some_and(|nodes| locate(nodes, key).is_some())
+                .is_none_or(|nodes| locate(nodes, key).is_none())
         {
             return Err("找不到分组".into());
         }

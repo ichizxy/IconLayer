@@ -120,7 +120,7 @@ pub(crate) struct Options<'a> {
     pub design: Design,
     pub custom: bool,
     pub count: usize,
-    pub prepare: &'a dyn Fn(Change) -> AppResult<Pending>,
+    pub prepare: &'a dyn Fn(Change) -> crate::failure::HostResult<Pending>,
 }
 
 #[cfg(test)]
@@ -130,7 +130,7 @@ thread_local! {
 
 #[cfg(test)]
 pub(crate) fn choose_fixture(hwnd: HWND, path: std::path::PathBuf) -> AppResult<()> {
-    if !crate::check::isolated() || hwnd.is_invalid() {
+    if !crate::session::isolated() || hwnd.is_invalid() {
         return Err("仅隔离检查可预选样本".into());
     }
     FIXTURE.set(Some((hwnd, path)));
@@ -145,7 +145,7 @@ pub(crate) fn edit(
     current: &Image,
     options: Options<'_>,
     check: &dyn Fn() -> AppResult<()>,
-) -> AppResult<Option<(Pending, bool)>> {
+) -> crate::failure::HostResult<Option<(Pending, bool)>> {
     check()?;
     let layout = Layout::monitor(dpi, anchor, None)?;
     let dialog = Dialog::open(owner, layout, title, current, &options, check)?;
@@ -351,7 +351,7 @@ impl<'a> Dialog<'a> {
             if !IsWindowVisible(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
             }
-            if !crate::check::isolated() {
+            if !crate::session::isolated() {
                 let _ = SetForegroundWindow(hwnd);
             }
             let _ = SetFocus(Some(dialog.child(SELECT)));

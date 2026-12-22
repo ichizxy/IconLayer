@@ -63,9 +63,9 @@ impl Images {
                         break;
                     }
                 }
-                crate::check::sync_stage("image_jobs_closed");
+                shutdown::stage("image_jobs_closed");
                 drop(com);
-                crate::check::sync_stage("image_apartment_left");
+                shutdown::stage("image_apartment_left");
             })?;
         self.worker = Some(worker);
         self.tx = Some(tx);

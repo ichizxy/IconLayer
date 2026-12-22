@@ -7,7 +7,6 @@ const KEY: &str = "k0123456789abcdef";
 
 #[test]
 fn one_theme_choice_drives_storage_and_rendering() {
-    use menu::Mode;
     assert_eq!(Mode::ALL.map(Mode::design), Design::ALL);
     let originals = [Mode::Builtin, Mode::Custom, Mode::Native];
     assert_eq!(originals.map(Mode::label), ["白天", "黑夜", "原生"]);
@@ -67,13 +66,13 @@ fn popup_context_is_scoped_to_its_owner_and_latest_query() {
 
 #[test]
 fn invalid_legacy_records_are_preserved() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("settings-design")?;
     let open = || Session::fixture(root.clone());
     let night = open();
     let day = Session::new(false, true);
     night.commit(Preferences {
-        mode: menu::Mode::Custom,
+        mode: Mode::Custom,
         ..night.current()
     })?;
     assert_eq!(open().current(), night.current());
@@ -101,14 +100,14 @@ fn invalid_legacy_records_are_preserved() -> AppResult<()> {
 
 #[test]
 fn settings_are_lazy_private_atomic_and_reopened_without_paths() -> AppResult<()> {
-    crate::check::isolate();
-    assert!(!store::personal());
+    crate::session::isolate();
+    assert!(!crate::session::personal());
     let root = crate::fixture::fresh_dir("settings")?;
     let path = root.join("IconLayer/settings.txt");
     let open = || Session::open(Some(store::Store::open(root.clone())), false);
     let first = open();
     let stale = open();
-    assert_eq!(first.current().mode, menu::Mode::Builtin);
+    assert_eq!(first.current().mode, Mode::Builtin);
     assert!(!first.current().checkboxes && first.current().badges);
     assert!(!path.parent().unwrap().exists());
     let item = MenuEntry {
@@ -121,7 +120,7 @@ fn settings_are_lazy_private_atomic_and_reopened_without_paths() -> AppResult<()
     first.in_menu(|| observe_menu(std::slice::from_ref(&item)));
     assert!(!path.parent().unwrap().exists());
     let mut prefs = Preferences {
-        mode: menu::Mode::Custom,
+        mode: Mode::Custom,
         size: Some(IconSize::Large),
         badges: false,
         ..first.current()
@@ -173,7 +172,7 @@ fn writer_and_rename_failures_preserve_the_old_session_and_foreign_files() -> Ap
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
-    crate::check::isolate();
+    crate::session::isolate();
     assert!(store::Store::daily().is_err());
     let root = crate::fixture::fresh_dir("settings-writer")?;
     let session = Session::fixture(root.clone());
@@ -216,7 +215,7 @@ fn writer_and_rename_failures_preserve_the_old_session_and_foreign_files() -> Ap
 
 #[test]
 fn oversized_or_non_utf8_records_are_never_replaced_by_a_fresh_or_stale_session() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("settings-damaged")?;
     let open = || Session::fixture(root.clone());
     let stale = open();
@@ -243,13 +242,13 @@ fn oversized_or_non_utf8_records_are_never_replaced_by_a_fresh_or_stale_session(
 
 #[test]
 fn temporary_mode_and_fallback_size_never_leak_into_unrelated_saves() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("settings-overrides")?;
     let open = || Session::fixture(root.clone());
     let session = open();
 
     // No settings file yet: a CLI mode must not become the saved default.
-    session.start_view(menu::Mode::Custom, None);
+    session.start_view(Mode::Custom, None);
     let mut effective = session.current();
     effective.size = Some(IconSize::Large);
     session.commit(effective.clone())?;
@@ -262,7 +261,7 @@ fn temporary_mode_and_fallback_size_never_leak_into_unrelated_saves() -> AppResu
 
     // Neither the fallback nor the launch option is a change by the user.
     let session = open();
-    session.start_view(menu::Mode::Native, None);
+    session.start_view(Mode::Native, None);
     let mut effective = session.current();
     effective.badges = false;
     effective.label_style = LabelStyle::Light;
@@ -277,9 +276,9 @@ fn temporary_mode_and_fallback_size_never_leak_into_unrelated_saves() -> AppResu
     assert_eq!(session.current(), effective);
 
     // Deliberate choices still replace each preference independently.
-    effective.mode = menu::Mode::Custom;
+    effective.mode = Mode::Custom;
     session.commit(effective.clone())?;
-    saved.mode = menu::Mode::Custom;
+    saved.mode = Mode::Custom;
     assert_eq!(open().current(), saved);
     effective.size = Some(IconSize::Small);
     session.commit(effective.clone())?;
@@ -293,7 +292,6 @@ fn temporary_mode_and_fallback_size_never_leak_into_unrelated_saves() -> AppResu
 
 #[test]
 fn popup_snapshot_gates_all_rules_and_survives_nested_edits() -> AppResult<()> {
-    use desktop_settings::MenuRenderer;
     let session = Session::new(false, true);
     let mut prefs = session.current();
     for scope in MenuScope::ALL {
@@ -306,11 +304,17 @@ fn popup_snapshot_gates_all_rules_and_survives_nested_edits() -> AppResult<()> {
         prefs.desktop_submenu = false;
         session.commit(prefs.clone())?;
         assert_eq!(
-            session.menu_mode() == menu::Mode::Native,
+            session.menu_mode() == Mode::Native,
             renderer == MenuRenderer::Native
         );
         session.in_menu(|| -> AppResult<()> {
             assert_eq!(desktop_submenu(), Some(false));
+            Session::new(false, true).with_management(|| {
+                assert_eq!(desktop_submenu(), Some(true));
+                assert!(!hidden(MenuScope::Desktop, KEY));
+            });
+            assert_eq!(desktop_submenu(), Some(false));
+            assert!(hidden(MenuScope::Desktop, KEY));
             prefs.menu_organization = false;
             prefs.desktop_submenu = true;
             session.commit(prefs.clone())?;
@@ -339,7 +343,7 @@ fn popup_snapshot_gates_all_rules_and_survives_nested_edits() -> AppResult<()> {
 
 #[test]
 fn migration_is_lazy_recoverable_and_does_not_store_cli_overrides() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("settings-migrate")?;
     let dir = root.join("IconLayer");
     fs::create_dir(&dir).unwrap();
@@ -353,15 +357,12 @@ fn migration_is_lazy_recoverable_and_does_not_store_cli_overrides() -> AppResult
     let s = open();
     let saved = s.current();
     assert!(s.needs_migration() && saved.menu_organization);
-    assert_eq!(s.menu_mode(), menu::Mode::Custom);
+    assert_eq!(s.menu_mode(), Mode::Custom);
     s.in_menu(|| assert!(hidden(MenuScope::File, KEY)));
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
     assert!(!backup.exists());
-    s.start_menu(menu::mode::Overrides {
-        renderer: Some(desktop_settings::MenuRenderer::Native),
-        organize: Some(false),
-    });
-    assert_eq!(s.menu_mode(), menu::Mode::Native);
+    s.start_menu(Some(MenuRenderer::Native), Some(false));
+    assert_eq!(s.menu_mode(), Mode::Native);
     s.in_menu(|| assert!(!hidden(MenuScope::File, KEY)));
     fs::write(&backup, "existing").unwrap();
     assert!(s.commit(s.current()).is_err());
@@ -373,24 +374,24 @@ fn migration_is_lazy_recoverable_and_does_not_store_cli_overrides() -> AppResult
     assert_eq!(fs::read_to_string(&backup).unwrap(), original);
     assert_eq!(open().current(), saved);
     s.commit(Preferences {
-        mode: menu::Mode::Builtin,
+        mode: Mode::Builtin,
         ..s.current()
     })?;
     assert_eq!(
         open().current(),
         Preferences {
-            mode: menu::Mode::Builtin,
+            mode: Mode::Builtin,
             ..saved
         }
     );
-    assert_eq!(s.menu_mode(), menu::Mode::Native);
+    assert_eq!(s.menu_mode(), Mode::Native);
     Ok(())
 }
 
 #[test]
 fn v3_requires_explicit_save_preserves_original_and_never_overwrites_a_backup() -> AppResult<()> {
     use desktop_settings::UserAction;
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("settings-v3")?;
     let open = || store::Store::open(root.clone());
     let path = root.join("IconLayer/settings.txt");

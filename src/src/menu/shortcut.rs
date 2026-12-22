@@ -7,25 +7,23 @@ pub(crate) fn clipboard_verb(
     owner: HWND,
     dialog_owner: HWND,
     operations: &Operations,
-    dir: &Bound,
-    items: &[Bound],
-    command: Command,
-    validate: &dyn Fn() -> AppResult<()>,
-    check_target: &dyn Fn() -> AppResult<()>,
-) -> AppResult<()> {
-    if !operations.live() || crate::check::isolated() {
+    request: &crate::command::Request<'_>,
+    validate: &dyn Fn() -> HostResult<()>,
+    check_target: &dyn Fn() -> HostResult<()>,
+) -> HostResult<()> {
+    if !operations.live() || crate::session::isolated() {
         return Err("受限窗口不支持桌面剪贴板".into());
     }
-    let name = match (command, items) {
-        (Command::Copy, [_, ..]) => "copy",
-        (Command::Cut, [_, ..]) => "cut",
-        (Command::Paste, []) => "paste",
+    let name = match (request.action, request.items) {
+        (Action::File(Command::Copy), [_, ..]) => "copy",
+        (Action::File(Command::Cut), [_, ..]) => "cut",
+        (Action::File(Command::Paste), []) => "paste",
         _ => return Err("剪贴板命令目标无效".into()),
     };
     let req = Request {
         owner,
-        dir,
-        items,
+        dir: request.dir,
+        items: request.items,
         layer: true,
         at: POINT::default(),
         keys: Mods::default(),
@@ -50,10 +48,10 @@ fn invoke(
     owner: HWND,
     req: &Request<'_>,
     name: &str,
-    validate: &dyn Fn() -> AppResult<()>,
-    check_target: &dyn Fn() -> AppResult<()>,
+    validate: &dyn Fn() -> HostResult<()>,
+    check_target: &dyn Fn() -> HostResult<()>,
     operations: &Operations,
-) -> AppResult<()> {
+) -> HostResult<()> {
     let provider = Provider::new(&native.context);
     let root = native.popup.0;
     let w = WPARAM(root.0 as _);
@@ -112,7 +110,7 @@ fn invoke(
             before,
             result == Ok(shell::Invocation::Dispatched),
         );
-        result.map(|_| ())
+        result.map(|_| ()).map_err(HostError::from)
     })();
     provider.message(WM_UNINITMENUPOPUP, w, LPARAM(0));
     result

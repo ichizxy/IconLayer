@@ -153,7 +153,7 @@ fn ambiguous_monitors_are_distinct_and_never_persisted() {
 
 impl Layout {
     pub fn preview(hwnd: HWND) -> AppResult<Self> {
-        if crate::check::isolated()
+        if crate::session::isolated()
             && let Some(layout) = crate::check::capacity::preview()
         {
             return Ok(layout);

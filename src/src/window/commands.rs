@@ -41,7 +41,7 @@ impl Surface {
         });
     }
 
-    pub(super) fn execute(&self, action: Action, root: &Bound, revision: u64) -> AppResult<()> {
+    pub(super) fn execute(&self, action: Action, root: &Bound, revision: u64) -> HostResult<()> {
         let items = if action.uses_selection() {
             self.state.borrow().targets()
         } else {
@@ -50,14 +50,14 @@ impl Surface {
         let request = Request::bind(action, root, &items, revision);
         // Only fresh key commands can take this route. A popup, drag or
         // explicit app operation has already chosen its command owner.
-        if let Action::File(cmd @ (Command::Copy | Command::Cut | Command::Paste)) = action
+        if let Action::File(Command::Copy | Command::Cut | Command::Paste) = action
             && self.controls == Controls::Interactive
             && self.trial.is_none()
-            && self.state.borrow().source.layer
+            && self.state.borrow().source().layer
             && self.files.live()
-            && !crate::check::isolated()
+            && !crate::session::isolated()
         {
-            return self.shell_shortcut(request, cmd);
+            return self.shell_shortcut(request);
         }
         self.dispatch(request, None)
     }
@@ -71,7 +71,7 @@ impl Surface {
     pub(super) fn sync_cut(&self) -> bool {
         let staged = self.files.cut_items();
         let mut s = self.state.borrow_mut();
-        let ids = cut_ids(&staged, &s.items, &s.stamps);
+        let ids = cut_ids(&staged, s.listing());
         if s.canvas.cut != ids {
             s.canvas.cut = ids;
             return true;
@@ -79,16 +79,17 @@ impl Surface {
         false
     }
 
-    fn edit_created(&self, created: &Bound, revision: u64, at: Option<Point>) -> AppResult<()> {
+    fn edit_created(&self, created: &Bound, revision: u64, at: Option<Point>) -> HostResult<()> {
         let frame = {
             let mut s = self.state.borrow_mut();
             let (id, _) = s
-                .items
+                .items()
                 .iter()
                 .enumerate()
                 .find(|(id, i)| {
                     i.source == created.source
-                        && s.stamps[*id]
+                        && s.listing()
+                            .version(*id)
                             .zip(created.version)
                             .is_some_and(|(a, b)| a.same_file(&b))
                 })
@@ -112,14 +113,14 @@ impl Surface {
         self.rename_item(created, &frame, revision)
     }
 
-    fn edit_existing(&self, item: &Bound, revision: u64) -> AppResult<()> {
+    fn edit_existing(&self, item: &Bound, revision: u64) -> HostResult<()> {
         let frame = {
             let s = self.state.borrow();
             s.desktop
                 .frames()
                 .into_iter()
-                .find(|f| !f.ghost && s.items[f.id].source == item.source)
-                .ok_or("项目已改变")?
+                .find(|f| !f.ghost && s.items()[f.id].source == item.source)
+                .ok_or(HostError::StaleItem("项目已改变"))?
         };
         self.rename_item(item, &frame, revision)
     }
@@ -129,7 +130,7 @@ impl Surface {
         item: &Bound,
         frame: &crate::model::Frame,
         revision: u64,
-    ) -> AppResult<()> {
+    ) -> HostResult<()> {
         // A second explicit edit supersedes any unanswered older request.
         self.pending_rename.take();
         let parent = item.parent_directory()?;
@@ -148,7 +149,7 @@ impl Surface {
         if !directory && rename::extension_changed(name, &next) {
             // A scripted isolation check supplies its exact approved leaf.
             // Never infer consent from the current selection or from F2.
-            let scripted = crate::check::isolated()
+            let scripted = crate::session::isolated()
                 && menu::probe::rename().is_some_and(|(value, _)| value.as_ref() == Some(&next));
             if !scripted {
                 self.pending_rename.replace(Some(PendingRename {
@@ -172,7 +173,7 @@ impl Surface {
         #[cfg(not(test))]
         let key_down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) } < 0;
         if self.pending_rename.borrow().is_none()
-            || self.state.borrow().press.is_some()
+            || self.state.borrow().mouse().held()
             || self.controller.active()
             || [VK_RETURN, VK_SPACE, VK_LBUTTON, VK_RBUTTON]
                 .into_iter()
@@ -207,7 +208,7 @@ impl Surface {
         parent: &Bound,
         next: &str,
         revision: u64,
-    ) -> AppResult<()> {
+    ) -> HostResult<()> {
         self.check_operation(revision)?;
         let result = self.run_file(
             Command::Rename,
@@ -226,9 +227,9 @@ impl Surface {
         dir: &Bound,
         rename: Option<&str>,
         revision: u64,
-    ) -> AppResult<Outcome> {
-        if crate::check::isolated() {
-            crate::check::operations::dispatched(cmd);
+    ) -> HostResult<Outcome> {
+        if crate::session::isolated() {
+            crate::operations::observe::dispatched(cmd);
         }
         self.files
             .execute(cmd, items, dir, rename, &|| self.check_operation(revision))
@@ -239,8 +240,8 @@ impl Surface {
     pub(super) fn finish_file(
         &self,
         completion: Completion,
-        result: AppResult<Outcome>,
-    ) -> AppResult<()> {
+        result: HostResult<Outcome>,
+    ) -> HostResult<()> {
         let receipt = result.as_ref().ok();
         self.publish(Event::FileFinished {
             rescan: completion.rescan(receipt),
@@ -249,7 +250,7 @@ impl Surface {
         if let Some(outcome) = completion.summary(result?, !self.activity.closed(), |out| {
             self.files.show_paste_report(out)
         })? {
-            return Err(format!("{}。", Self::file_summary(&outcome)));
+            return Err(format!("{}。", Self::file_summary(&outcome)).into());
         }
         Ok(())
     }
@@ -308,7 +309,7 @@ fn publication_and_external_reports_skip_relist_but_a_local_error_does_not() -> 
         let app = Window::isolated_roots(&primary, &public, vec![])?;
         let added = primary.join("new.txt");
         fs::write(&added, b"new").unwrap();
-        let listed = || app.state.borrow().items.iter().any(|i| i.source == added);
+        let listed = || app.state.borrow().items().iter().any(|i| i.source == added);
 
         // Inject only the receipts: no system clipboard or live recycle bin.
         for cmd in [Command::Copy, Command::Cut] {
@@ -321,7 +322,7 @@ fn publication_and_external_reports_skip_relist_but_a_local_error_does_not() -> 
         assert!(!listed());
 
         let lost = app.finish_file(Completion::Local, Err("操作已失效".into()));
-        assert_eq!(lost.unwrap_err(), "操作已失效");
+        assert_eq!(lost.unwrap_err().message(), "操作已失效");
         assert!(listed());
         Ok(())
     })

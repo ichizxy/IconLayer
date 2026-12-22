@@ -248,11 +248,7 @@ fn access_error(error: AccessError<String>) -> String {
 
 // cut_items() validates that each source occurs once. Index by that exact
 // spelling and compare the full version, not just a file or hard-link ID.
-pub(crate) fn cut_ids(
-    staged: &[Bound],
-    items: &[crate::Item],
-    stamps: &[Option<snapshot::Stamp>],
-) -> Vec<usize> {
+pub(crate) fn cut_ids(staged: &[Bound], listing: &snapshot::Listing) -> Vec<usize> {
     if staged.is_empty() {
         return Vec::new();
     }
@@ -260,10 +256,13 @@ pub(crate) fn cut_ids(
         .iter()
         .map(|b| (&b.source, b.version))
         .collect::<HashMap<_, _>>();
-    items
+    listing
+        .items()
         .iter()
         .enumerate()
-        .filter_map(|(id, item)| (versions.get(&item.source) == Some(&stamps[id])).then_some(id))
+        .filter_map(|(id, item)| {
+            (versions.get(&item.source) == Some(&listing.version(id))).then_some(id)
+        })
         .collect()
 }
 

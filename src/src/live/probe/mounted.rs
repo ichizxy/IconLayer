@@ -50,7 +50,7 @@ unsafe extern "system" fn close_timeout(_: HWND, _: u32, _: usize, _: u32) {
 }
 
 pub(super) fn run() -> AppResult<()> {
-    require!(crate::check::isolated());
+    require!(crate::session::isolated());
     let dir = crate::fixture::fresh_dir("sync-recovery")?;
     let _lease = Bound::directory(&dir)?.lock_directory()?;
     let a = dir.join("a");
@@ -83,9 +83,11 @@ pub(super) fn run() -> AppResult<()> {
         })
         .err()
         .ok_or("工作区裁切未拒绝")?;
+        let message = reason.to_string();
         require!(
-            reason.contains("首帧")
-                && reason.contains("未能确认原图标层恢复")
+            matches!(reason, Stop::Unconfirmed { cause: Some(_), .. })
+                && message.contains("首帧")
+                && message.contains("未能确认原图标层恢复")
                 && !host.clean()
                 && host.unclaimed()
                 && visible(native.0)
@@ -163,7 +165,7 @@ pub(super) fn run() -> AppResult<()> {
             ((at.x - bounds.left) as u16 as u32) | (((at.y - bounds.top) as u16 as u32) << 16);
         let mut exercised = false;
         let mut deadline = 0;
-        let result = surface.run_session_with(Some(session), || {
+        let result = surface.run_session_with(Some(session), || -> AppResult<()> {
             send_owned(hwnd, WM_LBUTTONDOWN, 1, pos as isize);
             require!(unsafe { GetFocus() } == hwnd && unsafe { GetCapture() } == hwnd);
             require!(surface.state.borrow().desktop.selection().eq([0]));
@@ -228,7 +230,7 @@ pub(super) fn run() -> AppResult<()> {
             }
             exercised = true;
             Ok(())
-        });
+        }).map_err(String::from);
         if deadline != 0 {
             unsafe { KillTimer(Some(hwnd), deadline) }.map_err(error)?;
         }

@@ -1,6 +1,6 @@
 //! Resolve storage only for the producers/consumers of generated samples.
 //! The desktop and rescue do not use this override.
-use crate::{AppResult, fixture::fixed, snapshot::Bound};
+use crate::{AppResult, fixture::fixed, session::TEST_ROOT, snapshot::Bound};
 use std::{
     env,
     ffi::OsString,
@@ -15,9 +15,9 @@ use windows::Win32::{
     UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
 };
 
-pub(super) const TEST_ROOT: &str = "ICON_LAYER_TEST_ROOT";
 const UNAVAILABLE: &str = "运行目录不可用";
 const TEST_ERROR: &str = "ICON_LAYER_TEST_ROOT 不可用";
+const UNIT: &str = "unit";
 
 struct Runtime {
     target: PathBuf,
@@ -92,7 +92,7 @@ pub(crate) fn project_target() -> AppResult<PathBuf> {
 }
 
 fn pin(path: &Path) -> AppResult<File> {
-    Bound::directory(path)?.lock_directory()
+    Bound::directory(path)?.lock_directory().map_err(Into::into)
 }
 
 fn chain(root: &Path) -> AppResult<Vec<File>> {
@@ -160,7 +160,16 @@ impl Runtime {
             return Self::explicit(Path::new(&root), receiver).map_err(|_| TEST_ERROR.into());
         }
         let (target, pins) = if let Some(path) = project(&exe) {
-            let pins = chain(&path)?;
+            let mut pins = chain(&path)?;
+            // Keep libtest output separate from published CLI evidence and
+            // Cargo artifacts, including in private desktop subprocesses.
+            let path = if cfg!(test) {
+                let unit = path.join(UNIT);
+                child(&unit, &mut pins, true)?;
+                unit
+            } else {
+                path
+            };
             (path, pins)
         } else {
             let mut path = cache_root(&exe, receiver)?;
@@ -217,12 +226,30 @@ pub(crate) fn preview_data() -> AppResult<PathBuf> {
     }
 }
 
+// Explicit capture directories still belong to the project target, not
+// necessarily to the subdirectory used for automatic test samples.
+pub(crate) fn evidence_path(path: &Path) -> AppResult<String> {
+    let target = &runtime()?.target;
+    let root = if cfg!(test) && target.ends_with(UNIT) {
+        target.parent().ok_or(UNAVAILABLE)?
+    } else {
+        target.as_path()
+    };
+    let relative = path.strip_prefix(root).map_err(|_| UNAVAILABLE)?;
+    if relative
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(format!(
+        "target/{}",
+        relative.to_string_lossy().replace('\\', "/")
+    ))
+}
+
 pub(crate) fn evidence(path: &Path) -> String {
-    runtime()
-        .ok()
-        .and_then(|r| path.strip_prefix(&r.target).ok())
-        .map(|relative| format!("target/{}", relative.to_string_lossy().replace('\\', "/")))
-        .unwrap_or_default()
+    evidence_path(path).unwrap_or_default()
 }
 
 #[test]

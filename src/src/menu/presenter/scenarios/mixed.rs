@@ -153,9 +153,9 @@ fn track(
     menu: HMENU,
     attempt: usize,
     exit: Option<Exit>,
-    run: impl FnOnce() -> AppResult<presenter::Local>,
-) -> AppResult<presenter::Local> {
-    ensure!(crate::check::isolated() && native_windows().is_empty());
+    run: impl FnOnce() -> crate::failure::HostResult<presenter::Local>,
+) -> crate::failure::HostResult<presenter::Local> {
+    ensure!(crate::session::isolated() && native_windows().is_empty());
     unsafe {
         ensure!(GetFocus() == owner && GetCapture().is_invalid());
         let timer = 0x7210 + attempt;
@@ -179,7 +179,7 @@ fn track(
         ACTIVE.take();
         KillTimer(Some(parent), timer).map_err(error)?;
         if let Some(e) = watch.failure.take() {
-            return Err(e);
+            return Err(e.into());
         }
         if matches!(exit, Some(Exit::Blur)) {
             let _ = SetFocus(Some(owner));
@@ -349,9 +349,11 @@ fn private_mixed_popup() -> AppResult<()> {
                     let result = req.finish_session(
                         shell,
                         Some(pick),
-                        owner,
-                        &crate::operations::Operations::new(owner, false)?,
-                        &Arrangement::default(),
+                        crate::menu::original::CommandHost {
+                            dialog_owner: owner,
+                            operations: &crate::operations::Operations::new(owner, false)?,
+                            arrangement: &Arrangement::default(),
+                        },
                         &|| Ok(()),
                         |_, _| panic!(),
                         &mut report,

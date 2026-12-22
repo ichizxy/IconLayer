@@ -39,7 +39,7 @@ impl Controller {
         native: HWND,
         held: bool,
     ) -> AppResult<()> {
-        require!(crate::check::isolated());
+        require!(crate::session::isolated());
         let observed = Rc::new(Cell::new(None));
         let drag = self.prepare(&[name], false)?;
         let source: IDropSource = RecoveryDrag {

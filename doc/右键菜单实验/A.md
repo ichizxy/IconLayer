@@ -17,7 +17,7 @@ cargo run --manifest-path src/Cargo.toml --bin icon-layer -- --check-menu-explor
 默认拒绝。测试构建、隔离线程或设置了 ICON_LAYER_TEST_ROOT 的环境即使提供确认也拒绝。仅在获准环境逐次运行；不写入父进程或用户环境。PowerShell 7，先按上面命令构建。完整保留 stdout、stderr 与退出码，按环境分组，分享前删除机器标识和路径。
 
 ```powershell
-$p = [Diagnostics.ProcessStartInfo]::new((Resolve-Path src/target/debug/icon-layer.exe).Path)
+$p = [Diagnostics.ProcessStartInfo]::new((Resolve-Path target/debug/icon-layer.exe).Path)
 $p.UseShellExecute = $false
 $p.ArgumentList.Add('--probe-menu-explorer-dedicated')
 $p.Environment['ICON_LAYER_A_CONFIRM'] = 'AUTHORIZED_REAL_DESKTOP'

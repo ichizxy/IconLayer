@@ -609,7 +609,9 @@ fn private_background_menus() -> AppResult<()> {
             let path = [2, 3];
             let png = out.join(if complete { "complete" } else { "classic" });
             let choice = probe::grouped::drive(req.owner, &path, &png, || {
-                shell.track_inner(&req, Some(&policy), &|| Ok(()), complete)
+                shell
+                    .track_inner(&req, Some(&policy), &|| Ok(()), complete)
+                    .map_err(String::from)
             })?;
             assert_eq!(
                 choice,

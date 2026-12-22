@@ -238,7 +238,7 @@ pub(crate) fn view_popup(
     validate: &dyn Fn() -> AppResult<()>,
     inspect: impl FnOnce(HMENU, u32, &IContextMenu) -> AppResult<()>,
 ) -> AppResult<()> {
-    if !crate::check::isolated()
+    if !crate::session::isolated()
         || req.mode != Mode::Native
         || req.layer
         || req.keys.ctrl
@@ -254,7 +254,10 @@ pub(crate) fn view_popup(
         new_items: req.items.is_empty(),
     };
     exercise(req.owner, dir, case, action, || {
-        if native.track(req, None, validate)?.is_some() {
+        if native
+            .track(req, None, &|| validate().map_err(Into::into))?
+            .is_some()
+        {
             return Err("视图观测拒绝菜单命令".into());
         }
         validate()
@@ -504,7 +507,7 @@ impl Test {
 }
 
 pub(super) fn message(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) {
-    if crate::check::isolated() {
+    if crate::session::isolated() {
         grouped::message(owner, msg, w);
     }
     let Some(test) = CHECK.with_borrow(Clone::clone).filter(|p| p.owner == owner) else {

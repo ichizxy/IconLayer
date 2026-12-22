@@ -202,7 +202,7 @@ fn invoke(app: &Window, step: Step) -> AppResult<()> {
     });
     unsafe { KillTimer(Some(owner), timer) }.map_err(error)?;
     if let Some(err) = app.last_error.take() {
-        return Err(err);
+        return Err(err.into());
     }
     assert!(app.activity.ready());
     assert!(!app.state.borrow().settings_open);

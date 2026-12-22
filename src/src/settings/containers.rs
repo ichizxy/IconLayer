@@ -93,7 +93,7 @@ pub(crate) fn edit(
     preview: &mut dyn FnMut(&Workspace) -> AppResult<()>,
 ) -> AppResult<Option<Workspace>> {
     let mut screens = vec![];
-    if !crate::check::isolated() {
+    if !crate::session::isolated() {
         for (i, m) in crate::screens::Layout::physical()?
             .monitors
             .into_iter()
@@ -268,7 +268,7 @@ impl Dialog {
             if !IsWindowVisible(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
             }
-            if !crate::check::isolated() {
+            if !crate::session::isolated() {
                 let _ = SetForegroundWindow(hwnd);
             }
             let _ = SetFocus(Some(d.child(PAGE)));

@@ -5,10 +5,12 @@ mod clipboard;
 pub mod create;
 mod erase;
 mod history;
+pub(crate) mod observe;
 mod paste;
 mod receipt;
 mod transfer;
 
+use crate::failure::{HostError, HostResult};
 use crate::{
     AppResult,
     snapshot::{self, Bound},
@@ -80,7 +82,7 @@ pub struct Operations {
 
 impl Operations {
     pub fn new(hwnd: HWND, live: bool) -> AppResult<Self> {
-        if live && crate::check::isolated() {
+        if live && crate::session::isolated() {
             return Err("隔离窗口不能接入系统文件操作".into());
         }
         Ok(Self {
@@ -135,7 +137,7 @@ impl Operations {
         dir: &Bound,
         rename: Option<&str>,
         check: Validate<'_>,
-    ) -> AppResult<Outcome> {
+    ) -> HostResult<Outcome> {
         let running = self.enter()?;
         self.paste_report.take();
         let operation = cmd
@@ -145,11 +147,13 @@ impl Operations {
         let gate = || self.validate_operation(check);
         gate()?;
         match operation {
-            FileOperation::Publish { items, cut } => self.publish(items, cut, &gate),
+            FileOperation::Publish { items, cut } => {
+                self.publish(items, cut, &gate).map_err(Into::into)
+            }
             FileOperation::Paste { dir, link } => self.paste(dir, link, &gate),
             FileOperation::Erase { items, permanent } => self.erase(items, permanent, &gate),
             FileOperation::Rename(item) => self.rename(item, rename.ok_or("未指定名称")?, &gate),
-            FileOperation::Replay(cmd) => self.replay(running, cmd, &gate),
+            FileOperation::Replay(cmd) => self.replay(running, cmd, &gate).map_err(Into::into),
         }
     }
 
@@ -161,7 +165,7 @@ impl Operations {
         Ok(())
     }
 
-    fn rename(&self, item: &Bound, name: &str, check: Validate<'_>) -> AppResult<Outcome> {
+    fn rename(&self, item: &Bound, name: &str, check: Validate<'_>) -> HostResult<Outcome> {
         let parent = item.parent_directory()?;
         let _ancestors = transfer::guard_directory(&parent)?;
         let path = Path::new(&item.source);
@@ -174,7 +178,7 @@ impl Operations {
         }
         check()?;
         if snapshot::stamp(&item.source) != item.version {
-            return Err("项目已改变".into());
+            return Err(HostError::StaleItem("项目已改变"));
         }
         create::rename(&parent, item, name)?;
         self.history.forget();

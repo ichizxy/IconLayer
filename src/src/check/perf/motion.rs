@@ -19,7 +19,7 @@ pub(crate) struct Output {
 }
 
 pub(crate) fn fastest() -> AppResult<Output> {
-    assert!(crate::check::isolated());
+    assert!(crate::session::isolated());
     if !crate::animation::motion_enabled() || crate::render::Contrast::detect().is_some() {
         return Err("无法采样：系统动画不可用或已启用高对比度".into());
     }

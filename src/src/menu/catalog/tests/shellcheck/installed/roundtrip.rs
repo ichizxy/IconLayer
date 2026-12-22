@@ -135,12 +135,14 @@ fn popup(
             _ => None,
         };
         return probe::grouped::drive_checked(req.owner, path, png, false, false, check, || {
-            shell.track_original(
-                req,
-                None,
-                &|| req.items[0].validate(),
-                &mut Report::default(),
-            )
+            shell
+                .track_original(
+                    req,
+                    None,
+                    &|| req.items[0].validate(),
+                    &mut Report::default(),
+                )
+                .map_err(String::from)
         })?
         .ok_or_else(|| "原始菜单未返回选择".into());
     }
@@ -253,7 +255,7 @@ fn select(
         }
         command.verify(&shell)?;
         files::guard(&shell, command.offset, &policy)?;
-        item.validate()
+        item.validate().map_err(String::from)
     };
     let pick = session.in_menu(|| -> AppResult<_> {
         if aggregate {
@@ -306,9 +308,11 @@ fn invoke(
     req.finish_session(
         shell,
         Some(pick),
-        req.owner,
-        &Operations::new(req.owner, false)?,
-        &Arrangement::default(),
+        crate::menu::original::CommandHost {
+            dialog_owner: req.owner,
+            operations: &Operations::new(req.owner, false)?,
+            arrangement: &Arrangement::default(),
+        },
         &|| item.validate(),
         |_, _| Err("禁止回退到应用命令".into()),
         &mut report,

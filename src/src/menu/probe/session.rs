@@ -116,7 +116,7 @@ impl IContextMenu_Impl for Sample_Impl {
             || i.lpDirectoryW.is_null()
             || unsafe { i.lpDirectoryW.as_wide() } != &self.3[..]
             || (i.ptInvoke.x, i.ptInvoke.y) != (58, 40)
-            || i.lpVerbW.0 as usize != i.lpVerb.0 as usize
+            || !std::ptr::eq(i.lpVerbW.0.cast::<u8>(), i.lpVerb.0)
         {
             return Err(E_INVALIDARG.into());
         }
@@ -447,7 +447,7 @@ fn run(req: &Request<'_>, png: &Path, case: Case, host: Host, attempt: usize) ->
 }
 
 pub(crate) fn session_experiment() -> AppResult<()> {
-    if !crate::check::isolated() {
+    if !crate::session::isolated() {
         return Err("仅限私有 STA".into());
     }
     let dir = crate::fixture::fresh_dir("menu-session")?;

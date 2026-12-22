@@ -1,0 +1,3 @@
+[build]
+# Cargo resolves this relative to the directory containing .cargo/.
+target-dir = "target"

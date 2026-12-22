@@ -30,8 +30,10 @@ fn group_rules(
 fn portable(out: &Path) -> AppResult<()> {
     let path = out.join("sample");
     fs::create_dir(&path).map_err(|e| e.to_string())?;
-    let mut prefs = Preferences::default();
-    prefs.menu_organization = true;
+    let mut prefs = Preferences {
+        menu_organization: true,
+        ..Default::default()
+    };
     group_rules(&mut prefs, MenuScope::Desktop, "refresh", "刷新桌面", &path)?;
     let config = out.join("config");
     fs::create_dir(&config).map_err(|e| e.to_string())?;

@@ -147,7 +147,7 @@ fn private_local_view_reopen_static_group() -> AppResult<()> {
                 &native,
                 &policy,
                 &validate,
-                &validate,
+                &|| validate().map_err(String::from),
                 &mut Report::default(),
             );
             STEP.set(None);

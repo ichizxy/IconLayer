@@ -381,7 +381,7 @@ fn browse(h: HWND, folder: bool) -> windows::core::Result<Option<String>> {
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
         UI::Shell::{Common::COMDLG_FILTERSPEC, *},
     };
-    if crate::check::isolated() {
+    if crate::session::isolated() {
         return Ok(None);
     }
     unsafe {

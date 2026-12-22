@@ -172,7 +172,7 @@ impl Sample<'_> {
 }
 
 fn collect() -> AppResult<Counts> {
-    verify!(crate::check::isolated());
+    verify!(crate::session::isolated());
     let pair = Pair::new(Study::Services)?;
     let p = pair.preview()?;
     check_model(&p, &pair, &[])?;

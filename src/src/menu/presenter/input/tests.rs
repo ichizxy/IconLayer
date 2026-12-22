@@ -34,6 +34,58 @@ fn key_at(menu: &mut Session, key: VIRTUAL_KEY, point: Point) -> AppResult<()> {
 }
 
 #[test]
+fn lazy_popup_preserves_stale_item_after_open() -> AppResult<()> {
+    crate::check::menus::process::private_test(|| {
+        shellcheck::with_owner("StalePopup", |owner| {
+            let dir = crate::fixture::fresh_dir("sync")?;
+            let path = dir.join("item.txt");
+            std::fs::write(&path, b"original").unwrap();
+            let bound = crate::snapshot::Bound::capture(&path)?;
+            let rows = [Row {
+                label: "动态".into(),
+                enabled: true,
+                lazy: Some(7),
+                ..Row::default()
+            }];
+            let local = Cell::new(false);
+            let load = |id| {
+                assert_eq!(id, 7);
+                assert!(!local.get());
+                bound.validate()?;
+                Ok(vec![item(1)])
+            };
+            let native = |_, _| {
+                if local.get() {
+                    bound.validate()?;
+                }
+                Ok(super::super::Local::Paint)
+            };
+            let mut menu = Session::open(
+                owner,
+                POINT { x: 60, y: 60 },
+                &rows,
+                Style(desktop_settings::Mode::Custom),
+            )?
+            .with_loader(&load)
+            .with_local(&native);
+            assert!(bound.valid());
+            std::fs::rename(&path, dir.join("original.txt")).unwrap();
+            std::fs::write(&path, b"replacement").unwrap();
+            for use_native in [false, true] {
+                local.set(use_native);
+                // The window lease remains valid; only the bound file changed.
+                let result = menu.expand(0, 0, true, &|| true);
+                let failure = result.unwrap_err();
+                assert_eq!(failure, bound.validate().unwrap_err());
+                assert_eq!(menu.stack.len(), 1);
+                assert_eq!(failure.diagnostic_code(), "stale_item");
+            }
+            Ok(())
+        })
+    })
+}
+
+#[test]
 fn private_navigation_input_ownership() -> AppResult<()> {
     crate::check::menus::process::private_test(|| {
         shellcheck::with_owner("NavigationInput", |owner| {

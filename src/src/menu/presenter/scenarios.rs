@@ -813,7 +813,7 @@ fn private_menu_themes() -> AppResult<()> {
             }
             let _ = SetFocus(Some(owner));
         }
-        ensure!(crate::check::isolated() && unsafe { GetFocus() } == owner);
+        ensure!(crate::session::isolated() && unsafe { GetFocus() } == owner);
         let layout = Layout::physical()?;
         let m = layout
             .monitors
@@ -902,7 +902,7 @@ fn private_presenter() -> AppResult<()> {
     };
     crate::fixture::project_target()?;
     crate::check::menus::private(|| {
-        ensure!(crate::check::isolated());
+        ensure!(crate::session::isolated());
         let out = std::env::current_exe()
             .map_err(|e| e.to_string())?
             .with_file_name(format!(

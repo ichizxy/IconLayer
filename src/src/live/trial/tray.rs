@@ -131,7 +131,7 @@ impl Tray {
     pub(crate) fn test_context(&self) {
         // Deliver the v4 right-click notification to this unpublished
         // private-desktop tray only. Do not register a taskbar icon.
-        assert!(crate::check::isolated() && !self.added.get());
+        assert!(crate::session::isolated() && !self.added.get());
         unsafe {
             SendMessageW(
                 self.hwnd,

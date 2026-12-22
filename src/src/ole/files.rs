@@ -303,7 +303,7 @@ fn destination(name: &OsStr, sources: &Sources) -> AppResult<(Vec<Entry>, bool)>
                         .map_err(shell::error)?
                         == 0
                 } else {
-                    crate::check::isolated() && crate::check::operations::substitute(&last.name)
+                    crate::session::isolated() && crate::check::operations::substitute(&last.name)
                 };
                 return Ok((chain, bin));
             }

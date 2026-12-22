@@ -125,7 +125,7 @@ impl Endpoint {
         }
         match s.desktop.hit(at) {
             None if blank && s.root().source == expected => {}
-            Some(id) if !blank && s.items[id].source == expected => {}
+            Some(id) if !blank && s.items()[id].source == expected => {}
             _ => return None,
         }
         Some(Point { x: p.x, y: p.y })

@@ -197,7 +197,7 @@ pub fn activate(
     owner: HWND,
     target: &crate::snapshot::Bound,
     check: impl FnOnce() -> AppResult<()>,
-) -> AppResult<Invocation> {
+) -> crate::failure::HostResult<Invocation> {
     let source = target.source.as_os_str();
     let id = Pidl::new(source)?;
     let path = Path::new(source);
@@ -208,7 +208,7 @@ pub fn activate(
             .contains(SFGAO_LINK)
         {
             let link = unsafe { item.BindToHandler::<_, IShellLinkW>(None, &BHID_SFUIObject) };
-            if crate::check::isolated() && link.is_err() {
+            if crate::session::isolated() && link.is_err() {
                 return Err("无法解析见证快捷方式".into());
             }
             if let Ok(link) = link {
@@ -217,10 +217,7 @@ pub fn activate(
                     let flags = SLR_NO_UI | SLR_NOUPDATE | SLR_NOSEARCH | SLR_NOTRACK;
                     let result = (link.vtable().Resolve)(link.as_raw(), owner, flags.0 as u32);
                     if result != windows::Win32::Foundation::S_OK {
-                        return Err(format!(
-                            "快捷方式目标不可用：{} ({result:?})",
-                            path.display()
-                        ));
+                        return Err(crate::failure::HostError::unavailable_link(path, result));
                     }
                 }
             }
@@ -239,5 +236,5 @@ pub fn activate(
     };
     check()?;
     target.validate()?;
-    Invocation::from_result(unsafe { ShellExecuteExW(&mut info) })
+    Invocation::from_result(unsafe { ShellExecuteExW(&mut info) }).map_err(Into::into)
 }

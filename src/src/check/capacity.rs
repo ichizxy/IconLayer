@@ -1,7 +1,10 @@
 //! Exact-fit boundary on a private preview, joined to a real recovery lease.
 //! Every step starts a fresh process; no test touches display settings.
 use super::*;
-use crate::snapshot::Bound;
+use crate::{
+    failure::{HostError, Stop},
+    snapshot::Bound,
+};
 use std::{cell::RefCell, fs, io::Write};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -102,11 +105,11 @@ fn inspect(p: &Probe, expected: &[Item], worker: &str) -> AppResult<()> {
     let n = expected.len();
     verify!(frames.len() == n);
     let state = p.window.state.borrow();
-    verify!(state.items == expected);
+    verify!(state.items() == expected);
     for (i, item) in expected.iter().enumerate() {
         let f = p.frame(i);
         let b = f.bounds;
-        verify!(state.bind(i).valid() && state.items[i].source == item.source);
+        verify!(state.bind(i).valid() && state.items()[i].source == item.source);
         verify!(state.desktop.hit(center(f.icon)) == Some(i));
         verify!(
             b.left >= 0
@@ -218,7 +221,8 @@ fn exercise(p: Probe, session: crate::live::Session, worker: &str, n: usize) -> 
             verify!(p.window.last_error.borrow().is_none() && tree() == Some(n));
             p.send(WM_KEYDOWN, VK_F5.0 as usize, 1);
             verify!(
-                p.window.last_error.borrow().as_ref() == Some(&shortage(available, required))
+                p.window.last_error.borrow().as_ref()
+                    == Some(&HostError::Capacity(shortage(available, required)))
                     && tree().is_none()
             );
             println!(r#"{{"capacity":"refresh","synchronous_failure_before_pump":true}}"#);
@@ -257,7 +261,8 @@ fn exercise(p: Probe, session: crate::live::Session, worker: &str, n: usize) -> 
         PARTIAL => "；已完成 1 项，已跳过 1 项",
         _ => "",
     };
-    let fatal = result == Err(format!("{expected}{suffix}；原图标层已恢复"));
+    let fatal = matches!(&result, Err(Stop::Restored(HostError::Capacity(_))))
+        && result.map_err(String::from) == Err(format!("{expected}{suffix}；原图标层已恢复"));
     let retired = tree().is_none();
     let released = unsafe { GetCapture() } != hwnd && !p.window.controller.active();
     let unchanged = before == slots(p.dir)?;
@@ -269,10 +274,10 @@ fn exercise(p: Probe, session: crate::live::Session, worker: &str, n: usize) -> 
     }
     println!(
         r#"{{"capacity":"{worker}","expected":"fatal_capacity","available":{available},"required":{required},"disk":{disk},"old_model":{},"fatal":{fatal},"uia_retired":{retired},"capture_released":{released},"slots_unchanged":{unchanged}}}"#,
-        p.window.state.borrow().items.len()
+        p.window.state.borrow().items().len()
     );
     verify!(fatal && retired && released && unchanged && !TIMED_OUT.get());
-    verify!(p.window.state.borrow().items.len() == n);
+    verify!(p.window.state.borrow().items().len() == n);
     let selection = p.selected();
     p.send(WM_KEYDOWN, VK_END.0 as usize, 1);
     verify!(p.selected() == selection);
@@ -346,7 +351,11 @@ pub(crate) fn run(root: &Path, worker: &str) -> AppResult<()> {
             PREVIEW.set(Some(panel(n - 1, dpi)));
             let before = slots(root)?;
             let refusal = open().err().ok_or("超容启动未拒绝")?;
-            verify!(refusal == shortage(n - 1, n) && slots(root)? == before);
+            verify!(
+                matches!(refusal, HostError::Capacity(_))
+                    && refusal.message() == shortage(n - 1, n)
+                    && slots(root)? == before
+            );
             let mut full = panel(n, dpi);
             if worker == SHRINK {
                 split(&mut full, panel(n - 1, dpi).bounds.right);

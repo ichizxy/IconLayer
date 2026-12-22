@@ -1,7 +1,7 @@
 //! One bounded settings file, separate from preview layouts. Opening a
 //! desktop does not create anything; a save replaces only the version read.
 use super::*;
-pub(super) use crate::storage::personal;
+use crate::session::personal;
 use crate::storage::{FixedFile, Slot};
 pub(super) use desktop_settings::codec::decode;
 #[cfg(test)]

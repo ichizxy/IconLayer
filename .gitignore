@@ -2,6 +2,7 @@ target/
 /dist/
 /参考代码/
 /work/
+/.codex-attachments/
 .env
 .env.*
 *.log

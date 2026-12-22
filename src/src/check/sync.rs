@@ -157,7 +157,7 @@ impl<'a> Suite<'a> {
             .window
             .state
             .borrow()
-            .items
+            .items()
             .iter()
             .position(|item| item.source == path.as_os_str())
             .ok_or("missing fixture object".into())
@@ -230,9 +230,9 @@ impl<'a> Suite<'a> {
         self.p.pump_until(|| {
             let state = self.p.window.state.borrow();
             state.sync_status().1 == offline.is_some()
-                && state.items.len() == disk.len()
+                && state.items().len() == disk.len()
                 && state
-                    .items
+                    .items()
                     .iter()
                     .all(|i| disk.get(Path::new(&i.source)) == Some(&i.name))
         })?;
@@ -240,7 +240,7 @@ impl<'a> Suite<'a> {
         let frames = state.desktop.frames();
         verify!(frames.len() == disk.len());
         for f in &frames {
-            let item = state.items.get(f.id).ok_or("extra display row")?;
+            let item = state.items().get(f.id).ok_or("extra display row")?;
             let path = Path::new(&item.source);
             verify!(disk.remove(path).as_ref() == Some(&item.name));
             verify!(!f.ghost && !f.clipped && f.lines.concat() == item.name);
@@ -384,7 +384,7 @@ impl<'a> Suite<'a> {
         };
         println!(
             r#"{{"sync":"{name}","expected":"{expected}","actual":{{"generation":{generation},"offline":{offline},"items":{},"frames":{},"selected":{:?},"anchor":{:?},"focus":{:?},"thumbnail_rgb":"{:06x}"}},"ms":{},"status":"{status}","reason":{reason:?},"evidence":"{evidence}"}}"#,
-            state.items.len(),
+            state.items().len(),
             frames.len(),
             self.p.selected(),
             anchor.as_slice(),
@@ -533,6 +533,7 @@ impl Suite<'_> {
                     .err()
                     .ok_or("fixture stale target accepted")?;
                 self.p.mouse(WM_LBUTTONUP, point, 0);
+                verify!(matches!(refusal, crate::failure::HostError::StaleItem(_)));
                 verify!(self.p.window.last_error.take() == Some(refusal));
                 verify!(unsafe { GetCapture() } != self.p.window.hwnd);
                 self.p.pump_until(|| self.status().0 > status.0)?;

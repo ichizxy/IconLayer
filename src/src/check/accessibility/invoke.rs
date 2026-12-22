@@ -125,7 +125,7 @@ pub(super) fn check(p: &Probe, items: &Path) -> AppResult<()> {
     let (index, generation) = {
         let s = p.window.state.borrow();
         let index = s
-            .items
+            .items()
             .iter()
             .position(|item| item.source == link.as_os_str())
             .ok_or("missing witness icon")?;

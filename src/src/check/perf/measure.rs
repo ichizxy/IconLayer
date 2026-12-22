@@ -1,61 +1,15 @@
 use super::{AppResult, Limit, Probe, Report};
-use crate::{check::INPUT, shell::error};
-use std::{
-    cell::Cell,
-    time::{Duration, Instant},
+use crate::{
+    check::INPUT,
+    shell::error,
+    window::metrics::{Frame, frame, reset_scans, scans, us},
 };
+use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::*,
-    Graphics::Gdi::{GetCurrentObject, HDC, OBJ_BITMAP},
     System::{ProcessStatus::*, SystemInformation::GetSystemTimePreciseAsFileTime, Threading::*},
     UI::WindowsAndMessaging::*,
 };
-
-#[derive(Clone, Copy)]
-pub(super) struct Frame {
-    pub id: u64,
-    pub bitmap: usize,
-    pub generation: u64,
-    pub draw: Instant,
-    pub submit: Instant,
-    pub at: Instant,
-}
-
-thread_local! {
-    static LAST: Cell<Option<Frame>> = const { Cell::new(None) };
-    static SCANS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
-}
-
-pub(crate) fn scanned(event: bool, elapsed: Duration) {
-    let mut totals = SCANS.get();
-    totals[usize::from(event)] += 1;
-    totals[2] += us(elapsed);
-    SCANS.set(totals);
-}
-
-// Only a successful UpdateLayeredWindow on the isolated pressure HWND
-// reports a frame. Neither WM_PRINTCLIENT nor InvalidateRect can signal it.
-pub(crate) fn submitted(draw: Instant, submit: Instant, generation: u64, dc: HDC) {
-    let at = Instant::now();
-    let bitmap = unsafe { GetCurrentObject(dc, OBJ_BITMAP) }.0 as usize;
-    let id = LAST.get().map_or(1, |f| f.id + 1);
-    LAST.set(Some(Frame {
-        id,
-        bitmap,
-        generation,
-        draw,
-        submit,
-        at,
-    }));
-}
-
-pub(super) fn frame() -> AppResult<Frame> {
-    LAST.get().ok_or_else(|| "图层尚未提交".into())
-}
-
-pub(super) fn us(d: Duration) -> u64 {
-    d.as_nanos().div_ceil(1000) as u64
-}
 
 fn ticks(t: FILETIME) -> u64 {
     (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
@@ -157,7 +111,7 @@ impl Trend {
         let step = if report.job.long { 60 } else { 2 };
         let initial = self.sample()?;
         let initial_frame = frame()?.id;
-        SCANS.set([0; 3]);
+        reset_scans();
         let start = Instant::now();
         let mut end = initial;
         let mut elapsed = Duration::ZERO;
@@ -183,7 +137,7 @@ impl Trend {
         let gdi = i64::from(end.gdi) - i64::from(initial.gdi);
         let user = i64::from(end.user) - i64::from(initial.user);
         let frames = frame()?.id - initial_frame;
-        let [periodic, events, read_us] = SCANS.get();
+        let [periodic, events, read_us] = scans();
         println!(
             r#"{{"point":"idle_scans","periodic":{periodic},"scheduled":{events},"read_wall_us":{read_us}}}"#
         );

@@ -69,7 +69,7 @@ impl Snapshot {
         verify!(unsafe { GetFocus() } == owner && unsafe { GetCapture() }.is_invalid());
         verify!(p.window.state.can_commit() && !p.window.controller.active());
         let state = p.window.state.borrow();
-        verify!(state.items == items && state.canvas.bounds == layout.bounds);
+        verify!(state.items() == items && state.canvas.bounds == layout.bounds);
         let d = &state.desktop;
         verify!(!d.dragging() && d.selection().eq([1, 5]) && d.selection_anchor() == Some(5));
         let mut frames = d.frames();

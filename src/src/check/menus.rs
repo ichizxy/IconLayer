@@ -132,7 +132,7 @@ fn private_sta(test: impl FnOnce() -> AppResult<()>, stage: impl Fn(&str)) -> Ap
         }
     }
     let apartment = crate::shell::Apartment::enter()?;
-    super::isolate();
+    crate::session::isolate();
     PRIVATE.set(true);
     println!(
         r#"{{"scope":"owned_non_input_desktop","window":"RustIconLayer.Preview","global_input":false}}"#
@@ -217,7 +217,7 @@ impl Probe<'_> {
             let name = format!("{prefix}-{tag}");
             let expected: Vec<_> = ids
                 .iter()
-                .map(|&i| self.window.state.borrow().items[i].source.clone())
+                .map(|&i| self.window.state.borrow().items()[i].source.clone())
                 .collect();
             let trigger = || {
                 if let Some(key) = key {
@@ -463,7 +463,7 @@ pub fn actions() -> AppResult<()> {
         p.window
             .state
             .borrow()
-            .items
+            .items()
             .iter()
             .any(|i| i.source == added)
     );
@@ -485,7 +485,7 @@ pub fn actions() -> AppResult<()> {
         p.choose(&label, None, Some(tag), rename)?;
         let selected = p.selected();
         verify!(selected.len() == 1 && p.frame(selected[0]).focused);
-        let item = p.window.state.borrow().items[selected[0]].clone();
+        let item = p.window.state.borrow().items()[selected[0]].clone();
         let path = Path::new(&item.source);
         verify!(
             path.parent() == Some(&f.dir)
@@ -580,9 +580,9 @@ fn placeholder_alias(evidence: &Path) -> AppResult<()> {
         let item = Bound::capture(&file)?;
         {
             let s = p.window.state.borrow();
-            verify!(!s.placeholder(*id) && s.items[*id].source == file);
+            verify!(!s.placeholder(*id) && s.items()[*id].source == file);
             verify!(
-                s.items
+                s.items()
                     .iter()
                     .filter(|i| i.source.eq_ignore_ascii_case(file.as_os_str()))
                     .count()
@@ -600,7 +600,7 @@ fn placeholder_alias(evidence: &Path) -> AppResult<()> {
                 .window
                 .state
                 .borrow()
-                .items
+                .items()
                 .iter()
                 .position(|i| i.source == dest.source)
                 .ok_or("缺少样本目标")?;

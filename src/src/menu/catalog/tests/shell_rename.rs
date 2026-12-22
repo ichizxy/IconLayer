@@ -17,7 +17,7 @@ fn choose(
     organized: bool,
     cancel: bool,
     png: &Path,
-    validate: &dyn Fn() -> AppResult<()>,
+    validate: &dyn Fn() -> crate::failure::HostResult<()>,
 ) -> AppResult<Option<original::Pick>> {
     let roots = entries(shell)?;
     let (pos, offset) = (0..roots.len())
@@ -32,7 +32,9 @@ fn choose(
             path.push(pos);
         }
         probe::grouped::drive(req.owner, &path, png, || {
-            shell.track_original(req, None, validate, &mut Report::default())
+            shell
+                .track_original(req, None, validate, &mut Report::default())
+                .map_err(String::from)
         })?
     } else {
         let policy = files::Policy::shell(Arrangement::default());
@@ -155,9 +157,11 @@ fn exercise(owner: HWND, mode: Mode, organized: bool, case: Case) -> AppResult<(
     let result = req.finish_session(
         shell,
         pick,
-        owner,
-        &operations,
-        &Arrangement::default(),
+        crate::menu::original::CommandHost {
+            dialog_owner: owner,
+            operations: &operations,
+            arrangement: &Arrangement::default(),
+        },
         &validate,
         |action, root| {
             calls += 1;

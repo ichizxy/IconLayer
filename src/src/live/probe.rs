@@ -61,7 +61,7 @@ fn register(classes: &[PCWSTR]) -> AppResult<()> {
 pub(super) struct Window(HWND);
 
 pub(super) fn cover(rect: crate::model::Rect) -> AppResult<Window> {
-    if !crate::check::isolated() {
+    if !crate::session::isolated() {
         return Err("遮挡仅限私有夹具".into());
     }
     let popup = window(ROOT, None)?;
@@ -213,7 +213,7 @@ pub(super) fn crash(scope: Scope, role: &str) -> AppResult<()> {
 }
 
 pub(super) fn owner_loop(scope: Scope) -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     register(&[LAYER])?;
     let layer = window(LAYER, None)?;
     submit(layer.0)?;
@@ -339,7 +339,7 @@ fn loop_outcomes(scope: Scope, host: Host) -> AppResult<()> {
 // The simulated shell needs its own pumping UI thread. The supervisor
 // itself must stay responsive even when an attached owner stops dispatching.
 pub(super) fn trial_host(cases: fn() -> AppResult<()>) -> AppResult<()> {
-    if !crate::check::isolated() {
+    if !crate::session::isolated() {
         return Err("需要隔离宿主".into());
     }
     register(&[ROOT, VIEW, LIST])?;
@@ -367,7 +367,7 @@ pub(super) fn trial_host(cases: fn() -> AppResult<()>) -> AppResult<()> {
         .map_err(error)?;
     }
     let worker = thread::spawn(move || {
-        crate::check::isolate();
+        crate::session::isolate();
         cases()
     });
     while !worker.is_finished() {
@@ -470,8 +470,10 @@ pub fn check_recovery() -> AppResult<()> {
             Err("injected frame abort".into())
         });
         let reason = attempt.err().ok_or("未中断首帧")?;
-        let both =
-            reason.contains("injected frame abort") && reason.contains("未能确认原图标层恢复");
+        let message = reason.to_string();
+        let both = matches!(reason, Stop::Unconfirmed { cause: Some(_), .. })
+            && message.contains("injected frame abort")
+            && message.contains("未能确认原图标层恢复");
         println!(r#"{{"case":"startup_two_faults","expected_both":true,"actual_both":{both}}}"#);
         safe &= both;
         require!(!visible(view.0) && visible(native.0) && !visible(layer.0));

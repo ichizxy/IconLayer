@@ -12,9 +12,10 @@ use std::path::Path;
 
 impl State {
     fn available_icon(&self, id: usize) -> bool {
-        let name = &self.items[id].source;
-        !self.source.disconnected(name)
-            && (!Path::new(name).is_absolute() || self.stamps[id].is_some_and(|v| v.local()))
+        let name = &self.items()[id].source;
+        !self.source().disconnected(name)
+            && (!Path::new(name).is_absolute()
+                || self.listing().version(id).is_some_and(|v| v.local()))
     }
 }
 
@@ -47,7 +48,7 @@ impl Surface {
             }),
         };
         let host = Host {
-            generation: s.generation,
+            generation: s.generation(),
             revision: s.revision,
             enabled: native && !self.activity.closed() && !s.suspended,
             visible,
@@ -61,7 +62,7 @@ impl Surface {
             |index| {
                 let available = s.available_icon(index);
                 AccessibleItem {
-                    name: s.items[index].name.clone(),
+                    name: s.items()[index].name.clone(),
                     enabled: available || s.placeholder(index),
                     invokable: available && self.trial.is_none(),
                 }
@@ -74,7 +75,7 @@ impl Surface {
             && self.controls == Controls::Interactive
             && self.trial.is_none()
             && self.activity.ready()
-            && s.press.is_none()
+            && !s.mouse().held()
             && !s.desktop.board.capturing()
             && matches!(s.shelf, Some(Ok(_)))
     }
@@ -95,7 +96,7 @@ impl Surface {
             if !self.panel_ready(&s)
                 || s.suspended
                 || !s.desktop.view().visible
-                || s.generation != req.generation
+                || s.generation() != req.generation
                 || s.revision != req.revision
                 || s.desktop.board.revision() != req.board
             {
@@ -114,7 +115,7 @@ impl Surface {
 
     pub(crate) fn access_panel(&self, req: PanelRequest) -> bool {
         use crate::menu::containers::Command;
-        if crate::check::isolated() {
+        if crate::session::isolated() {
             // No shelf actions are permitted by the release reader or its
             // file-invocation witness. Unit tests pin just one exact ticket.
             #[cfg(not(test))]
@@ -166,7 +167,7 @@ impl Surface {
 
     pub(crate) fn access_action(&self, req: Request) -> bool {
         if !self.access_ready()
-            || (crate::check::isolated() && !crate::check::accessibility::allow(&req))
+            || (crate::session::isolated() && !crate::check::accessibility::allow(&req))
         {
             return false;
         }
@@ -176,13 +177,13 @@ impl Surface {
             unsafe { IsWindowEnabled(self.hwnd) }.as_bool()
                 && self.state.try_borrow().is_ok_and(|s| {
                     !s.suspended
-                        && s.press.is_none()
+                        && !s.mouse().held()
                         && !s.desktop.board.capturing()
-                        && s.generation == req.generation
+                        && s.generation() == req.generation
                         && req.revision == s.revision
                         && req
                             .index
-                            .is_none_or(|i| i < s.items.len() && s.desktop.can_target(i))
+                            .is_none_or(|i| i < s.items().len() && s.desktop.can_target(i))
                 })
         };
         if !current() || req.index.is_none() && req.action != Action::Focus {
@@ -252,10 +253,10 @@ impl Surface {
     pub(crate) fn permit_panel_test(&self, action: PanelAction) {
         let s = self.state.borrow();
         assert!(
-            crate::check::isolated() && !s.source.layer && !s.files.live() && s.shelf.is_some()
+            crate::session::isolated() && !s.source().layer && !s.files.live() && s.shelf.is_some()
         );
         let request = PanelRequest {
-            generation: s.generation,
+            generation: s.generation(),
             revision: s.revision,
             board: s.desktop.board.revision(),
             action,

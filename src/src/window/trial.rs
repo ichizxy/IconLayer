@@ -38,10 +38,8 @@ impl Window {
         if layer {
             let (id, px) = {
                 let s = app.state.borrow();
-                let id = s
-                    .stamps
-                    .iter()
-                    .position(|v| v.is_some_and(|v| v.is_directory()))
+                let id = (0..s.items().len())
+                    .find(|&id| s.listing().version(id).is_some_and(|v| v.is_directory()))
                     .ok_or("缺少收件夹")?;
                 let icon = s.desktop.icon_frame(id).icon;
                 (id, icon.right - icon.left)
@@ -51,40 +49,6 @@ impl Window {
             app.paint(None)?;
         }
         Ok(app)
-    }
-
-    // Reflow only the independently verified manifest. No directory
-    // discovery, thumbnail requests or clipboard state in this mode.
-    pub(crate) fn refresh_pair(&self, pair: &Pair) -> AppResult<()> {
-        if self.controls != Controls::CopyFixture || self.activity.closed() {
-            return Err("投放检查窗口已失效".into());
-        }
-        pair.verify()?;
-        let (mut source, layer) = {
-            let s = self.state.borrow();
-            (s.source.clone(), s.layered)
-        };
-        let list = Listing::collect(source.initial(pair.items(layer))?);
-        if list.items.iter().any(|i| {
-            std::path::Path::new(&i.source).parent() != Some(std::path::Path::new(&source.dir))
-        }) {
-            return Err("检查窗口与样本不符".into());
-        }
-        let mut state = self.state.borrow_mut();
-        let mapping = snapshot::mapping(&state.items, &state.stamps, &list.items, &list.stamps);
-        let mut next = Desktop::listed(list.rows(&source, false, false), state.desktop.view());
-        state
-            .layout
-            .reflow(&list.items, state.checkboxes, &mut next)?;
-        state.desktop.replace(next, &mapping)?;
-        state.items = list.items;
-        state.stamps = list.stamps;
-        state.parsing = list.parsing;
-        state.generation += 1;
-        drop(state);
-        self.paint(None)?;
-        self.redraw();
-        self.check_error()
     }
 }
 
@@ -105,7 +69,7 @@ impl Surface {
             }
             WM_KEYDOWN if w.0 == VK_ESCAPE.0 as usize && l.0 & (1 << 30) == 0
                 && crate::check::accept(self.hwnd, msg, w, l) && unsafe { GetFocus() } == self.hwnd => {
-                    if self.state.borrow().press.is_some() {
+                    if self.state.borrow().mouse().held() {
                         self.cancel();
                         self.redraw();
                     } else {

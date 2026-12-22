@@ -181,7 +181,7 @@ fn edit(app: &Window, root: &Path, save: bool, wallpaper: u32) -> AppResult<Work
     let plan = DRIVE.take().unwrap();
     app.check_error()?;
     if let Some(err) = app.last_error.take() {
-        return Err(err);
+        return Err(err.into());
     }
     if let Some(err) = plan.failure {
         return Err(err);

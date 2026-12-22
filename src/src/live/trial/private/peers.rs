@@ -23,7 +23,7 @@ pub(in crate::live::trial) fn token() -> AppResult<String> {
 
 pub(crate) fn peer() -> AppResult<()> {
     desktop_matches(true)?;
-    check::isolate();
+    crate::session::isolate();
     let _pin = samples::executable()?;
     let fixture = fixture_pid().filter(|&p| p != id()).ok_or("缺少隔离进程")?;
     let parent = Kernel::sibling(fixture)?;
@@ -61,7 +61,7 @@ pub(crate) fn peer() -> AppResult<()> {
 fn launch(host: Host, case: Case) -> AppResult<(Child, String)> {
     desktop_matches(true)?;
     require!(
-        check::isolated()
+        crate::session::isolated()
             && host.process == id()
             && host.scope == Scope::Mounted(id())
             && host.valid()
@@ -96,7 +96,7 @@ pub(in crate::live::trial) fn emergency(host: Host) -> AppResult<()> {
 }
 
 pub(in crate::live::trial) fn exit_watcher(host: Host, guard: u32) -> AppResult<()> {
-    require!(check::isolated() && host.scope == Scope::Mounted(host.process));
+    require!(crate::session::isolated() && host.scope == Scope::Mounted(host.process));
     unsafe { SetPropW(host.root, GUARD, Some(HANDLE(guard as _))) }.map_err(error)?;
     let start = Instant::now();
     while unsafe { GetPropW(host.root, ACK) }.0 as u32 != id() {

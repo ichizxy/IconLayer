@@ -171,7 +171,7 @@ fn to_screen(items: &mut [Position], mut images: Vec<(i32, i32)>) -> AppResult<(
 }
 
 pub(crate) fn read() -> AppResult<Layout> {
-    if crate::check::isolated() {
+    if crate::session::isolated() {
         return Err("隔离视图不可读取桌面布局".into());
     }
     let (list, view) = desktop().map_err(error("视图"))?;

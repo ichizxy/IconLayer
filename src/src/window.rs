@@ -11,8 +11,11 @@ mod native;
 mod preferences;
 use preferences::Preferences;
 mod input;
+pub(crate) mod metrics;
 mod refresh;
 mod rename;
+mod state;
+pub use state::State;
 mod submission;
 mod transfer;
 mod trial;
@@ -27,19 +30,19 @@ use std::{
 };
 
 #[cfg(test)]
-use crate::model::Key;
+use crate::model::{Key, ReflowError};
 use crate::{
     AppResult, Item,
+    failure::{HostError, HostResult, Stop},
     live::trial::{Permit, tray},
     menu,
-    model::{Desktop, LayoutAction, LayoutRecord, Mods, Point, ReflowError},
+    model::{Desktop, LayoutAction, LayoutRecord, Mods, Point},
     ole,
     render::{Background, Canvas},
     screens::Layout,
     shell::{self, Images, error},
-    snapshot::{self, Bound, Entry, Source, Stamp, Watch},
+    snapshot::{self, Bound, Entry, Listing, Source, Watch},
 };
-use desktop_core::refresh::{Kind, Ticket};
 use icon_kernel::event::Event;
 use icon_kernel::session::{Activity, Finish, Mode, Quiet, lifecycle::Pause};
 use windows::{
@@ -55,20 +58,12 @@ use windows::{
     core::{HSTRING, w},
 };
 
-// Path-bearing Shell details belong in the local dialog, not logs.
-const RECOVERY_UNCONFIRMED: &str = "未能确认原图标层恢复";
 pub(crate) const SHELF_WAKE: u32 = WM_APP + 0x5a6;
 
 // Console callers already receive ordinary errors on stderr. The standalone
 // Windows application has no console; a refusal must not look like a no-op.
-pub(crate) fn report_stop(reason: &str, graphical: bool) {
-    let message = if reason.starts_with(ReflowError::CAPACITY_MESSAGE) {
-        format!("{reason}。请扩大工作区或减少项目后重新启动。")
-    } else if reason.starts_with(RECOVERY_UNCONFIRMED) {
-        format!("{reason}。请先核实系统图标状态。")
-    } else if graphical {
-        reason.to_owned()
-    } else {
+pub(crate) fn report_stop(reason: &Stop, graphical: bool) {
+    let Some(message) = reason.dialog(graphical) else {
         return;
     };
     unsafe {
@@ -85,43 +80,77 @@ pub(crate) fn report_stop(reason: &str, graphical: bool) {
     }
 }
 
-fn diagnostic_code(message: &str) -> &str {
-    if message.starts_with(ReflowError::CAPACITY_MESSAGE) {
-        return "capacity_exhausted";
-    }
-    for (prefix, suffix) in [(" (HRESULT(", "))"), (" (", ")")] {
-        if let Some((_, tail)) = message.rsplit_once(prefix)
-            && let Some(code) = tail.strip_suffix(suffix)
-            && code.len() == 10
-            && code.starts_with("0x")
-            && code.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit)
-        {
-            return code;
+#[test]
+fn stop_messages_preserve_recovery_and_console_behavior() {
+    let capacity = || {
+        HostError::from(ReflowError::Capacity {
+            needed: 2,
+            available: 1,
+        })
+    };
+    let refused = "图标空间不足（2 项，1 格）";
+    assert_eq!(capacity().message(), refused);
+    assert_eq!(Stop::from("故障").dialog(false), None);
+    assert_eq!(Stop::from("故障").dialog(true).as_deref(), Some("故障"));
+    let restored = Stop::after_shutdown(Err(capacity()), Ok(())).unwrap_err();
+    assert_eq!(restored.to_string(), format!("{refused}；原图标层已恢复"));
+    let failed = Stop::after_shutdown(Err(capacity()), Err("超时".into())).unwrap_err();
+    assert_eq!(
+        failed.to_string(),
+        format!("未能确认原图标层恢复：超时。{refused}")
+    );
+    for graphical in [true, false] {
+        for reason in [&Stop::from(capacity()), &restored] {
+            assert_eq!(
+                reason.dialog(graphical),
+                Some(format!("{reason}。请扩大工作区或减少项目后重新启动。"))
+            );
         }
+        assert_eq!(
+            failed.dialog(graphical),
+            Some(format!("{failed}。请先核实系统图标状态。"))
+        );
     }
-    if message.starts_with("项目已改变") {
-        "stale_item"
-    } else if message.starts_with("快捷方式目标不可用") {
-        "unavailable_link"
-    } else {
-        "operation_failed"
+    for result in [Err("原错误".into()), Ok(())] {
+        let failed = Stop::after_shutdown(result, Err("超时".into())).unwrap_err();
+        assert_eq!(failed.to_string(), "超时");
     }
+    assert_eq!(Stop::after_shutdown(Ok(()), Ok(())), Ok(()));
 }
 
 #[test]
 fn shell_error_logs_only_status_codes() {
-    assert_eq!(
-        diagnostic_code(r"快捷方式目标不可用：C:\fixture\name.lnk (HRESULT(0x80070002))"),
-        "0x80070002"
+    use std::path::Path;
+    use windows::core::HRESULT;
+    let failure = HostError::unavailable_link(
+        Path::new(r"C:\fixture\name.lnk"),
+        HRESULT(0x80070002u32 as i32),
     );
     assert_eq!(
-        diagnostic_code(r"C:\fixture\name.lnk (0xprivate!)"),
-        "operation_failed"
+        failure.message(),
+        r"快捷方式目标不可用：C:\fixture\name.lnk (HRESULT(0x80070002))"
+    );
+    assert_eq!(failure.diagnostic_code(), "0x80070002");
+    for message in [
+        r"C:\fixture\name.lnk (0xprivate!)",
+        r"系统消息 (0x12345678) secret",
+        r"(HRESULT(0x1234567Z))",
+    ] {
+        assert_eq!(
+            HostError::from(message).diagnostic_code(),
+            "operation_failed"
+        );
+    }
+    assert_eq!(
+        HostError::from("系统消息 (0x80004005)").diagnostic_code(),
+        "0x80004005"
     );
     assert_eq!(
-        diagnostic_code("项目已改变或不可访问，请重新选择"),
-        "stale_item"
+        HostError::from("系统消息 (HRESULT(0x80004005))").diagnostic_code(),
+        "0x80004005"
     );
+    let stale = HostError::StaleItem("项目已改变或不可访问，请重新选择");
+    assert_eq!(stale.diagnostic_code(), "stale_item");
 }
 
 // Resolve input authority once; a supervised review has local layout
@@ -145,245 +174,14 @@ impl Controls {
     }
 }
 
-struct Press {
-    right: bool,
-    click: Option<Click>,
-    panel: Option<crate::shelf::PanelId>,
-    unpainted_move: Cell<Option<Instant>>,
-}
-
-type Click = crate::command::input::pointer::Click<Bound>;
+#[cfg(test)]
+use crate::command::input::pointer::Click;
 
 #[derive(Clone, Copy)]
 struct Presentation {
     layered: bool,
     restricted: bool,
     dialog_owner: HWND,
-}
-
-pub struct State {
-    pub items: Vec<Item>,
-    pub desktop: Desktop,
-    pub canvas: Canvas,
-    pub images: Images,
-    hwnd: HWND,
-    layout: Layout,
-    source: Source,
-    // The pressure fixture uses the production compositor but never the
-    // personal source, live session, clipboard, or incoming file operations.
-    layered: bool,
-    stamps: Vec<Option<Stamp>>,
-    parsing: Vec<OsString>,
-    generation: u64,
-    refresh_epoch: Instant,
-    refresh: refresh::Refresh,
-    checkboxes: bool,
-    settings_open: bool,
-    shelf: Option<AppResult<containers::Session>>,
-    pub single_click: bool,
-    focused: bool,
-    press: Option<Press>,
-    panel_down: [bool; 2],
-    pub session: Option<Weak<crate::live::Session>>,
-    inbound_fixture: Option<OsString>,
-    files: Rc<crate::operations::Operations>,
-    samples: bool,
-    drop_result: Option<transfer::DropResult>,
-    external_result: Option<AppResult<crate::operations::Outcome>>,
-    drop_focus: transfer::DropFocus,
-    was_shown: bool,
-    suspended: bool,
-    revision: u64,
-}
-
-struct Listing {
-    items: Vec<Item>,
-    stamps: Vec<Option<Stamp>>,
-    parsing: Vec<OsString>,
-}
-
-impl Listing {
-    fn collect(rows: Vec<Entry>) -> Self {
-        let mut result = Self {
-            items: Vec::with_capacity(rows.len()),
-            stamps: Vec::with_capacity(rows.len()),
-            parsing: Vec::with_capacity(rows.len()),
-        };
-        for row in rows {
-            result.items.push(row.item);
-            result.stamps.push(row.version);
-            result.parsing.push(row.parsing);
-        }
-        result
-    }
-    fn bindings(&self, source: &Source) -> Vec<Bound> {
-        self.items
-            .iter()
-            .zip(&self.stamps)
-            .map(|(i, v)| source.bind(i, *v))
-            .collect()
-    }
-}
-
-impl State {
-    fn new(
-        hwnd: HWND,
-        initial: Vec<Item>,
-        mut source: Source,
-        layout: Layout,
-        record: Option<LayoutRecord>,
-        samples: bool,
-        presentation: Presentation,
-    ) -> AppResult<Self> {
-        let Presentation {
-            layered,
-            restricted,
-            dialog_owner,
-        } = presentation;
-        let layer = source.layer;
-        let mut rows = source.initial(initial)?;
-        if layered && !layer {
-            rows.sort_by_cached_key(|r| (r.item.name.to_lowercase(), r.item.source.clone()));
-        }
-        let (checkboxes, thumbnails) = if layer {
-            shell::live_preferences()
-        } else {
-            (true, true)
-        };
-        let (list, desktop) = if layer {
-            Listing::native_desktop(
-                rows,
-                &mut source,
-                &shell::native::read()?,
-                &layout,
-                checkboxes,
-                restricted,
-            )?
-        } else {
-            let list = Listing::collect(rows);
-            let view = record.as_ref().map(LayoutRecord::view).unwrap_or_default();
-            let mut desktop = Desktop::listed(list.rows(&source, samples, true), view);
-            layout.reflow(&list.items, checkboxes, &mut desktop)?;
-            if let Some(record) = record {
-                desktop.restore(&record)?;
-            }
-            (list, desktop)
-        };
-        let mut canvas = Canvas::new(layout.bounds, background(layered))?;
-        canvas.contrast = crate::render::Contrast::detect();
-        let mut images = match (restricted, layer) {
-            (true, false) => Images::stock()?,
-            (true, true) => Images::review(list.bindings(&source), thumbnails)?,
-            (false, _) => Images::bound(list.bindings(&source), thumbnails)?,
-        };
-        if layer {
-            images.watch_bin(restricted);
-        }
-        Ok(Self {
-            source,
-            layered,
-            stamps: list.stamps,
-            parsing: list.parsing,
-            generation: 1,
-            refresh_epoch: Instant::now(),
-            refresh: Default::default(),
-            hwnd,
-            items: list.items,
-            desktop,
-            canvas,
-            images,
-            layout,
-            checkboxes,
-            settings_open: false,
-            shelf: None,
-            single_click: !restricted && shell::single_click(),
-            focused: false,
-            press: None,
-            panel_down: [false; 2],
-            session: None,
-            inbound_fixture: None,
-            files: Rc::new(crate::operations::Operations::new(
-                dialog_owner,
-                layer && !restricted,
-            )?),
-            samples,
-            drop_result: None,
-            external_result: None,
-            drop_focus: Default::default(),
-            was_shown: false,
-            suspended: false,
-            revision: 0,
-        })
-    }
-
-    fn point(&self, client: Point) -> Point {
-        Point {
-            x: client.x + self.layout.bounds.left,
-            y: client.y + self.layout.bounds.top,
-        }
-    }
-
-    fn selection(&self) -> Vec<OsString> {
-        self.desktop
-            .selection()
-            .map(|id| self.items[id].source.clone())
-            .collect()
-    }
-
-    pub fn placeholder(&self, id: usize) -> bool {
-        self.source
-            .placeholder(&self.items[id].source, self.stamps[id])
-    }
-
-    pub(crate) fn bind(&self, id: usize) -> Bound {
-        self.source.bind(&self.items[id], self.stamps[id])
-    }
-
-    pub(crate) fn root(&self) -> Bound {
-        self.source.root.clone()
-    }
-
-    pub(crate) fn sync_status(&self) -> (u64, bool) {
-        (self.generation, self.source.incomplete())
-    }
-
-    fn targets(&self) -> Vec<Bound> {
-        self.desktop.selection().map(|id| self.bind(id)).collect()
-    }
-
-    fn session(&self) -> AppResult<Option<Rc<crate::live::Session>>> {
-        self.session
-            .as_ref()
-            .map(|weak| weak.upgrade().ok_or_else(|| "图标会话已结束".to_string()))
-            .transpose()
-    }
-
-    fn refresh_visuals(&mut self, same_rows: bool, thumbnails: Option<bool>) -> AppResult<()> {
-        // A relist already measured all rows. With an unchanged catalog the
-        // configured font can be identical while its Windows defaults changed.
-        if same_rows {
-            self.layout.refresh_labels(&self.items, &mut self.desktop)?;
-        }
-        self.canvas.refresh_labels();
-        self.images.refresh(thumbnails);
-        Ok(())
-    }
-
-    pub fn resize(&mut self, layout: Layout) -> AppResult<()> {
-        if self.layout == layout {
-            return Ok(());
-        }
-        let mut replacement = Canvas::new(layout.bounds, background(self.layered))?;
-        replacement.contrast = self.canvas.contrast;
-        replacement.icons = self.canvas.icons.clone();
-        replacement.label_style = self.canvas.label_style;
-        self.desktop.cancel();
-        self.press = None;
-        layout.reflow(&self.items, self.checkboxes, &mut self.desktop)?;
-        self.canvas = replacement;
-        self.layout = layout;
-        Ok(())
-    }
 }
 
 pub struct Surface {
@@ -410,8 +208,8 @@ pub struct Surface {
     shelf_pulse: containers::Pulse,
     wallpaper: crate::wallpaper::Feed,
     preferences: RefCell<Option<Preferences>>,
-    fatal: RefCell<Option<String>>,
-    pub last_error: RefCell<Option<String>>,
+    fatal: RefCell<Option<HostError>>,
+    pub last_error: RefCell<Option<HostError>>,
 }
 
 impl Surface {
@@ -422,10 +220,8 @@ impl Surface {
     /// Isolated probes emulate explicit --menu-mode, not a theme edit.
     pub(crate) fn start_theme(&self, mode: menu::Mode) {
         self.state.borrow_mut().start_theme(&self.settings, mode);
-        self.settings.start_menu(menu::mode::Overrides {
-            renderer: Some(desktop_settings::MenuRenderer::legacy(mode)),
-            ..Default::default()
-        });
+        self.settings
+            .start_menu(Some(desktop_settings::MenuRenderer::legacy(mode)), None);
     }
 
     fn dialog_owner(&self) -> HWND {
@@ -442,11 +238,11 @@ impl Surface {
         let (layer, frame, sample) = {
             let mut state = self.state.borrow_mut();
             // Only WM_PAINT consumes the invalidation, not WM_PRINTCLIENT.
-            if incremental && let Some(press) = &state.press {
-                press.unpainted_move.set(None);
+            if incremental {
+                state.mouse().painted();
             }
-            let sample = (state.layered && !state.source.layer && target.is_none())
-                .then(|| (Instant::now(), state.generation));
+            let sample = (state.layered && !state.source().layer && target.is_none())
+                .then(|| (Instant::now(), state.generation()));
             let State {
                 canvas,
                 desktop,
@@ -495,7 +291,7 @@ impl Surface {
         }
     }
 
-    fn resize(&self, layout: Layout) -> AppResult<()> {
+    fn resize(&self, layout: Layout) -> HostResult<()> {
         if self.state.borrow().layout == layout {
             return Ok(());
         }
@@ -507,15 +303,15 @@ impl Surface {
     }
 
     pub(crate) fn check_redirect(&self, target: Option<&std::path::Path>) -> AppResult<()> {
-        self.state.borrow().source.check_redirect(false, target)
+        self.state.borrow().source().check_redirect(false, target)
     }
 
     pub(crate) fn check_public_redirect(&self, target: Option<&std::path::Path>) -> AppResult<()> {
-        self.state.borrow().source.check_redirect(true, target)
+        self.state.borrow().source().check_redirect(true, target)
     }
 
     pub(crate) fn check_drop_watch(&self) -> AppResult<()> {
-        if !crate::check::isolated() || self.state.borrow().source.layer {
+        if !crate::session::isolated() || self.state.borrow().source().layer {
             return Err("仅限隔离窗口测试".into());
         }
         drop(self.watch.take());
@@ -526,88 +322,10 @@ impl Surface {
         self.watch
             .borrow()
             .as_ref()
-            .is_some_and(|watch| !watch.incomplete(&self.state.borrow().source))
+            .is_some_and(|watch| !watch.incomplete(self.state.borrow().source()))
     }
 
-    fn install_read(
-        &self,
-        read: refresh::Read,
-        ticket: Ticket,
-        outcome: Option<&crate::operations::Outcome>,
-    ) -> AppResult<()> {
-        let refresh::Read { source, rows } = read;
-        let refresh = ticket.kind == Kind::Refresh;
-        let force = ticket.forced();
-        let thumbnails = (refresh && source.layer && !crate::check::isolated())
-            .then(|| shell::live_preferences().1);
-        // Retire invalid history before merging offline rows, even when
-        // the rendered model is unchanged. A later namesake cannot revive it.
-        self.files.observe_history(&rows);
-        let changed = source.origin_changed(&self.state.borrow().source);
-        if changed || !self.check_watch_ready() || force && source.incomplete() {
-            let replacement = Watch::new(self.hwnd, &source);
-            if !self.activity.closed() {
-                drop(self.watch.replace(Some(replacement)));
-            }
-        }
-        let mut s = self.state.borrow_mut();
-        if !s.accept_read(ticket, self.activity.closed() || self.controller.active()) {
-            return Ok(());
-        }
-        let Some((rows, plan)) = source.transition(changed, &s.items, &s.stamps, &s.parsing, rows)
-        else {
-            if refresh {
-                s.refresh_visuals(true, thumbnails)?;
-            }
-            s.images.rescan_bin(force);
-            drop(s);
-            if refresh {
-                self.redraw();
-            }
-            return Ok(());
-        };
-        let list = Listing::collect(rows);
-        let mut next = s
-            .desktop
-            .relisted(list.rows(&source, s.samples, false), plan.layout())?;
-        if let Err(error) = s.layout.reflow(&list.items, s.checkboxes, &mut next) {
-            drop(s);
-            // A stale generation must not stay interactive. This one path
-            // covers background scans, F5 and rescans after a disk commit.
-            if let ReflowError::Capacity { .. } = error {
-                let mut reason = String::from(error);
-                if let Some(outcome) = outcome {
-                    reason.push('；');
-                    reason.push_str(&Self::file_summary(outcome));
-                } else if !self.activity.running(Mode::Rescan) {
-                    reason.push_str("，请先核对文件变动");
-                }
-                self.fail(reason.clone());
-                return Err(reason);
-            }
-            return Err(error.into());
-        }
-        s.desktop.replace(next, plan.layout())?;
-        s.images.replace(list.bindings(&source), plan.images());
-        if refresh {
-            s.refresh_visuals(false, thumbnails)?;
-        }
-        s.images.rescan_bin(force);
-        s.items = list.items;
-        s.stamps = list.stamps;
-        s.parsing = list.parsing;
-        s.source = source;
-        s.refresh.relisted();
-        s.generation = s.generation.wrapping_add(1);
-        let generation = s.generation;
-        drop(s);
-        self.publish(Event::CatalogInstalled {
-            generation,
-            mapping: plan.layout(),
-        })
-    }
-
-    fn perform(&self, mode: Mode, operation: impl FnOnce() -> AppResult<()>) {
+    fn perform(&self, mode: Mode, operation: impl FnOnce() -> HostResult<()>) {
         let finish = self.activity.perform(
             mode,
             || {
@@ -624,23 +342,23 @@ impl Surface {
         }
     }
 
-    fn operation_error(&self, mode: Mode, message: String, warn: bool) {
-        if crate::check::isolated() {
+    fn operation_error(&self, mode: Mode, failure: HostError, warn: bool) {
+        if crate::session::isolated() {
             eprintln!("Shell: isolated operation refused");
         } else {
-            eprintln!("operation={mode:?} code={}", diagnostic_code(&message));
+            eprintln!("operation={mode:?} code={}", failure.diagnostic_code());
             unsafe {
                 if warn && IsWindowVisible(self.hwnd).as_bool() {
                     MessageBoxW(
                         Some(self.dialog_owner()),
-                        &HSTRING::from(&message),
+                        &HSTRING::from(failure.message()),
                         w!("无法完成操作"),
                         MB_ICONWARNING | MB_OK,
                     );
                 }
             }
         }
-        self.last_error.replace(Some(message));
+        self.last_error.replace(Some(failure));
     }
 
     fn release(&self) {
@@ -654,9 +372,9 @@ impl Surface {
     fn cancel(&self) {
         let held = {
             let mut state = self.state.borrow_mut();
-            state.desktop.cancel();
+            let held = state.cancel_press();
             state.desktop.sync_board();
-            state.press.take().is_some()
+            held
         };
         if held {
             self.release();
@@ -668,7 +386,7 @@ impl Surface {
 
     // Disarm before callbacks can re-enter. The outer pump, never an OLE or
     // Shell callback, owns shutdown and verifies the original layer first.
-    fn fail(&self, reason: String) {
+    fn fail(&self, reason: HostError) {
         if self.fatal.borrow().is_some() {
             return;
         }
@@ -703,11 +421,11 @@ impl Surface {
         Ok(())
     }
 
-    fn observe_session(&self) -> AppResult<()> {
+    fn observe_session(&self) -> HostResult<()> {
         let session = self.state.borrow().session()?;
         if let Some(guard) = session {
             let mut submitted = false;
-            if self.trial.is_none() && self.state.borrow().source.layer {
+            if self.trial.is_none() && self.state.borrow().source().layer {
                 let layout = Layout::physical()?;
                 let previous = {
                     let s = self.state.borrow();
@@ -740,7 +458,7 @@ impl Surface {
     // Block OLE, UIA and re-entrant input while cancelling the old gesture
     // and synchronously submitting the new layered bitmap. The caller must
     // confirm the binding again before clearing suspended.
-    pub(crate) fn submit_display(&self, layout: Layout) -> AppResult<()> {
+    pub(crate) fn submit_display(&self, layout: Layout) -> HostResult<()> {
         self.activity.pause(self, Pause::Display);
         self.invalidate_operation();
         // Cancellation can synchronously close the window. Only the
@@ -749,7 +467,7 @@ impl Surface {
             .quiet(Quiet::Display, || {
                 self.state.borrow_mut().resize(layout)?;
                 self.refresh_cut();
-                self.paint(None)
+                Ok(self.paint(None)?)
             })
             .unwrap_or(Ok(()))
     }
@@ -766,7 +484,7 @@ impl Surface {
         self.activity.destroy(self);
     }
 
-    fn message(&self, msg: u32, w: WPARAM, l: LPARAM) -> AppResult<Option<LRESULT>> {
+    fn message(&self, msg: u32, w: WPARAM, l: LPARAM) -> HostResult<Option<LRESULT>> {
         if msg == crate::wallpaper::READY {
             self.wallpaper_ready();
             return Ok(Some(LRESULT(0)));
@@ -877,24 +595,19 @@ impl Surface {
                 WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
                     self.geometry_changed(msg, l)?;
                 }
-                _ => return self.input(msg, w, l),
+                _ => return Ok(self.input(msg, w, l)?),
             }
         }
         Ok(Some(LRESULT(0)))
     }
 
-    fn geometry_changed(&self, msg: u32, l: LPARAM) -> AppResult<()> {
+    fn geometry_changed(&self, msg: u32, l: LPARAM) -> HostResult<()> {
         unsafe {
             // A monitor can disappear while the preview keeps the
             // same client rectangle. Never reuse its menu session.
             if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED)
                 && (self.activity.cancel_on_screen_change()
-                    || self
-                        .state
-                        .borrow()
-                        .press
-                        .as_ref()
-                        .is_some_and(|p| p.panel.is_some()))
+                    || self.state.borrow().mouse().panel().is_some())
             {
                 self.invalidate_operation();
             }
@@ -916,13 +629,13 @@ impl Surface {
         }
     }
 
-    fn reframe(&self, layer: bool) -> AppResult<()> {
+    fn reframe(&self, layer: bool) -> HostResult<()> {
         if layer {
             // UpdateLayeredWindow itself can synchronously send WM_SIZE.
             if !self.activity.closed() && !self.activity.displaying() {
                 let mounted = {
                     let s = self.state.borrow();
-                    self.trial.is_none() && s.source.layer && s.session.is_some()
+                    self.trial.is_none() && s.source().layer && s.session.is_some()
                 };
                 if mounted {
                     self.observe_session()?;
@@ -972,7 +685,7 @@ impl State {
 impl Window {
     pub fn new(items: Vec<Item>, layer: bool) -> AppResult<Self> {
         let source = Source::new(&items, layer)?;
-        Self::create(items, source, None, !layer && !crate::check::isolated())
+        Self::create(items, source, None, !layer && !crate::session::isolated()).map_err(Into::into)
     }
 
     pub(crate) fn isolated_roots(
@@ -986,6 +699,7 @@ impl Window {
             None,
             false,
         )
+        .map_err(Into::into)
     }
 
     fn create(
@@ -993,7 +707,7 @@ impl Window {
         source: Source,
         start: Option<Startup>,
         samples: bool,
-    ) -> AppResult<Self> {
+    ) -> HostResult<Self> {
         let layered = source.layer;
         Self::build(items, source, start, samples, layered, None, false)
     }
@@ -1003,7 +717,7 @@ impl Window {
         public: &std::path::Path,
     ) -> AppResult<Self> {
         let source = Source::isolated(primary, public, Vec::new())?;
-        Self::build(Vec::new(), source, None, false, true, None, false)
+        Self::build(Vec::new(), source, None, false, true, None, false).map_err(Into::into)
     }
 
     pub(crate) fn trial(permit: Permit) -> AppResult<Self> {
@@ -1019,6 +733,7 @@ impl Window {
             Some(permit),
             false,
         )
+        .map_err(Into::into)
     }
 
     fn build(
@@ -1029,16 +744,16 @@ impl Window {
         layered: bool,
         mut trial: Option<Permit>,
         copy_fixture: bool,
-    ) -> AppResult<Self> {
+    ) -> HostResult<Self> {
         let layer = source.layer;
         let restricted = trial.is_some() || copy_fixture;
-        if copy_fixture && (trial.is_some() || !crate::check::isolated()) {
+        if copy_fixture && (trial.is_some() || !crate::session::isolated()) {
             return Err("投放夹具仅允许独立检查".into());
         }
         let controls = Controls::resolve(trial.as_ref().map(Permit::real_icons), copy_fixture);
         let review = controls == Controls::Review;
         if restricted && (layer != review || start.is_some() || samples)
-            || review && (!layered || !items.is_empty() || crate::check::isolated())
+            || review && (!layered || !items.is_empty() || crate::session::isolated())
         {
             return Err("受限试验与图标来源或布局不符".into());
         }
@@ -1057,7 +772,7 @@ impl Window {
                 ..Default::default()
             };
             if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-                return Err(windows::core::Error::from_thread().to_string());
+                return Err(windows::core::Error::from_thread().to_string().into());
             }
             let dpi = GetDpiForSystem() as i32;
             let (ex, style, x, y, w, h, layout) = if layered {
@@ -1114,7 +829,7 @@ impl Window {
             )
             .map_err(|e| e.to_string())?;
             let layout = layout.map(Ok).unwrap_or_else(|| Layout::preview(hwnd));
-            let app = match layout.and_then(|l| {
+            let app = match layout.map_err(HostError::from).and_then(|l| {
                 let tray = (layer && !restricted)
                     .then(|| tray::Tray::new(hwnd, tray::Purpose::Daily))
                     .transpose()?;
@@ -1164,7 +879,7 @@ impl Window {
                     }
                 }
                 let state = Rc::new(RefCell::new(state));
-                let source = state.borrow().source.clone();
+                let source = state.borrow().source().clone();
                 let watch = (!restricted).then(|| Watch::new(hwnd, &source));
                 let files = state.borrow().files.clone();
                 let controller = if restricted {
@@ -1211,7 +926,7 @@ impl Window {
             };
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*app.0 as *const Surface) as isize);
             if !app.activity.initialize(&*app)? {
-                app.check_error()?;
+                app.take_fatal()?;
                 return Err("窗口已关闭".into());
             }
             if layered {
@@ -1229,17 +944,19 @@ impl Window {
         source: menu::Source,
         mode: menu::Mode,
         overrides: menu::mode::Overrides,
-    ) -> AppResult<()> {
+    ) -> Result<(), Stop> {
         let window = Self::interactive(items, source, mode)?;
-        window.settings.start_menu(overrides);
+        window
+            .settings
+            .start_menu(overrides.renderer, overrides.organize);
         window.run()
     }
 
-    pub fn run(&self) -> AppResult<()> {
+    pub fn run(&self) -> Result<(), Stop> {
         // The guard is acquired only after the first layered frame is ready.
         // Report recovery failures before destroying the window, including
         // message-loop failures. Session::drop is the unwind fallback.
-        let layer = self.state.borrow().source.layer;
+        let layer = self.state.borrow().source().layer;
         let session = if layer {
             Some(crate::live::Session::attach(self)?)
         } else {
@@ -1287,7 +1004,7 @@ impl Window {
         Ok(())
     }
 
-    pub(crate) fn run_session(&self, session: Option<crate::live::Session>) -> AppResult<()> {
+    pub(crate) fn run_session(&self, session: Option<crate::live::Session>) -> Result<(), Stop> {
         self.run_session_with(session, || Ok(()))
     }
 
@@ -1295,30 +1012,30 @@ impl Window {
         &self,
         session: Option<crate::live::Session>,
         ready: impl FnOnce() -> AppResult<()>,
-    ) -> AppResult<()> {
-        if (self.state.borrow().source.layer || self.trial.as_ref().is_some_and(Permit::layered))
+    ) -> Result<(), Stop> {
+        if (self.state.borrow().source().layer || self.trial.as_ref().is_some_and(Permit::layered))
             && session.is_none()
         {
             return Err("缺少桌面恢复会话".into());
         }
         let session = session.map(Rc::new);
         self.state.borrow_mut().session = session.as_ref().map(Rc::downgrade);
-        let result = ready().and_then(|()| unsafe {
+        let result = ready().map_err(HostError::from).and_then(|()| unsafe {
             self.sync_wallpaper();
             let mut msg = MSG::default();
             loop {
                 match GetMessageW(&mut msg, None, 0, 0).0 {
-                    -1 => break Err(windows::core::Error::from_thread().to_string()),
+                    -1 => break Err(windows::core::Error::from_thread().to_string().into()),
                     0 => {
-                        if crate::check::isolated() && self.fatal.borrow().is_some() {
+                        if crate::session::isolated() && self.fatal.borrow().is_some() {
                             println!(r#"{{"window":"fatal_quit","code":{}}}"#, msg.wParam.0);
                             if msg.wParam.0 != 1 {
                                 break Err("异常退出码不正确".into());
                             }
                         }
-                        self.check_error()?;
+                        self.take_fatal()?;
                         if msg.wParam.0 != 0 {
-                            break Err(format!("窗口消息循环异常退出：{}", msg.wParam.0));
+                            break Err(format!("窗口消息循环异常退出：{}", msg.wParam.0).into());
                         }
                         if let Some(session) = &session
                             && !session.exit_requested()?
@@ -1342,7 +1059,7 @@ impl Window {
             self.begin_close();
             self.revoke();
             let shield = self.trial.as_ref().filter(|t| t.check_shield()).map(|_| {
-                let input = self.state.borrow().items[0].source.clone();
+                let input = self.state.borrow().items()[0].source.clone();
                 self.controller.verify_shield(&input)
             });
             let recovery = session.shutdown();
@@ -1361,21 +1078,19 @@ impl Window {
                     r#"{{"case":"closed_shield","visible":false,"registered":false,"status":"pass"}}"#
                 );
             }
-            if let Err(reason) = &result
-                && reason.starts_with(ReflowError::CAPACITY_MESSAGE)
-            {
-                return Err(match recovery {
-                    Ok(()) => format!("{reason}；原图标层已恢复"),
-                    Err(error) => format!("{RECOVERY_UNCONFIRMED}：{error}。{reason}"),
-                });
-            }
-            recovery?;
+            Stop::after_shutdown(result, recovery)?;
+        } else {
+            result?;
         }
-        result?;
-        self.save_layout().map(|_| ())
+        self.save_layout()?;
+        Ok(())
     }
 
     pub fn check_error(&self) -> AppResult<()> {
+        self.take_fatal().map_err(Into::into)
+    }
+
+    fn take_fatal(&self) -> HostResult<()> {
         self.fatal.take().map_or(Ok(()), Err)
     }
 }
@@ -1393,21 +1108,25 @@ pub(crate) fn record_teardown(result: AppResult<()>) {
 }
 
 pub(crate) fn outcome(result: AppResult<()>) -> AppResult<()> {
-    result.and(TEARDOWN_ERROR.take().map_or(Ok(()), Err))
+    result.and(teardown())
+}
+
+pub(crate) fn teardown() -> AppResult<()> {
+    TEARDOWN_ERROR.take().map_or(Ok(()), Err)
 }
 
 impl Drop for Window {
     fn drop(&mut self) {
-        crate::check::sync_stage("window_drop");
+        shell::shutdown::stage("window_drop");
         self.revoke();
-        crate::check::sync_stage("window_revoked");
+        shell::shutdown::stage("window_revoked");
         let worker = self.state.borrow_mut().images.stop();
         let refresh = std::mem::take(&mut self.state.borrow_mut().refresh);
         record_teardown(refresh.finish());
         if let Some(worker) = worker {
             record_teardown(shell::finish_images(worker));
         }
-        crate::check::sync_stage("before_window_destroy");
+        shell::shutdown::stage("before_window_destroy");
         unsafe {
             if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) == (&*self.0 as *const Surface) as isize
             {
@@ -1415,7 +1134,7 @@ impl Drop for Window {
                 record_teardown(DestroyWindow(self.hwnd).map_err(error));
             }
         }
-        crate::check::sync_stage("window_destroyed");
+        shell::shutdown::stage("window_destroyed");
     }
 }
 

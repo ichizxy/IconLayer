@@ -49,7 +49,7 @@ fn measured(count: usize) -> AppResult<Desktop> {
 
 #[test]
 fn saved_large_survives_a_full_desktop_and_menu_change_then_fits_on_restart() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("settings-capacity")?;
     let launch = || Session::fixture(root.clone());
     let large = Some(IconSize::Large);

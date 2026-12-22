@@ -1,25 +1,8 @@
 use super::*;
 
 #[test]
-fn explicit_choice_only() -> AppResult<()> {
-    let flag = OsString::from("--preview-wallpaper");
-    assert!(requested(std::slice::from_ref(&flag))?);
-    assert!(!permitted());
-    assert!(!requested(&[])?);
-    for other in [
-        "--preview-motion",
-        "--preview",
-        "--restore",
-        "--check",
-        "--test-desktop",
-        "--watch",
-        "--preview-wallpaper",
-    ] {
-        let other = OsString::from(other);
-        assert!(requested(&[flag.clone(), other.clone()]).is_err());
-        assert!(requested(&[other, flag.clone()]).is_err());
-    }
-    Ok(())
+fn isolated_sessions_cannot_sample_wallpaper() {
+    assert_eq!(run().unwrap_err(), "隔离模式下不能启动壁纸试镜");
 }
 
 fn light(phase: i32) -> Arc<Wallpaper> {

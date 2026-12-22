@@ -80,7 +80,7 @@ fn edit(app: &Window, action: Edit) -> AppResult<()> {
     }
     app.check_error()?;
     if let Some(e) = app.last_error.take() {
-        return Err(e);
+        return Err(e.into());
     }
     OBSERVED.take().ok_or("未看到设置窗口")?
 }
@@ -154,11 +154,11 @@ fn verify(app: &Window, root: &Path, font: &LabelFont, visible: bool) {
         (font, visible)
     );
     let view = app.access_data().unwrap();
-    assert_eq!(view.icons.len(), s.items.len());
+    assert_eq!(view.icons.len(), s.items().len());
     assert!(view.caption.is_none());
     for icon in view.icons {
         let frame = s.desktop.icon_frame(icon.index);
-        assert_eq!(icon.name, s.items[icon.index].name);
+        assert_eq!(icon.name, s.items()[icon.index].name);
         assert_eq!(icon.rect, if visible { frame.bounds } else { frame.icon });
         assert_eq!(!frame.lines.is_empty(), visible);
     }
@@ -267,7 +267,7 @@ fn reflow(app: &Window, root: &Path, dir: &Path, font: &LabelFont) -> AppResult<
     let id = app
         .state
         .borrow()
-        .items
+        .items()
         .iter()
         .position(|item| item.source == original)
         .ok_or("改名撤销后没有找到样本")?;
@@ -300,8 +300,8 @@ fn reflow(app: &Window, root: &Path, dir: &Path, font: &LabelFont) -> AppResult<
     assert_eq!(icon(), moved);
     fs::write(dir.join("third.txt"), b"third").map_err(|e| e.to_string())?;
     check::send_owned(app.hwnd, WM_KEYDOWN, VK_F5.0 as usize, 1);
-    assert_eq!(app.state.borrow().items.len(), 3);
-    assert_eq!(app.state.borrow().items[id].source, original);
+    assert_eq!(app.state.borrow().items().len(), 3);
+    assert_eq!(app.state.borrow().items()[id].source, original);
     assert!(app.state.borrow().images.preview_icon(id)?.1.is_some());
     app.zoom(-120);
     assert_eq!(

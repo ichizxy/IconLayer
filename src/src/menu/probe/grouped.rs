@@ -156,16 +156,16 @@ pub(in crate::menu) fn drive_with_capture<T>(
     drive_checked(owner, positions, png, escape, reopen, None, show)
 }
 
-pub(in crate::menu) fn drive_checked<T>(
+pub(in crate::menu) fn drive_checked<T, E: From<String> + From<&'static str>>(
     owner: HWND,
     positions: &[usize],
     png: Option<&Path>,
     escape: bool,
     reopen: bool,
     check_root: Option<RootCheck>,
-    show: impl FnOnce() -> AppResult<T>,
-) -> AppResult<T> {
-    assert!(crate::check::isolated());
+    show: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    assert!(crate::session::isolated());
     let test = Rc::new(Route {
         check_root,
         reopen: Cell::new(reopen),
@@ -189,7 +189,7 @@ pub(in crate::menu) fn drive_checked<T>(
     ROUTE.take();
     unsafe { KillTimer(Some(owner), STEP) }.map_err(error)?;
     if let Some(error) = test.failure.take() {
-        return Err(error);
+        return Err(error.into());
     }
     let selected = result?;
     assert!(test.finished.get());

@@ -46,7 +46,7 @@ fn pin(bound: &Bound) -> AppResult<File> {
 }
 
 pub fn gate(name: &OsStr) -> AppResult<Vec<File>> {
-    if !crate::check::isolated() {
+    if !crate::session::isolated() {
         return Ok(vec![]);
     }
     let (exe, link, folder, expected) = CURRENT

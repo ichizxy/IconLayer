@@ -2,6 +2,7 @@
 //! registered application, Explorer or a virtual folder to test its default.
 use super::*;
 use crate::{
+    failure::HostError,
     fixture::{self, ShellSamples as Fixture, shortcut},
     menu,
     shell::{self, error},
@@ -92,7 +93,10 @@ impl Fixture {
 impl Probe<'_> {
     pub(super) fn no_error(&self) -> AppResult<()> {
         self.window.check_error()?;
-        self.window.last_error.take().map_or(Ok(()), Err)
+        self.window
+            .last_error
+            .take()
+            .map_or(Ok(()), |error| Err(error.into()))
     }
 
     pub(super) fn pump_until(&self, condition: impl Fn() -> bool) -> AppResult<()> {
@@ -110,7 +114,7 @@ impl Probe<'_> {
                     .window
                     .state
                     .borrow()
-                    .items
+                    .items()
                     .iter()
                     .map(|i| i.name.clone())
                     .collect();
@@ -149,7 +153,7 @@ fn replace_and_restore(fixture: &Fixture, p: &Probe<'_>) -> AppResult<()> {
         p.window
             .last_error
             .take()
-            .is_some_and(|e| e.contains("已改变"))
+            .is_some_and(|e| matches!(e, HostError::StaleItem(_)) && e.message().contains("已改变"))
             && !issued.valid()
             && !fixture.report.try_exists().map_err(io)?
             && unsafe { GetCapture() } != p.window.hwnd
@@ -232,10 +236,10 @@ pub fn run() -> AppResult<()> {
     p.window.state.borrow_mut().single_click = false;
     p.double_click(BROKEN);
     verify!(
-        p.window
-            .last_error
-            .take()
-            .is_some_and(|e| e.contains("快捷方式目标不可用"))
+        p.window.last_error.take().is_some_and(|e| matches!(
+            e,
+            HostError::UnavailableLink { code: Some(_), .. }
+        ) && e.message().contains("快捷方式目标不可用"))
             && !fixture.report.try_exists().map_err(io)?
     );
     fs::remove_file(&fixture.items[OTHER].source).map_err(io)?;
@@ -244,7 +248,7 @@ pub fn run() -> AppResult<()> {
         p.window
             .last_error
             .take()
-            .is_some_and(|e| e.contains("已改变"))
+            .is_some_and(|e| matches!(e, HostError::StaleItem(_)) && e.message().contains("已改变"))
             && !fixture.report.try_exists().map_err(io)?
     );
     println!("PASS unavailable shortcut / removed file: recoverable error, no launch");
@@ -254,12 +258,12 @@ pub fn run() -> AppResult<()> {
     fs::rename(&fixture.items[FILE].source, &updated).map_err(io)?;
     p.pump_until(|| {
         let s = p.window.state.borrow();
-        s.items.len() == fixture.items.len() - 1 && s.items.iter().any(|i| i.source == updated)
+        s.items().len() == fixture.items.len() - 1 && s.items().iter().any(|i| i.source == updated)
     })?;
     let selected = p.selected();
     verify!(selected.len() == 1);
     let id = selected[0];
-    verify!(p.window.state.borrow().items[id].source == updated);
+    verify!(p.window.state.borrow().items()[id].source == updated);
     verify!(p.frame(id).focused && p.frame(id).icon == original);
     let new = fixture.dir.join("新增.txt");
     fs::write(&new, b"new").map_err(io)?;
@@ -267,12 +271,12 @@ pub fn run() -> AppResult<()> {
         p.window
             .state
             .borrow()
-            .items
+            .items()
             .iter()
             .any(|i| i.source == new)
     })?;
     verify!(p.selected() == [id] && p.frame(id).focused && p.frame(id).icon == original);
-    verify!(p.window.state.borrow().items[id].source == updated);
+    verify!(p.window.state.borrow().items()[id].source == updated);
     verify!(!fixture.report.try_exists().map_err(io)?);
     println!("PASS snapshot: external create, remove, rename retained cell, selection and focus");
     p.window.check_error()
@@ -351,7 +355,7 @@ fn placeholder_layout() -> AppResult<()> {
     p.mouse(WM_LBUTTONDOWN, start, 1);
     p.mouse(WM_LBUTTONUP, blank, 0);
     verify!(p.frame(MISSING).icon != before[MISSING].1);
-    verify!(!Path::new(&p.window.state.borrow().items[MISSING].source).exists());
+    verify!(!Path::new(&p.window.state.borrow().items()[MISSING].source).exists());
     println!(
         "PASS layout-only sample: icon / outside / selection rejected, right popup cancelled; own blank moved only layout"
     );
@@ -453,13 +457,13 @@ pub fn menus() -> AppResult<()> {
         p.window
             .state
             .borrow()
-            .items
+            .items()
             .iter()
             .any(|item| item.source == renamed)
     })?;
     let selected = p.selected();
     verify!(selected.len() == 1 && p.frame(selected[0]).focused);
-    verify!(p.window.state.borrow().items[selected[0]].source == renamed);
+    verify!(p.window.state.borrow().items()[selected[0]].source == renamed);
     println!("PASS menu close: selection, keyboard focus, rename notification");
     let link = selected[0];
     exercise(owner, root, "stale", Replace(renamed), || {

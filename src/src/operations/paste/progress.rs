@@ -12,7 +12,7 @@ use windows::{
 /// Latch cancellation even if the underlying lease subsequently recovers.
 pub(in crate::operations) struct Progress<'a> {
     pub owner: Option<HWND>,
-    check: Validate<'a>,
+    check: &'a dyn Fn() -> HostResult<()>,
     stopped: Cell<bool>,
     started: Instant,
     last: Cell<Instant>,
@@ -20,7 +20,7 @@ pub(in crate::operations) struct Progress<'a> {
 }
 
 impl<'a> Progress<'a> {
-    pub fn new(owner: Option<HWND>, check: Validate<'a>) -> Self {
+    pub fn new(owner: Option<HWND>, check: &'a dyn Fn() -> HostResult<()>) -> Self {
         let started = Instant::now();
         Self {
             owner,
@@ -36,7 +36,7 @@ impl<'a> Progress<'a> {
         self.stopped.get()
     }
 
-    pub fn check(&self) -> AppResult<()> {
+    pub fn check(&self) -> HostResult<()> {
         if self.stopped()
             || self
                 .dialog
@@ -116,7 +116,7 @@ impl<'a> Progress<'a> {
                 }
             }
         }
-        self.check()
+        self.check().map_err(Into::into)
     }
 }
 

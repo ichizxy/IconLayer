@@ -13,7 +13,7 @@ impl State {
 
 impl Surface {
     fn wallpaper_target(&self, state: &State) -> Option<Rect> {
-        if !state.source.layer
+        if !state.source().layer
             || !state.layered
             || state.suspended
             || self.activity.closed()

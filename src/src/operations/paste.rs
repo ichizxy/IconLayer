@@ -15,7 +15,7 @@ use std::{fs::File, path::PathBuf};
 
 pub(super) type Commit = file_policy::paste::Commit<Bound, String>;
 type Retire = fn(&File) -> AppResult<()>;
-type Volume<'a> = &'a dyn Fn(&Bound) -> AppResult<u64>;
+type Volume<'a> = &'a dyn Fn(&Bound) -> HostResult<u64>;
 
 struct TransferHost<'a> {
     volume: Volume<'a>,
@@ -123,7 +123,7 @@ fn plan(
     link: bool,
     host: &TransferHost,
     progress: &Progress,
-) -> AppResult<(Mode, Vec<Plan>)> {
+) -> HostResult<(Mode, Vec<Plan>)> {
     let folder = Path::new(&dir.source);
     Operations::display_path(folder)?;
     let mode = Mode::prepare(cut, link, || (host.volume)(dir))?;
@@ -266,7 +266,7 @@ fn execute(plan: &Plan, dir: &Bound, progress: &Progress, retire: Retire) -> App
         }
     }
     if plan.action.effect == Effect::Move {
-        transfer::move_bound(src, dir, path, &|| progress.check())
+        transfer::move_bound(src, dir, path, &|| progress.check().map_err(String::from))
     } else if directory {
         transfer::copy_folder(src, dir, path, progress, transfer::perform)
     } else {
@@ -282,7 +282,12 @@ fn execute(plan: &Plan, dir: &Bound, progress: &Progress, retire: Retire) -> App
 }
 
 impl Operations {
-    pub(super) fn paste(&self, dir: &Bound, link: bool, check: Validate<'_>) -> AppResult<Outcome> {
+    pub(super) fn paste(
+        &self,
+        dir: &Bound,
+        link: bool,
+        check: Validate<'_>,
+    ) -> HostResult<Outcome> {
         self.paste_with_volume(dir, link, check, &transfer::volume)
     }
 
@@ -292,7 +297,7 @@ impl Operations {
         link: bool,
         check: Validate<'_>,
         volume: Volume,
-    ) -> AppResult<Outcome> {
+    ) -> HostResult<Outcome> {
         let offer = self.offer()?;
         self.run_paste(
             &offer,
@@ -363,7 +368,7 @@ impl Operations {
         dir: &Bound,
         link: bool,
         check: Validate<'_>,
-    ) -> AppResult<Outcome> {
+    ) -> HostResult<Outcome> {
         self.drop_copy_with(items, dir, link, check, execute)
     }
 
@@ -374,7 +379,7 @@ impl Operations {
         link: bool,
         check: Validate<'_>,
         execute: impl FnMut(&Plan, &Bound, &Progress, Retire) -> AppResult<Commit>,
-    ) -> AppResult<Outcome> {
+    ) -> HostResult<Outcome> {
         let _running = self.enter()?;
         self.paste_report.take();
         self.validate_operation(check)?;
@@ -431,7 +436,7 @@ impl Operations {
         check: Validate<'_>,
         volume: Volume,
         confirm: &dyn Fn(&str) -> bool,
-    ) -> AppResult<Outcome> {
+    ) -> HostResult<Outcome> {
         if self.live {
             return Err("需要隔离测试".into());
         }
@@ -461,7 +466,7 @@ impl Operations {
         link: bool,
         check: Validate<'_>,
         host: TransferHost,
-    ) -> AppResult<Outcome> {
+    ) -> HostResult<Outcome> {
         self.run_transfer((&offer.items, Some(offer)), dir, link, check, host, execute)
     }
 
@@ -473,7 +478,7 @@ impl Operations {
         check: Validate<'_>,
         host: TransferHost,
         mut execute: impl FnMut(&Plan, &Bound, &Progress, Retire) -> AppResult<Commit>,
-    ) -> AppResult<Outcome> {
+    ) -> HostResult<Outcome> {
         self.paste_report.take();
         let cut = match offer {
             Some(o) => o.cut().ok_or(clipboard::UNKNOWN_EFFECT)?,
@@ -532,7 +537,7 @@ impl Operations {
                         report.items.len() as u64,
                         items.len() as u64,
                     )?;
-                    progress.check()
+                    progress.check().map_err(String::from)
                 },
                 || execute(&plan, dir, &progress, host.retire),
                 || progress.stopped(),
@@ -605,7 +610,7 @@ impl Operations {
     }
 
     fn arm_drop(&self, probe: DropProbe) {
-        assert!(crate::check::isolated() && !self.live && self.substitute.borrow().is_some());
+        assert!(crate::session::isolated() && !self.live && self.substitute.borrow().is_some());
         assert!(DROP_MODAL.replace(Some((self.hwnd, probe))).is_none());
     }
 
@@ -627,7 +632,7 @@ impl Operations {
         };
         if owner != self.hwnd
             || self.live
-            || !crate::check::isolated()
+            || !crate::session::isolated()
             || self.substitute.borrow().is_none()
         {
             return Err("需要隔离投放夹具".into());
@@ -640,7 +645,8 @@ impl Operations {
             }
         };
         if progress {
-            let ui = Progress::new(Some(owner), check);
+            let validate = || check().map_err(HostError::from);
+            let ui = Progress::new(Some(owner), &validate);
             std::thread::sleep(std::time::Duration::from_millis(275));
             ui.tick("正在复制", Path::new("a.txt"), 1, 2)?;
             let mut focused = false;

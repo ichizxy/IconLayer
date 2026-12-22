@@ -12,7 +12,7 @@ use witness::Witness;
 
 use super::*;
 use crate::{
-    check, shell,
+    shell,
     window::{self, Window},
 };
 use guard::Kernel;
@@ -109,7 +109,7 @@ impl Case {
         }
     }
     fn samples(self, token: &str, create: bool) -> AppResult<Option<Samples>> {
-        if self.private() != check::isolated() {
+        if self.private() != crate::session::isolated() {
             return Err("试验来源与授权域不符".into());
         }
         (self != Self::Review)
@@ -399,7 +399,7 @@ pub(crate) struct Permit {
 
 impl Permit {
     pub(crate) fn check_shield(&self) -> bool {
-        self.case == Case::Private && check::isolated()
+        self.case == Case::Private && crate::session::isolated()
     }
     pub(crate) fn layered(&self) -> bool {
         self.case.layered()
@@ -451,7 +451,7 @@ impl Permit {
         unsafe { SetPropW(layer, WATCHER, Some(HANDLE(self.mailbox.0))) }.map_err(error)
     }
     pub(super) fn after_hide(&self) {
-        if self.case == Case::Interrupted && check::isolated() {
+        if self.case == Case::Interrupted && crate::session::isolated() {
             std::process::exit(92);
         }
     }
@@ -463,7 +463,7 @@ impl Permit {
         desktop_matches(self.case.private())?;
         match (&self.samples, self.real_icons()) {
             (Some(samples), false) => samples.verify(),
-            (None, true) if !check::isolated() => Ok(()),
+            (None, true) if !crate::session::isolated() => Ok(()),
             _ => Err("试验来源与授权不符".into()),
         }
     }
@@ -582,7 +582,7 @@ fn ticket() -> AppResult<Permit> {
     }
     // Only the authenticated private supervisor may share a test root.
     if case.private() {
-        check::isolate();
+        crate::session::isolate();
     }
     let samples = case.samples(token, false)?;
     if let Some(files) = &samples
@@ -645,7 +645,7 @@ pub(crate) fn owner() -> AppResult<()> {
         let blank_hit = unsafe { WindowFromPoint(blank) } == app.hwnd;
         let attached = permit.host.is_some_and(|host| unsafe { GetParent(app.hwnd) }.ok() == Some(host.view));
         let focused = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == app.hwnd;
-        let count = app.state.borrow().items.len();
+        let count = app.state.borrow().items().len();
         let key = if permit.real_icons() { "icons" } else { "samples" };
         println!(r#"{{"trial":"surface","tick":{},"mounted":{attached},"icon_hit":{icon_hit},"blank_hit":{blank_hit},"focused":{focused},"{key}":{count}}}"#,tick());
         let require_screen = !permit.real_icons() && (case.layered() || case.private());
@@ -666,7 +666,7 @@ pub(crate) fn owner() -> AppResult<()> {
     drop(tray);
     let verified = permit.verify();
     drop(app);
-    window::outcome(result.and(verified))
+    window::outcome(result.map_err(String::from).and(verified))
 }
 
 fn points(app: &Window) -> AppResult<(POINT, POINT)> {

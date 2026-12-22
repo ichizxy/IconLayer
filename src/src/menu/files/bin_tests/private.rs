@@ -34,7 +34,7 @@ unsafe extern "system" fn owner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
 fn shell_bin_private_popup() -> AppResult<()> {
     crate::fixture::project_target()?;
     crate::check::menus::private(|| {
-        assert!(crate::check::isolated());
+        assert!(crate::session::isolated());
         let out = std::env::current_exe()
             .map_err(|e| e.to_string())?
             .with_file_name(format!(

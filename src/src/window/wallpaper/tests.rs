@@ -15,7 +15,7 @@ thread_local! {
 
 impl Surface {
     pub(crate) fn test_frost(&self) -> AppResult<()> {
-        assert!(!self.wallpaper.active() && check::isolated());
+        assert!(!self.wallpaper.active() && crate::session::isolated());
         let mut prefs = self.settings.current();
         prefs.mode = desktop_settings::Mode::Builtin;
         prefs.wallpaper_blur = true;
@@ -26,7 +26,7 @@ impl Surface {
     }
 
     pub(crate) fn receive_test_wallpaper(&self, feed: &Rc<Feed>) {
-        assert!(!self.wallpaper.active() && check::isolated());
+        assert!(!self.wallpaper.active() && crate::session::isolated());
         TEST_FEED.set(Some((self.hwnd, Rc::downgrade(feed))));
         self.receive_wallpaper(feed);
     }
@@ -40,7 +40,7 @@ impl Surface {
         if let Some(feed) = source
             && feed.resume()
         {
-            assert!(!self.wallpaper.active() && check::isolated());
+            assert!(!self.wallpaper.active() && crate::session::isolated());
             self.apply_wallpaper(&feed);
         }
     }

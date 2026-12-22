@@ -58,7 +58,7 @@ fn send(
 // Shell helpers may outlive this STA; only the private process launcher
 // owns the desktop and closes it after the worker has exited.
 pub(crate) fn desktop_folder_round_trip() -> AppResult<()> {
-    require!(crate::check::isolated());
+    require!(crate::session::isolated());
     let root = fixture::fresh_dir("motion-transfer")?;
     let _root = snapshot::Bound::directory(&root)?.lock_directory()?;
     println!("Evidence: {}", fixture::evidence(&root));

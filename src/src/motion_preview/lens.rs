@@ -16,22 +16,8 @@ mod tests;
 
 const WAIT: usize = 3;
 
-pub(crate) fn requested(args: &[OsString]) -> AppResult<bool> {
-    if !args.iter().any(|arg| arg == "--preview-wallpaper") {
-        Ok(false)
-    } else if args.len() == 1 {
-        Ok(true)
-    } else {
-        Err("--preview-wallpaper 仅可独立运行".into())
-    }
-}
-
-fn permitted() -> bool {
-    !cfg!(test) && !crate::check::isolated() && std::env::var_os("ICON_LAYER_TEST_ROOT").is_none()
-}
-
 pub(crate) fn run() -> AppResult<()> {
-    if !permitted() {
+    if !crate::session::personal() {
         return Err("隔离模式下不能启动壁纸试镜".into());
     }
     let work = work_area(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) })?;
@@ -285,7 +271,7 @@ impl Lens {
         // the last sampling pane solid or make it transparent.
         stage.draw(focused, 0)?;
         let wants = self.enabled.get() && stage.canvas.wallpaper_bounds().is_some();
-        if !wants || !permitted() {
+        if !wants || !crate::session::personal() {
             self.stop(hwnd);
         } else if !self.feed.active() {
             let watchdog = unsafe { SetTimer(Some(hwnd), WAIT, 2000, None) };

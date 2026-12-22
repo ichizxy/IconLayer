@@ -29,7 +29,7 @@ pub(in crate::menu) fn observe(
     style: Style,
     png: &Path,
 ) -> AppResult<()> {
-    ensure!(crate::check::isolated());
+    ensure!(crate::session::isolated());
     ensure!(rows.last().is_some_and(|r| r.forward_accelerators));
     let mut menu = Session::open(owner, at, rows, style)?;
     capture(&menu, png)?;
@@ -51,7 +51,7 @@ pub(in crate::menu) fn grouped(
     rows: &[Row],
     positions: &[usize],
     png: &Path,
-    load: &super::Loader<'_>,
+    load: &super::Loader<'_, String>,
 ) -> AppResult<Option<usize>> {
     grouped_with_capture(req, rows, positions, Some(png), load)
 }
@@ -61,11 +61,12 @@ pub(in crate::menu) fn grouped_with_capture(
     rows: &[Row],
     positions: &[usize],
     png: Option<&Path>,
-    load: &super::Loader<'_>,
+    load: &super::Loader<'_, String>,
 ) -> AppResult<Option<usize>> {
-    ensure!(crate::check::isolated());
+    ensure!(crate::session::isolated());
     let style = Style::for_mode(req.mode).ok_or("非自绘菜单")?;
-    let mut menu = Session::open(req.owner, req.at, rows, style)?.with_loader(load);
+    let load = |key| load(key).map_err(crate::failure::HostError::from);
+    let mut menu = Session::open(req.owner, req.at, rows, style)?.with_loader(&load);
     menu.trace_route(positions);
     let result = walk(&mut menu, positions, png);
     menu.trace_finish(result.is_err());
@@ -121,7 +122,7 @@ fn walk(menu: &mut Session, positions: &[usize], png: Option<&Path>) -> AppResul
     Ok(None)
 }
 
-fn settings_key(menu: &mut Session) -> AppResult<super::input::Flow> {
+fn settings_key(menu: &mut Session) -> crate::failure::HostResult<super::input::Flow> {
     let hwnd = menu.stack.last().unwrap().hwnd;
     with_keys(&[VK_CONTROL, VK_MENU], || {
         menu.post(
@@ -143,7 +144,7 @@ pub(in crate::menu) fn round_trip(
     path: &[usize],
     cancel: bool,
 ) -> AppResult<Option<usize>> {
-    ensure!(crate::check::isolated());
+    ensure!(crate::session::isolated());
     let mut menu = Session::open(owner, at, rows, style)?;
     menu.trace_route(path);
     let result = (|| {
@@ -188,7 +189,7 @@ pub(in crate::menu) fn keyboard(
     list: &Catalog,
     style: Style,
 ) -> AppResult<()> {
-    ensure!(crate::check::isolated());
+    ensure!(crate::session::isolated());
     let refresh = list
         .choices
         .iter()

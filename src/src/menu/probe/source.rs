@@ -94,7 +94,7 @@ fn describe(source: &str, shell: &Native, menu: HMENU, parent: i32) -> AppResult
 }
 
 pub(crate) fn compare(req: &Request<'_>) -> AppResult<()> {
-    if !crate::check::isolated() || req.layer || !req.items.is_empty() {
+    if !crate::session::isolated() || req.layer || !req.items.is_empty() {
         return Err("需隔离空白来源".into());
     }
     let bound = Native::query(req, shell::context(&[], Some(&req.dir.source), req.owner)?)?;

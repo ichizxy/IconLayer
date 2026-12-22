@@ -142,12 +142,14 @@ fn current_original_desktop_root() -> AppResult<()> {
                     let index = unsafe { GetMenuItemCount(Some(root)) } as usize - 1;
                     let selected =
                         probe::grouped::drive(hwnd, &[index, 0], &out.join(name), || {
-                            native.track_original(
-                                &req,
-                                Some(submenu),
-                                &|| dir.validate(),
-                                &mut report,
-                            )
+                            native
+                                .track_original(
+                                    &req,
+                                    Some(submenu),
+                                    &|| dir.validate(),
+                                    &mut report,
+                                )
+                                .map_err(String::from)
                         })?;
                     assert!(matches!(
                         selected,
@@ -246,7 +248,7 @@ pub(in crate::menu) fn with_owner(
     name: &str,
     test: impl FnOnce(HWND) -> AppResult<()>,
 ) -> AppResult<()> {
-    assert!(crate::check::isolated());
+    assert!(crate::session::isolated());
     let class_name = HSTRING::from(format!("RustIconLayer.{name}"));
     let hwnd = unsafe {
         let class = WNDCLASSW {
@@ -425,7 +427,7 @@ fn current_desktop_root() -> AppResult<()> {
     const EVERYTHING: &str = "everything";
     const PASTE_INTO_FILE: &str = "paste into file";
     crate::fixture::project_target()?;
-    crate::check::isolate();
+    crate::session::isolate();
     let _sta = shell::Apartment::enter()?;
     let focus = unsafe { GetFocus() };
     let path = crate::fixture::fresh_dir("menu-root")?;
@@ -555,7 +557,7 @@ fn current_desktop_root() -> AppResult<()> {
     }
     assert!(unsafe { GetFocus() } == focus);
     assert!(path.read_dir().map_err(|e| e.to_string())?.next().is_none());
-    dir.validate()
+    dir.validate().map_err(String::from)
 }
 
 fn check(req: &mut Request<'_>, out: &std::path::Path) -> AppResult<()> {

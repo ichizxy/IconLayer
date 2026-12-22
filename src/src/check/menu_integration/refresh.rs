@@ -32,7 +32,7 @@ fn run_refresh() -> AppResult<()> {
         mode: Mode::Native,
         system: false,
     };
-    let items = [1, 5].map(|i| p.window.state.borrow().items[i].source.clone());
+    let items = [1, 5].map(|i| p.window.state.borrow().items()[i].source.clone());
     probe::cancelled(Mode::Native, &items, false, || {
         verify!(native.click(&p, "files", "selection", None)?.is_none());
         Ok(())

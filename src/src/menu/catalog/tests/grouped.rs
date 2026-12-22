@@ -231,8 +231,10 @@ fn private_organized_extensions() -> AppResult<()> {
             .iter()
             .find(|e| e.label.to_ascii_lowercase().contains("7-zip"))
             .ok_or("缺少 7-Zip")?;
-        let mut grouped = settings::Preferences::default();
-        grouped.menu_organization = true;
+        let mut grouped = settings::Preferences {
+            menu_organization: true,
+            ..Default::default()
+        };
         let (pair, _) = editable_pair()?;
         let pair: Vec<_> =
             visibility::identify(scope, &visibility::Path::root(req.items), &entries(&pair)?)
@@ -502,6 +504,7 @@ fn dispatch_copy_to_spy(req: &Request<'_>, out: &Path, name: &str) -> AppResult<
                     Ok(())
                 },
             )
+            .map_err(String::from)
         })
     };
     if crate::menu::presenter::Style::for_mode(req.mode).is_none() {

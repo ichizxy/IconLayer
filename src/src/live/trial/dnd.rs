@@ -4,7 +4,7 @@ use super::{
     desktop_matches,
     samples::{pin_dirs, single_file},
 };
-use crate::{AppResult, Item, check, fixture, shell, snapshot::Bound};
+use crate::{AppResult, Item, fixture, shell, snapshot::Bound};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
@@ -28,7 +28,7 @@ pub(crate) enum Route {
 }
 
 pub(crate) fn private() -> AppResult<()> {
-    if !check::isolated() {
+    if !crate::session::isolated() {
         return Err("需要私有检查进程".into());
     }
     desktop_matches(true)

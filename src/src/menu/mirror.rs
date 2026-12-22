@@ -1,7 +1,15 @@
 //! Native presentation of an organized catalog. USER32 owns the interaction,
 //! never the Shell menu: only the catalog knows how to resolve a selection.
-use super::{Popup, original::owner::PopupHost, presenter::Row};
-use crate::{AppResult, shell::error};
+use super::{
+    Popup,
+    original::owner::PopupHost,
+    presenter::{Loader, Row},
+};
+use crate::{
+    AppResult,
+    failure::{HostError, HostResult},
+    shell::error,
+};
 use std::cell::{Cell, RefCell};
 use windows::{
     Win32::{Foundation::*, System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::*},
@@ -10,8 +18,6 @@ use windows::{
 
 mod receipt;
 use receipt::Receipt;
-
-type Loader<'a> = dyn Fn(usize) -> AppResult<Vec<Row>> + 'a;
 
 // USER32 sends UNINIT even for the selected page before returning its
 // command. Retire the page only once navigation continues or the result
@@ -46,7 +52,7 @@ struct Tree {
     event: u64,
     open: Vec<Page>,
     pending: Vec<(HMENU, usize)>,
-    failure: Option<String>,
+    failure: Option<HostError>,
 }
 
 impl Tree {
@@ -135,7 +141,7 @@ impl Tree {
         Ok(())
     }
 
-    fn selected(&mut self, id: u32) -> AppResult<Option<usize>> {
+    fn selected(&mut self, id: u32) -> HostResult<Option<usize>> {
         if let Some(e) = self.failure.take() {
             return Err(e);
         }
@@ -172,13 +178,14 @@ impl Session<'_> {
     #[cfg(test)]
     fn track(&self, run: impl FnOnce() -> u32) -> AppResult<Option<usize>> {
         self.track_on(PopupHost::surface(self.owner), |_| run())
+            .map_err(Into::into)
     }
 
     fn track_on(
         &self,
         host: PopupHost<'_>,
         run: impl FnOnce(HWND) -> u32,
-    ) -> AppResult<Option<usize>> {
+    ) -> HostResult<Option<usize>> {
         if !ACTIVE.get().is_null() {
             return Err("已有菜单正在显示".into());
         }
@@ -238,7 +245,7 @@ impl Session<'_> {
         }
     }
 
-    fn expand(&self, menu: HMENU) -> AppResult<()> {
+    fn expand(&self, menu: HMENU) -> HostResult<()> {
         {
             let mut tree = self.tree.borrow_mut();
             tree.event += 1;
@@ -272,7 +279,7 @@ impl Session<'_> {
             collapsed: false,
         };
         tree.open.push(page);
-        tree.fill(menu, &rows, true)
+        tree.fill(menu, &rows, true).map_err(Into::into)
     }
 }
 
@@ -377,11 +384,11 @@ pub(super) fn uninit(owner: HWND, menu: HMENU) {
         tree.hovered = None;
     }
     tree.active.retain(|&h| h != menu);
-    if let Some(mut receipt) = tree.receipt.take() {
-        if receipt.valid(&tree) {
-            receipt.closed |= receipt.menu == menu;
-            tree.receipt = Some(receipt);
-        }
+    if let Some(mut receipt) = tree.receipt.take()
+        && receipt.valid(&tree)
+    {
+        receipt.closed |= receipt.menu == menu;
+        tree.receipt = Some(receipt);
     }
     tree.log("close", 0, tree.receipt.is_some());
     if let Some(index) = tree.open.iter().position(|p| p.menu == menu) {
@@ -396,7 +403,7 @@ pub(super) fn show(
     owner: HWND,
     at: POINT,
     rows: &[Row],
-    load: &Loader<'_>,
+    load: &Loader<'_, String>,
 ) -> AppResult<Option<usize>> {
     show_session(owner, at, rows, load, &|_| Ok(()))
 }
@@ -405,10 +412,17 @@ pub(super) fn show_session(
     owner: HWND,
     at: POINT,
     rows: &[Row],
-    load: &Loader<'_>,
+    load: &Loader<'_, String>,
     close: &dyn Fn(usize) -> AppResult<()>,
 ) -> AppResult<Option<usize>> {
-    show_hosted(PopupHost::surface(owner), at, rows, load, close)
+    show_hosted(
+        PopupHost::surface(owner),
+        at,
+        rows,
+        &|key| load(key).map_err(HostError::from),
+        close,
+    )
+    .map_err(Into::into)
 }
 
 pub(super) fn show_hosted(
@@ -417,7 +431,7 @@ pub(super) fn show_hosted(
     rows: &[Row],
     load: &Loader<'_>,
     close: &dyn Fn(usize) -> AppResult<()>,
-) -> AppResult<Option<usize>> {
+) -> HostResult<Option<usize>> {
     let owner = host.surface;
     if unsafe { GetWindowThreadProcessId(owner, None) != GetCurrentThreadId() } {
         return Err("菜单窗口无效或不属于当前线程".into());

@@ -1,28 +1,6 @@
 use super::*;
 use desktop_settings::{ColorScheme, Theme, layout::controls as settings_ids};
 
-#[test]
-fn standalone_only() -> AppResult<()> {
-    let flag = OsString::from("--preview-motion");
-    assert!(requested(std::slice::from_ref(&flag))?);
-    assert!(!requested(&[])?);
-    for other in [
-        "--preview",
-        "--watch",
-        "--restore",
-        "--check",
-        "--takeover",
-        "--test-desktop",
-        "--menu",
-        "--preview-motion",
-    ] {
-        let other = OsString::from(other);
-        assert!(requested(&[flag.clone(), other.clone()]).is_err());
-        assert!(requested(&[other, flag.clone()]).is_err());
-    }
-    Ok(())
-}
-
 use crate::{
     fixture,
     model::{Rect, board::PanelFrame},

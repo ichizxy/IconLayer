@@ -160,9 +160,10 @@ fn control_faces_and_continuous_index() -> AppResult<()> {
                             label,
                         )?;
                     }
-                    for (i, label) in Design::ALL.into_iter().take(4).enumerate() {
+                    let options = &Design::ALL[..Design::ALL.len().min(4)];
+                    for (i, label) in options.iter().enumerate() {
                         let i = i as i32;
-                        let b = Button::Option(mark(i, 4, 64, 1.5));
+                        let b = Button::Option(mark(i, options.len() as i32, 64, 1.5));
                         button(
                             area(16 + i * 64, 60, 64, 32),
                             if i == 1 { active } else { REST },

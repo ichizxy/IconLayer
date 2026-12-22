@@ -15,7 +15,6 @@ pub(super) use bin::{EMPTY_BIN, EmptyBin};
 pub(super) use native::Filter;
 pub(super) use visibility::observe_layout;
 pub(super) use visibility::scope;
-pub(crate) use visibility::{default_entries, history_keys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Choice {
@@ -452,7 +451,7 @@ pub(super) fn property_offset(shell: &Native) -> AppResult<u32> {
 }
 
 pub(super) fn census(shell: &Native, req: &Request<'_>) -> AppResult<()> {
-    if !crate::check::isolated()
+    if !crate::session::isolated()
         || !std::env::args_os().nth(1).is_some_and(|s| {
             s == "--check-menu-modes"
                 || s == "--check-menu-integration"

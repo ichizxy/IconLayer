@@ -62,10 +62,7 @@ impl Session {
 
 impl State {
     pub(super) fn start_shelf(&mut self) {
-        if cfg!(test)
-            || crate::check::isolated()
-            || std::env::var_os("ICON_LAYER_TEST_ROOT").is_some()
-        {
+        if !crate::session::personal() {
             return;
         }
         if let Err(e) = Store::daily().and_then(|store| {
@@ -100,8 +97,8 @@ impl State {
         animate: bool,
     ) -> AppResult<()> {
         use windows::Win32::System::{StationsAndDesktops::*, Threading::GetCurrentThreadId};
-        if !crate::check::isolated()
-            || self.source.layer
+        if !crate::session::isolated()
+            || self.source().layer
             || self.files.live()
             || self.shelf.is_some()
         {

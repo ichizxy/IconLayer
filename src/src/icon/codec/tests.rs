@@ -16,7 +16,7 @@ fn encode(format: ImageFormat, pixel: [u8; 4]) -> Vec<u8> {
 
 #[test]
 fn imports_supported_formats_by_content() {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("icon-codec").unwrap();
     for format in [
         ImageFormat::Png,

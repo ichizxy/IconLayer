@@ -2,7 +2,7 @@
 //! wins; only the UI thread can install a completed automatic read.
 use super::*;
 use icon_kernel::refresh::{Action, Hint, Kind, Policy, Readers, Request, Snapshot, Ticket};
-use std::{sync::Arc, thread};
+use std::{cell::OnceCell, sync::Arc, thread};
 
 pub(super) struct Read {
     pub source: Source,
@@ -18,7 +18,7 @@ impl Pending {
     fn join(self, timed: bool) -> AppResult<(Ticket, Option<Read>)> {
         let (read, elapsed) = self.task.join().map_err(|_| "目录读取线程异常")??;
         if timed {
-            crate::check::perf::scanned(self.ticket.scheduled, elapsed);
+            super::metrics::scanned(self.ticket.scheduled, elapsed);
         }
         Ok((self.ticket, read))
     }
@@ -26,7 +26,7 @@ impl Pending {
 
 #[derive(Default)]
 pub(super) struct Refresh {
-    baseline: Option<Arc<[Entry]>>,
+    baseline: OnceCell<Arc<[Entry]>>,
     pending: Option<Pending>,
     retired: Vec<Pending>,
     policy: Policy,
@@ -51,8 +51,8 @@ impl State {
         Snapshot {
             now: self.refresh_epoch.elapsed(),
             revision: self.revision,
-            generation: self.generation,
-            blocked: blocked || self.press.is_some(),
+            generation: self.generation(),
+            blocked: blocked || self.mouse().held(),
         }
     }
 
@@ -68,30 +68,22 @@ impl State {
 
     fn begin_read(&mut self, ticket: Ticket, recent_hint: bool) -> AppResult<()> {
         debug_assert!(self.refresh.pending.is_none());
-        let mut source = self.source.clone();
+        let mut source = self.source().clone();
         let started = Instant::now();
         let baseline = self
             .refresh
             .baseline
-            .get_or_insert_with(|| {
-                self.items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, item)| Entry {
-                        item: item.clone(),
-                        version: self.stamps[i],
-                        parsing: self.parsing[i].clone(),
-                    })
-                    .collect()
-            })
+            .get_or_init(|| self.listing().baseline())
             .clone();
-        let isolated = crate::check::isolated();
+        let isolated = crate::session::isolated();
         let task = thread::Builder::new()
             .name("catalog-read".into())
             .spawn(move || {
                 if isolated {
-                    crate::check::isolate();
+                    crate::session::isolate();
                 }
+                #[cfg(test)]
+                assert_eq!(crate::session::isolated(), isolated);
                 let _apartment = source.layer.then(shell::Apartment::enter).transpose()?;
                 let read = if source.unchanged(&baseline, recent_hint) {
                     None
@@ -125,7 +117,7 @@ impl Refresh {
     }
 
     pub(super) fn relisted(&mut self) {
-        self.baseline = None;
+        self.baseline.take();
     }
 
     fn reap(&mut self, timed: bool) {
@@ -152,7 +144,7 @@ impl Surface {
                 .is_some_and(|w| !w.incomplete(source))
     }
 
-    pub(super) fn rescan(&self, force: bool) -> AppResult<()> {
+    pub(super) fn rescan(&self, force: bool) -> HostResult<()> {
         self.read_catalog(
             if force {
                 Request::Refresh
@@ -166,7 +158,7 @@ impl Surface {
     pub(super) fn rescan_after(
         &self,
         outcome: Option<&crate::operations::Outcome>,
-    ) -> AppResult<()> {
+    ) -> HostResult<()> {
         self.read_catalog(Request::Check, outcome)
     }
 
@@ -174,14 +166,14 @@ impl Surface {
         &self,
         request: Request,
         outcome: Option<&crate::operations::Outcome>,
-    ) -> AppResult<()> {
+    ) -> HostResult<()> {
         if self.activity.closed() {
             return Ok(());
         }
         let mut s = self.state.borrow_mut();
         let current = s.snapshot(self.controller.active());
-        let healthy = self.healthy(&s.source);
-        let timed = s.layered && !s.source.layer;
+        let healthy = self.healthy(s.source());
+        let timed = s.layered && !s.source().layer;
         let readers = s.refresh.readers();
         let ticket = match s.refresh.policy.plan(current, healthy, readers, request) {
             Action::Wait => return Ok(()),
@@ -199,7 +191,7 @@ impl Surface {
                     drop(s);
                     return self.install_read(read, ticket, None);
                 }
-                let baseline = s.refresh.baseline.clone().unwrap();
+                let baseline = s.refresh.baseline.get().unwrap().clone();
                 drop(s);
                 self.files.observe_history(&baseline);
                 self.state.borrow_mut().images.rescan_bin(false);
@@ -214,23 +206,22 @@ impl Surface {
         }
         s.refresh.reap(timed);
         if let Kind::Automatic { recent_hint } = ticket.kind {
-            return s.begin_read(ticket, recent_hint);
+            return Ok(s.begin_read(ticket, recent_hint)?);
         }
-        let mut source = s.source.clone();
+        let mut source = s.source().clone();
         s.refresh.policy.started();
         let started = Instant::now();
         drop(s);
         let rows = source.read();
         if timed {
-            crate::check::perf::scanned(ticket.scheduled, started.elapsed());
+            super::metrics::scanned(ticket.scheduled, started.elapsed());
         }
         self.install_read(Read { source, rows }, ticket, outcome)
     }
 }
 
 #[cfg(test)]
-pub(super) fn reverse_relist(app: &Window) -> AppResult<()> {
-    // Force a different order even on filesystems that enumerate deterministically.
+fn forced_read(app: &Window) -> (Read, Ticket) {
     let (mut source, ticket) = {
         let mut s = app.state.borrow_mut();
         let current = s.snapshot(false);
@@ -243,16 +234,34 @@ pub(super) fn reverse_relist(app: &Window) -> AppResult<()> {
             panic!("expected a forced refresh");
         };
         s.refresh.policy.started();
-        (s.source.clone(), ticket)
+        (s.source().clone(), ticket)
     };
-    let mut rows = source.read();
+    let rows = source.read();
+    (Read { source, rows }, ticket)
+}
+
+#[cfg(test)]
+pub(super) fn reverse_relist(app: &Window) -> AppResult<()> {
+    // Previous::merge restores prior order. Install a changed parsing name
+    // through the real ticket path so the reversed read must then relist.
+    let first = app.state.borrow().items()[0].source.clone();
+    let (mut stale, ticket) = forced_read(app);
+    stale
+        .rows
+        .iter_mut()
+        .find(|r| r.item.source == first)
+        .unwrap()
+        .parsing
+        .push("-stale");
+    app.install_read(stale, ticket, None)?;
+    let (Read { source, mut rows }, ticket) = forced_read(app);
     let (generation, parsing) = {
-        let mut s = app.state.borrow_mut();
-        assert_eq!(rows.len(), s.items.len());
+        let s = app.state.borrow();
+        assert_eq!(rows.len(), s.items().len());
         assert!(rows.len() >= 2);
         rows.sort_by_key(|row| {
             std::cmp::Reverse(
-                s.items
+                s.items()
                     .iter()
                     .position(|i| i.source == row.item.source)
                     .unwrap(),
@@ -261,20 +270,17 @@ pub(super) fn reverse_relist(app: &Window) -> AppResult<()> {
         assert!(
             rows.iter()
                 .rev()
-                .zip(&s.items)
+                .zip(s.items())
                 .all(|(r, i)| r.item.source == i.source)
         );
-        // Previous::merge restores known names to their prior order. Make one
-        // cached parsing name stale so transition cannot skip the relist.
         let parsing = rows.last().unwrap().parsing.clone();
-        s.parsing[0].push("-stale");
-        assert!(s.parsing[0] != parsing);
-        (s.generation, parsing)
+        assert!(s.listing().entry(0).parsing != parsing);
+        (s.generation(), parsing)
     };
     app.install_read(Read { source, rows }, ticket, None)?;
     let s = app.state.borrow();
-    assert_eq!(s.generation, generation.wrapping_add(1));
-    assert!(s.parsing[0] == parsing);
+    assert_eq!(s.generation(), generation.wrapping_add(1));
+    assert!(s.listing().entry(0).parsing == parsing);
     Ok(())
 }
 
@@ -303,6 +309,91 @@ fn wait_until_due(app: &Window) {
 }
 
 #[test]
+fn unchanged_f5_keeps_the_baseline_and_relisting_rebinds_every_row() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        use std::fs;
+        let dir = crate::fixture::fresh_dir("sync")?;
+        let primary = dir.join("primary");
+        let public = dir.join("public");
+        fs::create_dir(&primary).unwrap();
+        fs::create_dir(&public).unwrap();
+        let first = primary.join("first.txt");
+        let moved = primary.join("moved.txt");
+        fs::write(&first, b"first").unwrap();
+        fs::write(public.join("other.txt"), b"other").unwrap();
+        let app = Window::isolated_roots(&primary, &public, vec![])?;
+        let sweep = || -> AppResult<_> {
+            start_worker(&app)?;
+            wait_until_due(&app);
+            app.rescan(false)?;
+            let s = app.state.borrow();
+            let rows = s.refresh.baseline.get().unwrap().clone();
+            assert_eq!(rows.len(), s.items().len());
+            for (id, row) in rows.iter().enumerate() {
+                let bound = s.bind(id);
+                assert!(row.item == s.items()[id]);
+                assert_eq!(row.item.source, bound.source);
+                assert_eq!(row.version, bound.version);
+                assert_eq!(row.parsing, bound.source);
+                bound.validate()?;
+            }
+            Ok((s.generation(), rows))
+        };
+        let (generation, initial) = sweep()?;
+        assert_eq!(initial.len(), 2);
+        app.rescan(true)?;
+        let (same, reused) = sweep()?;
+        assert_eq!(generation, same);
+        assert!(Arc::ptr_eq(&initial, &reused));
+        fs::rename(&first, &moved).unwrap();
+        fs::write(&first, b"replacement").unwrap();
+        app.rescan(true)?;
+        assert!(app.state.borrow().refresh.baseline.get().is_none());
+        let (next, current) = sweep()?;
+        assert_eq!(next, generation.wrapping_add(1));
+        assert_eq!(current.len(), 3);
+        let old = initial.iter().find(|r| r.item.source == first).unwrap();
+        let moved = current.iter().find(|r| r.item.source == moved).unwrap();
+        let new = current.iter().find(|r| r.item.source == first).unwrap();
+        assert!(old.version.unwrap().same_file(&moved.version.unwrap()));
+        assert!(!old.version.unwrap().same_file(&new.version.unwrap()));
+        Ok(())
+    })
+}
+
+#[test]
+fn install_rechecks_revision_and_generation_after_reentry() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        use std::fs;
+        let dir = crate::fixture::fresh_dir("sync")?;
+        let primary = dir.join("primary");
+        let public = dir.join("public");
+        fs::create_dir(&primary).unwrap();
+        fs::create_dir(&public).unwrap();
+        let app = Window::isolated_roots(&primary, &public, vec![])?;
+        let before = app.state.borrow().generation();
+        fs::write(primary.join("added.txt"), b"added").unwrap();
+        let (read, ticket) = forced_read(&app);
+        app.invalidate_operation();
+        app.install_read(read, ticket, None)?;
+        {
+            let s = app.state.borrow();
+            assert_eq!(s.generation(), before);
+            assert!(s.items().is_empty() && s.rescan_pending());
+        }
+        let (read, ticket) = forced_read(&app);
+        fs::write(public.join("later.txt"), b"later").unwrap();
+        app.rescan(true)?;
+        app.install_read(read, ticket, None)?;
+        let s = app.state.borrow();
+        assert_eq!(s.generation(), before.wrapping_add(1));
+        assert_eq!(s.items().len(), 2);
+        assert!(s.rescan_pending());
+        Ok(())
+    })
+}
+
+#[test]
 fn notifications_during_every_read_allow_progress_and_queue_the_next_read() -> AppResult<()> {
     crate::check::menus::process::private_test(|| {
         use std::fs;
@@ -326,17 +417,28 @@ fn notifications_during_every_read_allow_progress_and_queue_the_next_read() -> A
             app.state.borrow_mut().schedule();
             app.rescan(false)?;
             let s = app.state.borrow();
-            assert!(s.items.iter().any(|item| item.source == added));
-            let index = s.items.iter().position(|item| item.source == busy).unwrap();
-            assert_eq!(s.stamps[index], Some(version));
+            assert!(s.items().iter().any(|item| item.source == added));
+            let index = s
+                .items()
+                .iter()
+                .position(|item| item.source == busy)
+                .unwrap();
+            assert_eq!(s.listing().version(index), Some(version));
             assert!(s.refresh.policy.queued());
         }
         start_worker(&app)?;
         wait_until_due(&app);
         app.rescan(false)?;
         let s = app.state.borrow();
-        let index = s.items.iter().position(|item| item.source == busy).unwrap();
-        assert_eq!(s.stamps[index], snapshot::stamp(busy.as_os_str()));
+        let index = s
+            .items()
+            .iter()
+            .position(|item| item.source == busy)
+            .unwrap();
+        assert_eq!(
+            s.listing().version(index),
+            snapshot::stamp(busy.as_os_str())
+        );
         assert!(!s.rescan_pending());
         Ok(())
     })
@@ -361,12 +463,12 @@ fn f5_supersedes_a_completed_automatic_read_waiting_for_the_ui() -> AppResult<()
         wait_until_due(&app);
         fs::rename(second, &latest).unwrap();
         app.rescan(true)?;
-        let generation = app.state.borrow().generation;
+        let generation = app.state.borrow().generation();
         app.rescan(false)?;
         let s = app.state.borrow();
-        assert_eq!(s.generation, generation);
-        assert_eq!(s.items.len(), 1);
-        assert_eq!(s.items[0].source, latest.as_os_str());
+        assert_eq!(s.generation(), generation);
+        assert_eq!(s.items().len(), 1);
+        assert_eq!(s.items()[0].source, latest.as_os_str());
         assert!(s.refresh.pending.is_none());
         assert!(s.refresh.retired.is_empty());
         Ok(())
@@ -393,7 +495,7 @@ fn worker_errors_surface_only_while_the_read_is_current() -> AppResult<()> {
             Ok(())
         };
         fail_worker()?;
-        assert_eq!(app.rescan(false).unwrap_err(), "worker failed");
+        assert_eq!(app.rescan(false).unwrap_err().message(), "worker failed");
         fail_worker()?;
         app.rescan(true)?;
         assert!(!app.state.borrow().rescan_pending());
@@ -440,7 +542,10 @@ fn stalled_reads_after_f5_allow_one_replacement_and_are_owned_until_close() -> A
         app.rescan(false)?;
         wait_until_due(&app);
         app.rescan(false)?;
-        assert_eq!(state.borrow().stamps[0], snapshot::stamp(file.as_os_str()));
+        assert_eq!(
+            state.borrow().listing().version(0),
+            snapshot::stamp(file.as_os_str())
+        );
 
         // A second stuck call cannot create an unbounded chain of readers.
         let second = stall()?;
@@ -453,7 +558,10 @@ fn stalled_reads_after_f5_allow_one_replacement_and_are_owned_until_close() -> A
         app.rescan(false)?;
         wait_until_due(&app);
         app.rescan(false)?;
-        assert_eq!(state.borrow().stamps[0], snapshot::stamp(file.as_os_str()));
+        assert_eq!(
+            state.borrow().listing().version(0),
+            snapshot::stamp(file.as_os_str())
+        );
         start_worker(&app)?;
         second.send(()).unwrap();
         drop(app);

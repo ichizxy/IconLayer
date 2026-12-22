@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     AppResult,
+    failure::HostResult,
     menu::shortcuts,
     model::{Mods, Point, Rect},
     screens::{Layout, Monitor},
@@ -181,7 +182,7 @@ impl<'a> Session<'a> {
         i: usize,
         keyboard: bool,
         valid: &dyn Fn() -> bool,
-    ) -> AppResult<Flow> {
+    ) -> HostResult<Flow> {
         self.hover = None;
         if self.stack.len() > level + 1 && self.stack[level].panel.layout.selected == Some(i) {
             return Ok(Continue(()));
@@ -274,7 +275,7 @@ impl<'a> Session<'a> {
         i: usize,
         keyboard: bool,
         valid: &dyn Fn() -> bool,
-    ) -> AppResult<Flow> {
+    ) -> HostResult<Flow> {
         let Some(row) = self.stack[level].panel.rows.get(i).filter(|r| r.enabled()) else {
             return Ok(Continue(()));
         };
@@ -296,7 +297,7 @@ impl<'a> Session<'a> {
         self.keyboard_at = Some(Point { x: at.x, y: at.y });
     }
 
-    fn key(&mut self, msg: &MSG, valid: &dyn Fn() -> bool) -> AppResult<Flow> {
+    fn key(&mut self, msg: &MSG, valid: &dyn Fn() -> bool) -> HostResult<Flow> {
         self.keyboard_input(msg.pt);
         let level = self.stack.len() - 1;
         let panel = &self.stack[level].panel;
@@ -407,7 +408,7 @@ impl<'a> Session<'a> {
         Ok(Continue(()))
     }
 
-    fn mnemonic(&mut self, ch: char, valid: &dyn Fn() -> bool) -> AppResult<Flow> {
+    fn mnemonic(&mut self, ch: char, valid: &dyn Fn() -> bool) -> HostResult<Flow> {
         let level = self.stack.len() - 1;
         let p = &self.stack[level].panel;
         let matches: Vec<_> = p
@@ -464,7 +465,7 @@ impl<'a> Session<'a> {
         popup.redraw(&self.skin, false)
     }
 
-    fn timer(&mut self, valid: &dyn Fn() -> bool) -> AppResult<Flow> {
+    fn timer(&mut self, valid: &dyn Fn() -> bool) -> HostResult<Flow> {
         if let Some((time, task)) = self.hover
             && Instant::now() >= time
         {
@@ -501,7 +502,7 @@ impl<'a> Session<'a> {
         p
     }
 
-    fn mouse(&mut self, level: usize, msg: &MSG, valid: &dyn Fn() -> bool) -> AppResult<Flow> {
+    fn mouse(&mut self, level: usize, msg: &MSG, valid: &dyn Fn() -> bool) -> HostResult<Flow> {
         let p = self.mouse_point(level, msg);
         // USER32 can re-hit-test stationary pixels on window changes.
         // Compare in screen coordinates across the entire popup stack, not
@@ -638,7 +639,7 @@ impl<'a> Session<'a> {
 
     // Return the message actually handled so the isolated driver can await
     // each posted input without sleeping, using exactly this production pump.
-    pub fn step(&mut self, valid: &dyn Fn() -> bool) -> AppResult<(Option<MSG>, Flow)> {
+    pub fn step(&mut self, valid: &dyn Fn() -> bool) -> HostResult<(Option<MSG>, Flow)> {
         if self.checked.elapsed() >= Duration::from_millis(100) {
             self.checked = Instant::now();
             if !valid() {
@@ -662,7 +663,7 @@ impl<'a> Session<'a> {
             let result =
                 unsafe { MsgWaitForMultipleObjectsEx(None, 25, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
             if result == WAIT_FAILED {
-                return Err(error(windows::core::Error::from_thread()));
+                return Err(error(windows::core::Error::from_thread()).into());
             }
             return Ok((None, Continue(())));
         }

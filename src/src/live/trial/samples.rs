@@ -72,7 +72,7 @@ pub(super) struct Samples {
 
 impl Samples {
     pub(super) fn bind(nonce: &str, create: bool) -> AppResult<Self> {
-        let base = if check::isolated() {
+        let base = if crate::session::isolated() {
             fixture::target()?
         } else {
             fixture::project_target()?

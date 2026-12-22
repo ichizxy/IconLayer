@@ -431,7 +431,7 @@ fn popup(hwnd: HWND, pt: POINT, labels: &[PCWSTR]) -> Option<usize> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         let selected = if !labels.is_empty()
-            && (!crate::check::isolated() || crate::check::operations::cancel_right(hwnd))
+            && (!crate::session::isolated() || crate::check::operations::cancel_right(hwnd))
             && labels
                 .iter()
                 .enumerate()

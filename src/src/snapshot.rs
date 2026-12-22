@@ -2,8 +2,10 @@
 //! No live directory is ever queried for an isolated window.
 #[cfg(test)]
 mod layout_tests;
+mod listing;
 mod source;
 use crate::{AppResult, Item, fixture, model::reconcile, shell};
+pub(crate) use listing::Listing;
 pub use source::{Entry, Source, Visibility};
 use std::{
     ffi::{OsStr, OsString},
@@ -188,7 +190,7 @@ impl Bound {
 
     // Refuse to follow a replacement root, and deny renaming the root
     // between identity validation and subsequent relative file operations.
-    pub fn lock_directory(&self) -> AppResult<fs::File> {
+    pub fn lock_directory(&self) -> crate::failure::HostResult<fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
         if !self.valid()
             || !Path::new(&self.source).is_absolute()
@@ -214,7 +216,7 @@ impl Bound {
 
     /// Derive a child only from a trusted, still-current directory.
     /// A folder paste keeps the desktop locator *and* the target folder.
-    pub fn child(&self, path: &Path) -> AppResult<Self> {
+    pub fn child(&self, path: &Path) -> crate::failure::HostResult<Self> {
         if !path.is_absolute()
             || path.parent() != Some(Path::new(&self.source))
             || path.file_name().is_none()
@@ -230,7 +232,7 @@ impl Bound {
         Ok(child)
     }
 
-    pub fn parent_directory(&self) -> AppResult<Self> {
+    pub fn parent_directory(&self) -> crate::failure::HostResult<Self> {
         let path = Path::new(&self.source);
         if !path.is_absolute() || self.locator.is_some() {
             return Err("没有可操作的上级目录".into());
@@ -283,11 +285,13 @@ impl Bound {
             && current(&self.source, self.version)
     }
 
-    pub fn validate(&self) -> AppResult<()> {
+    pub fn validate(&self) -> crate::failure::HostResult<()> {
         if self.valid() {
             Ok(())
         } else {
-            Err("项目已改变或不可访问，请重新选择".into())
+            Err(crate::failure::HostError::StaleItem(
+                "项目已改变或不可访问，请重新选择",
+            ))
         }
     }
 }
@@ -352,7 +356,7 @@ pub fn stamp(name: &OsStr) -> Option<Stamp> {
 
 /// Exact paths first; file IDs then follow a rename without confusing two
 /// hard links, or assigning the same cell to multiple new objects.
-pub fn mapping(
+fn mapping(
     old: &[Item],
     before: &[Option<Stamp>],
     items: &[Item],
@@ -361,7 +365,7 @@ pub fn mapping(
     mapping_with_retained(old, before, items, now, |_| false)
 }
 
-pub(crate) fn mapping_with_retained(
+fn mapping_with_retained(
     old: &[Item],
     before: &[Option<Stamp>],
     items: &[Item],
@@ -399,55 +403,6 @@ fn observation<'a>(
         None => Observation::Unresolved,
     };
     (&item.source, observation)
-}
-
-impl Source {
-    /// Only a display transition. History observes the original read, and
-    /// bindings are always rebuilt from this source, including blocked rows.
-    pub(crate) fn transition(
-        &self,
-        origin_changed: bool,
-        items: &[Item],
-        stamps: &[Option<Stamp>],
-        parsing: &[OsString],
-        mut rows: Vec<Entry>,
-    ) -> Option<(Vec<Entry>, reconcile::Plan)> {
-        let previous = reconcile::Previous::new(identities(items, stamps));
-        let incomplete = self.incomplete();
-        let disconnected = |name: &OsStr| incomplete && self.disconnected(name);
-        previous.merge(
-            &mut rows,
-            |row| row.item.source.as_os_str(),
-            incomplete,
-            disconnected,
-            |id| Entry {
-                item: items[id].clone(),
-                version: stamps[id],
-                parsing: parsing[id].clone(),
-            },
-            |rows| self.unique(rows),
-        );
-        if !origin_changed
-            && rows.len() == items.len()
-            && rows.iter().enumerate().all(|(id, row)| {
-                row.item == items[id] && row.version == stamps[id] && row.parsing == parsing[id]
-            })
-        {
-            return None;
-        }
-        let current = rows
-            .iter()
-            .map(|row| observation(&row.item, &row.version, disconnected));
-        let plan = previous.plan(
-            current,
-            origin_changed,
-            |old, id| {
-                Path::new(&items[old].source).parent() == Path::new(&rows[id].item.source).parent()
-            },
-            |old, id| parsing[old] == rows[id].parsing,
-        );
-        Some((rows, plan))
-    }
 }
 
 pub const CHANGED: u32 = WM_APP + 31;
@@ -573,7 +528,7 @@ mod tests {
 
     #[test]
     fn transition_rebinds_offline_rows_even_if_the_display_is_unchanged() -> AppResult<()> {
-        crate::check::isolate();
+        crate::session::isolate();
         let path = fixture::fresh_dir("sync")?.join("one.txt");
         fs::write(&path, b"one").unwrap();
         let items = [Item {
@@ -583,10 +538,9 @@ mod tests {
         let offline = Source::layout_fixture(&items, Some(0))?;
         let mut online = offline.clone();
         let fresh = online.read().pop().unwrap();
-        let stamps = [fresh.version];
-        let parsing = [fresh.parsing.clone()];
+        let listing = Listing::collect([fresh.clone()]);
         let transition = |source: &Source, old: &Source, rows| {
-            source.transition(source.origin_changed(old), &items, &stamps, &parsing, rows)
+            source.transition(source.origin_changed(old), &listing, rows)
         };
         assert!(transition(&online, &online, vec![fresh.clone()]).is_none());
 
@@ -597,16 +551,17 @@ mod tests {
         let (rows, plan) = transition(&offline, &online, vec![failed]).unwrap();
         assert_eq!(plan.layout(), [Some(0)]);
         assert_eq!(plan.images(), [Some(0)]);
-        assert_eq!(rows[0].item.name, fresh.item.name);
-        assert_eq!(rows[0].version, fresh.version);
-        assert_eq!(rows[0].parsing, fresh.parsing);
-        let retained = offline.bind(&rows[0].item, rows[0].version);
+        let row = rows.entry(0);
+        assert_eq!(row.item.name, fresh.item.name);
+        assert_eq!(row.version, fresh.version);
+        assert_eq!(row.parsing, fresh.parsing);
+        let retained = rows.bind(&offline, 0);
         assert!(!retained.valid());
         assert!(transition(&offline, &offline, vec![]).is_none());
 
         let (rows, plan) = transition(&online, &offline, vec![fresh.clone()]).unwrap();
         assert_eq!(plan.layout(), [Some(0)]);
-        let rebound = online.bind(&rows[0].item, rows[0].version);
+        let rebound = rows.bind(&online, 0);
         rebound.validate()?;
         assert!(!rebound.keeps_image_of(&retained));
         let mut renamed = fresh;

@@ -3,15 +3,19 @@
 param([ValidateSet('exe','portable','clean','menu')] [string] $Mode = 'exe')
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath("$PSScriptRoot\..\..")
-$build = "$root\target\desktop-app"
+$target = "$root\target"
+$build = "$target\desktop-app"
 $dist = "$root\dist"
 
 if ($Mode -eq 'menu') {
-    Write-Host "IconLayer`n`n  1. 单 EXE`n  2. 便携文件夹`n  3. 清理构建缓存`n  0. 退出"
+    Write-Host "IconLayer`n`n  1. 单 EXE`n  2. 便携文件夹`n  3. 清空 target 和 src\target`n  0. 退出"
     switch (Read-Host '请选择') {
         '1' { $Mode = 'exe' }
         '2' { $Mode = 'portable' }
-        '3' { $Mode = 'clean' }
+        '3' {
+            if ((Read-Host '将删除构建缓存、测试记录和导出文件，保留 dist。继续？[y/N]') -ne 'y') { return }
+            $Mode = 'clean'
+        }
         '0' { return }
         default { throw '请输入 0、1、2 或 3。' }
     }
@@ -24,27 +28,65 @@ function Ensure-Directory([string] $Path) {
     }
 }
 
-# Only disposable check runs from this builder. Never recurse through a link.
+# Check both trees before deleting either. Never follow directory junctions.
+function Assert-DisposableTree([IO.DirectoryInfo] $RootDir) {
+    $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $pending.Push($RootDir)
+    while ($pending.Count) {
+        $dir = $pending.Pop()
+        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "不清理链接目录：$($dir.FullName)"
+        }
+        foreach ($item in $dir.EnumerateFileSystemInfos()) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "保留含链接的目录：$($item.FullName)"
+            }
+            if ($item -is [IO.DirectoryInfo]) {
+                $pending.Push($item)
+            } elseif ($item.Name -eq '.cargo-lock') {
+                try { [IO.File]::Open($item.FullName, 'Open', 'Read', 'None').Dispose() }
+                catch { throw "构建目录正在使用：$($dir.FullName)" }
+            }
+        }
+    }
+}
+
+function Clear-Targets {
+    $paths = @($target, "$root\src\target")
+    if ([IO.File]::GetAttributes("$root\src") -band [IO.FileAttributes]::ReparsePoint) {
+        throw '不清理链接目录 src。'
+    }
+    $remove = [Collections.Generic.List[string]]::new()
+    foreach ($path in $paths) {
+        if (!(Test-Path -LiteralPath $path)) { continue }
+        $dir = Get-Item -LiteralPath $path -Force
+        if (!$dir.PSIsContainer -or $dir.FullName -ne $path) { throw "不是预期的构建目录：$path" }
+        Assert-DisposableTree $dir
+        $remove.Add($dir.FullName)
+    }
+    if ($remove.Count) {
+        foreach ($process in Get-Process) {
+            $exe = $process.Path
+            foreach ($path in $remove) {
+                if ($exe -and $exe.StartsWith("$path\", [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "请先退出：$exe"
+                }
+            }
+        }
+    }
+    foreach ($path in $remove) {
+        Remove-Item -LiteralPath $path -Recurse -Force
+    }
+    [pscustomobject]@{ removed = $remove.Count; targets = $paths } | ConvertTo-Json -Compress
+}
+
 function Remove-CheckRun([string] $Path) {
     $full = [IO.Path]::GetFullPath($Path)
     if ([IO.Path]::GetDirectoryName($full) -ne $build -or
-        [IO.Path]::GetFileName($full) -notmatch $runPattern) {
+        [IO.Path]::GetFileName($full) -notmatch '^verify-[0-9a-f]{32}$') {
         throw "非构建检查目录：$full"
     }
-    $pending = [Collections.Generic.Stack[string]]::new()
-    $pending.Push($full)
-    while ($pending.Count) {
-        $dir = $pending.Pop()
-        if ([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) {
-            throw "保留含链接的目录：$dir"
-        }
-        foreach ($item in Get-ChildItem -Force -LiteralPath $dir) {
-            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                throw "保留含链接的目录：$dir"
-            }
-            if ($item.PSIsContainer) { $pending.Push($item.FullName) }
-        }
-    }
+    Assert-DisposableTree $full
     Remove-Item -LiteralPath $full -Recurse -Force
 }
 
@@ -59,33 +101,18 @@ function Test-Available([string] $Path) {
     } catch { return $false }
 }
 
-$runPattern = '^verify-[0-9a-f]{32}$'
-Ensure-Directory "$root\target"
-Ensure-Directory $build
-Ensure-Directory $dist
-$lock = [IO.File]::Open("$build\.build.lock", 'OpenOrCreate', 'ReadWrite', 'None')
+# A lock inside target would prevent clean from removing the directory.
+$lock = [IO.FileStream]::new("$root\.iconlayer-build.lock", [IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
 $run = $null
 try {
     if ($Mode -eq 'clean') {
-        Ensure-Directory "$build\release"
-        & cargo clean --release --manifest-path "$root\src\Cargo.toml" --target-dir $build
-        if ($LASTEXITCODE) { throw "清理失败：$LASTEXITCODE" }
-        # Pre-existing verification workspaces have an explicit fixture stamp.
-        foreach ($dir in Get-ChildItem -LiteralPath $build -Directory) {
-            if ($dir.Name -notmatch $runPattern -or
-                ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
-            $target = Join-Path $dir.FullName 'target'
-            $stamp = Join-Path $target '.icon-layer-test'
-            if ([IO.Directory]::Exists($target) -and
-                !([IO.File]::GetAttributes($target) -band [IO.FileAttributes]::ReparsePoint) -and
-                [IO.File]::Exists($stamp) -and
-                !([IO.File]::GetAttributes($stamp) -band [IO.FileAttributes]::ReparsePoint) -and
-                [IO.File]::ReadAllText($stamp) -ceq 'IconLayer test 1') {
-                Remove-CheckRun $dir.FullName
-            }
-        }
+        Clear-Targets
         return
     }
+    Ensure-Directory $target
+    Ensure-Directory $build
+    Ensure-Directory $dist
     $folder = $dist
     $feature = 'desktop'
     $storage = 'profile'
@@ -96,8 +123,13 @@ try {
     }
     $dest = "$folder\IconLayer.exe"
     if (!(Test-Available $dest)) { throw "无法替换 $dest，请先从托盘退出并恢复桌面。" }
-    & cargo rustc --locked --release --manifest-path "$root\src\Cargo.toml" --target-dir $build --features $feature --bin icon-layer -- -C target-feature=+crt-static
-    if ($LASTEXITCODE) { throw "Desktop build failed: $LASTEXITCODE" }
+    # Share Cargo intermediates without replacing the console preview with a GUI build.
+    $previousBuildDir = $env:CARGO_BUILD_BUILD_DIR
+    try {
+        $env:CARGO_BUILD_BUILD_DIR = $target
+        & cargo rustc --locked --release --manifest-path "$root\src\Cargo.toml" --target-dir $build --features $feature --bin icon-layer -- -C target-feature=+crt-static
+        if ($LASTEXITCODE) { throw "Desktop build failed: $LASTEXITCODE" }
+    } finally { $env:CARGO_BUILD_BUILD_DIR = $previousBuildDir }
     $source = "$build\release\icon-layer.exe"
     $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($source)
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($source))

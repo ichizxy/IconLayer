@@ -3,7 +3,8 @@
 use super::*;
 use crate::{
     AppResult,
-    storage::{FixedFile, Slot, personal},
+    session::personal,
+    storage::{FixedFile, Slot},
 };
 #[cfg(test)]
 use std::path::Path;
@@ -35,7 +36,7 @@ impl Store {
 
     #[cfg(test)]
     pub(crate) fn isolated(root: &Path) -> AppResult<Self> {
-        if !crate::check::isolated()
+        if !crate::session::isolated()
             || root.file_name().is_none()
             || root.parent() != Some(crate::fixture::target()?.as_path())
         {

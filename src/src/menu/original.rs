@@ -35,8 +35,8 @@ impl Native {
         rename: bool,
         current: Option<crate::model::View>,
         report: &mut Report,
-        validate: &dyn Fn() -> AppResult<()>,
-    ) -> AppResult<Self> {
+        validate: &dyn Fn() -> HostResult<()>,
+    ) -> HostResult<Self> {
         report.stage = "query";
         report.fallback = false;
         report.source_reason = "none";
@@ -45,7 +45,7 @@ impl Native {
             let names: Vec<_> = req.items.iter().map(|i| i.source.clone()).collect();
             let context = shell::context(&names, None, req.owner)?;
             validate()?;
-            return Self::query_with_rename(req, context, rename);
+            return Self::query_with_rename(req, context, rename).map_err(Into::into);
         }
         report.source = "desktop_background";
         let explorer = shell::desktop_view().and_then(|view| {
@@ -97,7 +97,7 @@ impl Native {
         report.source = "folder_background";
         let context = shell::desktop_folder_menu(req.owner)?;
         validate()?;
-        Self::query(req, context)
+        Self::query(req, context).map_err(Into::into)
     }
 
     pub(super) fn verify_desktop(&self) -> AppResult<()> {
@@ -111,9 +111,9 @@ impl Native {
         &self,
         req: &Request<'_>,
         submenu: Option<desktop_submenu::Submenu>,
-        validate: &dyn Fn() -> AppResult<()>,
+        validate: &dyn Fn() -> HostResult<()>,
         report: &mut Report,
-    ) -> AppResult<Option<Pick>> {
+    ) -> HostResult<Option<Pick>> {
         report.flags = self.flags;
         report.stage = "track";
         let route = Rc::new(Routing {
@@ -145,16 +145,22 @@ impl Native {
     }
 }
 
+/// The same dialog owner, file service and view must survive selection
+/// through dispatch, including an explicit switch to the system menu.
+pub(super) struct CommandHost<'a> {
+    pub dialog_owner: HWND,
+    pub operations: &'a Operations,
+    pub arrangement: &'a Arrangement,
+}
+
 impl Request<'_> {
     pub(super) fn original(
         &self,
-        dialog_owner: HWND,
-        operations: &Operations,
-        arrangement: &Arrangement,
-        validate: &dyn Fn() -> AppResult<()>,
-        execute: impl FnOnce(Action, &Bound) -> AppResult<()>,
+        host: CommandHost<'_>,
+        validate: &dyn Fn() -> HostResult<()>,
+        execute: impl FnOnce(Action, &Bound) -> HostResult<()>,
         report: &mut Report,
-    ) -> AppResult<()> {
+    ) -> HostResult<()> {
         let focus = unsafe { GetFocus() };
         let validate = || {
             validate()?;
@@ -166,60 +172,54 @@ impl Request<'_> {
         report.original = true;
         // organize records the setting snapshot; original records the actual route.
         report.provider = "system_classic";
-        let rename =
-            self.items.len() == 1 && operations.available(Command::Rename, self.items, self.dir);
-        let native =
-            Native::query_original(self, rename, Some(arrangement.current), report, &validate)?;
-        self.run_original(
-            native,
-            dialog_owner,
-            operations,
-            arrangement,
-            &validate,
-            execute,
+        let rename = self.items.len() == 1
+            && host
+                .operations
+                .available(Command::Rename, self.items, self.dir);
+        let native = Native::query_original(
+            self,
+            rename,
+            Some(host.arrangement.current),
             report,
-        )
+            &validate,
+        )?;
+        self.run_original(native, host, &validate, execute, report)
     }
 
     pub(super) fn run_original(
         &self,
         mut native: Native,
-        dialog_owner: HWND,
-        operations: &Operations,
-        arrangement: &Arrangement,
-        validate: &dyn Fn() -> AppResult<()>,
-        execute: impl FnOnce(Action, &Bound) -> AppResult<()>,
+        host: CommandHost<'_>,
+        validate: &dyn Fn() -> HostResult<()>,
+        execute: impl FnOnce(Action, &Bound) -> HostResult<()>,
         report: &mut Report,
-    ) -> AppResult<()> {
+    ) -> HostResult<()> {
         // Outside Explorer the Shell can mark "empty" disabled for a full bin.
         // Keep the original menu and replace only its verified empty slot.
-        files::prepare_bin(&mut native, self, operations, shell::recycle::occupied)?;
-        let submenu =
-            desktop_submenu::Submenu::attach_if_enabled(native.popup.0, self, operations.live())?;
+        files::prepare_bin(&mut native, self, host.operations, shell::recycle::occupied)?;
+        let submenu = desktop_submenu::Submenu::attach_if_enabled(
+            native.popup.0,
+            self,
+            host.operations.live(),
+        )?;
         let pick = native.track_original(self, submenu, validate, report)?;
-        self.finish_session(
-            native,
-            pick,
-            dialog_owner,
-            operations,
-            arrangement,
-            validate,
-            execute,
-            report,
-        )
+        self.finish_session(native, pick, host, validate, execute, report)
     }
 
     pub(super) fn finish_session(
         &self,
         native: Native,
         pick: Option<Pick>,
-        dialog_owner: HWND,
-        operations: &Operations,
-        arrangement: &Arrangement,
-        validate: &dyn Fn() -> AppResult<()>,
-        execute: impl FnOnce(Action, &Bound) -> AppResult<()>,
+        host: CommandHost<'_>,
+        validate: &dyn Fn() -> HostResult<()>,
+        execute: impl FnOnce(Action, &Bound) -> HostResult<()>,
         report: &mut Report,
-    ) -> AppResult<()> {
+    ) -> HostResult<()> {
+        let CommandHost {
+            dialog_owner,
+            operations,
+            arrangement,
+        } = host;
         let selected = match pick {
             None => return Ok(()),
             Some(Pick::Shell(selected)) => selected,
@@ -228,10 +228,11 @@ impl Request<'_> {
                 validate()?;
                 return launch::dispatch(
                     report,
-                    self.layer && operations.live() && !crate::check::isolated(),
+                    self.layer && operations.live() && !crate::session::isolated(),
                     action,
                     |target| target.start(dialog_owner),
-                );
+                )
+                .map_err(Into::into);
             }
             Some(Pick::Host(Choice::EmptyBin)) => {
                 report.command = Choice::EmptyBin.tag();
@@ -254,7 +255,9 @@ impl Request<'_> {
                         Err("收纳命令已不可用".into())
                     }
                     Choice::Application(action) => execute(action, self.dir),
-                    Choice::ExitDesktop => desktop_submenu::exit(self, operations.live()),
+                    Choice::ExitDesktop => {
+                        desktop_submenu::exit(self, operations.live()).map_err(Into::into)
+                    }
                     _ => Err("无效的桌面命令".into()),
                 };
             }

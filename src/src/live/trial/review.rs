@@ -210,7 +210,8 @@ pub(super) fn prepare(
     state: &mut window::State,
 ) -> AppResult<Witness> {
     let frames = state.desktop.frames();
-    load_icons(parent, &mut state.images, &frames, state.items.len())?;
+    let count = state.items().len();
+    load_icons(parent, &mut state.images, &frames, count)?;
     desktop_matches(false)?;
     let pair = Witness::review(&state.desktop, &frames, |p| {
         view_hit(host.view, host.native, p)

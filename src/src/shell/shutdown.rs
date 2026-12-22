@@ -3,12 +3,27 @@
 use crate::AppResult;
 use std::{
     os::windows::io::AsRawHandle,
+    sync::OnceLock,
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 use windows::Win32::{Foundation::HANDLE, System::Com::CoWaitForMultipleHandles};
 
 const EXIT_GRACE: Duration = Duration::from_secs(3);
+
+// One CLI suite per process. Both the owner and its image STA emit stages.
+static TRACE_AREA: OnceLock<&'static str> = OnceLock::new();
+
+pub(crate) fn trace(area: &'static str) {
+    let _ = TRACE_AREA.set(area);
+}
+
+pub(crate) fn stage(stage: &str) {
+    if let Some(key) = TRACE_AREA.get() {
+        println!(r#"{{"{key}":"teardown","stage":"{stage}"}}"#);
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+}
 
 fn remaining_ms(elapsed: Duration) -> u32 {
     EXIT_GRACE.saturating_sub(elapsed).as_millis() as u32

@@ -74,7 +74,14 @@ pub(super) fn select(
                 .map_err(|_| "original_receipt".into());
         }
         return probe::grouped::drive_with_capture(req.owner, &[pos], None, false, false, || {
-            shell.track_original(req, None, &|| validate(req), &mut Report::default())
+            shell
+                .track_original(
+                    req,
+                    None,
+                    &|| validate(req).map_err(Into::into),
+                    &mut Report::default(),
+                )
+                .map_err(String::from)
         })
         .map_err(|_| "original_track")?
         .ok_or_else(|| "original_cancelled".into());

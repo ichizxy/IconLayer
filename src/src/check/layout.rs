@@ -132,7 +132,7 @@ fn validate(p: &Probe) -> AppResult<()> {
     let frames = state.desktop.frames();
     let ids: BTreeSet<_> = frames.iter().map(|f| f.id).collect();
     if state.desktop.view().visible {
-        verify!(state.items.len() == 4 && ids.len() == 4 && frames.len() == 4);
+        verify!(state.items().len() == 4 && ids.len() == 4 && frames.len() == 4);
         for f in &frames {
             verify!(!f.ghost && state.desktop.hit(center(f.icon)) == Some(f.id));
             for other in &frames {
@@ -340,7 +340,7 @@ fn write(p: &Probe, dir: &Path, store: &Path) -> AppResult<()> {
             .window
             .state
             .borrow()
-            .items
+            .items()
             .iter()
             .position(|v| v.source == path.as_os_str())
             .ok_or("布局样本缺失")?;
@@ -452,7 +452,7 @@ fn positions(p: &Probe) -> AppResult<()> {
         // Fixture order was deliberately reversed for the relaunch.
         let prior = 3 - id;
         let name = if prior == 0 { RENAMED } else { NAMES[prior] };
-        verify!(Path::new(&s.items[id].source).file_name() == Some(name.as_ref()));
+        verify!(Path::new(&s.items()[id].source).file_name() == Some(name.as_ref()));
         let actual = center(p.frame(id).icon);
         verify!((actual == HOME[prior]) == (prior != 2));
         verify!((actual.x < 0) == (prior == 0));

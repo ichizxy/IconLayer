@@ -84,6 +84,7 @@ fn owned_capture_animation_storage_and_conflict() -> AppResult<()> {
         for cancel in [WM_CANCELMODE, WM_KILLFOCUS, WM_CAPTURECHANGED, WM_KEYDOWN] {
             down(grip);
             assert!(app.state.borrow().desktop.board.capturing());
+            assert_eq!(unsafe { GetFocus() }, hwnd);
             send(hwnd, WM_MOUSEMOVE, 1, to);
             assert!(app.state.borrow().desktop.marquee().is_none());
             check::send_owned(
@@ -98,7 +99,7 @@ fn owned_capture_animation_storage_and_conflict() -> AppResult<()> {
             );
             up(to);
             let s = app.state.borrow();
-            assert!(!s.desktop.board.capturing() && s.press.is_none());
+            assert!(!s.desktop.board.capturing() && !s.mouse().held());
             assert_eq!(s.desktop.board.frames()[0].bounds, first.bounds);
             assert!(unsafe { GetCapture() }.is_invalid());
         }
@@ -148,7 +149,7 @@ fn owned_capture_animation_storage_and_conflict() -> AppResult<()> {
             let s = app.state.borrow();
             assert_eq!(*s.desktop.board.workspace(), before);
             assert_eq!(center(s.desktop.icon_frame(0).icon), from);
-            assert!(!s.desktop.dragging() && s.press.is_none());
+            assert!(!s.desktop.dragging() && !s.mouse().held());
         }
         assert_eq!(
             Store::isolated(&root)?.record(),
@@ -158,6 +159,102 @@ fn owned_capture_animation_storage_and_conflict() -> AppResult<()> {
             std::fs::read(std::path::Path::new(&sample.source)).unwrap(),
             b"paper"
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn shelf_create_dock_keeps_the_popup_binding_after_reselection() -> AppResult<()> {
+    shelf_reselection(false)
+}
+
+#[test]
+fn shelf_collect_keeps_the_popup_binding_after_reselection() -> AppResult<()> {
+    shelf_reselection(true)
+}
+
+fn shelf_reselection(collect: bool) -> AppResult<()> {
+    check::menus::process::private_test(move || {
+        let root = fixture::fresh_dir("host-shelf-reselect")?;
+        let other = root.join("second.txt");
+        std::fs::write(&other, b"other").map_err(|e| e.to_string())?;
+        let items = vec![
+            item(&root)?,
+            Item {
+                name: "second.txt".into(),
+                source: other.into(),
+            },
+        ];
+        let app = Window::new(items, false)?;
+        let at = screen(app.hwnd, Point { x: 240, y: 96 })?;
+        app.state
+            .borrow_mut()
+            .install_test_shelf(&root, Workspace::default(), false)?;
+        if collect {
+            app.run_shelf_command(app.shelf_context(), Command::Create(Shape::Dock), &[], at)?;
+        }
+        let ctx = app.shelf_context();
+        let (dir, items) = {
+            let mut s = app.state.borrow_mut();
+            s.desktop.select_item(0);
+            let items = s.targets();
+            assert_eq!(items, [s.bind(0)]);
+            s.desktop.select_item(1);
+            assert_eq!(s.targets(), [s.bind(1)]);
+            (s.root(), items)
+        };
+        if collect {
+            let tab = app.state.borrow().desktop.board.workspace().panels[0].active;
+            app.run_shelf_command(ctx, Command::Collect(tab), &items, at)?;
+        } else {
+            let request = crate::command::Request::bind(
+                menu::Action::Shelf(ShelfAction::CreateDock),
+                &dir,
+                &items,
+                ctx.revision,
+            );
+            app.dispatch(request, Some((ctx, at)))?;
+        }
+        let s = app.state.borrow();
+        let board = &s.desktop.board;
+        let tab = board.workspace().panels[0].active;
+        assert_eq!(board.owner(0), Some(tab));
+        assert_eq!(board.owner(1), None);
+        Ok(())
+    })
+}
+
+#[test]
+fn shelf_rejects_a_namesake_without_losing_stale_item() -> AppResult<()> {
+    check::menus::process::private_test(|| {
+        let root = fixture::fresh_dir("host-shelf-stale")?;
+        let app = Window::new(vec![item(&root)?], false)?;
+        let at = screen(app.hwnd, Point { x: 240, y: 96 })?;
+        let (dir, items) = {
+            let mut s = app.state.borrow_mut();
+            s.install_test_shelf(&root, Workspace::default(), false)?;
+            s.desktop.select_item(0);
+            (s.root(), s.targets())
+        };
+        let ctx = app.shelf_context();
+        let create = |items: &[Bound]| {
+            let request = crate::command::Request::bind(
+                menu::Action::Shelf(ShelfAction::CreateDock),
+                &dir,
+                items,
+                ctx.revision,
+            );
+            app.dispatch(request, Some((ctx, at)))
+        };
+        assert!(create(&[items[0].clone(), items[0].clone()]).is_err());
+        std::fs::rename(root.join("paper.txt"), root.join("moved.txt"))
+            .map_err(|e| e.to_string())?;
+        item(&root)?;
+        let error = create(&items).unwrap_err();
+        assert!(matches!(error, HostError::StaleItem(_)), "{error:?}");
+        let s = app.state.borrow();
+        assert_eq!(s.revision, ctx.revision);
+        assert!(s.desktop.board.workspace().panels.is_empty());
         Ok(())
     })
 }
@@ -289,7 +386,11 @@ fn tab_history_follows_renamed_link_when_a_sibling_reuses_its_name() -> AppResul
         };
         let owner = |path: &std::path::Path| {
             let s = app.state.borrow();
-            let i = s.items.iter().position(|item| item.source == path).unwrap();
+            let i = s
+                .items()
+                .iter()
+                .position(|item| item.source == path)
+                .unwrap();
             s.desktop.board.owner(i)
         };
         let rename = |from, to| {
@@ -400,7 +501,7 @@ fn captured_moves_flush_starved_paint_at_latest_position() -> AppResult<()> {
         let pending = || unsafe { GetUpdateRect(hwnd, None, false) }.as_bool();
         let since = || {
             let s = app.state.borrow();
-            s.press.as_ref().unwrap().unpainted_move.get()
+            s.mouse().unpainted_move()
         };
         let first = app.state.borrow().canvas.layer_frame();
         send(hwnd, WM_MOUSEMOVE, 1, at(1));
@@ -409,13 +510,7 @@ fn captured_moves_flush_starved_paint_at_latest_position() -> AppResult<()> {
         assert!(pending() && since().is_some() && app.state.borrow().canvas.matches(first));
         // Age the first unpainted sample without pumping the queue or
         // relying on scheduler timing. Printing is not a visible upload.
-        app.state
-            .borrow()
-            .press
-            .as_ref()
-            .unwrap()
-            .unpainted_move
-            .set(Some(Instant::now() - Duration::from_secs(1)));
+        app.state.borrow().mouse().age_unpainted_move();
         let print = crate::pixels::Dib::new(128, 128)?;
         check::send_owned(hwnd, WM_PRINTCLIENT, print.dc.0 as usize, 0);
         assert!(pending());
@@ -725,7 +820,7 @@ fn container_context_routes_panel_and_stored_file_separately() -> AppResult<()> 
             let (panel, grip, icon, id) = {
                 let mut s = app.state.borrow_mut();
                 let index = |item: &Item| {
-                    s.items
+                    s.items()
                         .iter()
                         .position(|i| i.source == item.source)
                         .unwrap()
@@ -759,7 +854,8 @@ fn container_context_routes_panel_and_stored_file_separately() -> AppResult<()> 
                 send(app.hwnd, WM_RBUTTONDOWN, 2, point);
                 {
                     let s = app.state.borrow();
-                    assert_eq!(s.press.as_ref().unwrap().panel, owner);
+                    assert!(s.mouse().held());
+                    assert_eq!(s.mouse().panel(), owner);
                     if owner.is_none() {
                         assert_eq!(s.desktop.pressed(), Some(id));
                     }

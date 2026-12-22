@@ -176,7 +176,10 @@ fn silent_scopes_keep_errors_and_return_cancellation_to_the_popup() -> AppResult
                 app.perform_action(crate::command::Action::Refresh);
             })
             .unwrap();
-        assert_eq!(app.last_error.borrow().as_deref(), Some("read"));
+        assert_eq!(
+            app.last_error.borrow().as_ref().map(HostError::message),
+            Some("read")
+        );
         assert!(!pending() && !app.state.borrow().rescan_pending());
 
         let revision = app.state.borrow().revision;
@@ -195,7 +198,10 @@ fn silent_scopes_keep_errors_and_return_cancellation_to_the_popup() -> AppResult
             result
         });
         assert!(app.activity.ready() && app.state.borrow().rescan_pending());
-        assert_eq!(app.last_error.borrow().as_deref(), Some("cancel"));
+        assert_eq!(
+            app.last_error.borrow().as_ref().map(HostError::message),
+            Some("cancel")
+        );
         app.check_error()
     })
 }
@@ -483,7 +489,7 @@ fn tray_and_menu_apply_cancel_persist_and_exit_in_the_private_editor() -> AppRes
         std::fs::create_dir(preview.join("第二项")).map_err(|e| e.to_string())?;
         crate::check::send_owned(app.hwnd, WM_KEYDOWN, VK_F5.0 as usize, 1);
         app.check_error()?;
-        assert_eq!(app.state.borrow().items.len(), 2);
+        assert_eq!(app.state.borrow().items().len(), 2);
         assert_eq!(app.state.borrow().canvas.label_style, stored.label_style);
         let mut changed = app.state.borrow().layout.clone();
         changed.bounds.bottom += 1;

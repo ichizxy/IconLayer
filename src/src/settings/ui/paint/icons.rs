@@ -61,7 +61,7 @@ impl Canvas<'_> {
                 }
             }
             let art = crate::render::icon_style::crop(
-                &art,
+                art,
                 d.shape(),
                 d.crop(),
                 l.dpi as _,

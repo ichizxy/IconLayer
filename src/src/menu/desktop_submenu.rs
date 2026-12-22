@@ -33,7 +33,7 @@ pub(super) fn preference(req: &Request<'_>, live: bool) -> Option<bool> {
 }
 
 pub(super) fn enabled(req: &Request<'_>, live: bool) -> bool {
-    !crate::check::isolated() && preference(req, live) == Some(true)
+    !crate::session::isolated() && preference(req, live) == Some(true)
 }
 
 #[derive(Clone, Copy)]

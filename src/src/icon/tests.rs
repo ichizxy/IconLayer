@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 // Populate the real v2 file without 8192 fsyncs. Each synthetic lifecycle
 // differs in creation time, and reuses the same valid lossless image.
 pub(crate) fn fill_fixture(root: &Path, item: &Bound, count: usize) -> AppResult<()> {
-    if !crate::check::isolated() || !root.starts_with(crate::fixture::target()?) {
+    if !crate::session::isolated() || !root.starts_with(crate::fixture::target()?) {
         return Err("仅用于隔离样本".into());
     }
     let mut store = Store::open(root.to_owned())?;
@@ -25,7 +25,7 @@ pub(crate) fn fill_fixture(root: &Path, item: &Bound, count: usize) -> AppResult
 
 #[test]
 fn cleanup_keeps_ambiguous_aliases_defaults_hidden_files_and_both_bin_states() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("sync-icon-clean")?;
     let dir = root.join("desktop");
     let public = root.join("public");
@@ -103,7 +103,7 @@ fn unchanged_directory_stamp(dir: &Path, change: impl FnOnce()) {
 
 #[test]
 fn cleanup_rechecks_sources_and_store_before_one_atomic_write() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("sync-icon-stale")?;
     let dir = root.join("desktop");
     let public = root.join("public");
@@ -189,7 +189,7 @@ fn cleanup_rechecks_hidden_public_aliases_even_when_the_stamp_matches() -> AppRe
         core::HSTRING,
     };
 
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("sync-icon-alias")?;
     let dir = root.join("desktop");
     let public = root.join("public");
@@ -237,12 +237,14 @@ fn sample(color: u32) -> Change {
 
 fn create(path: &Path) -> AppResult<Bound> {
     fs::write(path, b"isolated desktop sample").map_err(|e| e.to_string())?;
-    Bound::directory(path.parent().unwrap())?.child(path)
+    Bound::directory(path.parent().unwrap())?
+        .child(path)
+        .map_err(Into::into)
 }
 
 #[test]
 fn object_identity_not_path_or_timestamp_owns_the_crop() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("icon-identity")?;
     let data = root.join("IconLayer/icons.bin");
     let old = root.join("before.lnk");
@@ -269,7 +271,7 @@ fn object_identity_not_path_or_timestamp_owns_the_crop() -> AppResult<()> {
 
 #[test]
 fn folder_alias_and_namespace_images_do_not_leak() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("icon-keys")?;
     let dir = Bound::directory(&root)?;
     let first = root.join("one.txt");
@@ -316,7 +318,7 @@ fn folder_alias_and_namespace_images_do_not_leak() -> AppResult<()> {
 
 #[test]
 fn stale_window_replaced_file_and_corrupt_collection_keep_previous_bytes() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("icon-conflict")?;
     let path = root.join("sample.txt");
     let sources = [create(&path)?];
@@ -432,7 +434,7 @@ fn hard_link_default_sibling_survives_move_rename_reedit_and_restore() -> AppRes
 
 #[test]
 fn renamed_hard_link_is_unique_only_after_matching_known_defaults() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = crate::fixture::fresh_dir("icon-alias-rename")?;
     let dir = Bound::directory(&root)?;
     let [a, b, c, d] = ["A", "B", "C", "D"].map(|name| root.join(name));

@@ -55,7 +55,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Live') {
         Write-Verbose ($log -join [Environment]::NewLine)
         $closed = $false
         switch -Regex ($log) {
-            'fixture=(target/sync-shelf-frames-\d+-\d+(-\d+)?)$' { $Csv = "$($Matches[1])/frames.csv" }
+            'fixture=(target/unit/sync-shelf-frames-\d+-\d+(-\d+)?)$' { $Csv = "$($Matches[1])/frames.csv" }
             '^design=(\w+)$' { $session.design = $Matches[1] }
             '^surface=\((\d+), (\d+)\), items=(\d+)$' {
                 $session.surface = "$($Matches[1])x$($Matches[2])"

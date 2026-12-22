@@ -535,9 +535,11 @@ fn session_projection_preserves_shell_commands_and_retires_collapsed_tokens() ->
                     req.finish_session(
                         shell,
                         Some(original::Pick::Shell(selected)),
-                        HWND_MESSAGE,
-                        &operations,
-                        &policy.view,
+                        crate::menu::original::CommandHost {
+                            dialog_owner: HWND_MESSAGE,
+                            operations: &operations,
+                            arrangement: &policy.view
+                        },
                         &|| Ok(()),
                         |_, _| panic!("unexpected app fallback"),
                         &mut report,

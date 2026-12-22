@@ -20,7 +20,7 @@ use windows::{
 
 // An in-root child can otherwise be redirected through a replacement of an
 // intermediate ancestor, even when the final directory itself is pinned.
-pub(super) fn guard_directory(dir: &Bound) -> AppResult<Vec<File>> {
+pub(super) fn guard_directory(dir: &Bound) -> crate::failure::HostResult<Vec<File>> {
     let path = Path::new(&dir.source);
     if !local_path(path) {
         return Err("拒绝不明确的目录".into());
@@ -38,7 +38,7 @@ pub(super) fn guard_directory(dir: &Bound) -> AppResult<Vec<File>> {
     Ok(locks)
 }
 
-pub(super) fn volume(item: &Bound) -> AppResult<u64> {
+pub(super) fn volume(item: &Bound) -> HostResult<u64> {
     let file = File::options()
         .access_mode(FILE_READ_ATTRIBUTES.0)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
@@ -97,7 +97,7 @@ pub(super) fn move_bound(
     rename_locked(&file, path, &|| {
         check()?;
         dir.validate()?;
-        src.validate()
+        src.validate().map_err(String::from)
     })?;
     drop(file);
     Ok(match dir.child(path) {

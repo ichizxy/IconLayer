@@ -160,7 +160,7 @@ fn open_editor(
         if !IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         }
-        if !crate::check::isolated() {
+        if !crate::session::isolated() {
             let _ = SetForegroundWindow(hwnd);
         }
         let initial = dialog.page.get();

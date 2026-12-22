@@ -9,7 +9,8 @@ pub(crate) mod theme;
 mod ui;
 pub(crate) use ui::IconTargets;
 
-use crate::{AppResult, menu, model::IconSize};
+use crate::{AppResult, model::IconSize};
+use desktop_settings::{MenuRenderer, Mode, catalog::identity::history_keys};
 use std::{cell::RefCell, rc::Rc};
 use windows::Win32::Foundation::HWND;
 
@@ -26,8 +27,8 @@ pub(crate) use desktop_settings::{
 pub(crate) use ui::tests::{EditorCase, inspect_editor, private_session};
 
 /// Parsing a preview or an isolated check must never resolve a user path.
-pub(crate) fn startup_mode() -> menu::Mode {
-    if store::personal()
+pub(crate) fn startup_mode() -> Mode {
+    if crate::session::personal()
         && let Ok(store) = store::Store::daily()
         && let Some(record) = store.record()
     {
@@ -61,14 +62,14 @@ pub(crate) struct Session {
 impl Session {
     pub(crate) fn new(daily: bool, checkboxes: bool) -> Self {
         Self::open(
-            (daily && store::personal()).then(store::Store::daily),
+            (daily && crate::session::personal()).then(store::Store::daily),
             checkboxes,
         )
     }
 
     #[cfg(test)]
     pub(crate) fn fixture(root: std::path::PathBuf) -> Self {
-        assert!(crate::check::isolated());
+        assert!(crate::session::isolated());
         Self::open(Some(store::Store::open(root)), true)
     }
 
@@ -78,18 +79,18 @@ impl Session {
             .and_then(|s| s.as_ref().ok())
             .and_then(store::Store::record);
         let mut current = Preferences::initial(record, checkboxes);
-        current.split_history(menu::history_keys());
+        current.split_history(history_keys());
         Self {
             catalog: Rc::new(RefCell::new(catalog::Catalog::new(current))),
             store: RefCell::new(store),
         }
     }
 
-    pub(crate) fn mode(&self) -> menu::Mode {
+    pub(crate) fn mode(&self) -> Mode {
         self.catalog.borrow().current().mode
     }
 
-    pub(crate) fn menu_mode(&self) -> menu::Mode {
+    pub(crate) fn menu_mode(&self) -> Mode {
         let catalog = self.catalog.borrow();
         let prefs = catalog.current();
         prefs
@@ -101,12 +102,13 @@ impl Session {
         self.catalog.borrow().current().menu_organization
     }
 
-    pub(crate) fn start_menu(&self, overrides: menu::mode::Overrides) {
+    /// Override only the options specified for this session.
+    pub(crate) fn start_menu(&self, renderer: Option<MenuRenderer>, organize: Option<bool>) {
         let mut prefs = self.current();
-        if let Some(renderer) = overrides.renderer {
+        if let Some(renderer) = renderer {
             prefs.menu_renderer = renderer;
         }
-        if let Some(enabled) = overrides.organize {
+        if let Some(enabled) = organize {
             prefs.menu_organization = enabled;
         }
         self.catalog.borrow_mut().apply(prefs);
@@ -126,7 +128,9 @@ impl Session {
     }
 
     pub(crate) fn live_wallpaper(&self) -> bool {
-        self.wallpaper_blur() && store::personal() && matches!(*self.store.borrow(), Some(Ok(_)))
+        self.wallpaper_blur()
+            && crate::session::personal()
+            && matches!(*self.store.borrow(), Some(Ok(_)))
     }
 
     pub(crate) fn in_menu<R>(&self, f: impl FnOnce() -> R) -> R {
@@ -167,7 +171,7 @@ impl Session {
     }
 
     pub(crate) fn commit(&self, mut prefs: Preferences) -> AppResult<()> {
-        prefs.split_history(menu::history_keys());
+        prefs.split_history(history_keys());
         if let Some(store) = self.store.borrow_mut().as_mut() {
             let store = store.as_mut().map_err(|e| e.clone())?;
             let next = prefs.for_save(self.catalog.borrow().current(), store.record());
@@ -209,7 +213,7 @@ impl Session {
     }
 
     /// A launch option or a capacity fallback affects this session only.
-    pub(crate) fn start_view(&self, mode: menu::Mode, size: Option<IconSize>) {
+    pub(crate) fn start_view(&self, mode: Mode, size: Option<IconSize>) {
         self.catalog.borrow_mut().start_view(mode, size);
     }
 }

@@ -11,7 +11,9 @@ mod animation;
 mod app_icon;
 mod check;
 mod command;
+mod failure;
 mod fixture;
+use failure::Stop;
 mod icon;
 mod live;
 mod menu;
@@ -20,9 +22,9 @@ mod motion_preview;
 mod ole;
 mod operations;
 mod pixels;
-mod reference;
 mod render;
 mod screens;
+mod session;
 mod settings;
 mod shelf;
 mod shell;
@@ -52,7 +54,7 @@ fn main() -> AppResult<std::process::ExitCode> {
     {
         window::report_stop(reason, true);
     }
-    match result {
+    match result.map_err(String::from) {
         Ok(()) => Ok(std::process::ExitCode::SUCCESS),
         Err(reason) if reason == check::input::NEEDS_SCREENS => {
             Ok(std::process::ExitCode::from(check::input::BLOCKED_EXIT))
@@ -86,21 +88,19 @@ fn interactive_launch(
     }
 }
 
-fn run(args: &[OsString]) -> AppResult<()> {
+fn run(args: &[OsString]) -> Result<(), Stop> {
     use check::entry::Action;
-    let motion = motion_preview::requested(args)?;
-    let lens = motion_preview::lens::requested(args)?;
     let action = check::entry::resolve(args)?;
     if fixture::receive(args)? {
         return Ok(());
     }
     if let Some(portable @ Action::Portable) = action {
-        return portable.run();
+        return portable.run().map_err(Into::into);
     }
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
         .map_err(|e| e.to_string())?;
     if let Some(direct @ (Action::Child(_) | Action::Direct(_))) = action {
-        return direct.run();
+        return direct.run().map_err(Into::into);
     }
     // Leave COM to the workers: a launcher blocked in join cannot pump
     // messages for a first STA while a private desktop worker unwinds.
@@ -118,19 +118,18 @@ fn run(args: &[OsString]) -> AppResult<()> {
     if args.first().and_then(|a| a.to_str()).is_some_and(|s| {
         s.starts_with("--check") || matches!(s, "--probe-menu" | "--probe-menu-source")
     }) {
-        check::isolate();
+        session::isolate();
     }
-    let result = window::outcome(match action {
-        Some(command) => command.run(),
-        None if motion => motion_preview::run(),
-        None if lens => motion_preview::lens::run(),
+    let result = match action {
+        Some(command) => command.run().map_err(Into::into),
         None => dispatch(args),
-    });
+    }
+    .and(window::teardown().map_err(Stop::from));
     if let [arg] = args
         && let Some(check) = arg.to_str()
         && check.starts_with("--check")
     {
-        let status = match &result {
+        let status = match result.as_ref().map_err(Stop::to_string) {
             Ok(()) => "pass",
             Err(reason)
                 if reason == check::input::NEEDS_SCREENS
@@ -147,10 +146,10 @@ fn run(args: &[OsString]) -> AppResult<()> {
     result
 }
 
-fn dispatch(args: &[OsString]) -> AppResult<()> {
+fn dispatch(args: &[OsString]) -> Result<(), Stop> {
     match args {
-        [arg, tail @ ..] if arg == "--watch" => live::watch(tail),
-        [arg] if arg == "--restore" => live::restore(),
+        [arg, tail @ ..] if arg == "--watch" => live::watch(tail).map_err(Into::into),
+        [arg] if arg == "--restore" => live::restore().map_err(Into::into),
         _ => {
             let graphical = desktop_entry(args);
             if graphical && live::activate_existing()? {
@@ -178,11 +177,11 @@ fn dispatch(args: &[OsString]) -> AppResult<()> {
 
 #[test]
 fn only_an_empty_packaged_launch_takes_over() {
-    check::isolate();
+    session::isolate();
     let explicit = interactive_mode(&["--takeover".into()]).unwrap();
     assert_eq!(explicit.0, menu::Source::Layer);
     let expected = if cfg!(feature = "desktop") {
-        assert!(dispatch(&[]).unwrap_err().contains("隔离环境"));
+        assert!(dispatch(&[]).unwrap_err().to_string().contains("隔离环境"));
         explicit
     } else {
         (menu::Source::Preview, menu::Mode::Native)
@@ -205,17 +204,33 @@ fn only_an_empty_packaged_launch_takes_over() {
     );
 }
 
-fn compare(full: bool) -> AppResult<()> {
-    let (_samples, items) = fixture::Samples::create()?;
-    let dir = fixture::fresh_dir("icon-check")?;
-    let _lease = snapshot::Bound::directory(&dir)?.lock_directory()?;
-    println!("Evidence: {}", fixture::evidence(&dir));
-    reference::compare(&items[0], &dir)?;
-    if full {
-        model::check_scenarios()?;
-        check::run(items, &dir)?;
-        check::menus::process::RECOVERY_SUITE.run()?;
-        println!("PASS safe checks: {}", fixture::evidence(&dir));
+#[test]
+fn partial_menu_launch_overrides_preserve_the_other_choice_and_stay_temporary() -> AppResult<()> {
+    use desktop_settings::MenuRenderer::{Custom, Native};
+    session::isolate();
+    let root = fixture::fresh_dir("menu-launch")?;
+    let open = || settings::Session::fixture(root.clone());
+    let mut saved = settings::Preferences {
+        menu_renderer: Custom,
+        menu_organization: true,
+        ..Default::default()
+    };
+    open().commit(saved.clone())?;
+    for (flag, value, renderer, organize) in [
+        ("--menu-renderer", "native", Native, true),
+        ("--menu-organization", "off", Custom, false),
+    ] {
+        let (_, _, overrides) = interactive_launch(&[flag.into(), value.into()])?;
+        let session = open();
+        session.start_menu(overrides.renderer, overrides.organize);
+        let mut effective = session.current();
+        assert_eq!(effective.menu_renderer, renderer);
+        assert_eq!(effective.menu_organization, organize);
+        saved.badges = !saved.badges;
+        effective.badges = saved.badges;
+        session.commit(effective.clone())?;
+        assert_eq!(session.current(), effective);
+        assert_eq!(open().current(), saved);
     }
     Ok(())
 }

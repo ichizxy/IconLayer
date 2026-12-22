@@ -6,6 +6,7 @@ use crate::{
     model::{Frame, Point, Rect},
     pixels::Dib,
     screens::{Layout, Monitor},
+    session::isolated,
     shell::Kind,
     window::Window,
 };
@@ -48,6 +49,7 @@ pub mod menu_integration;
 pub mod menus;
 pub mod operations;
 pub(crate) mod perf;
+mod reference;
 pub mod shell_view;
 pub mod sync;
 mod view_host;
@@ -56,17 +58,7 @@ pub(crate) mod visual;
 // Test windows are not interactive previews. Consume a one-shot permit at the
 // start of dispatch, before any callback or modal loop can re-enter the owner.
 thread_local! {
-    static ISOLATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INPUT: std::cell::Cell<Option<(HWND, u32, WPARAM, LPARAM)>> = const { std::cell::Cell::new(None) };
-}
-
-pub(crate) fn sync_stage(stage: &str) {
-    if let Some(arg) = std::env::args_os().nth(1)
-        && let Some(key) = menus::process::teardown_area(&arg)
-    {
-        println!(r#"{{"{key}":"teardown","stage":"{stage}"}}"#);
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-    }
 }
 
 /// Pin measurements to a fixed scheme unless a probe specifies a theme.
@@ -78,13 +70,6 @@ pub(crate) fn motion_design() -> AppResult<ui_core::Design> {
         Ok(id) if let Some(design) = Design::from_id(&id) => Ok(design),
         _ => Err("Invalid ICON_LAYER_MOTION_DESIGN".into()),
     }
-}
-
-pub fn isolate() {
-    ISOLATED.set(true);
-}
-pub fn isolated() -> bool {
-    ISOLATED.get()
 }
 
 /// No TrackPopup or InvokeCommand. Observe two fresh background menu
@@ -159,6 +144,28 @@ pub(crate) fn send_owned(hwnd: HWND, msg: u32, w: usize, l: isize) {
         SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(LPARAM(l)));
     }
     INPUT.set(None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_input_and_one_shot_private_permits_are_distinct() {
+        let hwnd = HWND::default();
+        let event = (hwnd, WM_KEYDOWN, WPARAM(1), LPARAM(2));
+        let authorized = || accept(event.0, event.1, event.2, event.3);
+        assert!(authorized());
+        crate::session::isolate();
+        assert!(!authorized());
+        INPUT.set(Some(event));
+        assert!(!accept(hwnd, event.1, event.2, LPARAM(3)));
+        assert!(!authorized());
+        INPUT.set(Some(event));
+        assert!(authorized());
+        assert!(!authorized());
+        assert!(crate::operations::Operations::new(hwnd, true).is_err());
+    }
 }
 
 fn center(r: Rect) -> Point {
@@ -252,7 +259,7 @@ impl Probe<'_> {
         app.resize(layout.clone())?;
         let frames = app.desktop.frames();
         let ids: BTreeSet<_> = frames.iter().map(|f| f.id).collect();
-        verify!(frames.len() == app.items.len() && ids.len() == app.items.len());
+        verify!(frames.len() == app.items().len() && ids.len() == app.items().len());
         for f in &frames {
             let b = f.bounds;
             verify!(layout.monitors.iter().any(|m| b.left >= m.work.left
@@ -272,7 +279,7 @@ impl Probe<'_> {
         let size = first.icon.right - first.icon.left;
         {
             let state = self.window.state.borrow();
-            let kinds: Vec<_> = (0..state.items.len())
+            let kinds: Vec<_> = (0..state.items().len())
                 .map(|i| state.images.kind(i, size))
                 .collect();
             println!("Shell @ {size}px: {kinds:?}");
@@ -313,7 +320,7 @@ impl Probe<'_> {
         verify!(self.window.state.borrow().desktop.marquee().is_some());
         self.capture("marquee.png")?;
         self.mouse(WM_LBUTTONUP, to, 0);
-        verify!(self.selected().len() == self.window.state.borrow().items.len());
+        verify!(self.selected().len() == self.window.state.borrow().items().len());
         self.send(WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
         verify!(self.selected().is_empty());
         self.click(0, 0);
@@ -443,7 +450,7 @@ impl Probe<'_> {
             let state = self.window.state.borrow();
             let desktop = &state.desktop;
             let frames = desktop.frames();
-            verify!(state.items.len() == 12 && frames.len() == 12);
+            verify!(state.items().len() == 12 && frames.len() == 12);
             verify!(desktop.selection().eq(selection.iter().copied()));
             verify!(self.selected() == selection);
             verify!(desktop.selection_anchor() == Some(anchor));
@@ -602,7 +609,23 @@ impl Probe<'_> {
     }
 }
 
-pub fn run(items: Vec<Item>, dir: &Path) -> AppResult<()> {
+fn compare(full: bool) -> AppResult<()> {
+    use crate::fixture;
+    let (_samples, items) = fixture::Samples::create()?;
+    let dir = fixture::fresh_dir("icon-check")?;
+    let _lease = crate::snapshot::Bound::directory(&dir)?.lock_directory()?;
+    println!("Evidence: {}", fixture::evidence(&dir));
+    reference::compare(&items[0], &dir)?;
+    if full {
+        crate::model::check_scenarios()?;
+        run(items, &dir)?;
+        menus::process::RECOVERY_SUITE.run()?;
+        println!("PASS safe checks: {}", fixture::evidence(&dir));
+    }
+    Ok(())
+}
+
+fn run(items: Vec<Item>, dir: &Path) -> AppResult<()> {
     let probe = Probe {
         window: Window::new(items, false)?,
         dir,

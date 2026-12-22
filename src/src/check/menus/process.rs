@@ -4,8 +4,9 @@
 use super::PRIVATE;
 use crate::{
     AppResult,
-    check::{capacity, isolate, perf, sync, sync_stage},
-    shell::{Apartment, error},
+    check::{capacity, perf, sync},
+    session::isolate,
+    shell::{Apartment, error, shutdown},
     window,
 };
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -72,7 +73,7 @@ pub(crate) fn workers() -> impl Iterator<Item = Worker> {
             crate::operations::check().and_then(|()| crate::check::operations::run())
         }),
         worker(WORKER, |_, _| sync::run()),
-        worker(COMPARE, |_, _| crate::compare(false)),
+        worker(COMPARE, |_, _| crate::check::compare(false)),
         worker(RECOVERY, |_, _| crate::live::check_recovery()),
         worker(TRIAL, |_, _| crate::live::trial::check()),
         worker(DND, |_, _| crate::ole::trial::check()),
@@ -190,6 +191,7 @@ fn startup_desktop() -> AppResult<Option<String>> {
 pub(crate) fn child(entry: Worker) -> AppResult<()> {
     let worker = entry.flag;
     let name = startup_desktop()?.ok_or("缺少私有桌面")?;
+    trace_teardown(worker);
     if matches!(worker, DND | TRANSFER) {
         desktop_id(&name)?; // require the launcher's exact GUID form
     }
@@ -217,9 +219,9 @@ pub(crate) fn child(entry: Worker) -> AppResult<()> {
         WorkerAction::Run(run) => run(&name, worker),
         WorkerAction::Perf(job) => perf::child(job, &perf_root(&name)?),
     });
-    sync_stage("test_returned");
+    shutdown::stage("test_returned");
     drop(apartment);
-    sync_stage("apartment_left");
+    shutdown::stage("apartment_left");
     result
 }
 
@@ -349,7 +351,7 @@ fn wait(child: OwnedHandle, area: &str, timeout_ms: u32) -> AppResult<(u32, bool
         #[cfg(test)]
         let mut usage = None;
         // A log pipe can block or break. Keep all launcher output, including
-        // sync_stage's flush, after a signalled wait on this exact child.
+        // shutdown::stage's flush, after a signalled wait on this exact child.
         let reaped = if status != WAIT_OBJECT_0 {
             let wait_ms = started.elapsed().as_millis();
             let stage = if timeout {
@@ -383,7 +385,7 @@ fn wait(child: OwnedHandle, area: &str, timeout_ms: u32) -> AppResult<(u32, bool
             println!(
                 r#"{{"{area}":"{stage}","pid":{pid},"limit_ms":{timeout_ms},"wait_ms":{wait_ms}}}"#
             );
-            sync_stage(stage);
+            shutdown::stage(stage);
             #[cfg(test)]
             if let Some(usage) = usage {
                 println!("{usage}");
@@ -398,7 +400,7 @@ fn wait(child: OwnedHandle, area: &str, timeout_ms: u32) -> AppResult<(u32, bool
         #[cfg(test)]
         println!(r#"{{"unit":"worker_join","pid":{pid},"elapsed_us":{joined_us}}}"#);
         println!(r#"{{"{area}":"worker_exit","exit":{code},"timeout":{timeout}}}"#);
-        sync_stage("worker_joined");
+        shutdown::stage("worker_joined");
         Ok((code, timeout))
     }
 }
@@ -470,14 +472,13 @@ pub(crate) const SUITES: &[Suite] = &[
     layout_suite("--check-dense-labels", "labels", &[LABELS]),
 ];
 
-pub(crate) fn teardown_area(arg: &std::ffi::OsStr) -> Option<&'static str> {
-    SUITES
-        .iter()
-        .find(|s| {
-            matches!(s.area, "sync" | "operations" | "layout")
-                && (arg == s.flag || s.workers.iter().any(|&w| arg == w))
-        })
-        .map(|s| s.area)
+fn trace_teardown(flag: &str) {
+    if let Some(suite) = SUITES.iter().find(|s| {
+        matches!(s.area, "sync" | "operations" | "layout")
+            && (flag == s.flag || s.workers.contains(&flag))
+    }) {
+        shutdown::trace(suite.area);
+    }
 }
 
 fn desktop_name() -> AppResult<String> {
@@ -489,6 +490,7 @@ fn desktop_name() -> AppResult<String> {
 
 impl Suite {
     pub(crate) fn run(&self) -> AppResult<()> {
+        trace_teardown(self.flag);
         let name = desktop_name()?;
         let mut locks = Vec::new();
         if self.layout {
@@ -601,7 +603,7 @@ fn run_workers(
     if area == "desktop-transfer" {
         println!(r#"{{"desktop-transfer":"desktop_closed"}}"#);
     }
-    sync_stage("desktop_closed");
+    shutdown::stage("desktop_closed");
     result
 }
 

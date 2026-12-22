@@ -436,8 +436,7 @@ pub fn watch(args: &[OsString]) -> AppResult<()> {
 /// A second launch of this exact executable opens its existing editor. Do
 /// this before enumerating desktop items or opening any per-user stores.
 pub fn activate_existing() -> AppResult<bool> {
-    if cfg!(test) || crate::check::isolated() || std::env::var_os("ICON_LAYER_TEST_ROOT").is_some()
-    {
+    if !crate::session::personal() {
         return Err("隔离环境不能接管真实桌面。".into());
     }
     activate_in(Scope::Desktop)

@@ -28,7 +28,7 @@ impl Action {
     pub(crate) fn run(self) -> AppResult<()> {
         match self {
             Self::Portable => {
-                super::isolate();
+                crate::session::isolate();
                 fixture::portable::check()
             }
             Self::Direct(run) | Self::Sta(run) => run(),
@@ -68,6 +68,8 @@ const fn regular(flag: &'static str, action: Action) -> Entry {
 fn entries() -> impl Iterator<Item = Entry> {
     use Action::*;
     const LOCAL: &[Entry] = &[
+        only("--preview-motion", Sta(crate::motion_preview::run)),
+        only("--preview-wallpaper", Sta(crate::motion_preview::lens::run)),
         only("--check-portable", Portable),
         only("--test-desktop", Direct(live::trial::review)),
         only("--trial-preflight", Direct(live::trial::preflight)),
@@ -112,7 +114,7 @@ fn entries() -> impl Iterator<Item = Entry> {
         regular("--check-shell", PrivateSta(super::actions::run)),
         regular("--check-context-menu", Sta(super::actions::menus)),
         regular("--check-cross-screen", Sta(super::cross::run)),
-        regular("--check", Sta(|| crate::compare(true))),
+        regular("--check", Sta(|| super::compare(true))),
     ];
     LOCAL
         .iter()
@@ -131,6 +133,9 @@ fn entries() -> impl Iterator<Item = Entry> {
 }
 
 pub(crate) fn resolve(args: &[OsString]) -> AppResult<Option<Action>> {
+    if args.is_empty() {
+        return Ok(None);
+    }
     if let [arg] = args {
         return Ok(entries().find(|e| arg == e.flag).map(|e| e.action));
     }
@@ -146,20 +151,35 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn shell_view_is_standalone() {
+    fn standalone_flags_reject_mixed_arguments() {
+        // Only these legacy switches may fall through to the menu/watch parsers.
+        let mut regular = BTreeSet::from([
+            "--probe-menu",
+            "--check-menu-modes",
+            "--check-menu-interaction",
+            "--check-menu-actions",
+            "--check-model",
+            "--check-drag-drop",
+            "--check-shell",
+            "--check-context-menu",
+            "--check-cross-screen",
+            "--check",
+            "--compare",
+        ]);
         let mut flags = BTreeSet::new();
-        let mut standalone = 0;
         assert!(resolve(&[]).unwrap().is_none());
         for entry in entries() {
             assert!(flags.insert(entry.flag), "duplicate command {}", entry.flag);
             let arg = OsString::from(entry.flag);
             assert!(resolve(std::slice::from_ref(&arg)).unwrap().is_some());
-            if !entry.standalone {
+            if regular.remove(entry.flag) {
                 assert!(resolve(&[arg, "--menu".into()]).unwrap().is_none());
                 continue;
             }
-            standalone += 1;
             for extra in [
+                "--preview-motion",
+                "--preview-wallpaper",
+                "--preview",
                 "--check",
                 "--check-dnd-trial",
                 "--check-desktop-transfer",
@@ -180,8 +200,7 @@ mod tests {
                 assert!(resolve(&[extra.into(), arg.clone()]).is_err());
             }
         }
-        assert_eq!(standalone, 71);
-        assert_eq!(flags.len() - standalone, 11);
+        assert!(regular.is_empty(), "missing commands: {regular:?}");
     }
 
     #[test]
@@ -218,6 +237,8 @@ mod tests {
         assert!(matches!(action("--check-portable"), Action::Portable));
         assert!(matches!(action("--check-trial-peer"), Action::Direct(_)));
         for flag in [
+            "--preview-motion",
+            "--preview-wallpaper",
             "--probe-menu",
             "--probe-menu-explorer-dedicated",
             "--check-model",

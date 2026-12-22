@@ -3,7 +3,7 @@ use super::*;
 impl Surface {
     pub(crate) fn preview_rules(&self, enabled: bool) -> AppResult<()> {
         use crate::settings::MenuScope::*;
-        assert!(crate::check::isolated() && !self.files.live());
+        assert!(crate::session::isolated() && !self.files.live());
         let mut prefs = self.settings.current();
         prefs.menu_organization = enabled;
         for scope in [Desktop, File, Multiple, Folder] {
@@ -116,7 +116,7 @@ pub(super) struct PromptDriver(HWND, usize);
 
 impl PromptDriver {
     pub(super) fn start(owner: HWND) -> AppResult<Self> {
-        if !check::isolated() || PROMPT.get().is_none() {
+        if !crate::session::isolated() || PROMPT.get().is_none() {
             return Err("unexpected extension prompt".into());
         }
         let timer = unsafe { SetTimer(Some(owner), 0x72, 15, Some(answer_prompt)) };
@@ -344,7 +344,7 @@ fn click(app: &Window, down: u32, at: Point) -> AppResult<()> {
     button(app, WM_LBUTTONUP, 0, at);
     app.check_error()?;
     if let Some(e) = app.last_error.take() {
-        return Err(e);
+        return Err(e.into());
     }
     assert!(INPUT.take().is_none(), "editor not entered");
     assert!(app.state.borrow().canvas.editing.is_none());
@@ -376,13 +376,9 @@ pub(in crate::window) fn preview_items(items: Vec<Item>) -> AppResult<Window> {
     }
     {
         let mut s = app.state.borrow_mut();
-        let count = s.items.len();
-        let sources = (0..count).map(|i| s.bind(i)).collect::<Vec<_>>();
-        let rows = sources
-            .iter()
-            .enumerate()
-            .map(|(i, b)| b.layout_item(&s.items[i].name, &s.parsing[i]))
-            .collect();
+        let count = s.items().len();
+        let sources = s.listing().bindings(s.source());
+        let rows = s.listing().rows(s.source(), false, true);
         s.images.replace(sources, &vec![None; count]);
         let mut desktop = Desktop::listed_native(
             rows,
@@ -402,7 +398,7 @@ pub(in crate::window) fn preview_items(items: Vec<Item>) -> AppResult<Window> {
             },
         )?;
         s.layout.monitors[0].dpi = 144;
-        s.layout.reflow(&s.items, true, &mut desktop)?;
+        s.layout.reflow(s.items(), true, &mut desktop)?;
         s.desktop = desktop;
     }
     Ok(app)
@@ -419,7 +415,7 @@ pub(in crate::window) fn check_label_actions(
     click(app, WM_LBUTTONDOWN, icon)?;
     button(app, WM_LBUTTONDBLCLK, 1, icon);
     assert!(matches!(
-        app.state.borrow().press.as_ref().unwrap().click,
+        app.state.borrow().mouse().pending_click(),
         Some(Click::Open(_))
     ));
     app.cancel(); // Examine the intent; never dispatch a Shell open.
@@ -441,14 +437,14 @@ pub(in crate::window) fn check_label_actions(
         assert_eq!(app.state.borrow().desktop.hit(blank), None);
         for down in [WM_LBUTTONDOWN, WM_LBUTTONDBLCLK] {
             button(app, down, 1, blank);
-            assert!(app.state.borrow().press.as_ref().unwrap().click.is_none());
+            assert!(app.state.borrow().mouse().pending_click().is_none());
             app.cancel();
         }
         click(app, WM_LBUTTONDOWN, icon)?;
         plan("", VK_ESCAPE);
         check::send_owned(app.hwnd, WM_KEYDOWN, VK_F2.0 as usize, 1);
         if let Some(e) = app.last_error.take() {
-            return Err(e);
+            return Err(e.into());
         }
         assert!(INPUT.take().is_none());
         let (dir, revision) = {
@@ -474,23 +470,18 @@ fn install_native(
     visible: bool,
 ) -> AppResult<()> {
     let mut s = app.state.borrow_mut();
-    let rows = s
-        .items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| s.bind(i).layout_item(&item.name, &s.parsing[i]))
-        .collect();
+    let rows = s.listing().rows(s.source(), false, true);
     let mut d = Desktop::listed_native(rows, seed)?;
     let layout = Layout {
         bounds: s.layout.bounds,
         monitors,
     };
-    layout.reflow(&s.items, true, &mut d)?;
+    layout.reflow(s.items(), true, &mut d)?;
     if small {
         d.set_icon_size(Some(crate::model::IconSize::Small))?;
     }
     layout.apply_labels(
-        &s.items,
+        s.items(),
         &mut d,
         &crate::text::LabelFont {
             family: None,
@@ -562,7 +553,7 @@ fn native_click_targets_in_a_private_window() -> AppResult<()> {
                 assert_eq!(app.state.borrow().desktop.pressed(), Some(0));
                 if msg == WM_LBUTTONDOWN {
                     assert!(matches!(
-                        app.state.borrow().press.as_ref().unwrap().click,
+                        app.state.borrow().mouse().pending_click(),
                         Some(Click::Rename(_))
                     ));
                 }
@@ -623,7 +614,7 @@ fn native_click_targets_in_a_private_window() -> AppResult<()> {
         for (msg, flags) in [(WM_RBUTTONDOWN, 2), (WM_LBUTTONDOWN, 1)] {
             button(&app, msg, flags, empty);
             assert!(app.state.borrow().desktop.pressed().is_none());
-            assert!(app.state.borrow().press.as_ref().unwrap().click.is_none());
+            assert!(app.state.borrow().mouse().pending_click().is_none());
             app.cancel();
         }
         button(&app, WM_LBUTTONDOWN, 1, origin);
@@ -688,7 +679,7 @@ fn native_click_targets_in_a_private_window() -> AppResult<()> {
                 click(&app, WM_LBUTTONDOWN, at)?;
                 button(&app, WM_LBUTTONDBLCLK, 1, at);
                 assert!(matches!(
-                    app.state.borrow().press.as_ref().unwrap().click,
+                    app.state.borrow().mouse().pending_click(),
                     Some(Click::Open(_))
                 ));
                 app.cancel(); // never launch
@@ -769,7 +760,7 @@ fn compact_gap_clicks_in_a_private_window() -> AppResult<()> {
                     assert_eq!(app.provider_name(at), name);
                     button(&app, second, 1, at);
                     assert!(matches!(
-                        app.state.borrow().press.as_ref().unwrap().click,
+                        app.state.borrow().mouse().pending_click(),
                         Some(Click::Rename(_))
                     ));
                     INPUT.set(Some(Input {
@@ -837,14 +828,14 @@ fn popup_create_keeps_each_anchor_through_cancel_and_rename() -> AppResult<()> {
         let mut positions = vec![("other.txt", app.state.borrow().desktop.icon_frame(0).icon)];
         let verify = |expected: &[(&str, Rect)], focused: Option<&str>| {
             let s = app.state.borrow();
-            assert_eq!(s.items.len(), expected.len());
+            assert_eq!(s.items().len(), expected.len());
             for &(leaf, icon) in expected {
                 let id = s.desktop.hit(center(icon)).expect("missing icon");
-                assert!(s.items[id].source == dir.join(leaf));
+                assert!(s.items()[id].source == dir.join(leaf));
                 assert_eq!(s.desktop.icon_frame(id).icon, icon);
             }
             let id = focused.map(|leaf| {
-                s.items
+                s.items()
                     .iter()
                     .position(|item| item.source == dir.join(leaf))
                     .unwrap()
@@ -886,7 +877,7 @@ fn popup_create_keeps_each_anchor_through_cancel_and_rename() -> AppResult<()> {
             app.perform(Mode::Menu, || app.dispatch(request, Some((ctx, at))));
             app.check_error()?;
             if let Some(e) = app.last_error.take() {
-                return Err(e);
+                return Err(e.into());
             }
             assert!(INPUT.take().is_none());
             assert_eq!(unsafe { GetFocus() }, app.hwnd);
@@ -894,7 +885,7 @@ fn popup_create_keeps_each_anchor_through_cancel_and_rename() -> AppResult<()> {
             let id = s.desktop.focus().ok_or("新建后无焦点")?;
             assert!(s.desktop.selection().eq([id]));
             assert_eq!(s.desktop.context_point(), Some(anchor));
-            assert!(s.items[id].source == dir.join(expected));
+            assert!(s.items()[id].source == dir.join(expected));
             assert!(dir.join(expected).is_dir());
             positions.push((expected, s.desktop.icon_frame(id).icon));
             drop(s);
@@ -927,7 +918,7 @@ fn label_edit_in_a_private_window() -> AppResult<()> {
 
 // Drive the owner's actual idle guard with each input snapshot.
 fn warning_tick(app: &Window, down: Option<VIRTUAL_KEY>) -> AppResult<()> {
-    assert!(check::isolated() && !app.files.live());
+    assert!(crate::session::isolated() && !app.files.live());
     check::menus::with_keys(down.as_slice(), || {
         let watched = [VK_RETURN, VK_SPACE, VK_LBUTTON, VK_RBUTTON];
         let actual = watched.map(check::menus::key_down);
@@ -1024,7 +1015,7 @@ fn select_type_and_commit() -> AppResult<()> {
     CAPTURE.set(Some(evidence.join("wrapped.png")));
     check::send_owned(app.hwnd, WM_KEYDOWN, VK_F2.0 as usize, 1);
     if let Some(e) = app.last_error.take() {
-        return Err(e);
+        return Err(e.into());
     }
     assert!(INPUT.take().is_none());
     assert_eq!(fs::read(&start).unwrap(), b"abc.txt");
@@ -1040,7 +1031,7 @@ fn select_type_and_commit() -> AppResult<()> {
     assert_eq!(fs::read(&renamed).unwrap(), b"abc.txt");
     assert!(snapshot::stamp(renamed.as_os_str()).is_some_and(|v| stamp.same_file(&v)));
     assert!(app.state.borrow().desktop.selection().eq([0]));
-    assert_eq!(app.state.borrow().items[0].source, renamed);
+    assert_eq!(app.state.borrow().items()[0].source, renamed);
     println!(
         "PASS slow second click + Enter: abc.txt -> 中文名称.txt; file identity and selection retained"
     );
@@ -1143,7 +1134,7 @@ fn label_actions_do_not_steal_open_or_selection_gestures() -> AppResult<()> {
     let checkbox = center(app.state.borrow().desktop.icon_frame(0).checkbox.unwrap());
     let intent = |app: &Window, down, flags, at| {
         button(app, down, flags, at);
-        let result = match &app.state.borrow().press.as_ref().unwrap().click {
+        let result = match app.state.borrow().mouse().pending_click() {
             None => "select",
             Some(Click::Open(_)) => "open",
             Some(Click::Rename(_)) => "rename",
@@ -1157,10 +1148,6 @@ fn label_actions_do_not_steal_open_or_selection_gestures() -> AppResult<()> {
         "open"
     );
     assert_eq!(intent(&app, WM_LBUTTONDOWN, 1, label), "rename");
-    let stamp = app.state.borrow_mut().stamps[0].take();
-    assert_eq!(intent(&app, WM_LBUTTONDOWN, 1, label), "select");
-    assert_eq!(intent(&app, WM_LBUTTONDBLCLK, 1, label), "open");
-    app.state.borrow_mut().stamps[0] = stamp;
     assert_eq!(intent(&app, WM_LBUTTONDOWN, 9, label), "select");
     assert_eq!(intent(&app, WM_LBUTTONDOWN, 5, label), "select");
     assert_eq!(intent(&app, WM_LBUTTONDOWN, 1, checkbox), "select");
@@ -1183,7 +1170,7 @@ fn label_actions_do_not_steal_open_or_selection_gestures() -> AppResult<()> {
     app.state.borrow_mut().layered = true;
     button(&app, WM_LBUTTONDOWN, 1, label);
     assert!(matches!(
-        app.state.borrow().press.as_ref().unwrap().click,
+        app.state.borrow().mouse().pending_click(),
         Some(Click::Rename(_))
     ));
     button(
@@ -1197,6 +1184,18 @@ fn label_actions_do_not_steal_open_or_selection_gestures() -> AppResult<()> {
     );
     assert!(app.last_error.borrow().is_none() && app.state.borrow().canvas.editing.is_none());
     assert!(unsafe { GetCapture() }.is_invalid());
+    // A selected title with an unresolved identity cannot start rename.
+    let missing = preview_items(vec![Item {
+        name: "missing.txt".into(),
+        source: dir.join("missing.txt").into(),
+    }])?;
+    let label = center(missing.state.borrow().desktop.icon_frame(0).label);
+    click(&missing, WM_LBUTTONDOWN, label)?;
+    assert!(missing.state.borrow().bind(0).version.is_none());
+    assert!(missing.state.borrow().desktop.selection().eq([0]));
+    assert_eq!(intent(&missing, WM_LBUTTONDOWN, 1, label), "select");
+    assert_eq!(intent(&missing, WM_LBUTTONDBLCLK, 1, label), "open");
+    missing.check_error()?;
     println!(
         "PASS image double-click and single-click policy retain open intent; modifiers, checkbox, group, read-only, drag do not rename"
     );

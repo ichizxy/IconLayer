@@ -16,7 +16,7 @@ thread_local! {
 }
 
 pub(in crate::ole) fn substitute(path: &OsStr) -> bool {
-    crate::check::isolated()
+    crate::session::isolated()
         && BIN.with_borrow(|bin| {
             bin.as_ref()
                 .is_some_and(|item| item.source == path && item.valid())
@@ -53,7 +53,7 @@ fn local_effects(
     expected: DROPEFFECT,
 ) -> AppResult<Vec<Bound>> {
     let client = Point {
-        x: 3000 + 160 * app.state.borrow().items.len() as i32,
+        x: 3000 + 160 * app.state.borrow().items().len() as i32,
         y: 600,
     };
     let point = Point {
@@ -62,7 +62,7 @@ fn local_effects(
     };
     let (name, original, positions, auto) = {
         let mut state = app.state.borrow_mut();
-        let name = state.items[0].source.clone();
+        let name = state.items()[0].source.clone();
         let d = &mut state.desktop;
         let original = d.icon_frame(0).icon;
         d.select_item(0);
@@ -108,7 +108,7 @@ fn local_effects(
     let s = app.state.borrow();
     // Auto-arrange sorts new rows by name; only a manual layout (or a
     // refusal) promises the original position, not a fixed sort index.
-    assert_eq!(s.items[0].source, name);
+    assert_eq!(s.items()[0].source, name);
     if expected == DROPEFFECT_MOVE {
         assert!(created.is_empty());
         assert_eq!(center(s.desktop.icon_frame(0).icon), positions[0]);
@@ -123,7 +123,7 @@ fn local_effects(
             let selected = s.desktop.selection().collect::<Vec<_>>();
             assert_eq!(selected.len(), 1);
             let id = selected[0];
-            assert_eq!(s.items[id].source, created[0].source);
+            assert_eq!(s.items()[id].source, created[0].source);
             assert!(!s.desktop.can_apply(LayoutAction::Undo));
             if !auto {
                 let pos = center(s.desktop.icon_frame(id).icon);
@@ -202,8 +202,8 @@ enum Owner {
 fn stock_images(app: &SurfaceWindow) -> AppResult<()> {
     let mut stock = shell::Images::stock()?;
     let s = app.state.borrow();
-    let rows = (0..s.items.len()).map(|id| s.bind(id)).collect();
-    stock.replace(rows, &vec![None; s.items.len()]);
+    let rows = (0..s.items().len()).map(|id| s.bind(id)).collect();
+    stock.replace(rows, &vec![None; s.items().len()]);
     drop(s);
     let worker = std::mem::replace(&mut app.state.borrow_mut().images, stock);
     drop(worker);
@@ -213,7 +213,7 @@ fn stock_images(app: &SurfaceWindow) -> AppResult<()> {
 // Interrupt the immutable selection after COM Drop, before its first write.
 fn interrupted_copy(app: &SurfaceWindow, dir: &Path) -> AppResult<()> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE};
-    let items = app.state.borrow().items.clone();
+    let items = app.state.borrow().items().to_vec();
     let other = SurfaceWindow::new(items, false)?;
     stock_images(&other)?;
     let hwnd = app.hwnd;
@@ -399,7 +399,7 @@ fn partial_group_keeps_source_screen() -> AppResult<()> {
         let selected = s.desktop.selection().collect::<Vec<_>>();
         assert_eq!(selected.len(), 1);
         let id = selected[0];
-        assert_eq!(s.items[id].source, results[0].1.source);
+        assert_eq!(s.items()[id].source, results[0].1.source);
         assert_eq!(center(s.desktop.icon_frame(id).icon), projected[1]);
         println!(
             "Evidence: {} first=locked second=verified source_index=1 positions={projected:?}",

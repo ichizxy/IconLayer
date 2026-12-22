@@ -201,7 +201,7 @@ impl Drop for Native {
     }
 }
 
-pub fn compare(folder: &Item, dir: &Path) -> AppResult<()> {
+pub(super) fn compare(folder: &Item, dir: &Path) -> AppResult<()> {
     let items: Vec<_> = ["资料", fixture::LONG]
         .into_iter()
         .map(|name| Item {

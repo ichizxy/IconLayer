@@ -271,7 +271,7 @@ impl Operations {
         // The private gesture test binds the fixture root itself as its drop target.
         #[cfg(test)]
         let worker = worker || (!confirm && crate::check::operations::substitute(&root.source));
-        if self.live || !crate::check::isolated() || !worker {
+        if self.live || !crate::session::isolated() || !worker {
             return Err("需要隔离文件操作检查进程".into());
         }
         let target = fixture::target()?;
@@ -356,7 +356,7 @@ impl Operations {
         items: &[Bound],
         delete: bool,
         check: Validate<'_>,
-    ) -> AppResult<Outcome> {
+    ) -> HostResult<Outcome> {
         let substitute = self.substitute.borrow().clone();
         if !self.live && substitute.is_none() {
             return Err("没有可用的回收容器".into());
@@ -375,7 +375,7 @@ impl Operations {
         }
         check()?;
         if !unique(items) {
-            return Err("项目已改变，请重新选择".into());
+            return Err(HostError::StaleItem("项目已改变，请重新选择"));
         }
         let mut history = history::Batch::default();
         let out = batch(items, check, |src, check| {

@@ -121,7 +121,7 @@ impl Store {
         sources: &[Bound],
         mut pending: Pending,
         cleanup: Option<Confirmed>,
-    ) -> AppResult<HashSet<usize>> {
+    ) -> crate::failure::HostResult<HashSet<usize>> {
         if pending.version != self.version || pending.clean_only && cleanup.is_none() {
             return Err(store::CONFLICT.into());
         }
@@ -143,5 +143,6 @@ impl Store {
         change: Change,
     ) -> AppResult<HashSet<usize>> {
         self.apply(id, sources, self.prepare(id, sources, full, change)?, None)
+            .map_err(Into::into)
     }
 }

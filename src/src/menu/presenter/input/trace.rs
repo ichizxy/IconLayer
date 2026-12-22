@@ -15,7 +15,7 @@ pub(super) struct Trace {
 
 impl Session<'_> {
     pub(in crate::menu::presenter) fn trace_route(&mut self, positions: &[usize]) {
-        assert!(crate::check::isolated());
+        assert!(crate::session::isolated());
         static NEXT: AtomicUsize = AtomicUsize::new(1);
         let instance = NEXT.fetch_add(1, Ordering::Relaxed);
         let header = format!(

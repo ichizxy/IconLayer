@@ -22,7 +22,7 @@ unsafe extern "system" fn owner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
 fn choose_cancel_and_expire_without_dispatch() -> AppResult<()> {
     crate::fixture::project_target()?;
     crate::check::menus::process::private_test(|| unsafe {
-        assert!(crate::check::isolated());
+        assert!(crate::session::isolated());
         let class = WNDCLASSW {
             hInstance: GetModuleHandleW(None).map_err(error)?.into(),
             lpszClassName: w!("RustIconLayer.ContainerMenuTest"),

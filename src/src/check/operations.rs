@@ -11,7 +11,7 @@ use crate::operations::Command::*;
 use crate::{
     fixture,
     menu::{Mode, probe},
-    operations::Command,
+    operations::{Command, observe},
     shell::error,
     snapshot::Bound,
 };
@@ -25,10 +25,6 @@ use windows::Win32::{
 struct Trace {
     #[cfg(test)]
     matrix: Option<bool>,
-    calls: Vec<Command>,
-    paste_enabled: Option<bool>,
-    paste_link: Option<bool>,
-    undo_available: Option<bool>,
     bin: Option<Bound>,
     right_cancel: bool,
     edit: Option<(usize, usize)>,
@@ -68,29 +64,39 @@ pub(crate) fn cancel_right(owner: HWND) -> bool {
     sent
 }
 
-pub(crate) fn menu_state(paste: Option<bool>, link: Option<bool>, undo: bool) {
-    TRACE.with_borrow_mut(|t| {
-        if let Some(t) = t {
-            t.paste_enabled = paste;
-            t.paste_link = link;
-            t.undo_available = Some(undo);
-        }
-    });
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub(crate) fn dispatched(cmd: Command) {
-    TRACE.with_borrow_mut(|t| {
-        if let Some(t) = t {
-            t.calls.push(cmd)
-        }
-    });
+    #[test]
+    fn observations_are_scoped_to_one_file_case() {
+        crate::session::isolate();
+        observe::dispatched(Cut);
+        observe::menu_state(Some(true), Some(true), true);
+        assert!(observe::menu().is_none());
+        assert!(!active());
+        let ((), observed) = observe::capture(|| {
+            observe::dispatched(Copy);
+            observe::menu_state(Some(false), None, true);
+            observe::dispatched(Paste);
+            observe::menu_state(None, Some(true), false);
+        });
+        assert_eq!(observed.calls, [Copy, Paste]);
+        let menu = observed.menu.unwrap();
+        assert_eq!(menu.paste, None);
+        assert_eq!(menu.link, Some(true));
+        assert!(!menu.undo);
+        assert!(observe::menu().is_none());
+        assert!(!active());
+    }
 }
 
 pub(crate) fn count_paste(action: impl FnOnce() -> AppResult<()>) -> AppResult<()> {
     verify!(isolated() && !active());
     TRACE.set(Some(Trace::default()));
-    let result = action();
-    let calls = TRACE.take().ok_or("缺少分派记录")?.calls;
+    let (result, observed) = observe::capture(action);
+    TRACE.take().ok_or("缺少分派记录")?;
+    let calls = observed.calls;
     println!(
         r#"{{"capacity":"paste_dispatch","expected":1,"actual":{}}}"#,
         calls.len()
@@ -147,7 +153,7 @@ impl Ui<'_> {
             .window
             .state
             .borrow()
-            .items
+            .items()
             .iter()
             .position(|i| i.source == path.as_os_str())
             .ok_or_else(|| "missing fixture item".into())
@@ -190,12 +196,14 @@ impl Ui<'_> {
     ) -> AppResult<()> {
         let start = Instant::now();
         TRACE.set(Some(Trace::default()));
-        let result = run();
+        let (result, observed) = observe::capture(run);
         let trace = TRACE.take().ok_or("missing trace")?;
         let pic = format!("{name}.png");
         let captured = self.p.capture(&pic);
         let verified = result.and(captured).and_then(|()| {
-            verify!(trace.calls == want && trace.edit == expected_sel && trace.menu_key.is_none());
+            verify!(
+                observed.calls == want && trace.edit == expected_sel && trace.menu_key.is_none()
+            );
             verify!(
                 unsafe { GetCapture() }.is_invalid() && unsafe { GetFocus() } == self.p.window.hwnd
             );
@@ -204,14 +212,14 @@ impl Ui<'_> {
         let status = if verified.is_ok() { "pass" } else { "fail" };
         let why = verified.as_ref().err().map_or("", |s| s.as_str());
         let selected = self.p.selected();
-        let dir = self.p.dir.file_name().unwrap().to_string_lossy();
+        let dir = fixture::evidence(self.p.dir);
         println!(
-            r#"{{"operations":"ui-{name}","expected":"{expect}","expected_calls":"{want:?}","actual":{{"calls":"{:?}","edit_range":"{:?}","edit_undo":"{:?}","paste_enabled":"{:?}","undo_available":"{:?}","selected":{selected:?},"files":{}}},"status":"{status}","reason":{why:?},"ms":{},"evidence":"target/{dir}/{pic}"}}"#,
-            trace.calls,
+            r#"{{"operations":"ui-{name}","expected":"{expect}","expected_calls":"{want:?}","actual":{{"calls":"{:?}","edit_range":"{:?}","edit_undo":"{:?}","paste_enabled":"{:?}","undo_available":"{:?}","selected":{selected:?},"files":{}}},"status":"{status}","reason":{why:?},"ms":{},"evidence":"{dir}/{pic}"}}"#,
+            observed.calls,
             trace.edit,
             trace.edit_undo,
-            trace.paste_enabled,
-            trace.undo_available,
+            observed.menu.and_then(|menu| menu.paste),
+            observed.menu.map(|menu| menu.undo),
             count(&self.root)?,
             start.elapsed().as_millis()
         );
@@ -449,9 +457,7 @@ impl Ui<'_> {
                 );
                 p.window.start_theme(Mode::Custom);
                 probe::drive(p.dir, "forgotten-undo", None, None, || p.right(None, false))?;
-                verify!(
-                    TRACE.with_borrow(|t| t.as_ref().and_then(|t| t.undo_available)) == Some(false)
-                );
+                verify!(observe::menu().is_some_and(|menu| !menu.undo));
                 verify!(self.key(VK_Z, ctrl).is_err());
                 verify!(
                     !a.try_exists().map_err(io)?
@@ -589,18 +595,14 @@ impl Ui<'_> {
                     (Mode::Custom, "single-custom"),
                 ] {
                     p.window.start_theme(mode);
-                    TRACE.with_borrow_mut(|t| {
-                        let t = t.as_mut().unwrap();
-                        t.paste_enabled = Some(false);
-                        t.paste_link = Some(false);
-                    });
+                    observe::clear_menu();
                     probe::drive(p.dir, name, None, None, || {
                         p.right(Some(self.id(&b)?), false)
                     })?;
-                    verify!(TRACE.with_borrow(|t| {
-                        t.as_ref()
-                            .is_some_and(|t| t.paste_enabled.is_none() && t.paste_link.is_none())
-                    }));
+                    verify!(
+                        observe::menu()
+                            .is_some_and(|menu| { menu.paste.is_none() && menu.link.is_none() })
+                    );
                 }
                 self.selected(&b)
             },
@@ -942,9 +944,7 @@ impl Ui<'_> {
                 probe::drive(p.dir, "stale-paste-disabled", None, None, || {
                     p.right(None, false)
                 })?;
-                verify!(
-                    TRACE.with_borrow(|t| t.as_ref().and_then(|t| t.paste_enabled)) == Some(false)
-                );
+                verify!(observe::menu().and_then(|menu| menu.paste) == Some(false));
                 verify!(
                     bytes(&b)? == b"new" && bytes(&old)? == original && count(&self.root)? == n
                 );

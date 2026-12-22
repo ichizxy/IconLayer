@@ -15,8 +15,8 @@ use windows::Win32::System::{
 
 pub(super) enum DropResult {
     ShelfError(String),
-    Erase(AppResult<Outcome>),
-    Create(AppResult<Outcome>, Option<Vec<Point>>),
+    Erase(HostResult<Outcome>),
+    Create(HostResult<Outcome>, Option<Vec<Point>>),
 }
 
 #[derive(Default)]
@@ -69,7 +69,7 @@ impl State {
     pub(super) fn session_valid(&self) -> bool {
         match self.session() {
             Ok(Some(session)) => session.check().is_ok(),
-            Ok(None) => !self.source.layer,
+            Ok(None) => !self.source().layer,
             Err(_) => false,
         }
     }
@@ -107,7 +107,7 @@ impl Host for RefCell<State> {
                     .collect::<Vec<_>>()
             });
             let Ok(lease) = s.session() else { return false };
-            (lease, s.source.layer.then(|| s.layout.clone()), sources)
+            (lease, s.source().layer.then(|| s.layout.clone()), sources)
         };
         if sources.is_some_and(|items| items.iter().any(|i| !i.valid())) {
             return false;
@@ -148,9 +148,9 @@ impl Host for RefCell<State> {
         // Never accept an external file in the disposable preview: a native
         // move there could otherwise consume an unrelated user's original.
         let hit = s.desktop.hit(point);
-        if !internal && !s.source.layer {
-            let target = hit.map_or(&s.source.dir, |id| &s.items[id].source);
-            if !crate::check::isolated()
+        if !internal && !s.source().layer {
+            let target = hit.map_or(&s.source().dir, |id| &s.items()[id].source);
+            if !crate::session::isolated()
                 || s.was_shown
                 || s.inbound_fixture.as_ref() != Some(target)
             {
@@ -172,7 +172,7 @@ impl Host for RefCell<State> {
             None => {
                 let root = s.root();
                 let matches =
-                    root.source == s.source.dir && root.version.is_some_and(|v| v.is_directory());
+                    root.source == s.source().dir && root.version.is_some_and(|v| v.is_directory());
                 drop(s);
                 if matches && root.valid() {
                     Hit::Root(root)
@@ -207,7 +207,13 @@ impl Host for RefCell<State> {
             return false;
         }
         let mut s = self.borrow_mut();
-        if s.drop_result.is_some() || !s.desktop.selection().map(|i| &s.items[i].source).eq(names) {
+        if s.drop_result.is_some()
+            || !s
+                .desktop
+                .selection()
+                .map(|i| &s.items()[i].source)
+                .eq(names)
+        {
             return false;
         }
         let point = s.point(client);
@@ -232,13 +238,14 @@ impl Host for RefCell<State> {
     fn can_create(&self) -> bool {
         self.try_borrow().is_ok_and(|s| {
             s.desktop.dragging()
-                && (s.files.live() || !s.source.layer && (s.samples || crate::check::isolated()))
+                && (s.files.live()
+                    || !s.source().layer && (s.samples || crate::session::isolated()))
                 && s.root()
                     .version
                     .is_some_and(|v| v.is_directory() && v.local())
                 && s.desktop
                     .selection()
-                    .all(|id| s.stamps[id].is_some_and(|v| v.local()))
+                    .all(|id| s.listing().version(id).is_some_and(|v| v.local()))
         })
     }
 
@@ -263,9 +270,9 @@ impl Host for RefCell<State> {
             let items = match external {
                 Some(items)
                     if !permanent
-                        && s.source.layer
+                        && s.source().layer
                         && s.files.live()
-                        && s.press.is_none()
+                        && !s.mouse().held()
                         && !s.desktop.dragging()
                         && s.external_result.is_none() =>
                 {
@@ -365,7 +372,7 @@ fn controlled_drop(
             s.root(),
             s.revision,
             lease,
-            s.source.layer.then(|| s.layout.clone()),
+            s.source().layer.then(|| s.layout.clone()),
         )
     };
     // Capture the projection while the grab still exists. From this point
@@ -405,8 +412,8 @@ fn controlled_drop(
         FileDrop::Create { link, .. } => files.drop_copy(&items, &dir, link, &check),
         FileDrop::Erase { permanent, .. } => {
             let cmd = Command::delete(permanent);
-            if crate::check::isolated() {
-                crate::check::operations::dispatched(cmd)
+            if crate::session::isolated() {
+                crate::operations::observe::dispatched(cmd)
             }
             files.execute(cmd, &items, &dir, None, &check)
         }
@@ -435,7 +442,7 @@ impl Window {
     // Match the daily dialog owner for both OLE and file operations, but
     // keep the private preview's source and never publish a notification.
     pub(crate) fn check_daily_drop(items: Vec<Item>) -> AppResult<Self> {
-        assert!(crate::check::isolated());
+        assert!(crate::session::isolated());
         let mut app = Self::new(items, false)?;
         let tray = tray::Tray::new(app.hwnd, tray::Purpose::Daily)?;
         let owner = tray.owner();
@@ -458,7 +465,7 @@ impl Surface {
         &self,
         exercise: impl FnOnce() -> AppResult<()>,
     ) -> AppResult<()> {
-        assert!(crate::check::isolated() && !self.files.live());
+        assert!(crate::session::isolated() && !self.files.live());
         let mut result = None;
         self.perform(Mode::Drag, || {
             result = Some(exercise());
@@ -485,7 +492,7 @@ impl Surface {
         items: &[Bound],
         alive: &dyn Fn() -> bool,
     ) -> bool {
-        assert!(crate::check::isolated() && !self.state.borrow().was_shown && !self.files.live());
+        assert!(crate::session::isolated() && !self.state.borrow().was_shown && !self.files.live());
         assert!(!self.state.can_recycle(Some(items), false));
         let done = controlled_drop(
             &self.state,
@@ -501,7 +508,7 @@ impl Surface {
         done
     }
 
-    pub(crate) fn finish_drop(&self) -> AppResult<()> {
+    pub(crate) fn finish_drop(&self) -> HostResult<()> {
         let result = {
             let mut s = self.state.borrow_mut();
             s.desktop.cancel();
@@ -509,7 +516,7 @@ impl Surface {
         };
         match result {
             None => Ok(()),
-            Some(DropResult::ShelfError(error)) => Err(error),
+            Some(DropResult::ShelfError(error)) => Err(error.into()),
             Some(DropResult::Erase(done)) => self.finish_file(Completion::Local, done),
             Some(DropResult::Create(done, points)) => {
                 // The paste report consumes these receipts. Keep their
@@ -526,11 +533,12 @@ impl Surface {
                         .filter_map(|(index, target)| {
                             let &at = points.get(*index)?;
                             let id = s
-                                .items
+                                .items()
                                 .iter()
                                 .enumerate()
                                 .find(|(id, item)| {
-                                    item.source == target.source && s.stamps[*id] == target.version
+                                    item.source == target.source
+                                        && s.listing().version(*id) == target.version
                                 })?
                                 .0;
                             Some((id, at))
@@ -548,7 +556,7 @@ impl Surface {
     /// Run only the application-owned right-drag confirmation, without
     /// enumerating third-party commands or invoking any selected command.
     pub(crate) fn check_modal_recovery(&self, at: POINT) -> AppResult<()> {
-        if !crate::check::isolated() || !self.activity.ready() || !self.state.can_commit() {
+        if !crate::session::isolated() || !self.activity.ready() || !self.state.can_commit() {
             return Err("隔离菜单宿主无效".into());
         }
         let mut accepted = None;
@@ -572,10 +580,10 @@ impl Surface {
     ) -> AppResult<()> {
         {
             let mut s = self.state.borrow_mut();
-            let root = std::path::Path::new(&s.source.dir);
-            if !crate::check::isolated()
+            let root = std::path::Path::new(&s.source().dir);
+            if !crate::session::isolated()
                 || s.was_shown
-                || s.source.layer
+                || s.source().layer
                 || unsafe { IsWindowVisible(self.hwnd) }.as_bool()
                 || s.inbound_fixture.is_some()
                 || root.parent().and_then(std::path::Path::parent)
@@ -586,8 +594,8 @@ impl Surface {
             {
                 return Err("空白投放验收仅允许隔离窗口和同一夹具中的文件".into());
             }
-            s.source.root.lock_directory()?;
-            s.inbound_fixture = Some(s.source.dir.clone());
+            s.source().root.lock_directory()?;
+            s.inbound_fixture = Some(s.source().dir.clone());
         }
         let outcome = exercise();
         self.state.borrow_mut().inbound_fixture = None;
@@ -605,9 +613,9 @@ impl Surface {
     ) -> AppResult<()> {
         {
             let mut s = self.state.borrow_mut();
-            let root = std::path::Path::new(&s.source.dir);
+            let root = std::path::Path::new(&s.source().dir);
             if s.was_shown
-                || s.source.layer
+                || s.source().layer
                 || unsafe { IsWindowVisible(self.hwnd) }.as_bool()
                 || root.parent() != Some(crate::fixture::target()?.as_path())
                 || dir.parent() != Some(root)
@@ -624,6 +632,18 @@ impl Surface {
         let result = self.controller.check_incoming(names, client, observe);
         self.state.borrow_mut().inbound_fixture = None;
         result
+    }
+
+    // Disarm the pending click before ReleaseCapture sends WM_CAPTURECHANGED.
+    // The desktop preview still belongs to the drag until commit or cancel.
+    fn perform_drag(&self, right: bool, drag: impl FnOnce() -> HostResult<()>) {
+        self.perform(Mode::Drag, || {
+            if !self.state.borrow_mut().hand_off_drag(right) {
+                return Ok(());
+            }
+            self.release();
+            drag()
+        });
     }
 
     // A synthetic missing sample has no IDataObject. It can only participate
@@ -647,9 +667,7 @@ impl Surface {
             }
             return;
         }
-        self.perform(Mode::Drag, || {
-            self.state.borrow_mut().press = None;
-            self.release();
+        self.perform_drag(right, || {
             if allowed
                 && (!right || ole::confirm_layout(self.hwnd, at))
                 && unsafe { WindowFromPoint(at) } == self.hwnd
@@ -672,10 +690,10 @@ impl Surface {
             let s = self.state.borrow();
             // The pressure fixture measures local drag feedback only. Never
             // sample the asynchronous mouse or initiate OLE for its messages.
-            if s.layered && !s.source.layer {
+            if s.layered && !s.source().layer {
                 return false;
             }
-            let Some(press) = s.press.as_ref() else {
+            let Some(right) = s.mouse().drag_button() else {
                 return false;
             };
             if !s.desktop.dragging() {
@@ -683,22 +701,19 @@ impl Surface {
             }
             let names = s.selection();
             if s.desktop.selection().any(|id| s.placeholder(id)) {
-                let right = press.right;
                 drop(s);
                 self.placeholder_drag(right, client, release.is_some(), &names);
                 return true;
             }
             let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
-            let button = ole::physical_button(press.right, swapped);
+            let button = ole::physical_button(right, swapped);
             if release.is_none() && unsafe { GetAsyncKeyState(button.0 as i32) } >= 0 {
                 // A queued button-up, not this stale move, owns the endpoint.
                 return false;
             }
-            (press.right, names, s.targets())
+            (right, names, s.targets())
         };
-        self.perform(Mode::Drag, || {
-            self.state.borrow_mut().press = None;
-            self.release();
+        self.perform_drag(right, || {
             // Binding can pump paints. The first OLE target might be a
             // foreign window, with no local DragEnter/DragLeave at all.
             // Only an accepted local layout hover can resume our overlay.
@@ -719,7 +734,7 @@ impl Surface {
             // A successful layout Drop already consumed its gesture. All
             // other outcomes discard only the ghost, never the source files.
             self.finish_drop()?;
-            result
+            result.map_err(Into::into)
         });
         true
     }

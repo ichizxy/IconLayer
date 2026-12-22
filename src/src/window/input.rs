@@ -1,15 +1,20 @@
+//! Translate Windows messages and manage capture. Model transitions belong
+//! to state::mouse; no borrowed state crosses a capture or menu callback.
 use super::*;
+#[cfg(test)]
+use crate::command::input::pointer::Hit;
 use crate::{
     command::{
         Action, Request,
         input::{
             Chord, Context, Gate, Route,
-            pointer::{Hit, Pointer, Release, Scope},
+            pointer::{Pointer, Release, Scope},
         },
         key_code,
     },
     operations::Command,
 };
+use state::mouse::{Owner, context_down};
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
 
 // Alt+right-click reaches the existing management group without injecting
@@ -48,26 +53,17 @@ impl Controls {
     }
 }
 
-impl State {
-    // Background commands address the layout. Preserve focus, range anchor
-    // and selection for both physical presses and WM_CONTEXTMENU.
-    fn context_down(&mut self, point: Point) -> bool {
-        let background = self.desktop.hit(point).is_none();
-        if !background {
-            self.desktop.right_down(point);
-        }
-        background
-    }
+struct Popup {
+    ctx: containers::Context,
+    items: Vec<Bound>,
+    dir: Bound,
+    layer: bool,
+    anchor: POINT,
+}
 
-    fn release_hit(&self, point: Point, hit: Hit) -> bool {
-        match (hit, self.desktop.pressed()) {
-            (Hit::PressedItem, Some(id)) => self.desktop.hit(point) == Some(id),
-            (Hit::PressedLabel, Some(id)) => self.desktop.on_label(id, point),
-            (Hit::Background, None) => {
-                self.desktop.hit(point).is_none() && self.panel_at(point).is_none()
-            }
-            _ => false,
-        }
+impl Popup {
+    fn command<'a>(&'a self, action: Action, dir: &'a Bound) -> Request<'a> {
+        Request::bind(action, dir, &self.items, self.ctx.revision)
     }
 }
 
@@ -83,27 +79,31 @@ impl Surface {
         }
     }
 
-    fn popup(&self, pos: Option<POINT>, keys: Mods, background: bool) {
+    // Bind before releasing capture: even ReleaseCapture can pump messages.
+    fn bind_popup(&self, background: bool) -> Popup {
         let ctx = self.shelf_context();
-        let revision = ctx.revision;
-        let (items, preview, mut at) = {
-            let s = self.state.borrow();
-            let bounds = s.layout.bounds;
-            let client = s
-                .desktop
-                .context_point()
-                .map(|p| POINT {
-                    x: p.x - bounds.left,
-                    y: p.y - bounds.top,
-                })
-                .unwrap_or(POINT { x: 12, y: 12 });
-            (
-                if background { Vec::new() } else { s.targets() },
-                (s.root(), s.source.layer),
-                client,
-            )
-        };
+        let s = self.state.borrow();
+        let bounds = s.layout.bounds;
+        let anchor = s
+            .desktop
+            .context_point()
+            .map(|p| POINT {
+                x: p.x - bounds.left,
+                y: p.y - bounds.top,
+            })
+            .unwrap_or(POINT { x: 12, y: 12 });
+        Popup {
+            ctx,
+            items: if background { Vec::new() } else { s.targets() },
+            dir: s.root(),
+            layer: s.source().layer,
+            anchor,
+        }
+    }
+
+    fn popup(&self, popup: Popup, pos: Option<POINT>, keys: Mods) {
         self.perform(Mode::Menu, || {
+            let mut at = popup.anchor;
             if let Some(point) = pos {
                 at = point;
             } else {
@@ -114,14 +114,14 @@ impl Surface {
             let alt_click = pos.is_some() && unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
             let request = menu::Request {
                 owner: self.hwnd,
-                items: &items,
-                dir: &preview.0,
-                layer: preview.1,
+                items: &popup.items,
+                dir: &popup.dir,
+                layer: popup.layer,
                 at,
                 keys,
                 mode: popup_mode(
                     self.settings.menu_mode(),
-                    preview.1 && self.files.live() && !crate::check::isolated(),
+                    popup.layer && self.files.live() && !crate::session::isolated(),
                     alt_click,
                     self.settings.menu_organization_enabled(),
                 ),
@@ -136,12 +136,9 @@ impl Surface {
                     },
                     &self.files,
                     arrangement,
-                    &|| self.check_operation(revision),
+                    &|| self.check_operation(popup.ctx.revision),
                     |command, dir| {
-                        self.dispatch(
-                            Request::bind(command, dir, &items, revision),
-                            Some((ctx, at)),
-                        )
+                        self.dispatch(popup.command(command, dir), Some((popup.ctx, at)))
                     },
                 )
             };
@@ -161,85 +158,40 @@ impl Surface {
         self.typing.take();
         let right = matches!(msg, WM_RBUTTONDOWN | WM_RBUTTONDBLCLK);
         let double = matches!(msg, WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK);
-        // CS_DBLCLKS pairs presses on the HWND, not the item. Remember
-        // each button's panel DOWN across release/cancellation, but only
-        // until its next press. A fresh DOWN always starts a new gesture.
-        let from_panel = std::mem::take(&mut self.state.borrow_mut().panel_down[right as usize]);
-        if self.state.borrow().press.is_some() {
+        let down = self.state.borrow_mut().begin_press(right, double);
+        let Some(down) = down else {
             self.cancel();
             return;
-        }
+        };
         unsafe {
             let _ = SetFocus(Some(self.hwnd));
-            SetCapture(self.hwnd);
         }
-        let mut s = self.state.borrow_mut();
-        s.focused = unsafe { GetFocus() } == self.hwnd;
-        if let Some(panel) = s.panel_at(point) {
-            s.panel_down[right as usize] = !double;
-            if unsafe { GetCapture() } == self.hwnd {
-                if !right {
-                    s.desktop.board.down_at(point, Instant::now());
-                    s.desktop.sync_board();
-                }
-                s.press = Some(Press {
-                    right,
-                    click: None,
-                    panel: Some(panel),
-                    unpainted_move: Cell::default(),
-                });
-            }
+        if !self.state.borrow().mouse().awaiting_capture(&down) {
             return;
         }
-        if double && from_panel {
-            // Expansion exposed a different target. Even down() alone
-            // could select it, start a drag or collapse a selection.
-            drop(s);
-            self.release();
-            return;
-        }
-        let keys = mouse_mods(flags);
-        // down() may select a new item, or prepare to collapse a group
-        // on release. Neither is the second click on a selected title.
-        let prior = {
-            let mut ids = s.desktop.selection();
-            ids.next().filter(|_| ids.next().is_none())
+        unsafe { SetCapture(self.hwnd) };
+        let release_capture = {
+            let mut s = self.state.borrow_mut();
+            s.focused = unsafe { GetFocus() } == self.hwnd;
+            let pointer = self.pointer(right, mouse_mods(flags), s.single_click);
+            s.capture_press(down, point, pointer, unsafe { GetCapture() } == self.hwnd)
         };
-        if right {
-            s.context_down(point);
-        } else {
-            s.desktop.down(point, keys);
+        if release_capture {
+            self.release();
         }
-        let click = s.desktop.pressed().and_then(|id| {
-            self.pointer(right, keys, s.single_click).down(
-                double,
-                prior == Some(id),
-                || {
-                    s.stamps[id].is_some_and(|v| v.local())
-                        && !s.source.disconnected(&s.items[id].source)
-                        && s.desktop.on_label(id, point)
-                },
-                || s.bind(id),
-            )
-        });
-        s.press = Some(Press {
-            right,
-            click,
-            panel: None,
-            unpainted_move: Cell::default(),
-        });
     }
 
     fn button_up(&self, point: Point, client: Point, right: bool, flags: usize) -> AppResult<()> {
         {
             let mut s = self.state.borrow_mut();
-            if s.press.as_ref().is_none_or(|press| press.right != right) {
-                return Ok(());
-            }
-            if let Some(id) = s.press.as_ref().and_then(|press| press.panel) {
-                drop(s);
-                self.panel_up(id, point, client, right);
-                return Ok(());
+            match s.mouse().owner(right) {
+                None => return Ok(()),
+                Some(Owner::Panel(id)) => {
+                    drop(s);
+                    self.panel_up(id, point, client, right);
+                    return Ok(());
+                }
+                Some(Owner::Desktop) => {}
             }
             // A coalesced move may first cross the threshold on button-up.
             s.desktop.move_to(point);
@@ -256,25 +208,15 @@ impl Surface {
         let keys = mouse_mods(flags);
         let release = {
             let mut s = self.state.borrow_mut();
-            let press = s.press.take().unwrap();
-            // Releasing capture may unpin a bottom title or dismiss a
-            // caption. Resolve the target while it is still shown.
-            let release = self.pointer(right, keys, s.single_click).up(
-                press.click,
-                s.desktop.dragging(),
-                |hit| s.release_hit(point, hit),
-            );
-            if release.commits_layout() {
-                s.layout_up(point);
-            } else {
-                s.desktop.cancel();
-            }
-            release
+            let pointer = self.pointer(right, keys, s.single_click);
+            s.desktop_up(pointer, point)
         };
-        self.release();
         match release {
-            Release::Layout | Release::Cancel => {}
-            Release::Popup { background } => {
+            None => {}
+            Some(Release::Layout | Release::Cancel) => self.release(),
+            Some(Release::Popup { background }) => {
+                let popup = self.bind_popup(background);
+                self.release();
                 let mut at = POINT {
                     x: client.x,
                     y: client.y,
@@ -282,9 +224,10 @@ impl Surface {
                 unsafe { ClientToScreen(self.hwnd, &mut at) }
                     .ok()
                     .map_err(error)?;
-                self.popup(Some(at), keys, background);
+                self.popup(popup, Some(at), keys);
             }
-            Release::Run(action, item) => {
+            Some(Release::Run(action, item)) => {
+                self.release();
                 if action == Action::File(Command::Rename) {
                     // The EDIT needs room for every line, even if the
                     // compact title was pinned below the last icon.
@@ -317,7 +260,7 @@ impl Surface {
             return false;
         }
         let keys = mods();
-        let held = self.state.borrow().press.is_some();
+        let held = self.state.borrow().mouse().held();
         match code.before_ime(held, repeated) {
             Gate::Consume => return true,
             Gate::CancelPress => {
@@ -348,7 +291,7 @@ impl Surface {
             Route::Pass => return false,
             Route::Consume => {}
             Route::CycleShelf { backwards } => return self.cycle_shelf(backwards),
-            Route::Popup => self.popup(None, keys, false),
+            Route::Popup => self.popup(self.bind_popup(false), None, keys),
             Route::Navigate(key) => self.state.borrow_mut().desktop.key(key, keys),
             Route::Run(action) => self.perform_action(action),
         }
@@ -418,6 +361,12 @@ impl Surface {
                 {
                     self.cancel()
                 }
+                // SetFocus can synchronously send SET, KILL(to self), SET.
+                // Only the self-transfer with unchanged focus is not a loss.
+                WM_KILLFOCUS
+                    if HWND(w.0 as _) == self.hwnd
+                        && GetFocus() == self.hwnd
+                        && self.state.borrow().mouse().acquiring() => {}
                 WM_KILLFOCUS | WM_CANCELMODE | WM_CAPTURECHANGED => {
                     if msg == WM_CANCELMODE && self.activity.running(Mode::Menu) {
                         self.invalidate_operation();
@@ -433,7 +382,7 @@ impl Surface {
                         HWND(w.0 as _),
                         self.dialog_owner(),
                     );
-                    if self.state.borrow().press.is_some()
+                    if self.state.borrow().mouse().held()
                         || !owned
                             && (msg == WM_CANCELMODE
                                 || msg == WM_KILLFOCUS && self.activity.running(Mode::Drag))
@@ -464,7 +413,7 @@ impl Surface {
                 WM_CHAR | WM_UNICHAR | WM_IME_CHAR => self.typed(msg, w),
                 WM_MOUSELEAVE => self.state.borrow_mut().desktop.leave(),
                 WM_MOUSEMOVE => {
-                    if self.state.borrow().press.is_none() {
+                    if !self.state.borrow().mouse().held() {
                         let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
                             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                             dwFlags: TME_LEAVE,
@@ -476,10 +425,7 @@ impl Surface {
                         let mut s = self.state.borrow_mut();
                         s.desktop.board.move_to_at(point, Instant::now());
                         s.desktop.sync_board();
-                        let overdue = s.desktop.board.dragging()
-                            && s.press.as_ref().is_some_and(|press| {
-                                crate::animation::drag_paint_due(&press.unpainted_move)
-                            });
+                        let overdue = s.desktop.board.dragging() && s.mouse().drag_paint_due();
                         drop(s);
                         self.redraw();
                         if overdue {
@@ -510,10 +456,10 @@ impl Surface {
                     self.button_up(point, client, msg == WM_RBUTTONUP, w.0)?
                 }
                 WM_CONTEXTMENU => {
-                    if self.state.borrow().press.is_some() {
+                    if self.state.borrow().mouse().held() {
                         self.cancel();
                     } else if l.0 == -1 {
-                        self.popup(None, mods(), false);
+                        self.popup(self.bind_popup(false), None, mods());
                     } else {
                         let screen = POINT {
                             x: client.x,
@@ -529,11 +475,11 @@ impl Surface {
                                 self.panel_menu(id, screen);
                                 return Ok(Some(LRESULT(0)));
                             }
-                            let blank = s.context_down(p);
+                            let blank = context_down(&mut s.desktop, p);
                             s.desktop.cancel();
                             blank
                         };
-                        self.popup(Some(screen), mods(), blank);
+                        self.popup(self.bind_popup(blank), Some(screen), mods());
                     }
                 }
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -552,7 +498,7 @@ impl Surface {
         self.redraw();
         // Hover input can starve the last frame too. Only the dispatch that
         // ended the drag owns it, not ReleaseCapture's nested notification.
-        if dragging && self.state.borrow().press.is_none() {
+        if dragging && !self.state.borrow().mouse().held() {
             unsafe {
                 let _ = UpdateWindow(self.hwnd);
             }
@@ -619,6 +565,119 @@ fn background_context_preserves_selection_and_does_not_follow_the_pointer() -> A
     })
 }
 
+#[cfg(test)]
+fn press_fixture() -> AppResult<(Window, Point)> {
+    let dir = crate::fixture::fresh_dir("press")?;
+    let mut items = Vec::new();
+    for name in ["one.txt", "two.txt"] {
+        let path = dir.join(name);
+        std::fs::write(&path, name).map_err(|e| e.to_string())?;
+        items.push(Item {
+            name: name.into(),
+            source: path.into(),
+        });
+    }
+    let app = rename::tests::preview_items(items)?;
+    let icon = app.state.borrow().desktop.icon_frame(0).icon;
+    let point = Point {
+        x: (icon.left + icon.right) / 2,
+        y: (icon.top + icon.bottom) / 2,
+    };
+    Ok((app, point))
+}
+
+#[test]
+fn wrong_button_up_is_inert_and_interrupted_presses_cannot_activate() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let (app, point) = press_fixture()?;
+        app.state.borrow_mut().single_click = true;
+        for interrupt in [WM_RBUTTONDOWN, WM_CANCELMODE, WM_CAPTURECHANGED] {
+            app.press(point, WM_LBUTTONDOWN, 1);
+            app.button_up(point, point, true, 1)?;
+            assert_eq!(unsafe { GetCapture() }, app.hwnd);
+            assert_eq!(app.state.borrow().desktop.pressed(), Some(0));
+            assert!(matches!(
+                app.state.borrow().mouse().pending_click(),
+                Some(Click::Open(_))
+            ));
+            match interrupt {
+                WM_RBUTTONDOWN => app.press(point, WM_RBUTTONDOWN, 2),
+                WM_CAPTURECHANGED => unsafe { ReleaseCapture() }.map_err(error)?,
+                _ => crate::check::send_owned(app.hwnd, interrupt, 0, 0),
+            }
+            assert!(unsafe { GetCapture() }.is_invalid());
+            assert!(!app.state.borrow().mouse().held());
+            assert!(app.state.borrow().desktop.pressed().is_none());
+            app.button_up(point, point, false, 0)?;
+        }
+        app.check_error()
+    })
+}
+
+#[test]
+fn interrupted_capture_drops_a_late_up_before_activation() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let (app, point) = press_fixture()?;
+        for msg in [WM_CANCELMODE, WM_CAPTURECHANGED, WM_KILLFOCUS] {
+            let down = app.state.borrow_mut().begin_press(false, false).unwrap();
+            assert_eq!(unsafe { GetFocus() }, app.hwnd);
+            crate::check::send_owned(app.hwnd, WM_KILLFOCUS, app.hwnd.0 as usize, 0);
+            assert!(app.state.borrow().mouse().awaiting_capture(&down));
+            // Simulate a synchronous callback between SetFocus and the
+            // return from SetCapture, which can still report ownership.
+            crate::check::send_owned(app.hwnd, msg, 0, 0);
+            let pointer = app.pointer(false, Mods::default(), true);
+            let release = app
+                .state
+                .borrow_mut()
+                .capture_press(down, point, pointer, true);
+            assert!(release, "stale capture {msg:#x}");
+            assert!(!app.state.borrow().mouse().held());
+            app.button_up(point, point, false, 0)?;
+            assert!(app.state.borrow().desktop.selection().next().is_none());
+            assert!(app.state.borrow().desktop.pressed().is_none());
+        }
+        app.check_error()
+    })
+}
+
+#[test]
+fn popup_keeps_its_selection_and_rechecks_revision_on_reentry() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let (app, point) = press_fixture()?;
+        app.state
+            .borrow_mut()
+            .desktop
+            .key(Key::All, Mods::default());
+        app.press(point, WM_RBUTTONDOWN, 2);
+        let popup = app.bind_popup(false);
+        let ctx = popup.ctx;
+        app.cancel();
+        assert_eq!(popup.items.len(), 2);
+        app.state.borrow_mut().desktop.select_item(1);
+        let mut opened = Vec::new();
+        app.perform(Mode::Menu, || {
+            let request = popup.command(Action::Open, &popup.dir);
+            app.dispatch_with_opener(request, Some((ctx, POINT::default())), |item, revision| {
+                assert_eq!(revision, ctx.revision);
+                opened.push(item.clone());
+                crate::check::send_owned(app.hwnd, WM_CANCELMODE, 0, 0);
+                Ok(shell::Invocation::Dispatched)
+            })
+        });
+        assert_eq!(opened, popup.items[..1]);
+        assert_ne!(ctx.revision, app.state.borrow().revision);
+        assert_eq!(
+            *app.last_error.borrow(),
+            Some(HostError::from(
+                app.check_operation(ctx.revision).unwrap_err()
+            ))
+        );
+        assert!(app.activity.ready());
+        app.check_error()
+    })
+}
+
 #[test]
 fn open_cancel_stops_selection_and_clears_window_error() -> AppResult<()> {
     crate::check::menus::private(|| {
@@ -647,14 +706,14 @@ fn open_cancel_stops_selection_and_clears_window_error() -> AppResult<()> {
                     assert_eq!(rev, revision);
                     assert!(std::ptr::eq(item, &selection[calls]));
                     calls += 1;
-                    shell::Invocation::from_result(code.ok())
+                    shell::Invocation::from_result(code.ok()).map_err(Into::into)
                 })
             });
             assert_eq!(calls, attempts);
             assert!(app.activity.ready());
             assert_eq!(
                 *app.last_error.borrow(),
-                (code == E_ACCESSDENIED).then(|| error(code.into()))
+                (code == E_ACCESSDENIED).then(|| HostError::from(error(code.into())))
             );
         }
         app.check_error()
@@ -752,7 +811,7 @@ fn review_layout_drag_in_private_window() -> AppResult<()> {
             send(WM_LBUTTONDOWN, if ctrl { 9 } else { 1 }, p);
             assert_eq!(unsafe { GetCapture() }, hwnd);
             let s = app.state.borrow();
-            assert!(s.press.as_ref().unwrap().click.is_none());
+            assert!(s.mouse().pending_click().is_none());
         };
         let ghosts = || {
             app.state
@@ -766,9 +825,9 @@ fn review_layout_drag_in_private_window() -> AppResult<()> {
         };
         let start = [icon(0), icon(1)];
         send(WM_RBUTTONDOWN, 2, first);
-        assert!(app.state.borrow().press.is_none());
+        assert!(!app.state.borrow().mouse().held());
         send(WM_LBUTTONDBLCLK, 1, first);
-        assert!(app.state.borrow().press.as_ref().unwrap().click.is_none());
+        assert!(app.state.borrow().mouse().pending_click().is_none());
         send(WM_LBUTTONUP, 0, first);
         down(first, false);
         app.paint(None)?;

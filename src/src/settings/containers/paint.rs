@@ -268,8 +268,10 @@ impl Dialog {
         }
         let x = (r.left + r.right) / 2;
         let y = (r.top + r.bottom) / 2;
-        let chosen = matches!(c.kind, Kind::Tab | Kind::Shape | Kind::Radio { .. } | Kind::Switch(_))
-            && send(h, BM_GETCHECK, 0, 0) != 0;
+        let chosen = matches!(
+            c.kind,
+            Kind::Tab | Kind::Shape | Kind::Radio { .. } | Kind::Switch(_)
+        ) && send(h, BM_GETCHECK, 0, 0) != 0;
         look.buffer
             .paint(d.hdc, r, |image| {
                 let mut b = Canvas {

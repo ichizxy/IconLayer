@@ -70,6 +70,7 @@ fn private_recycle_restore() -> AppResult<()> {
 
 fn exec(ops: &Operations, dir: &Bound, cmd: Command) -> AppResult<Outcome> {
     ops.execute(cmd, &[], dir, None, &|| Ok(()))
+        .map_err(String::from)
 }
 
 #[test]

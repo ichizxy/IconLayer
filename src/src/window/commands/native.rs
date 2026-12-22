@@ -17,7 +17,8 @@ struct Native<'a, F> {
 }
 
 impl Surface {
-    pub(super) fn shell_shortcut(&self, request: Request<'_>, cmd: Command) -> AppResult<()> {
+    pub(super) fn shell_shortcut(&self, request: Request<'_>) -> HostResult<()> {
+        let paste = request.action == Action::File(Command::Paste);
         // Only local identity, focus and model checks after the final
         // GetCommandString calls. Do not re-enter the Shell at this point.
         let check_target = || {
@@ -32,7 +33,7 @@ impl Surface {
             if self.activity.closed()
                 || s.revision != request.revision
                 || s.root() != *request.dir
-                || (cmd != Command::Paste && s.targets() != request.items)
+                || (!paste && s.targets() != request.items)
             {
                 return Err("桌面或选择已改变".into());
             }
@@ -46,14 +47,12 @@ impl Surface {
             self.hwnd,
             self.dialog_owner(),
             &self.files,
-            request.dir,
-            request.items,
-            cmd,
+            &request,
             &validate,
             &check_target,
         );
         self.refresh_cut();
-        if cmd == Command::Paste {
+        if paste {
             // A provider can return before the files arrive, even on error.
             // Schedule an observation, not an invented local file receipt.
             self.publish(Event::ShellChanged)?;
@@ -65,7 +64,7 @@ impl Surface {
         &self,
         request: Request<'_>,
         shelf: Option<Popup>,
-    ) -> AppResult<()> {
+    ) -> HostResult<()> {
         self.dispatch_with_opener(request, shelf, |item, revision| {
             shell::activate(self.dialog_owner(), item, || {
                 self.check_operation(revision)?;
@@ -82,10 +81,10 @@ impl Surface {
         &self,
         request: Request<'_>,
         shelf: Option<Popup>,
-        open: impl FnMut(&Bound, u64) -> AppResult<shell::Invocation>,
-    ) -> AppResult<()> {
-        if crate::check::isolated() {
-            menu::probe::integration::commit(request.action, self.state.borrow().items.len());
+        open: impl FnMut(&Bound, u64) -> HostResult<shell::Invocation>,
+    ) -> HostResult<()> {
+        if crate::session::isolated() {
+            menu::probe::integration::commit(request.action, self.state.borrow().items().len());
         }
         // Capture only this popup's workspace point. A keyboard shortcut
         // or a later Shell notification has no placement authority.
@@ -118,11 +117,11 @@ impl Surface {
     }
 }
 
-impl<F: FnMut(&Bound, u64) -> AppResult<shell::Invocation>> Services<Bound> for Native<'_, F> {
-    type Error = String;
+impl<F: FnMut(&Bound, u64) -> HostResult<shell::Invocation>> Services<Bound> for Native<'_, F> {
+    type Error = HostError;
     type Shelf = Popup;
 
-    fn check(&mut self, revision: u64, access: Access) -> AppResult<()> {
+    fn check(&mut self, revision: u64, access: Access) -> HostResult<()> {
         let host = self.surface;
         // LocalView limits authority here; trial input decides which commands reach this gate.
         if access == Access::LocalView
@@ -132,18 +131,18 @@ impl<F: FnMut(&Bound, u64) -> AppResult<shell::Invocation>> Services<Bound> for 
         {
             return Ok(());
         }
-        host.check_operation(revision)
+        host.check_operation(revision).map_err(Into::into)
     }
 
     fn closed(&self) -> bool {
         self.surface.activity.closed()
     }
 
-    fn validate(&mut self, item: &Bound) -> AppResult<()> {
+    fn validate(&mut self, item: &Bound) -> HostResult<()> {
         item.validate()
     }
 
-    fn activate(&mut self, item: &Bound, revision: u64) -> AppResult<ControlFlow<()>> {
+    fn activate(&mut self, item: &Bound, revision: u64) -> HostResult<ControlFlow<()>> {
         Ok(match (self.open)(item, revision)? {
             shell::Invocation::Cancelled => ControlFlow::Break(()),
             shell::Invocation::Dispatched => ControlFlow::Continue(()),
@@ -154,12 +153,12 @@ impl<F: FnMut(&Bound, u64) -> AppResult<shell::Invocation>> Services<Bound> for 
         self.surface.state.borrow().desktop.can_apply(action)
     }
 
-    fn present(&mut self, view: View<'_, Bound, Popup>, revision: u64) -> AppResult<()> {
+    fn present(&mut self, view: View<'_, Bound, Popup>, revision: u64) -> HostResult<()> {
         let host = self.surface;
         match view {
-            View::Arrange(action) => host.arrange(action),
+            View::Arrange(action) => host.arrange(action).map_err(Into::into),
             View::Refresh => host.rescan(true),
-            View::Settings => host.show_settings(revision),
+            View::Settings => host.show_settings(revision).map_err(Into::into),
             View::CustomizeIcon(item) => host.customize_icon(std::slice::from_ref(item), revision),
             View::Properties { dir, items } => {
                 menu::properties(host.dialog_owner(), items, dir, &|| {
@@ -172,7 +171,7 @@ impl<F: FnMut(&Bound, u64) -> AppResult<shell::Invocation>> Services<Bound> for 
         }
     }
 
-    fn create(&mut self, kind: CreateKind, dir: &Bound) -> AppResult<Bound> {
+    fn create(&mut self, kind: CreateKind, dir: &Bound) -> HostResult<Bound> {
         let created = crate::operations::create::in_directory(kind, dir)?;
         self.surface.files.clear_history();
         let mut state = self.surface.state.borrow_mut();
@@ -183,8 +182,8 @@ impl<F: FnMut(&Bound, u64) -> AppResult<shell::Invocation>> Services<Bound> for 
         Ok(created)
     }
 
-    fn cancel_cut(&mut self) -> AppResult<()> {
-        self.surface.files.cancel_cut()
+    fn cancel_cut(&mut self) -> HostResult<()> {
+        self.surface.files.cancel_cut().map_err(Into::into)
     }
 
     fn refresh_cut(&mut self) {
@@ -201,11 +200,11 @@ impl<F: FnMut(&Bound, u64) -> AppResult<shell::Invocation>> Services<Bound> for 
         items: &[Bound],
         dir: &Bound,
         revision: u64,
-    ) -> AppResult<Outcome> {
+    ) -> HostResult<Outcome> {
         self.surface.run_file(command, items, dir, None, revision)
     }
 
-    fn finish_file(&mut self, command: Command, receipt: AppResult<Outcome>) -> AppResult<()> {
+    fn finish_file(&mut self, command: Command, receipt: HostResult<Outcome>) -> HostResult<()> {
         self.surface
             .finish_file(Completion::command(command), receipt)
     }

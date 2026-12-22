@@ -50,7 +50,7 @@ fn only_one_live_namespace_bin() {
             true
         ));
     }
-    crate::check::isolate();
+    crate::session::isolate();
     assert!(!bin_selected(&request(&item), true));
     assert!(probe::permit(Choice::EmptyBin).is_err());
 }

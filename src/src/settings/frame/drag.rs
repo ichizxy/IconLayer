@@ -126,7 +126,7 @@ impl CaptionDrag {
         // A MOVE is just a wakeup. Its client coordinates may refer to a
         // window position many moves ago.
         #[cfg(test)]
-        if crate::check::isolated() {
+        if crate::session::isolated() {
             // A scripted MOVE without a sample uses its signed client
             // coordinates, never the cursor on the interactive desktop.
             return self.test_point.get();

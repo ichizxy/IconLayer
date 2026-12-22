@@ -66,7 +66,7 @@ fn private_filtered_move_reveals_the_destination_and_keeps_the_caret() -> AppRes
 fn private_management_history_is_fixed() -> AppResult<()> {
     use crate::settings::{MenuOrigin, MenuScope::Desktop, Session};
     private_session(|owner| {
-        let [(legacy, file, layout), _] = crate::menu::history_keys();
+        let [(legacy, file, layout), _] = desktop_settings::catalog::identity::history_keys();
         let root = crate::fixture::fresh_dir("history-tree")?;
         let dir = root.join("IconLayer");
         std::fs::create_dir(&dir).map_err(|e| e.to_string())?;

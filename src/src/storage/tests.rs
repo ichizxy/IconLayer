@@ -29,7 +29,7 @@ fn package_storage_does_not_depend_on_the_working_directory() -> AppResult<()> {
 
 #[test]
 fn only_the_same_record_is_busy_during_the_final_reread() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = fixture::fresh_dir("record-writers")?;
     let dir = root.join("IconLayer");
     let settings = settings::Session::fixture(root.clone());

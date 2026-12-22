@@ -57,7 +57,7 @@ fn bind(req: &Request<'_>) -> AppResult<Native> {
         if !same {
             return Err("Shell 目标与样本不符".into());
         }
-        target.validate()
+        target.validate().map_err(String::from)
     };
     let context = if let [item] = req.items {
         let names = std::slice::from_ref(&item.source);

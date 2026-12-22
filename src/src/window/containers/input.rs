@@ -102,7 +102,7 @@ impl Surface {
         self.perform(Mode::Shelf, || {
             let result = self.check_shelf(ctx).and_then(|()| {
                 let mut s = self.state.borrow_mut();
-                if s.press.as_ref().and_then(|p| p.panel) != Some(id) {
+                if s.mouse().owner(right) != Some(state::mouse::Owner::Panel(id)) {
                     return Ok(None);
                 }
                 if right {
@@ -132,16 +132,19 @@ impl Surface {
     pub(in crate::window) fn local_shelf_up(&self, p: Point) {
         let ctx = self.shelf_context();
         self.perform(Mode::Shelf, || {
-            let result = self.check_shelf(ctx).and_then(|()| {
-                let mut s = self.state.borrow_mut();
-                if s.press.is_none() || !s.desktop.shelf_drag(p) {
-                    return Ok(());
-                }
-                if s.desktop.selection().any(|id| s.placeholder(id)) {
-                    return Err("项目已改变，请重新选择".into());
-                }
-                s.commit_shelf_drop(p)
-            });
+            let result = self
+                .check_shelf(ctx)
+                .map_err(HostError::from)
+                .and_then(|()| {
+                    let mut s = self.state.borrow_mut();
+                    if !s.mouse().held() || !s.desktop.shelf_drag(p) {
+                        return Ok(());
+                    }
+                    if s.desktop.selection().any(|id| s.placeholder(id)) {
+                        return Err(HostError::StaleItem("项目已改变，请重新选择"));
+                    }
+                    s.commit_shelf_drop(p).map_err(Into::into)
+                });
             self.cancel();
             result
         });
@@ -154,10 +157,13 @@ impl Surface {
         let ctx = self.shelf_context();
         self.perform(Mode::Shelf, || {
             self.check_shelf(ctx)?;
-            self.state.borrow_mut().board_action(|board| {
-                board.cycle(panel, if backwards { -1 } else { 1 });
-                Ok(())
-            })
+            self.state
+                .borrow_mut()
+                .board_action(|board| {
+                    board.cycle(panel, if backwards { -1 } else { 1 });
+                    Ok(())
+                })
+                .map_err(Into::into)
         });
         true
     }
@@ -180,7 +186,7 @@ impl Surface {
             let Some(hit) = s.desktop.board.hit(point) else {
                 return false;
             };
-            if s.press.is_some() {
+            if s.mouse().held() {
                 return true;
             }
             let strip = s
@@ -209,10 +215,13 @@ impl Surface {
             let ctx = self.shelf_context();
             self.perform(Mode::Shelf, || {
                 self.check_shelf(ctx)?;
-                self.state.borrow_mut().board_action(|board| {
-                    board.wheel_delta(point, delta);
-                    Ok(())
-                })
+                self.state
+                    .borrow_mut()
+                    .board_action(|board| {
+                        board.wheel_delta(point, delta);
+                        Ok(())
+                    })
+                    .map_err(Into::into)
             });
         }
         true

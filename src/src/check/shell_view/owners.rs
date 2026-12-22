@@ -102,7 +102,7 @@ fn triplet(
 /// Two preplanned observations, not a fallback. Only a completed cancellation
 /// and a revalidated fixture permit the next fresh context.
 pub(in crate::check) fn extension_pair() -> AppResult<()> {
-    verify!(crate::check::isolated());
+    verify!(crate::session::isolated());
     let pair = Pair::new(Study::Owner)?;
     let p = pair.preview()?;
     let owner = p.window.hwnd;
@@ -164,7 +164,7 @@ pub(in crate::check) fn extension_pair() -> AppResult<()> {
 }
 
 pub(super) fn survey() -> AppResult<()> {
-    verify!(crate::check::isolated());
+    verify!(crate::session::isolated());
     let pair = Pair::new(Study::Owner)?;
     let p = pair.preview()?;
     check_model(&p, &pair, &[])?;

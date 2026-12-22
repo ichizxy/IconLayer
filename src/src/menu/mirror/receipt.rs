@@ -63,10 +63,10 @@ pub(super) fn visible_parent(owner: HWND) -> Option<HMENU> {
             cbSize: size_of::<MENUBARINFO>() as _,
             ..Default::default()
         };
-        if unsafe { GetMenuBarInfo(hwnd, OBJID_CLIENT, 0, &mut bar) }.is_ok() {
-            if bar.hMenu.is_invalid() || parent.replace(bar.hMenu).is_some() {
-                return None;
-            }
+        if unsafe { GetMenuBarInfo(hwnd, OBJID_CLIENT, 0, &mut bar) }.is_ok()
+            && (bar.hMenu.is_invalid() || parent.replace(bar.hMenu).is_some())
+        {
+            return None;
         }
     }
     unsafe { GetGUIThreadInfo(thread, &mut gui) }.ok()?;

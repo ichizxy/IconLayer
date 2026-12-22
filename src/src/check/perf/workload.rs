@@ -1,6 +1,6 @@
 use super::{
     AppResult, BURST, Probe, Report, generate,
-    measure::{self, Trend, event, frame, us, wait},
+    measure::{self, Trend, event, wait},
     sample,
 };
 use crate::{
@@ -10,7 +10,10 @@ use crate::{
     screens::Layout,
     shell::Kind,
     snapshot,
-    window::{State, Window},
+    window::{
+        State, Window,
+        metrics::{Frame, frame, us},
+    },
 };
 use std::{collections::HashSet, fs::File, path::Path, time::Instant};
 use windows::Win32::UI::{
@@ -18,7 +21,7 @@ use windows::Win32::UI::{
     WindowsAndMessaging::*,
 };
 
-fn inspect(p: &Probe, submission: measure::Frame, patches: &[Rect]) -> AppResult<usize> {
+fn inspect(p: &Probe, submission: Frame, patches: &[Rect]) -> AppResult<usize> {
     // Always after the ULW timestamp. A stale buffer must not pass just
     // because the model and the latest non-empty DIB both exist.
     let mut state = p.window.state.borrow_mut();
@@ -63,7 +66,7 @@ fn layout(p: &Probe, report: &mut Report, screens: &Layout, first: bool) -> AppR
     let mut matches = 0;
     let dpi = frames.first().ok_or("无初始项目")?.dpi;
     for (index, f) in frames.iter().enumerate() {
-        let item = &s.items[f.id];
+        let item = &s.items()[f.id];
         let stamp = snapshot::stamp(&item.source);
         if names.remove(&item.source)
             && stamp.is_some()
@@ -97,8 +100,8 @@ fn layout(p: &Probe, report: &mut Report, screens: &Layout, first: bool) -> AppR
     let picture = if first { "ready.png" } else { "final.png" };
     report.record(if first { "initial_layout" } else { "final_layout" },
         format!(r#"{{"identities_and_hits":{n},"overlap":0,"reduced_dpi":{expected_degraded}}}"#),
-        format!(r#"{{"items":{},"identity_matches":{matches},"hits":{hits},"in_bounds":{inside},"overlap":{overlap},"physical_dpi":144,"effective_dpi":{dpi},"icon_px":{},"picture":"{picture}"}}"#, s.items.len(),frames[0].icon.right-frames[0].icon.left),
-        s.items.len() == n && frames.len() == n && names.is_empty() && matches == n && inside == n && hits == n && overlap == 0 && degraded == expected_degraded && !s.sync_status().1);
+        format!(r#"{{"items":{},"identity_matches":{matches},"hits":{hits},"in_bounds":{inside},"overlap":{overlap},"physical_dpi":144,"effective_dpi":{dpi},"icon_px":{},"picture":"{picture}"}}"#, s.items().len(),frames[0].icon.right-frames[0].icon.left),
+        s.items().len() == n && frames.len() == n && names.is_empty() && matches == n && inside == n && hits == n && overlap == 0 && degraded == expected_degraded && !s.sync_status().1);
     drop(s);
     save(p, picture)
 }
@@ -114,7 +117,7 @@ fn images(p: &Probe) -> AppResult<(Instant, [usize; 3])> {
         let state = p.window.state.borrow();
         kinds.fill(0);
         state.desktop.frames().iter().all(|item| {
-            let png = Path::new(&state.items[item.id].source)
+            let png = Path::new(&state.items()[item.id].source)
                 .extension()
                 .is_some_and(|e| e == "png");
             let slot = match state.images.kind(item.id, item.icon.right - item.icon.left) {
@@ -338,7 +341,7 @@ fn zoom(p: &Probe, report: &mut Report, trend: &mut Trend) -> AppResult<()> {
         width = icon.right - icon.left;
         let patches = [
             s.desktop.icon_frame(0).bounds,
-            s.desktop.icon_frame(s.items.len() - 1).bounds,
+            s.desktop.icon_frame(s.items().len() - 1).bounds,
         ];
         drop(s);
         pixels += inspect(p, e.frame, &patches)?;
@@ -355,7 +358,7 @@ fn burst(p: &Probe, report: &mut Report, trend: &mut Trend) -> AppResult<()> {
     generate(p.dir, t.count..t.count + BURST)?;
     let written = Instant::now();
     let after = wait(p, 30, |f| {
-        f.generation > before && p.window.state.borrow().items.len() == t.count + BURST
+        f.generation > before && p.window.state.borrow().items().len() == t.count + BURST
     })?;
     let elapsed = us(after.at - started);
     let added: Vec<_> = (t.count..t.count + BURST)
@@ -399,6 +402,6 @@ pub(super) fn exercise(report: &mut Report, root: &Path) -> AppResult<()> {
     layout(&p, report, &screens, false)?;
     trend.checkpoint("settled")?;
     trend.idle(&p, report)?;
-    verify!(p.window.state.borrow().items.len() == report.job.tier.count + BURST);
+    verify!(p.window.state.borrow().items().len() == report.job.tier.count + BURST);
     p.window.check_error()
 }

@@ -107,7 +107,7 @@ try {
     $status = @{}
     $dir = $null
     switch -Regex ($log) {
-        '^fixture=(target/sync-motion-glass-\d+-\d+(-\d+)?)$' { $dir = $Matches[1] }
+        '^fixture=(target/unit/sync-motion-glass-\d+-\d+(-\d+)?)$' { $dir = $Matches[1] }
         '^surface=\((\d+), (\d+)\), items=(\d+)$' {
             $session.surface = "$($Matches[1])x$($Matches[2])"
             $session.items = [int]$Matches[3]

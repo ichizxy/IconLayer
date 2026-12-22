@@ -20,7 +20,7 @@ pub(super) fn load(
         };
         let mut badge = overlay::Patch::default();
         if full.is_none()
-            && !crate::check::isolated()
+            && !crate::session::isolated()
             && let Ok(factory) = unsafe {
                 SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(
                     &HSTRING::from(name.as_os_str()),
@@ -49,7 +49,7 @@ impl Images {
     /// objects to any third-party image provider or overlay handler.
     #[cfg(test)]
     pub(crate) fn settle_fixture(&mut self, id: usize, px: i32) -> AppResult<()> {
-        if !crate::check::isolated() || self.tx.is_some() || self.worker.is_some() {
+        if !crate::session::isolated() || self.tx.is_some() || self.worker.is_some() {
             return Err("仅可用于隔离静态图标缓存".into());
         }
         let (tx, jobs) = mpsc::sync_channel(1);
@@ -159,6 +159,7 @@ impl Images {
         change: Change,
     ) -> AppResult<()> {
         self.apply_icon(id, full, self.prepare_icon(id, full, change)?, None)
+            .map_err(Into::into)
     }
 
     pub(crate) fn apply_icon(
@@ -167,7 +168,7 @@ impl Images {
         full: Option<bool>,
         pending: Pending,
         cleanup: Option<Confirmed>,
-    ) -> AppResult<()> {
+    ) -> crate::failure::HostResult<()> {
         if self.occupancy(id)? != full {
             return Err("回收站状态已改变，请重新选择".into());
         }

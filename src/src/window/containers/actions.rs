@@ -2,6 +2,7 @@
 //! Calls into Shell, the presenter and the settings dialog can all re-enter.
 use super::*;
 use crate::command::ShelfAction;
+use std::collections::HashMap;
 
 impl State {
     fn apply_shelf_command(&mut self, command: Command, ids: &[usize], p: Point) -> AppResult<()> {
@@ -22,7 +23,7 @@ impl Surface {
         let s = self.state.borrow();
         Context {
             revision: s.revision,
-            generation: s.generation,
+            generation: s.generation(),
             board: s.desktop.board.revision(),
             mode: self.settings.mode(),
         }
@@ -37,7 +38,7 @@ impl Surface {
         if self.controls != Controls::Interactive
             || s.shelf.is_none()
             || !s.desktop.board.enabled()
-            || s.generation != ctx.generation
+            || s.generation() != ctx.generation
             || s.desktop.board.revision() != ctx.board
             || self.settings.mode() != ctx.mode
             || s.revision != ctx.revision
@@ -48,23 +49,37 @@ impl Surface {
         Ok(())
     }
 
-    fn shelf_ids(&self, ctx: Context, items: &[Bound]) -> AppResult<Vec<usize>> {
+    fn shelf_ids(&self, ctx: Context, items: &[Bound]) -> HostResult<Vec<usize>> {
         items.iter().try_for_each(Bound::validate)?;
         self.check_shelf(ctx)?;
         // Background clicks deliberately leave an earlier selection highlighted.
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        let s = self.state.borrow();
-        let ids = s.desktop.selection().collect::<Vec<_>>();
-        if ids.len() != items.len()
-            || ids.iter().zip(items).any(|(&i, item)| {
-                !s.desktop.can_target(i) || s.placeholder(i) || &s.bind(i) != item
-            })
-        {
-            return Err("所选项目已改变，请重新选择".into());
+        // The popup owns the ordered targets. Index only those names, then
+        // require one exact, actionable binding per name in this generation.
+        let stale = HostError::StaleItem("所选项目已改变，请重新选择");
+        let mut requested = HashMap::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            if requested.insert(&item.source, index).is_some() {
+                return Err(stale);
+            }
         }
-        Ok(ids)
+        let s = self.state.borrow();
+        let mut ids = vec![None; items.len()];
+        for (id, row) in s.items().iter().enumerate() {
+            let Some(&index) = requested.get(&row.source) else {
+                continue;
+            };
+            if ids[index].replace(id).is_some()
+                || !s.desktop.can_target(id)
+                || s.placeholder(id)
+                || s.bind(id) != items[index]
+            {
+                return Err(stale);
+            }
+        }
+        ids.into_iter().collect::<Option<_>>().ok_or(stale)
     }
 
     pub(in crate::window) fn shelf_action(
@@ -73,7 +88,7 @@ impl Surface {
         ctx: Context,
         items: &[Bound],
         at: POINT,
-    ) -> AppResult<()> {
+    ) -> HostResult<()> {
         self.check_shelf(ctx)?;
         match action {
             ShelfAction::Manage => self.choose_shelf(ctx, Scope::Manage, &[], at),
@@ -113,7 +128,7 @@ impl Surface {
         scope: Scope,
         items: &[Bound],
         at: POINT,
-    ) -> AppResult<()> {
+    ) -> HostResult<()> {
         self.check_shelf(ctx)?;
         let (workspace, history) = {
             let mut s = self.state.borrow_mut();
@@ -138,10 +153,10 @@ impl Surface {
         command: Command,
         items: &[Bound],
         at: POINT,
-    ) -> AppResult<()> {
+    ) -> HostResult<()> {
         let ids = self.shelf_ids(ctx, items)?;
         if let Command::Edit(panel) = command {
-            return self.edit_shelf(ctx, panel, at);
+            return self.edit_shelf(ctx, panel, at).map_err(Into::into);
         }
         let p = self.workspace_point(at)?;
         self.state
@@ -170,7 +185,7 @@ impl Surface {
                     if self.activity.closed()
                         || s.suspended
                         || s.revision != ctx.revision
-                        || s.generation != ctx.generation
+                        || s.generation() != ctx.generation
                         || s.desktop.board.revision() != ctx.board
                     {
                         return Err("窗口或屏幕已改变".into());
@@ -212,7 +227,7 @@ impl Surface {
         });
         if !matches!(result, Ok(true)) {
             let mut s = self.state.borrow_mut();
-            if s.revision == ctx.revision && s.generation == ctx.generation {
+            if s.revision == ctx.revision && s.generation() == ctx.generation {
                 s.desktop = original;
             } else {
                 // A display change may have reflowed the Desktop in the

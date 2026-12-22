@@ -16,7 +16,7 @@ pub(super) struct Preferences {
 type Start = (Preferences, Option<LayoutRecord>);
 
 fn layout_fixture(root: &Path) -> bool {
-    crate::check::isolated()
+    crate::session::isolated()
         && crate::fixture::target().is_ok_and(|target| root.parent() == Some(target.as_path()))
         && root
             .file_name()
@@ -71,7 +71,7 @@ fn preview_scope(mode: menu::Source) -> Option<&'static str> {
 
 #[test]
 fn desktop_does_not_resolve_preview_storage_or_bypass_isolation() {
-    crate::check::isolate();
+    crate::session::isolate();
     assert_eq!(preview_scope(menu::Source::Preview), Some("preview"));
     assert_eq!(preview_scope(menu::Source::Shell), Some("shell-preview"));
     let (mode, _) = menu::parse(&["--takeover".into()]).unwrap();
@@ -90,8 +90,8 @@ impl Window {
         items: Vec<Item>,
         mode: menu::Source,
         theme: menu::Mode,
-    ) -> AppResult<Self> {
-        if crate::check::isolated() {
+    ) -> HostResult<Self> {
+        if crate::session::isolated() {
             return Err("隔离会话不能访问个人布局".into());
         }
         Self::start(items, mode, theme, crate::fixture::preview_data)
@@ -102,7 +102,7 @@ impl Window {
         mode: menu::Source,
         theme: menu::Mode,
         root: impl FnOnce() -> AppResult<PathBuf>,
-    ) -> AppResult<Self> {
+    ) -> HostResult<Self> {
         // Never open, restore or overwrite a previous desktop layout, even
         // when a preview has a valid store or a writer is still running.
         let Some(name) = preview_scope(mode) else {
@@ -140,11 +140,7 @@ impl Window {
     pub(crate) fn portable_layout(target: &Path, items: Vec<Item>) -> AppResult<()> {
         use crate::model::{Rect, Screen, View};
         let source = Source::new(&items, false)?;
-        let list = Listing {
-            stamps: items.iter().map(|i| snapshot::stamp(&i.source)).collect(),
-            parsing: items.iter().map(|i| i.source.clone()).collect(),
-            items,
-        };
+        let list = Listing::collect(items.into_iter().map(Entry::from_item));
         let screen = Screen {
             id: "portable".into(),
             work: Rect {
@@ -158,7 +154,7 @@ impl Window {
             line_px: 20,
             checkboxes: true,
             labels: list
-                .items
+                .items()
                 .iter()
                 .map(|item| vec![item.name.clone()])
                 .collect(),
@@ -169,7 +165,7 @@ impl Window {
         ] {
             let name = preview_scope(mode).ok_or("缺少预览布局域")?;
             let root = crate::fixture::preview_data()?;
-            if !crate::check::isolated() || root != target {
+            if !crate::session::isolated() || root != target {
                 return Err("预览布局未使用独立测试目录".into());
             }
             let mut desktop = Desktop::listed(
@@ -203,14 +199,14 @@ impl Window {
         if !layout_fixture(root) || mode == menu::Source::Layer {
             return Err("预览测试只能使用独立夹具".into());
         }
-        Self::start(items, mode, menu::Mode::Native, || Ok(root.to_owned()))
+        Self::start(items, mode, menu::Mode::Native, || Ok(root.to_owned())).map_err(Into::into)
     }
 
     pub(crate) fn check_layout(
         items: Vec<Item>,
         root: &Path,
         unresolved: Option<usize>,
-    ) -> AppResult<Self> {
+    ) -> HostResult<Self> {
         if !layout_fixture(root)
             || items
                 .iter()
@@ -233,13 +229,9 @@ impl Window {
 
 impl Listing {
     pub(super) fn rows(&self, source: &Source, samples: bool, first: bool) -> Vec<LayoutItem> {
-        self.items
-            .iter()
-            .enumerate()
-            .map(|(id, item)| {
-                let mut row = source
-                    .bind(item, self.stamps[id])
-                    .layout_item(&item.name, &self.parsing[id]);
+        (0..self.items().len())
+            .map(|id| {
+                let mut row = self.layout_item(source, id);
                 // Generated samples have different paths and file IDs each launch.
                 // New preview files created after launch have no persistent slot.
                 if samples {
@@ -267,8 +259,8 @@ impl Surface {
         };
         let (state, record) = {
             let s = self.state.borrow();
-            let state = (s.generation, s.desktop.revision(), s.desktop.focus());
-            if prefs.saved == Some(state) || s.press.is_some() || self.controller.active() {
+            let state = (s.generation(), s.desktop.revision(), s.desktop.focus());
+            if prefs.saved == Some(state) || s.mouse().held() || self.controller.active() {
                 return Ok(prefs.store.generation());
             }
             (state, s.desktop.record())
@@ -297,7 +289,7 @@ impl Surface {
     }
 
     pub(super) fn zoom(&self, delta: i32) {
-        if self.state.borrow().press.is_some() {
+        if self.state.borrow().mouse().held() {
             return;
         }
         let total = self.wheel.get() + delta;

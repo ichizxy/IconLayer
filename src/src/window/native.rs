@@ -50,7 +50,7 @@ impl Listing {
         layout: &Layout,
         checkboxes: bool,
         review: bool,
-    ) -> AppResult<(Self, Desktop)> {
+    ) -> HostResult<(Self, Desktop)> {
         let anchors = Self::native_points(&rows, &view.items);
         let matched = anchors.iter().flatten().count();
         let filtered = rows.len() - matched;
@@ -59,7 +59,8 @@ impl Listing {
             return Err(format!(
                 "原生桌面布局无法逐项确认：{matched}/{}，未接管",
                 view.items.len()
-            ));
+            )
+            .into());
         }
         // SHGetDesktopFolder lists more than the live view. Omit those
         // entries on later scans too, without hiding newly created files.
@@ -84,9 +85,9 @@ impl Listing {
                 auto: view.auto,
             },
         )?;
-        layout.reflow(&list.items, checkboxes, &mut desktop)?;
+        layout.reflow(list.items(), checkboxes, &mut desktop)?;
         let error = max_px_error(&desktop, &points, view.icon);
-        let extra = list.items.len().saturating_sub(matched);
+        let extra = list.items().len().saturating_sub(matched);
         let maximum = error.map_or_else(|| "null".into(), |n| n.to_string());
         let mode = if review { "test-desktop" } else { "takeover" };
         println!(
@@ -208,12 +209,12 @@ mod tests {
         assert_eq!(desktop.hit(dest), Some(0));
         let mapping = [Some(0), Some(1), Some(2)];
         let mut next = desktop.relisted(list.rows(&source, false, false), &mapping)?;
-        layout.reflow(&list.items, false, &mut next)?;
+        layout.reflow(list.items(), false, &mut next)?;
         desktop.replace(next, &mapping)?;
         assert_eq!(desktop.hit(dest), Some(0));
         assert_ne!(max_px_error(&desktop, &expected, 48), Some(0));
 
-        view.items[1].parsing = list.items[1].source.clone();
+        view.items[1].parsing = list.items()[1].source.clone();
         view.items[2].point = Point { x: 501, y: 205 };
         view.grid = true;
         for review in [true, false] {
@@ -233,7 +234,7 @@ mod tests {
         view.items.remove(0);
         let (list, _) =
             Listing::native_desktop(rows.clone(), &mut source, &view, &layout, false, false)?;
-        assert_eq!(list.items.len(), 2);
+        assert_eq!(list.items().len(), 2);
         let mut new_file = rows[0].clone();
         new_file.item.source = r"C:\User\added.lnk".into();
         new_file.parsing = new_file.item.source.clone();
@@ -257,7 +258,7 @@ mod tests {
             point: Point { x: 60, y: 200 },
         });
         assert!(build(&view).is_err());
-        view.items[2].parsing = list.items[1].source.clone();
+        view.items[2].parsing = list.items()[1].source.clone();
         assert!(build(&view).is_err());
         view.items.clear();
         assert!(build(&view).is_err());
@@ -282,7 +283,7 @@ mod tests {
             assert!(!view.items.is_empty());
             assert_eq!(desktop.frames().len(), view.items.len());
             let refreshed = source.read();
-            assert_eq!(refreshed.len(), list.items.len());
+            assert_eq!(refreshed.len(), list.items().len());
             assert!(
                 Listing::native_points(&refreshed, &view.items)
                     .iter()

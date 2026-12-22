@@ -77,9 +77,11 @@ fn exercise(req: &Request<'_>, organize: bool, outcome: Outcome) -> AppResult<()
     req.finish_session(
         shell,
         dispatch.then_some(selected),
-        req.owner,
-        &Operations::new(req.owner, false)?,
-        &Arrangement::default(),
+        crate::menu::original::CommandHost {
+            dialog_owner: req.owner,
+            operations: &Operations::new(req.owner, false)?,
+            arrangement: &Arrangement::default(),
+        },
         &|| Ok(()),
         |_, _| panic!("unexpected host dispatch"),
         &mut report,

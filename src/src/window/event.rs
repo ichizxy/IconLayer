@@ -4,7 +4,7 @@ use super::*;
 use icon_kernel::event::Effect;
 
 impl Surface {
-    pub(super) fn publish(&self, event: Event<'_>) -> AppResult<()> {
+    pub(super) fn publish(&self, event: Event<'_>) -> HostResult<()> {
         event.dispatch(&self.activity, |effect| {
             match effect {
                 Effect::Schedule(hint) => self.state.borrow_mut().notify(hint),
@@ -19,7 +19,7 @@ impl Surface {
                 Effect::RecheckBackground => self.revoke_wallpaper_if_needed(),
                 Effect::ApplySettings => {
                     let layer = self.state.borrow().layered;
-                    if !crate::check::isolated() {
+                    if !crate::session::isolated() {
                         let single_click = shell::single_click();
                         self.state.borrow_mut().single_click = single_click;
                         self.update_shelf_motion();

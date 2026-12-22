@@ -140,7 +140,7 @@ impl Popup {
         }
         access::notify(hwnd, EVENT_SYSTEM_MENUPOPUPSTART, None);
         access::notify(hwnd, EVENT_OBJECT_FOCUS, popup.panel.layout.selected);
-        if crate::check::isolated() {
+        if crate::session::isolated() {
             crate::check::accessibility::popup(hwnd)?;
         }
         Ok(popup)

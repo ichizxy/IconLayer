@@ -37,7 +37,7 @@ pub(crate) use peers::peer;
 pub(super) use peers::{emergency, exit_watcher, fixture_pid, token};
 
 pub(crate) fn check() -> AppResult<()> {
-    require!(check::isolated());
+    require!(crate::session::isolated());
     desktop_matches(true)?;
     probe::trial_host(|| {
         desktop_matches(true)?;
@@ -85,7 +85,7 @@ pub(crate) fn check() -> AppResult<()> {
 }
 
 pub(super) fn exercise(case: Case, app: &Window, at: POINT, blank: POINT) -> AppResult<()> {
-    require!(check::isolated() && case.private());
+    require!(crate::session::isolated() && case.private());
     desktop_matches(true)?;
     if case == Case::Dual {
         let start = Instant::now();
@@ -133,7 +133,7 @@ pub(super) fn exercise(case: Case, app: &Window, at: POINT, blank: POINT) -> App
             .collect::<Vec<_>>()
     };
     let before = frames();
-    let sample = app.state.borrow().items[0].source.clone();
+    let sample = app.state.borrow().items()[0].source.clone();
     for (message, w, l) in [
         (WM_LBUTTONUP, 0, first),
         (WM_LBUTTONDBLCLK, 1, first),

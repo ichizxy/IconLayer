@@ -320,7 +320,7 @@ pub(in crate::settings) fn track(
     grab: (i32, i32),
     run: impl FnOnce() -> AppResult<bool>,
 ) -> AppResult<()> {
-    assert!(crate::check::isolated());
+    assert!(crate::session::isolated());
     println!(r#"{{"caption":"capture_and_dpi"}}"#);
     let mut r = RECT::default();
     let (gx, gy) = grab;

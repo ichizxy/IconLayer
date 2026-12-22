@@ -31,7 +31,7 @@ fn icon(app: &Window, name: &OsStr) -> AppResult<POINTL> {
     let mut p = {
         let s = app.state.borrow();
         let index = s
-            .items
+            .items()
             .iter()
             .position(|item| item.source == name)
             .ok_or("未显示指定试验项")?;
@@ -348,9 +348,9 @@ fn scenario(layout: &Layout, route: Route, cross: bool, abort: bool) -> AppResul
         let before = app.state.borrow().sync_status().0;
         app.refresh_pair(&pair)?;
         let s = app.state.borrow();
-        require!(s.items == pair.items(is_layer) && s.sync_status().0 == before + 1);
-        require!(s.desktop.frames().len() == s.items.len());
-        for (id, item) in s.items.iter().enumerate() {
+        require!(s.items() == pair.items(is_layer) && s.sync_status().0 == before + 1);
+        require!(s.desktop.frames().len() == s.items().len());
+        for (id, item) in s.items().iter().enumerate() {
             require!(
                 s.bind(id).valid()
                     && s.desktop.hit(center(s.desktop.icon_frame(id).icon)) == Some(id)

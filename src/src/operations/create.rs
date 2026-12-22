@@ -105,7 +105,7 @@ fn allocate(kind: Kind, path: &Path) -> io::Result<Option<File>> {
         with_optional_delete(|access| new_file(path, access)).map(Some)
     }
 }
-pub fn in_directory(kind: Kind, root: &Bound) -> AppResult<Bound> {
+pub fn in_directory(kind: Kind, root: &Bound) -> crate::failure::HostResult<Bound> {
     create_with(
         kind,
         root,
@@ -125,7 +125,7 @@ fn create_with(
     root: &Bound,
     mut allocate: impl FnMut(&Path) -> io::Result<Option<File>>,
     initialize: impl FnOnce(&mut File, Option<File>) -> io::Result<()>,
-) -> AppResult<Bound> {
+) -> crate::failure::HostResult<Bound> {
     let _lease = root.lock_directory()?;
     let source = if let Kind::Office(ext) = kind {
         let path = template(ext).ok_or("Office 模板已不可用")?;
@@ -147,7 +147,7 @@ fn create_with(
         let file = match allocate(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(failure(e)),
+            Err(e) => return Err(failure(e).into()),
         };
         if let Some(mut file) = file {
             if let Err(error) = initialize(&mut file, source) {
@@ -158,12 +158,11 @@ fn create_with(
                         .symlink_metadata()
                         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
                 {
-                    return Err(format!(
-                        "{reason}；可能残留未完成的文件：{}",
-                        path.display()
-                    ));
+                    return Err(
+                        format!("{reason}；可能残留未完成的文件：{}", path.display()).into(),
+                    );
                 }
-                return Err(reason);
+                return Err(reason.into());
             }
             let created = Bound::capture(&path)?;
             drop(file);
@@ -215,7 +214,7 @@ fn failure(e: io::Error) -> String {
     }
 }
 
-pub fn rename(root: &Bound, item: &Bound, name: &str) -> AppResult<()> {
+pub fn rename(root: &Bound, item: &Bound, name: &str) -> crate::failure::HostResult<()> {
     let _root = root.lock_directory()?;
     if !valid_name(name) || Path::new(&item.source).parent() != Some(Path::new(&root.source)) {
         return Err("文件名无效".into());
@@ -234,7 +233,7 @@ pub fn rename(root: &Bound, item: &Bound, name: &str) -> AppResult<()> {
     item.validate()?;
     let rename = handle::Rename::exclusive(&path);
     root.validate()?;
-    rename.apply(&file).map_err(|e| e.to_string())
+    rename.apply(&file).map_err(|e| e.to_string().into())
 }
 
 #[test]
@@ -294,7 +293,7 @@ fn denied_create_does_not_try_a_second_name_or_location() -> AppResult<()> {
             },
             |_, _| unreachable!(),
         );
-        assert!(result.is_err_and(|e| e.contains("权限")));
+        assert!(result.is_err_and(|e| e.message().contains("权限")));
         assert_eq!(attempts, [dir.join(candidate(kind, 1))]);
         assert_eq!(fs::read_dir(&dir).map_err(failure)?.count(), 0);
     }
@@ -319,7 +318,7 @@ fn interrupted_write_only_rolls_back_the_new_file() -> AppResult<()> {
         },
     )
     .unwrap_err();
-    assert_eq!(error, "写入中断");
+    assert_eq!(error.message(), "写入中断");
     assert_eq!(fs::read(&existing).map_err(failure)?, b"keep");
     assert!(!next.try_exists().map_err(failure)?);
     assert_eq!(fs::read_dir(&dir).map_err(failure)?.count(), 1);
@@ -350,7 +349,7 @@ fn rollback_uses_the_original_writer_while_it_still_excludes_writes() -> AppResu
         },
     )
     .unwrap_err();
-    assert!(error.starts_with("写入中断"));
+    assert!(error.message().starts_with("写入中断"));
     drop(lease);
     assert!(!path.try_exists().map_err(failure)?);
     Ok(())
@@ -403,7 +402,10 @@ fn blocked_cleanup_reports_partial_file_without_retrying() -> AppResult<()> {
     })
     .unwrap_err();
     drop(reader);
-    assert!(error.contains("写入中断") && error.contains(&path.display().to_string()));
+    assert!(
+        error.message().contains("写入中断")
+            && error.message().contains(&path.display().to_string())
+    );
     assert_eq!(fs::read(&path).map_err(failure)?, b"{");
     assert_eq!(fs::read_dir(&dir).map_err(failure)?.count(), 1);
     Ok(())

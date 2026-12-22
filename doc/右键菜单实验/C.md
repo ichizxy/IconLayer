@@ -11,7 +11,7 @@ cargo run --manifest-path src/Cargo.toml --bin icon-layer -- --check-menu-extens
 # 以下两项分别比较 owner、来源；另作诊断，不是管理组开关对照：
 cargo run --manifest-path src/Cargo.toml --bin icon-layer -- --check-shell-owner
 cargo run --manifest-path src/Cargo.toml --bin icon-layer -- --check-shell-view
-# 需构建到仓库根 target（默认 src/target 会被拒绝），需要真实火绒两项与 7-Zip；测试仅使用生成的目录和隔离配置。
+# 需构建到仓库根 target（项目默认目录），需要真实火绒两项与 7-Zip；测试仅使用生成的目录和隔离配置。
 cargo test --manifest-path src/Cargo.toml --target-dir target -p icon-layer --bin icon-layer private_organized_extensions -- --ignored --nocapture
 ```
 

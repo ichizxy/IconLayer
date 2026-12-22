@@ -10,7 +10,7 @@ use windows::Win32::UI::{
 impl Surface {
     pub(super) fn typed(&self, msg: u32, w: WPARAM) {
         let mut s = self.state.borrow_mut();
-        if !s.focused || s.press.is_some() || !s.desktop.view().visible {
+        if !s.focused || s.mouse().held() || !s.desktop.view().visible {
             return;
         }
         let input = if msg == WM_UNICHAR {
@@ -35,7 +35,7 @@ impl Surface {
                 y: label.top - s.layout.bounds.top,
             }
         };
-        if !crate::check::isolated() {
+        if !crate::session::isolated() {
             with_context(self.hwnd, |ctx| unsafe {
                 let _ = ImmSetCompositionWindow(
                     ctx,
@@ -98,7 +98,7 @@ impl Composition {
             return false;
         }
         let mut handled = self.active();
-        if !crate::check::isolated() {
+        if !crate::session::isolated() {
             with_context(hwnd, |ctx| unsafe {
                 handled |= ImmGetCompositionStringW(ctx, GCS_COMPSTR, None, 0) > 0;
                 if handled {

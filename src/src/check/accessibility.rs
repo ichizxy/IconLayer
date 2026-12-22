@@ -202,7 +202,7 @@ pub(super) fn publish_tree(p: &Probe, tag: &str) -> AppResult<()> {
         let r = f.bounds;
         text.push_str(&format!(
             "\n{} {} {} {} {} {} {}",
-            s.items[f.id].name,
+            s.items()[f.id].name,
             r.left - b.left + origin.x,
             r.top - b.top + origin.y,
             r.right - b.left + origin.x,

@@ -202,7 +202,7 @@ impl Dialog<'_> {
     }
 
     pub fn choose(&self) -> AppResult<()> {
-        let path = if crate::check::isolated() {
+        let path = if crate::session::isolated() {
             // Isolated HWND probes must never enumerate real shell items.
             #[cfg(test)]
             {

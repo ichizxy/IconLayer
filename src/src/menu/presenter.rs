@@ -11,7 +11,10 @@ pub(in crate::menu) use probe::exercise_reopen;
 pub(in crate::menu) use probe::route;
 mod scenarios;
 mod window;
-use crate::AppResult;
+use crate::{
+    AppResult,
+    failure::{HostError, HostResult},
+};
 use std::path::Path;
 use windows::Win32::{
     Foundation::{HWND, POINT},
@@ -57,10 +60,12 @@ pub(in crate::menu) struct Trigger {
 }
 #[cfg(test)]
 pub(in crate::menu) use scenarios::mixed::sample;
-type LocalPopup<'a> = dyn Fn(usize, Trigger) -> AppResult<Local> + 'a;
-type Loader<'a> = dyn Fn(usize) -> AppResult<Vec<Row>> + 'a;
+type LocalPopup<'a> = dyn Fn(usize, Trigger) -> HostResult<Local> + 'a;
+// The native mirror and painted presenter must propagate the same
+// revalidation error after Shell callbacks have pumped messages.
+pub(super) type Loader<'a, E = HostError> = dyn Fn(usize) -> Result<Vec<Row>, E> + 'a;
 
-fn no_children(_: usize) -> AppResult<Vec<Row>> {
+fn no_children<E>(_: usize) -> Result<Vec<Row>, E> {
     Ok(Vec::new())
 }
 
@@ -108,11 +113,19 @@ pub fn show_lazy(
     rows: &[Row],
     style: Style,
     valid: &dyn Fn() -> bool,
-    load: &Loader<'_>,
+    load: &Loader<'_, String>,
 ) -> AppResult<Option<usize>> {
-    show_session(owner, at, rows, style, valid, load, &|_| Ok(()), &|_, _| {
-        Ok(Local::Paint)
-    })
+    show_session(
+        owner,
+        at,
+        rows,
+        style,
+        valid,
+        &|key| load(key).map_err(HostError::from),
+        &|_| Ok(()),
+        &|_, _| Ok(Local::Paint),
+    )
+    .map_err(Into::into)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -125,7 +138,7 @@ pub(super) fn show_session(
     load: &Loader<'_>,
     close: &dyn Fn(usize) -> AppResult<()>,
     local: &LocalPopup<'_>,
-) -> AppResult<Option<usize>> {
+) -> HostResult<Option<usize>> {
     if !valid() {
         return Ok(None);
     }
@@ -161,7 +174,7 @@ pub fn exercise_lazy(
     valid: &dyn Fn() -> bool,
     select: Option<usize>,
     png: &Path,
-    load: &Loader<'_>,
+    load: &Loader<'_, String>,
 ) -> AppResult<Option<usize>> {
     exercise_session(
         owner,
@@ -171,9 +184,10 @@ pub fn exercise_lazy(
         valid,
         select,
         png,
-        load,
+        &|key| load(key).map_err(HostError::from),
         &|_| Ok(()),
     )
+    .map_err(Into::into)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -187,7 +201,7 @@ pub(super) fn exercise_session(
     png: &Path,
     load: &Loader<'_>,
     close: &dyn Fn(usize) -> AppResult<()>,
-) -> AppResult<Option<usize>> {
+) -> HostResult<Option<usize>> {
     if !valid() {
         return Err("菜单会话失效".into());
     }

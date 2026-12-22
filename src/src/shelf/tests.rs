@@ -22,7 +22,7 @@ fn start() -> (Workspace, PanelId, TabId) {
 
 #[test]
 fn real_file_hard_links_rename_rescan_and_restart() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = fixture::fresh_dir("shelf-links")?;
     let dir = Bound::directory(&root)?;
     let [a, b, c, d] = ["A", "B", "C", "D"].map(|n| root.join(n));
@@ -65,7 +65,7 @@ fn real_file_hard_links_rename_rescan_and_restart() -> AppResult<()> {
 
 #[test]
 fn store_distinguishes_first_run_cancel_empty_and_conflict() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = fixture::fresh_dir("shelf-commit")?;
     assert!(Store::daily().is_err());
     assert!(Store::isolated(&fixture::target()?).is_err());
@@ -105,7 +105,7 @@ fn store_distinguishes_first_run_cancel_empty_and_conflict() -> AppResult<()> {
 
 #[test]
 fn linked_shelf_data_is_rejected_on_open_and_before_publish() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = fixture::fresh_dir("shelf-aliased-store")?;
     let mut writer = Store::isolated(&root)?;
     let (original, _, _) = start();
@@ -126,7 +126,7 @@ fn linked_shelf_data_is_rejected_on_open_and_before_publish() -> AppResult<()> {
 
 #[test]
 fn busy_writer_corruption_unknown_schema_and_invalid_edits_do_not_overwrite() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = fixture::fresh_dir("shelf-failure")?;
     let mut writer = Store::isolated(&root)?;
     let (mut ws, p, t) = start();

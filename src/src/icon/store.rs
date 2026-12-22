@@ -260,7 +260,7 @@ fn check_pixels(pngs: &[&[u8]]) -> AppResult<()> {
                 let worker = thread::Builder::new().name("archive-png".into());
                 if worker
                     .spawn_scoped(scope, || {
-                        crate::check::isolate();
+                        crate::session::isolate();
                         run();
                     })
                     .is_err()
@@ -410,7 +410,7 @@ impl Store {
         entries: &Entries,
         item: &Bound,
         cleanup: Option<&Confirmed>,
-    ) -> AppResult<()> {
+    ) -> crate::failure::HostResult<()> {
         let bytes = artwork::encode(entries)?;
         let next = FILE.replace_stamped(
             &self.root,
@@ -420,7 +420,9 @@ impl Store {
                 // The modal owner already validated the parent. Recheck the
                 // leaf without pumping Known-Folder COM under a model borrow.
                 if !snapshot::current(&item.source, item.version) {
-                    return Err("项目已改变，请重新选择".into());
+                    return Err(crate::failure::HostError::StaleItem(
+                        "项目已改变，请重新选择",
+                    ));
                 }
                 Ok(())
             },
@@ -451,7 +453,7 @@ mod archive_tests {
 
     #[test]
     fn icon_archive_restores_pixels_defaults_and_cache() -> AppResult<()> {
-        crate::check::isolate();
+        crate::session::isolate();
         let root = crate::fixture::fresh_dir("icon-archive")?;
         let a = root.join("a");
         let b = root.join("b");
@@ -485,7 +487,7 @@ mod archive_tests {
 
     #[test]
     fn icon_archive_rejects_bad_identity_png_and_stale_writer() -> AppResult<()> {
-        crate::check::isolate();
+        crate::session::isolate();
         let root = crate::fixture::fresh_dir("icon-archive-stale")?;
         let rows = [Bound::item(
             "::{645FF040-5081-101B-9F08-00AA002F954E}".into(),
@@ -518,7 +520,7 @@ mod archive_tests {
 
     #[test]
     fn icon_archive_checks_one_shared_png_once_across_load_backup_and_publish() -> AppResult<()> {
-        crate::check::isolate();
+        crate::session::isolate();
         let root = crate::fixture::fresh_dir("icon-archive-shared")?;
         let file = root.join("item");
         std::fs::write(&file, b"sample").unwrap();
@@ -544,7 +546,7 @@ mod archive_tests {
 
     #[test]
     fn icon_archive_batch_rejects_a_single_corrupt_image() -> AppResult<()> {
-        crate::check::isolate();
+        crate::session::isolate();
         let root = crate::fixture::fresh_dir("icon-archive-batch")?;
         let store = Store::open(root)?;
         let mut entries = Entries::new();

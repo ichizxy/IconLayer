@@ -18,7 +18,6 @@ use crate::{
 use sample::Stage;
 use std::{
     cell::{Cell, RefCell},
-    ffi::OsString,
     time::{Duration, Instant},
 };
 use windows::{
@@ -33,16 +32,6 @@ use windows::{
 
 const FOLD: usize = 2;
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(frame::STYLE.0 | WS_MINIMIZEBOX.0);
-
-pub(crate) fn requested(args: &[OsString]) -> AppResult<bool> {
-    if !args.iter().any(|arg| arg == "--preview-motion") {
-        Ok(false)
-    } else if args.len() == 1 {
-        Ok(true)
-    } else {
-        Err("--preview-motion 仅可独立运行".into())
-    }
-}
 
 pub(crate) fn run() -> AppResult<()> {
     events(Preview::open()?)

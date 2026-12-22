@@ -142,7 +142,7 @@ impl IContextMenu2_Impl for Fixture_Impl {
 }
 
 pub(crate) fn untouched(owner: HWND, dir: &Path) -> AppResult<()> {
-    if !crate::check::isolated() || unsafe { GetFocus() } != owner {
+    if !crate::session::isolated() || unsafe { GetFocus() } != owner {
         return Err("需要隔离的菜单检查窗口".into());
     }
     let root = Bound::directory(dir)?;
@@ -183,10 +183,10 @@ pub(crate) fn untouched(owner: HWND, dir: &Path) -> AppResult<()> {
         let offer = Offer::new().map_err(error)?;
         let context: IContextMenu2 = Fixture(trace.clone(), offer.clone(), paste).into();
         let native = Native::query(&req, context.cast().map_err(error)?)?;
+        let initially_enabled = !matches!(paste, Paste::Disabled | Paste::EnableOnInit);
         if layout::root_leaf(native.popup.0, 1).is_ok()
             || native.offset(9).is_ok()
-            || layout::root_leaf(native.popup.0, 5).unwrap_or(false)
-                != !matches!(paste, Paste::Disabled | Paste::EnableOnInit)
+            || layout::root_leaf(native.popup.0, 5).unwrap_or(false) != initially_enabled
         {
             return Err("未拒绝禁用或越界的原生命令".into());
         }
@@ -200,13 +200,16 @@ pub(crate) fn untouched(owner: HWND, dir: &Path) -> AppResult<()> {
         let result = grouped::drive(owner, path, &dir.join(format!("original-{case}")), || {
             req.run_original(
                 native,
-                owner,
-                &ops,
-                &arrangement,
+                crate::menu::original::CommandHost {
+                    dialog_owner: owner,
+                    operations: &ops,
+                    arrangement: &arrangement,
+                },
                 &validate,
                 |_, _| Err("拒绝调用应用命令".into()),
                 &mut report,
             )
+            .map_err(String::from)
         });
         let dynamic = expected == Some(7);
         let consumed = expected == Some(4) && matches!(paste, Paste::Allow | Paste::EnableOnInit);

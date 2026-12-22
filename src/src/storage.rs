@@ -19,10 +19,6 @@ pub(crate) mod handle;
 #[cfg(test)]
 mod tests;
 
-pub(crate) fn personal() -> bool {
-    !cfg!(test) && !crate::check::isolated() && std::env::var_os("ICON_LAYER_TEST_ROOT").is_none()
-}
-
 pub(crate) enum Slot {
     Settings,
     SettingsV1,
@@ -62,7 +58,7 @@ pub(crate) struct FixedFile {
 impl FixedFile {
     fn pin(&self, path: &Path) -> AppResult<File> {
         Bound::directory(path)
-            .and_then(|dir| dir.lock_directory())
+            .and_then(|dir| dir.lock_directory().map_err(Into::into))
             .map_err(|_| self.io.into())
     }
 
@@ -188,9 +184,9 @@ impl FixedFile {
         root: &Path,
         bytes: &[u8],
         expected: Option<Stamp>,
-        before_lock: impl FnOnce() -> AppResult<()>,
+        before_lock: impl FnOnce() -> crate::failure::HostResult<()>,
         before_rename: impl FnOnce() -> AppResult<()>,
-    ) -> AppResult<Stamp> {
+    ) -> crate::failure::HostResult<Stamp> {
         self.publish(
             root,
             bytes,
@@ -203,7 +199,7 @@ impl FixedFile {
                 if self.version(path)? != expected {
                     return Err(self.conflict.into());
                 }
-                before_rename()
+                before_rename().map_err(Into::into)
             },
         )
     }
@@ -223,13 +219,13 @@ impl FixedFile {
             })
     }
 
-    fn publish<T>(
+    fn publish<T, E: From<String> + From<&'static str>>(
         &self,
         root: &Path,
         bytes: &[u8],
-        staged: impl FnOnce(&Path) -> AppResult<T>,
-        verify: impl FnOnce(&Path) -> AppResult<()>,
-    ) -> AppResult<T> {
+        staged: impl FnOnce(&Path) -> Result<T, E>,
+        verify: impl FnOnce(&Path) -> Result<(), E>,
+    ) -> Result<T, E> {
         let _root = self.pin(root)?;
         let dir = self.slot.directory(root)?;
         if let Err(e) = fs::create_dir(&dir)

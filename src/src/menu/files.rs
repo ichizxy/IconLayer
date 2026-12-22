@@ -100,7 +100,7 @@ impl Policy {
 fn bin_selected(req: &Request<'_>, live: bool) -> bool {
     req.layer
         && live
-        && !crate::check::isolated()
+        && !crate::session::isolated()
         && matches!(req.items, [item] if shell::recycle::is_bin(item))
 }
 

@@ -30,8 +30,10 @@ fn learn(
     let leaf = ids[0].clone().unwrap();
     assert!(matches!(&leaf.origin, MenuOrigin::Leaf(parents) if parents == &path.keys));
     assert_eq!(ids[1].as_ref().unwrap().origin, MenuOrigin::Fixed);
-    let mut prefs = Preferences::default();
-    prefs.menu_organization = true;
+    let mut prefs = Preferences {
+        menu_organization: true,
+        ..Default::default()
+    };
     let dest = prefs.create_folder(scope, &roots, None, "常用")?;
     let search = &top[3].as_ref().unwrap().key;
     prefs.move_node(scope, &roots, search, Some(&dest), None)?;

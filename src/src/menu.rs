@@ -14,13 +14,15 @@ mod original;
 mod shortcut;
 pub(crate) use shortcut::clipboard_verb;
 pub(crate) mod shortcuts;
-pub(crate) use catalog::{default_entries, history_keys};
+#[cfg(test)]
+pub(crate) use desktop_settings::catalog::identity::{default_entries, history_keys};
 pub mod probe;
 pub use crate::command::{Action, ShelfAction};
 use catalog::{Catalog, Choice};
 pub(crate) use layout::Arrangement;
 pub use mode::{Mode, Source, parse};
 pub mod presenter;
+use crate::failure::{HostError, HostResult};
 use crate::{
     AppResult,
     model::Mods,
@@ -153,7 +155,7 @@ pub fn forward(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     probe::message(owner, msg, w, l);
     if msg == WM_MENUSELECT {
         mirror::selected(owner, w, l);
-        if crate::check::isolated() {
+        if crate::session::isolated() {
             probe::integration::selected(owner, w, l);
         }
         if let Some(route) = ROUTE.with_borrow(Clone::clone).filter(|r| r.owner == owner) {
@@ -253,18 +255,18 @@ impl Native {
     fn bind(
         req: &Request<'_>,
         preview: &shell::view::Preview,
-        validate: &dyn Fn() -> AppResult<()>,
+        validate: &dyn Fn() -> HostResult<()>,
         report: &mut Report,
-    ) -> AppResult<Self> {
+    ) -> HostResult<Self> {
         if !req.items.is_empty() {
             report.source = "selection";
             let names: Vec<_> = req.items.iter().map(|i| i.source.clone()).collect();
-            return Self::query(req, shell::context(&names, None, req.owner)?);
+            return Self::query(req, shell::context(&names, None, req.owner)?).map_err(Into::into);
         }
         let focus = unsafe { GetFocus() };
         enum SourceError {
             Fallback(&'static str),
-            Invalid(String),
+            Invalid(HostError),
         }
         use SourceError::{Fallback, Invalid};
         let primary = (|| -> Result<Self, SourceError> {
@@ -275,7 +277,7 @@ impl Native {
                     None,
                 )
             } else {
-                if crate::check::isolated()
+                if crate::session::isolated()
                     && (probe::integration::fail_view(req.owner)
                         || crate::check::operations::force_folder())
                 {
@@ -299,7 +301,7 @@ impl Native {
                 preview
                     .verify(hwnd)
                     .map_err(|_| Fallback("view_invalidated"))?;
-                if crate::check::isolated() {
+                if crate::session::isolated() {
                     probe::integration::view(
                         req.owner,
                         host,
@@ -405,17 +407,17 @@ impl Native {
         &self,
         req: &Request<'_>,
         policy: Option<&files::Policy>,
-        validate: &dyn Fn() -> AppResult<()>,
-    ) -> AppResult<Option<Choice>> {
+        validate: &dyn Fn() -> HostResult<()>,
+    ) -> HostResult<Option<Choice>> {
         self.track_inner(req, policy, validate, false)
     }
     fn track_inner(
         &self,
         req: &Request<'_>,
         policy: Option<&files::Policy>,
-        validate: &dyn Fn() -> AppResult<()>,
+        validate: &dyn Fn() -> HostResult<()>,
         complete: bool,
-    ) -> AppResult<Option<Choice>> {
+    ) -> HostResult<Option<Choice>> {
         let controls = policy
             .map(|p| files::Session::attach(self, p, req.items.is_empty()))
             .transpose()?;
@@ -460,7 +462,7 @@ impl Native {
             shared_tail,
             controls.as_ref(),
         )?;
-        if crate::check::isolated() {
+        if crate::session::isolated() {
             probe::integration::begin(
                 owner,
                 self.popup.0,
@@ -470,16 +472,16 @@ impl Native {
         let id = route.track(self.popup.0, req.at);
         probe::finish(owner, id)?;
         if req.items.is_empty()
-            && crate::check::isolated()
+            && crate::session::isolated()
             && let Some(controls) = &controls
         {
             probe::verify_history(self, controls)?;
         }
-        if crate::check::isolated() {
+        if crate::session::isolated() {
             probe::integration::end(owner, id)?;
         }
         if let Some(e) = route.failure.take() {
-            return Err(e);
+            return Err(e.into());
         }
         if id != 0
             && route
@@ -494,6 +496,7 @@ impl Native {
             return Ok(Some(choice));
         }
         self.selected(id, controls.as_ref(), Some(group))
+            .map_err(Into::into)
     }
     fn selected(
         &self,
@@ -587,8 +590,8 @@ impl Request<'_> {
         operations: &crate::operations::Operations,
         arrangement: Arrangement,
         check: &dyn Fn() -> AppResult<()>,
-        execute: impl FnOnce(Action, &Bound) -> AppResult<()>,
-    ) -> AppResult<()> {
+        execute: impl FnOnce(Action, &Bound) -> HostResult<()>,
+    ) -> HostResult<()> {
         crate::settings::menu_scope(catalog::scope(self.items));
         let mut report = Report {
             organize: crate::settings::menu_organization_enabled(),
@@ -602,7 +605,7 @@ impl Request<'_> {
             ..Default::default()
         };
         let result = self.dispatch(host, operations, arrangement, check, execute, &mut report);
-        if crate::check::isolated() {
+        if crate::session::isolated() {
             probe::integration::record(self, &report, result.is_ok());
         }
         probe::record(self, &report, result.is_ok());
@@ -770,14 +773,16 @@ impl Request<'_> {
         native: &Native,
         operations: &crate::operations::Operations,
         dialog_owner: HWND,
-        validate: &dyn Fn() -> AppResult<()>,
+        validate: &dyn Fn() -> HostResult<()>,
         report: &mut Report,
-    ) -> AppResult<()> {
+    ) -> HostResult<()> {
         files::verify_empty(native, self, operations, shell::recycle::occupied)?;
         validate()?;
         // Keep Windows' confirmation and progress UI. Never invoke
         // the extension's offset, pass modifiers or retry on failure.
-        report.invoke_empty(|| shell::invoke::empty_bin(dialog_owner))
+        report
+            .invoke_empty(|| shell::invoke::empty_bin(dialog_owner))
+            .map_err(Into::into)
     }
 
     fn present(
@@ -785,10 +790,10 @@ impl Request<'_> {
         catalog: &mut Catalog,
         shell: &Native,
         policy: &files::Policy,
-        validate: &dyn Fn() -> AppResult<()>,
+        validate: &dyn Fn() -> HostResult<()>,
         check: &dyn Fn() -> AppResult<()>,
         report: &mut Report,
-    ) -> AppResult<Option<usize>> {
+    ) -> HostResult<Option<usize>> {
         let style = presenter::Style::for_mode(self.mode);
         report.rows = catalog.rows.len();
         validate()?;
@@ -804,7 +809,7 @@ impl Request<'_> {
                     .map(|id| manager::enabled(&rows, id))
             };
             use crate::operations::Command;
-            crate::check::operations::menu_state(
+            crate::operations::observe::menu_state(
                 enabled(Action::File(Command::Paste)),
                 enabled(Action::File(Command::PasteLink)),
                 enabled(Action::Layout(crate::model::LayoutAction::Undo))
@@ -834,7 +839,7 @@ impl Request<'_> {
                 let result = catalog.load(index, self, shell, policy);
                 source.set(Some(catalog));
                 validate()?;
-                result
+                result.map_err(HostError::from)
             };
             let close = |index| {
                 let catalog = source.take().ok_or("子菜单正在加载")?;
@@ -853,7 +858,7 @@ impl Request<'_> {
             let matrix = crate::check::operations::matrix_rule();
             #[cfg(test)]
             if let Some(grouped) = matrix {
-                if !crate::check::isolated() || self.layer || policy.live {
+                if !crate::session::isolated() || self.layer || policy.live {
                     return Err("文件矩阵仅限隔离预览".into());
                 }
                 if rows.iter().any(|r| r.folder && !r.children.is_empty()) != grouped {
@@ -868,15 +873,23 @@ impl Request<'_> {
                     if !presenter::route(&rows, *target, &mut path) {
                         return Err("文件矩阵未找到可用目标".into());
                     }
-                    probe::grouped::drive(self.owner, &path, png, || {
-                        mirror::show_hosted(
-                            shell.popup_host(self, validate),
-                            self.at,
-                            &rows,
-                            &load,
-                            &close,
-                        )
-                    })?
+                    probe::grouped::drive_checked(
+                        self.owner,
+                        &path,
+                        Some(png),
+                        false,
+                        false,
+                        None,
+                        || {
+                            mirror::show_hosted(
+                                shell.popup_host(self, validate),
+                                self.at,
+                                &rows,
+                                &load,
+                                &close,
+                            )
+                        },
+                    )?
                 }
                 (None, _) => {
                     report.provider = "system_classic";
@@ -908,9 +921,9 @@ impl Request<'_> {
         operations: &crate::operations::Operations,
         arrangement: Arrangement,
         check: &dyn Fn() -> AppResult<()>,
-        execute: impl FnOnce(Action, &Bound) -> AppResult<()>,
+        execute: impl FnOnce(Action, &Bound) -> HostResult<()>,
         report: &mut Report,
-    ) -> AppResult<()> {
+    ) -> HostResult<()> {
         let Host {
             preview,
             dialog_owner,
@@ -922,7 +935,7 @@ impl Request<'_> {
                 return Ok(());
             };
             check()?;
-            if crate::check::isolated() {
+            if crate::session::isolated() {
                 probe::permit(choice)?;
             }
             let Choice::Application(action) = choice else {
@@ -946,11 +959,18 @@ impl Request<'_> {
             Some(self.dir.lock_directory()?)
         };
         let organize = crate::settings::has_menu_rules(catalog::scope(self.items));
-        if self.use_original(operations.live(), crate::check::isolated(), organize, false)? {
+        if self.use_original(
+            operations.live(),
+            crate::session::isolated(),
+            organize,
+            false,
+        )? {
             return self.original(
-                dialog_owner,
-                operations,
-                &arrangement,
+                original::CommandHost {
+                    dialog_owner,
+                    operations,
+                    arrangement: &arrangement,
+                },
                 &validate,
                 execute,
                 report,
@@ -985,29 +1005,18 @@ impl Request<'_> {
             verify()?;
             let pick = catalog.finish(&shell, id)?;
             verify()?;
+            let host = original::CommandHost {
+                dialog_owner,
+                operations,
+                arrangement: &policy.view,
+            };
             if matches!(pick, original::Pick::Host(Choice::System)) {
                 drop(shell);
                 verify()?;
                 report.reason = "explicit_system";
-                return self.original(
-                    dialog_owner,
-                    operations,
-                    &policy.view,
-                    &verify,
-                    execute,
-                    report,
-                );
+                return self.original(host, &verify, execute, report);
             }
-            return self.finish_session(
-                shell,
-                Some(pick),
-                dialog_owner,
-                operations,
-                &policy.view,
-                &verify,
-                execute,
-                report,
-            );
+            return self.finish_session(shell, Some(pick), host, &verify, execute, report);
         }
         report.stage = "legacy";
         let mut shell = Native::bind(self, preview, &validate, report)?;
@@ -1023,7 +1032,7 @@ impl Request<'_> {
             if let Some(hwnd) = child.get() {
                 preview.verify(hwnd)?;
             }
-            check()
+            check().map_err(HostError::from)
         };
         report.flags = shell.flags;
         validate()?;
@@ -1081,7 +1090,7 @@ impl Request<'_> {
             "shell"
         };
         validate()?;
-        if crate::check::isolated() {
+        if crate::session::isolated() {
             probe::permit(choice)?;
         }
         match choice {
@@ -1120,7 +1129,7 @@ impl Request<'_> {
                 report.invoke(|| shell::invoke::open_with(dialog_owner, &self.items[0]))?;
             }
             Choice::Native { offset, .. } => {
-                let _locks = if crate::check::isolated() {
+                let _locks = if crate::session::isolated() {
                     if !shell.default_open(offset) {
                         return Err("拒绝非默认的见证命令".into());
                     }
@@ -1154,7 +1163,7 @@ pub(crate) fn properties(
     items: &[Bound],
     dir: &Bound,
     check: &dyn Fn() -> AppResult<()>,
-) -> AppResult<()> {
+) -> HostResult<()> {
     if items.is_empty() {
         return Ok(());
     }
@@ -1173,10 +1182,10 @@ pub(crate) fn properties(
     let command = shell.property_verb(owner)?;
     items.iter().try_for_each(Bound::validate)?;
     check()?;
-    if crate::check::isolated() {
+    if crate::session::isolated() {
         return Err("隔离检查不打开属性窗口".into());
     }
-    command.invoke().map_err(error)
+    command.invoke().map_err(error).map_err(Into::into)
 }
 
 #[test]

@@ -32,10 +32,7 @@ impl State {
             self.set_design(settings.current().mode.design());
             return Ok(settings);
         }
-        if !cfg!(test)
-            && !crate::check::isolated()
-            && std::env::var_os("ICON_LAYER_TEST_ROOT").is_none()
-        {
+        if crate::session::personal() {
             self.images.use_custom_icons(crate::fixture::local_data());
         }
         self.restore_appearance(&settings)?;
@@ -45,12 +42,7 @@ impl State {
     fn restore_appearance(&mut self, settings: &Session) -> AppResult<()> {
         let prefs = settings.current();
         start_size(&mut self.desktop, settings, &prefs);
-        self.layout.apply_labels(
-            &self.items,
-            &mut self.desktop,
-            &prefs.label_font,
-            prefs.show_labels,
-        )?;
+        self.apply_labels(&prefs)?;
         self.set_appearance(&prefs);
         Ok(())
     }
@@ -75,7 +67,10 @@ impl State {
 impl Surface {
     // OLE sees only State. Mark the actual editor lifetime (not the outer
     // command) so its guard can be rechecked immediately after the dialog.
-    pub(super) fn with_editor<T>(&self, edit: impl FnOnce() -> AppResult<T>) -> AppResult<T> {
+    pub(super) fn with_editor<T, E: From<&'static str>>(
+        &self,
+        edit: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         struct Editing<'a>(&'a RefCell<State>);
         impl Drop for Editing<'_> {
             fn drop(&mut self) {
@@ -91,33 +86,33 @@ impl Surface {
             .ok_or("窗口或屏幕已改变，已取消操作")?
     }
 
-    pub(super) fn customize_icon(&self, items: &[Bound], revision: u64) -> AppResult<()> {
+    pub(super) fn customize_icon(&self, items: &[Bound], revision: u64) -> HostResult<()> {
         use crate::icon::editor;
         self.check_operation(revision)?;
         let [target] = items else {
             return Err("请只选择一个项目".into());
         };
         // The popup owns the target. Current selection can only veto the edit.
-        let check_target = |state: &State, id| -> AppResult<()> {
+        let check_target = |state: &State, id| -> HostResult<()> {
             if !state.desktop.selection().eq([id]) || state.bind(id) != *target {
-                return Err("项目已改变，请重新选择".into());
+                return Err(HostError::StaleItem("项目已改变，请重新选择"));
             }
             Ok(())
         };
         let (id, title, mut anchor, dpi, full, current, custom, design) = {
             let s = self.state.borrow();
             let id = s
-                .items
+                .items()
                 .iter()
                 .position(|i| i.source == target.source)
-                .ok_or("项目已改变，请重新选择")?;
+                .ok_or(HostError::StaleItem("项目已改变，请重新选择"))?;
             check_target(&s, id)?;
             let frame = s.desktop.icon_frame(id);
             let (full, art) = s.images.preview_icon(id)?;
             let title = match full {
-                Some(true) => format!("{}（有内容）", s.items[id].name),
-                Some(false) => format!("{}（空）", s.items[id].name),
-                None => s.items[id].name.clone(),
+                Some(true) => format!("{}（有内容）", s.items()[id].name),
+                Some(false) => format!("{}（空）", s.items()[id].name),
+                None => s.items()[id].name.clone(),
             };
             let anchor = POINT {
                 x: (frame.icon.left + frame.icon.right) / 2 - s.layout.bounds.left,
@@ -139,7 +134,9 @@ impl Surface {
         target.validate()?;
         let cleanup = {
             let s = self.state.borrow();
-            s.images.icon_cleanup().map(|plan| (plan, s.source.clone()))
+            s.images
+                .icon_cleanup()
+                .map(|plan| (plan, s.source().clone()))
         };
         let cleanup =
             cleanup.and_then(|(plan, source)| plan.review(&source).map(|plan| (plan, source)));
@@ -161,7 +158,7 @@ impl Surface {
                     prepare: &|change| {
                         let s = self.state.borrow();
                         check_target(&s, id)?;
-                        s.images.prepare_icon(id, full, change)
+                        s.images.prepare_icon(id, full, change).map_err(Into::into)
                     },
                 },
                 &|| {
@@ -180,7 +177,7 @@ impl Surface {
                 let verified = if clean {
                     let (plan, source) = cleanup.ok_or("没有可清理的图标")?;
                     let verified = plan.confirm(&source)?;
-                    if source.origin_changed(&self.state.borrow().source) {
+                    if source.origin_changed(self.state.borrow().source()) {
                         return Err("桌面已改变，请刷新后重试".into());
                     }
                     Some(verified)
@@ -226,7 +223,7 @@ impl Surface {
             }
             return;
         }
-        if self.controller.active() || self.state.borrow().press.is_some() {
+        if self.controller.active() || self.state.borrow().mouse().held() {
             return;
         }
         self.perform_action(crate::command::Action::Settings);
@@ -268,7 +265,7 @@ impl Surface {
             let resized = resize && desktop.set_icon_size(next.size)?;
             if relabel {
                 state.layout.apply_labels(
-                    &state.items,
+                    state.items(),
                     &mut desktop,
                     &next.label_font,
                     next.show_labels,

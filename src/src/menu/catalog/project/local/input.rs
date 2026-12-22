@@ -13,7 +13,7 @@ pub(super) struct Monitor {
 }
 
 fn sample() -> Option<(Point, bool)> {
-    if crate::check::isolated() {
+    if crate::session::isolated() {
         #[cfg(test)]
         return presenter::sample();
         #[cfg(not(test))]
@@ -100,7 +100,7 @@ unsafe extern "system" fn tick(parent: HWND, _: u32, timer: usize, _: u32) {
             local.reject();
         } else {
             #[cfg(test)]
-            if crate::check::isolated() {
+            if crate::session::isolated() {
                 println!("mixed: painted timer EndMenu=ok");
             }
         }

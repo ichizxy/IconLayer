@@ -82,7 +82,7 @@ fn settle(app: &Window) {
 
 fn expand(app: &Window) {
     send(app.hwnd, WM_LBUTTONDOWN, 1, AT);
-    assert!(app.state.borrow().press.as_ref().unwrap().panel.is_some());
+    assert!(app.state.borrow().mouse().panel().is_some());
     send(app.hwnd, WM_LBUTTONUP, 0, AT);
     settle(app);
     assert_eq!(app.state.borrow().desktop.hit(AT), Some(1));
@@ -91,11 +91,14 @@ fn expand(app: &Window) {
 // Never release a pending open, rename or context menu.
 fn intent(app: &Window, msg: u32, flags: usize, at: Point) -> Option<&'static str> {
     send(app.hwnd, msg, flags, at);
-    let result = app.state.borrow().press.as_ref().map(|p| match &p.click {
-        Some(Click::Open(_)) => "open",
-        Some(Click::Rename(_)) => "rename",
-        None => "press",
-    });
+    let result = {
+        let s = app.state.borrow();
+        s.mouse().held().then(|| match s.mouse().pending_click() {
+            Some(Click::Open(_)) => "open",
+            Some(Click::Rename(_)) => "rename",
+            None => "press",
+        })
+    };
     if result.is_some() {
         app.cancel();
     }
@@ -116,7 +119,7 @@ fn expanding_peek_does_not_double_click_a_new_file() -> AppResult<()> {
 
             // The very next ordinary DOWN starts a genuine file gesture.
             send(app.hwnd, WM_LBUTTONDOWN, 1, AT);
-            assert!(app.state.borrow().press.as_ref().unwrap().click.is_none());
+            assert!(app.state.borrow().mouse().pending_click().is_none());
             send(app.hwnd, WM_LBUTTONUP, 0, AT);
             assert!(app.state.borrow().desktop.selection().eq([1]));
             assert_eq!(intent(&app, WM_LBUTTONDBLCLK, 1, AT), Some("open"));
@@ -137,9 +140,9 @@ fn cancelled_panel_press_is_scoped_to_its_button_and_pair() -> AppResult<()> {
         let app = preview(false)?;
         app.state.borrow_mut().single_click = true;
         send(app.hwnd, WM_RBUTTONDOWN, 2, AT);
-        assert!(app.state.borrow().press.as_ref().unwrap().panel.is_some());
+        assert!(app.state.borrow().mouse().panel().is_some());
         check::send_owned(app.hwnd, WM_CANCELMODE, 0, 0);
-        assert!(app.state.borrow().press.is_none());
+        assert!(!app.state.borrow().mouse().held());
         hover(&app); // Cancellation dismisses the transient strip.
         expand(&app);
         assert_eq!(intent(&app, WM_RBUTTONDBLCLK, 2, AT), None);

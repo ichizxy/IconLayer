@@ -5,7 +5,7 @@ use super::{
     input::{Flow, Session},
     window::Popup,
 };
-use crate::{AppResult, model::Point, pixels::Dib, shell::error};
+use crate::{AppResult, failure::HostResult, model::Point, pixels::Dib, shell::error};
 use std::{
     ops::ControlFlow::{Break, Continue},
     path::Path,
@@ -28,7 +28,8 @@ macro_rules! ensure {
                 file!(),
                 line!(),
                 stringify!($condition)
-            ));
+            )
+            .into());
         }
     };
 }
@@ -63,13 +64,7 @@ pub(super) fn inspect(popup: &Popup, expanded: bool) -> AppResult<IAccessible> {
             ensure!((state & STATE_SYSTEM_CHECKED != 0) == row.checked);
             ensure!((state & STATE_SYSTEM_DEFAULT != 0) == row.default_item);
             if row.radio {
-                ensure!(
-                    reader
-                        .get_accDescription(&child)
-                        .map_err(error)?
-                        .to_string()
-                        == "单选菜单项"
-                );
+                ensure!(reader.get_accDescription(&child).map_err(error)? == "单选菜单项");
             }
             let shortcut = reader
                 .get_accKeyboardShortcut(&child)
@@ -178,17 +173,14 @@ pub(super) fn capture(menu: &Session, path: &Path) -> AppResult<()> {
     }
     ensure!(light - dark >= 100);
     inspect(popup, false)?;
-    let relative = path
-        .strip_prefix(crate::fixture::target()?)
-        .map_err(|_| "截图必须位于夹具目录")?;
+    let name = crate::fixture::evidence_path(path).map_err(|_| "截图必须位于夹具目录")?;
     ensure!(path.symlink_metadata().is_err());
     image.save(path)?;
-    let name = relative.to_string_lossy().replace('\\', "/");
     let provider = menu.skin.style.0.name();
     let (left, top, width, height, dpi) = (r.left, r.top, dib.w, dib.h, panel.layout.scale.dpi);
     let (depth, rows) = (menu.stack.len(), panel.rows.len());
     println!(
-        r#"{{"check":"popup","provider":"{provider}","scope":"owned_hwnd","level":{depth},"rows":{rows},"dpi":{dpi},"xywh":[{left},{top},{width},{height}],"window_alpha":{alpha},"msaa":"pass","capture":"WM_PRINTCLIENT","evidence":"target/{name}","status":"pass"}}"#
+        r#"{{"check":"popup","provider":"{provider}","scope":"owned_hwnd","level":{depth},"rows":{rows},"dpi":{dpi},"xywh":[{left},{top},{width},{height}],"window_alpha":{alpha},"msaa":"pass","capture":"WM_PRINTCLIENT","evidence":"{name}","status":"pass"}}"#
     );
     Ok(())
 }
@@ -212,9 +204,9 @@ pub(super) use crate::check::menus::with_keys;
 #[cfg(not(test))]
 pub(super) fn with_keys<T>(
     down: &[VIRTUAL_KEY],
-    send: impl FnOnce() -> AppResult<T>,
-) -> AppResult<T> {
-    ensure!(crate::check::isolated());
+    send: impl FnOnce() -> HostResult<T>,
+) -> HostResult<T> {
+    ensure!(crate::session::isolated());
     let mut old = [0; 256];
     unsafe { GetKeyboardState(&mut old) }.map_err(error)?;
     let mut keys = old;
@@ -251,7 +243,7 @@ impl Session<'_> {
         message: u32,
         w: usize,
         l: isize,
-    ) -> AppResult<Flow> {
+    ) -> HostResult<Flow> {
         ensure!(self.stack.iter().any(|p| p.hwnd == to));
         unsafe { PostMessageW(Some(to), message, WPARAM(w), LPARAM(l)) }.map_err(error)?;
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -274,7 +266,7 @@ impl Session<'_> {
                     received.map(|m| m.message),
                     head.message,
                     valid()
-                ));
+                ).into());
             }
         }
         Err("验收输入超时，拒绝执行".into())
@@ -284,7 +276,7 @@ impl Session<'_> {
         &mut self,
         valid: &dyn Fn() -> bool,
         key: VIRTUAL_KEY,
-    ) -> AppResult<Flow> {
+    ) -> HostResult<Flow> {
         let hwnd = self.stack.last().unwrap().hwnd;
         with_keys(&[], || {
             self.post(valid, hwnd, WM_KEYDOWN, key.0 as usize, 1)
@@ -302,6 +294,7 @@ impl Session<'_> {
             usize::from(kind == WM_LBUTTONDOWN),
             (x | (y << 16)) as isize,
         )
+        .map_err(Into::into)
     }
 }
 
@@ -313,12 +306,13 @@ pub(in crate::menu) fn exercise_reopen(
     style: super::Style,
     valid: &dyn Fn() -> bool,
     png: &Path,
-    page: (&super::Loader<'_>, &dyn Fn(usize) -> AppResult<()>),
+    page: (&super::Loader<'_, String>, &dyn Fn(usize) -> AppResult<()>),
 ) -> AppResult<Option<usize>> {
-    ensure!(crate::check::isolated() && valid());
+    ensure!(crate::session::isolated() && valid());
     let (load, close) = page;
+    let load = |key| load(key).map_err(crate::failure::HostError::from);
     let mut menu = Session::open(owner, at, rows, style)?
-        .with_loader(load)
+        .with_loader(&load)
         .with_close(close);
     let root = menu.stack[0].hwnd;
     ensure!(menu.press_key(valid, VK_END)? == Continue(()));
@@ -345,7 +339,7 @@ pub(super) fn drive(
     valid: &dyn Fn() -> bool,
     select: Option<usize>,
     png: &Path,
-) -> AppResult<Option<usize>> {
+) -> HostResult<Option<usize>> {
     let owner = menu.owner;
     let result = if let Some(cmd) = crate::check::operations::take_key() {
         use crate::operations::Command::*;
@@ -420,7 +414,7 @@ fn private_input_access() -> AppResult<()> {
     use desktop_settings::Mode;
     crate::fixture::project_target()?;
     crate::settings::private_session(|owner| {
-        ensure!(crate::check::isolated());
+        ensure!(crate::session::isolated());
         unsafe {
             let _ = ShowWindow(owner, SW_SHOWNORMAL);
             if !IsWindowVisible(owner).as_bool() {
@@ -487,7 +481,7 @@ fn private_input_access() -> AppResult<()> {
             ensure!(m.stack[0].panel.layout.selected == Some(i));
         }
         unsafe { root.accSelect(SELFLAG_TAKEFOCUS as i32, &161.into()) }.map_err(error)?;
-        let pump = |m: &mut Session| {
+        let pump = |m: &mut Session| -> HostResult<Flow> {
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 let (msg, flow) = m.step(&|| true)?;

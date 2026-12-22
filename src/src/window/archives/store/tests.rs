@@ -8,7 +8,7 @@ fn archive_store_io() -> AppResult<()> {
     use std::io::Seek;
     use std::time::{Duration, Instant};
 
-    crate::check::isolate();
+    crate::session::isolate();
     const FILES: usize = 4;
     for custom in [1, 64] {
         let root = fixture::fresh_dir("archive-store-io")?;
@@ -177,7 +177,7 @@ fn unknown_parts_must_be_optional_and_checked() {
 
 #[test]
 fn archive_recovery_preserves_old_id_on_abort_and_both_points_on_interruption() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = fixture::fresh_dir("archive-recovery")?;
     let mut data = sample();
     save(&root, &data, true)?;
@@ -197,7 +197,7 @@ fn archive_recovery_preserves_old_id_on_abort_and_both_points_on_interruption() 
 
 #[test]
 fn archive_damaged_or_unknown_slot_does_not_block_or_accumulate_recovery_points() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     for damage in [0, 4, 125] {
         let root = fixture::fresh_dir("archive-broken-slot")?;
         let mut data = sample();
@@ -229,7 +229,7 @@ fn archive_damaged_or_unknown_slot_does_not_block_or_accumulate_recovery_points(
 
 #[test]
 fn manual_saves_survive_failed_and_successful_backup_rollover() -> AppResult<()> {
-    crate::check::isolate();
+    crate::session::isolate();
     let root = fixture::fresh_dir("archive-store")?;
     assert!(list(&root)?.is_empty());
     assert!(load(&root, "0000000000000001m").is_err());

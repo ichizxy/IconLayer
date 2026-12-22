@@ -144,7 +144,7 @@ impl Source {
 
     pub fn new(items: &[Item], layer: bool) -> AppResult<Self> {
         if layer {
-            if crate::check::isolated() {
+            if crate::session::isolated() {
                 return Err("隔离会话不能访问真实桌面".into());
             }
             let personal = shell::desktop_directory(false)?;
@@ -167,7 +167,7 @@ impl Source {
     }
 
     pub(crate) fn layout_fixture(items: &[Item], unresolved: Option<usize>) -> AppResult<Self> {
-        if !crate::check::isolated() {
+        if !crate::session::isolated() {
             return Err("仅允许隔离布局测试".into());
         }
         let mut source = Self::new(items, false)?;
@@ -183,7 +183,7 @@ impl Source {
     }
     pub fn isolated(primary: &Path, public: &Path, supplied: Vec<Item>) -> AppResult<Self> {
         let parent = primary.parent().ok_or("缺少隔离根")?;
-        if !crate::check::isolated()
+        if !crate::session::isolated()
             || public.parent() != Some(parent)
             || parent.parent() != Some(fixture::target()?.as_path())
             || !parent
@@ -204,7 +204,7 @@ impl Source {
     }
 
     pub fn check_redirect(&self, public: bool, target: Option<&Path>) -> AppResult<()> {
-        if !crate::check::isolated()
+        if !crate::session::isolated()
             || self.layer
             || target.is_some_and(|path| {
                 path.parent() != Path::new(&self.dir).parent() || path.file_name().is_none()
@@ -627,7 +627,7 @@ mod tests {
 
     #[test]
     fn sweeps_keep_exact_leaf_names_across_buffers_and_origins() -> AppResult<()> {
-        crate::check::isolate();
+        crate::session::isolate();
         let dir = fixture::fresh_dir("sync")?;
         let primary = dir.join("primary");
         let public = dir.join("public");
@@ -673,7 +673,7 @@ mod tests {
 
     #[test]
     fn denied_enumeration_does_not_authorize_a_write_or_block_the_other_origin() {
-        crate::check::isolate();
+        crate::session::isolate();
         let dir = fixture::fresh_dir("sync").unwrap();
         let a = dir.join("a");
         let b = dir.join("b");

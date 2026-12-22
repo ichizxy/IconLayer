@@ -39,7 +39,7 @@ struct Windows {
 
 impl Windows {
     fn confirm(&self, owner: HWND) -> AppResult<&'static str> {
-        if !crate::check::isolated()
+        if !crate::session::isolated()
             || !matches_window(self.outer, "RustIconLayer.Preview")
             || !matches_window(self.view, "SHELLDLL_DefView")
             || !matches_window(self.frame, "ExplorerBrowserControl")
@@ -231,7 +231,7 @@ fn observe(
     inspect: impl FnOnce(HMENU, u32, &IContextMenu) -> AppResult<()>,
     management: Option<bool>,
 ) -> AppResult<bool> {
-    if !crate::check::isolated()
+    if !crate::session::isolated()
         || req.mode != Mode::Native
         || req.layer
         || req.keys.ctrl

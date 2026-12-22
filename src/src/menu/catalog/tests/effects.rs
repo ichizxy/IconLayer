@@ -173,7 +173,11 @@ fn choose(
     let cancel = out.join("cancel");
     let select = out.join("select");
     if req.mode == Mode::Native && !organize {
-        let show = || shell.track_original(req, None, &validate, &mut Report::default());
+        let show = || {
+            shell
+                .track_original(req, None, &validate, &mut Report::default())
+                .map_err(String::from)
+        };
         if reopen {
             assert!(probe::grouped::drive(req.owner, &[0, 0], &cancel, show)?.is_none());
         }
@@ -255,9 +259,11 @@ fn exercise(req: &Request<'_>, organize: bool, revoke: bool, out: &Path) -> AppR
     let result = req.finish_session(
         shell,
         Some(pick),
-        req.owner,
-        &Operations::new(req.owner, false)?,
-        &Arrangement::default(),
+        crate::menu::original::CommandHost {
+            dialog_owner: req.owner,
+            operations: &Operations::new(req.owner, false)?,
+            arrangement: &Arrangement::default(),
+        },
         &|| req.items.iter().try_for_each(Bound::validate),
         |_, _| panic!("扩展命令不可回退至应用"),
         &mut report,

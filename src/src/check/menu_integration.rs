@@ -38,7 +38,7 @@ impl Route {
         source: &'static str,
         action: Option<Action>,
     ) -> AppResult<Option<View>> {
-        let before = p.window.state.borrow().items.len();
+        let before = p.window.state.borrow().items().len();
         let plan = Plan {
             mode: self.mode,
             native: crate::menu::presenter::Style::for_mode(self.mode).is_none() || self.system,
@@ -163,7 +163,7 @@ pub fn run() -> AppResult<()> {
         mode: Mode::Native,
         system: false,
     };
-    let items = [1, 5].map(|i| p.window.state.borrow().items[i].source.clone());
+    let items = [1, 5].map(|i| p.window.state.borrow().items()[i].source.clone());
     // Right-click the *other* member. This intentionally separates focus
     // (1) from range anchor (5) before every subsequent background gesture.
     probe::cancelled(Mode::Native, &items, false, || {

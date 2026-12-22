@@ -115,14 +115,14 @@ pub(in crate::menu) struct PopupHost<'a> {
 
 struct LocalView<'a> {
     view: &'a shell::view::View,
-    validate: &'a dyn Fn() -> AppResult<()>,
+    validate: &'a dyn Fn() -> crate::failure::HostResult<()>,
 }
 
 impl Native {
     pub(in crate::menu) fn popup_host<'a>(
         &'a self,
         req: &Request<'_>,
-        validate: &'a dyn Fn() -> AppResult<()>,
+        validate: &'a dyn Fn() -> crate::failure::HostResult<()>,
     ) -> PopupHost<'a> {
         let mut host = PopupHost::surface(req.owner);
         if req.layer
@@ -147,7 +147,7 @@ impl PopupHost<'_> {
         self,
         binding: Binding,
         run: impl FnOnce(HWND) -> u32,
-    ) -> AppResult<u32> {
+    ) -> crate::failure::HostResult<u32> {
         let Some(LocalView { view, validate }) = self.local else {
             return Ok(run(self.surface));
         };

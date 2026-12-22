@@ -65,7 +65,7 @@ pub(super) fn local(view: &IShellView, background: bool) {
 }
 
 pub(super) fn run() -> AppResult<()> {
-    verify!(super::isolated());
+    verify!(crate::session::isolated());
     println!(
         r#"{{"source":"local_browser","host":"private_sta","presentation":"none","probe_calls":0}}"#
     );
@@ -438,7 +438,7 @@ fn popup(dual: &IShellFolderViewDual, view: &IShellView, before: &Snapshot) -> A
 }
 
 pub(super) fn dedicated() -> AppResult<()> {
-    if !crate::storage::personal()
+    if !crate::session::personal()
         || std::env::var("ICON_LAYER_A_CONFIRM").as_deref() != Ok("AUTHORIZED_REAL_DESKTOP")
     {
         return Err("A: 拒绝访问，需单独授权真实桌面".into());

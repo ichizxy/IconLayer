@@ -2,17 +2,11 @@ use super::*;
 use crate::model::codec::{VERSION, decode, encode, version};
 
 fn workspace() -> PathBuf {
-    let root = option_env!("CARGO_MANIFEST_DIR")
-        .map(|p| Path::new(p).parent().unwrap().to_owned())
-        .unwrap_or_else(|| std::env::current_dir().unwrap());
-    let dir = root.join("target").join(unique("layout-model"));
-    fs::create_dir(&dir).unwrap();
-    println!(
-        "layout_model_fixture={}",
-        dir.file_name().unwrap().to_string_lossy()
-    );
+    let dir = crate::fixture::fresh_dir("layout-model").unwrap();
+    println!("layout_model_fixture={}", crate::fixture::evidence(&dir));
     dir
 }
+
 // Independent legacy and customized records: test the published byte
 // format without exposing mutable reservation state from the model.
 fn fixture(col: i32, custom: bool) -> Vec<u8> {

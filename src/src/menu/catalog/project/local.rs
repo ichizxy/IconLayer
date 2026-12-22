@@ -12,8 +12,8 @@ impl Catalog {
         req: &Request<'_>,
         shell: &Native,
         trigger: presenter::Trigger,
-        validate: &dyn Fn() -> AppResult<()>,
-    ) -> AppResult<presenter::Local> {
+        validate: &dyn Fn() -> crate::failure::HostResult<()>,
+    ) -> crate::failure::HostResult<presenter::Local> {
         use presenter::Local;
         let p = &mut self.projection;
         let Some(Page::Native(branch)) = p.pages.get(index) else {
@@ -64,7 +64,7 @@ impl Catalog {
             {
                 return Err("原始子菜单已改变".into());
             }
-            layout::validate_tree(shell.popup.0)
+            layout::validate_tree(shell.popup.0).map_err(crate::failure::HostError::from)
         };
         check()?;
         let Some(input) = input::Monitor::start(trigger) else {

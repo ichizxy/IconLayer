@@ -114,18 +114,18 @@ fn inspect(p: &Probe, name: &str, expected: Option<usize>) -> AppResult<()> {
             p.capture(name)?;
             let tree = p.window.access_data().ok_or("missing UIA snapshot")?;
             let mut state = p.window.state.borrow_mut();
-            let State {
-                desktop,
-                canvas,
-                images,
-                items,
-                ..
-            } = &mut *state;
-            let bounds = canvas.bounds;
+            let bounds = state.canvas.bounds;
             let mut fresh = Canvas::new(bounds, Background::Preview)?;
-            fresh.contrast = canvas.contrast;
+            fresh.contrast = state.canvas.contrast;
+            let State {
+                desktop, images, ..
+            } = &mut *state;
             fresh.draw(desktop, images, unsafe { GetFocus() } == p.window.hwnd)?;
-            verify!(fresh.dib.pixels() == canvas.dib.pixels());
+            verify!(fresh.dib.pixels() == state.canvas.dib.pixels());
+            let State {
+                desktop, canvas, ..
+            } = &*state;
+            let items = state.items();
             verify!(canvas.caption().map(|c| c.id) == expected);
             let Some(c) = canvas.caption() else {
                 return Ok("fresh_pixels_no_caption".into());
@@ -167,7 +167,8 @@ fn inspect(p: &Probe, name: &str, expected: Option<usize>) -> AppResult<()> {
                 verify!(c.text == items[id].name);
             }
             let label = c.text.clone();
-            let ink = canvas
+            let ink = state
+                .canvas
                 .dib
                 .pixels()
                 .chunks_exact(bounds.right as usize)
@@ -285,7 +286,7 @@ fn exercise(p: &Probe, dir: &Path) -> AppResult<()> {
             verify!(EDIT.get().is_none() && !VERIFY.get());
             let (font, line, height) = EDIT_SIZE.take().ok_or("missing caption editor")?;
             verify!(font == metrics(144).font_px && line <= height);
-            verify!(p.window.state.borrow().items[0].source == original);
+            verify!(p.window.state.borrow().items()[0].source == original);
             verify!(fs::read(&original).map_err(io)? == [0]);
             verify!(snapshot::stamp(original.as_os_str()).is_some_and(|v| identity.same_file(&v)));
             verify!(!dir.join("中文名称.txt").try_exists().map_err(io)?);
@@ -398,7 +399,7 @@ fn exercise(p: &Probe, dir: &Path) -> AppResult<()> {
                 .window
                 .state
                 .borrow()
-                .items
+                .items()
                 .iter()
                 .position(|i| i.source == after)
                 .ok_or("missing renamed model item")?;
