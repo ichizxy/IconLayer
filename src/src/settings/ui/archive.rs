@@ -7,6 +7,7 @@ pub(super) const ROW_HEIGHT: i32 = 72;
 
 enum Request {
     List,
+    OpenFolder,
     Save,
     Confirmed(Action),
 }
@@ -115,7 +116,7 @@ impl Dialog {
     pub(super) fn control_ids(&self) -> impl Iterator<Item = i32> {
         controls()
             .chain(self.archives.is_some().then_some(ARCHIVES))
-            .chain((HISTORY..=CONFIRM_DELETE).filter(|_| self.archives.is_some()))
+            .chain((HISTORY..=OPEN_ARCHIVE_FOLDER).filter(|_| self.archives.is_some()))
     }
 
     pub(super) fn create_archives(&self) -> AppResult<()> {
@@ -132,6 +133,7 @@ impl Dialog {
         )?;
         self.add(WC_STATIC, STATUS, WINDOW_STYLE(SS_NOPREFIX.0))?;
         for id in [
+            OPEN_ARCHIVE_FOLDER,
             CREATE_ARCHIVE,
             DELETE_ARCHIVE,
             LOAD_ARCHIVE,
@@ -157,12 +159,34 @@ impl Dialog {
                 .borrow()
                 .as_ref()
                 .is_some_and(|a| a.button() == id),
-            CREATE_ARCHIVE | LOAD_ARCHIVE | DELETE_ARCHIVE => p.confirm.borrow().is_none(),
+            OPEN_ARCHIVE_FOLDER | CREATE_ARCHIVE | LOAD_ARCHIVE | DELETE_ARCHIVE => {
+                p.confirm.borrow().is_none()
+            }
             _ => true,
         }
     }
 
+    // Confirmations and unsaved-change warnings use the full row, including
+    // on a narrow screen where losing a line could hide the consequence.
+    pub(super) fn place_archive_status(&self) -> AppResult<()> {
+        let layout = self.look.borrow().layout;
+        let r = layout.scale(layout.archive_status(self.archive_visible(OPEN_ARCHIVE_FOLDER)));
+        unsafe {
+            SetWindowPos(
+                child(self.hwnd, STATUS),
+                None,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+        .map_err(error)
+    }
+
     fn status(&self, text: &str) -> AppResult<()> {
+        self.place_archive_status()?;
         unsafe { SetWindowTextW(child(self.hwnd, STATUS), &HSTRING::from(text)) }.map_err(error)
     }
 
@@ -188,7 +212,7 @@ impl Dialog {
     fn confirming(&self, p: &Page, action: Option<Action>, message: &str) -> AppResult<()> {
         let focus = if action.is_some() { CANCEL } else { HISTORY };
         p.confirm.replace(action);
-        for id in CREATE_ARCHIVE..=CONFIRM_DELETE {
+        for id in CREATE_ARCHIVE..=OPEN_ARCHIVE_FOLDER {
             self.show_control(id);
         }
         self.status(message)?;
@@ -212,6 +236,9 @@ impl Dialog {
             (SAVE, BN_CLICKED) => {}
             (CANCEL, BN_CLICKED) if pending.is_some() => self.confirming(p, None, &p.summary())?,
             (HISTORY, LBN_SELCHANGE) => self.confirming(p, None, &p.summary())?,
+            (OPEN_ARCHIVE_FOLDER, BN_CLICKED) if pending.is_none() => {
+                self.queue(p, Request::OpenFolder)?
+            }
             (CREATE_ARCHIVE, BN_CLICKED) if pending.is_none() => self.queue(p, Request::Save)?,
             (LOAD_ARCHIVE | DELETE_ARCHIVE, BN_CLICKED) if pending.is_none() => {
                 let row = p.rows.borrow().get(index).cloned();
@@ -258,6 +285,12 @@ impl Dialog {
             return Ok(());
         }
         let (message, index) = match request {
+            Request::OpenFolder => {
+                return match host.open_folder() {
+                    Ok(()) => self.status(&p.summary()),
+                    Err(e) => self.status(&format!("打开存档位置失败：{e}")),
+                };
+            }
             Request::Confirmed(Action::Load(id)) => {
                 return match host.load(&id) {
                     Ok(()) => {

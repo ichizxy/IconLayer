@@ -73,6 +73,7 @@ pub(crate) struct ArchiveInfo {
 pub(crate) trait Archives {
     /// Newest first.
     fn list(&self) -> AppResult<Vec<ArchiveInfo>>;
+    fn open_folder(&self) -> AppResult<()>;
     fn save(&self) -> AppResult<()>;
     fn load(&self, id: &str) -> AppResult<()>;
     fn delete(&self, id: &str) -> AppResult<()>;

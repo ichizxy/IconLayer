@@ -420,6 +420,20 @@ impl Layout {
             self.footer() - 7 * self.icon_row() - 2,
         )
     }
+    pub fn archive_status(self, with_folder: bool) -> DipRect {
+        let end = self.w - self.margin();
+        if with_folder {
+            rect(
+                self.left(),
+                self.footer() - 48,
+                self.at(OPEN_ARCHIVE_FOLDER).left - 10,
+                self.footer() - 4,
+            )
+        } else {
+            rect(self.left(), self.footer() - 56, end, self.footer() - 4)
+        }
+    }
+
     pub fn at(self, id: i32) -> DipRect {
         let m = self.left();
         let end = self.w - self.margin();
@@ -428,7 +442,8 @@ impl Layout {
             // Adjacent native hit targets are the viewports of one rail.
             APPEAR..=ARCHIVES => self.nav(id),
             HISTORY => rect(m, self.tabs() + 10, end, self.footer() - 64),
-            STATUS => rect(m, self.footer() - 56, end, self.footer() - 4),
+            STATUS => self.archive_status(true),
+            OPEN_ARCHIVE_FOLDER => rect(end - 112, self.footer() - 55, end, self.footer() - 21),
             // Neither action shares a hit target with its confirmation.
             CREATE_ARCHIVE | CONFIRM_LOAD | CONFIRM_DELETE => {
                 rect(m, mid - 17, (m + 112).min(end - 272), mid + 17)

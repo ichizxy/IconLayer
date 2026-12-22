@@ -1,5 +1,31 @@
 use super::*;
 
+#[test]
+fn open_folder_creates_only_the_archive_directory_and_reuses_it() -> AppResult<()> {
+    crate::session::isolate();
+    let root = fixture::fresh_dir("archive-folder")?;
+    let path = root.join("IconLayer").join("archives");
+    assert!(!path.exists());
+    open_folder(&root, |folder| {
+        assert_eq!(Path::new(&folder.source), path);
+        assert!(path.is_dir());
+        assert!(fs::read_dir(&path).unwrap().next().is_none());
+        Ok(())
+    })?;
+    save(&root, &sample())?;
+    open_folder(&root, |folder| {
+        assert_eq!(Path::new(&folder.source), path);
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        Ok(())
+    })?;
+    let blocked = fixture::fresh_dir("archive-folder-blocked")?;
+    let parent = blocked.join("IconLayer");
+    fs::create_dir(&parent).unwrap();
+    fs::write(parent.join("archives"), b"not a folder").unwrap();
+    assert!(open_folder(&blocked, |_| panic!("must not open a file")).is_err());
+    Ok(())
+}
+
 // Synthetic, already-encoded section sizes; excludes desktop capture, host codecs and UI.
 // cargo test --release archive_store_io -- --ignored --nocapture --test-threads=1
 #[test]

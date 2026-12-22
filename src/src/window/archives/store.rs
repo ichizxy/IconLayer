@@ -75,6 +75,15 @@ fn directory(root: &Path, create: bool) -> AppResult<Option<Directory>> {
     Ok(Some(Directory { path, _pins: pins }))
 }
 
+// Pin the same directory used for saves until the Shell has accepted it.
+pub(super) fn open_folder(
+    root: &Path,
+    open: impl FnOnce(&Bound) -> AppResult<()>,
+) -> AppResult<()> {
+    let dir = directory(root, true)?.ok_or(IO)?;
+    open(&Bound::directory(&dir.path)?)
+}
+
 pub(super) fn now() -> SYSTEMTIME {
     unsafe { GetLocalTime() }
 }

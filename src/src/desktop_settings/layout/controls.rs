@@ -10,6 +10,7 @@ pub const LOAD_ARCHIVE: i32 = 113;
 pub const CONFIRM_LOAD: i32 = 114;
 pub const DELETE_ARCHIVE: i32 = 115;
 pub const CONFIRM_DELETE: i32 = 116;
+pub const OPEN_ARCHIVE_FOLDER: i32 = 117;
 pub const GRID_SYSTEM: i32 = 120;
 pub const GRID_COMPACT: i32 = 121;
 pub const GRID_STANDARD: i32 = 122;
@@ -116,6 +117,7 @@ pub fn label(id: i32) -> &'static str {
         CONFIRM_LOAD => "确认加载",
         DELETE_ARCHIVE => "删除",
         CONFIRM_DELETE => "确认删除",
+        OPEN_ARCHIVE_FOLDER => "打开存档位置",
         NATIVE => "Windows 风格",
         FIRST_THEME..=LAST_THEME => Theme::ALL[(id - FIRST_THEME) as usize].label(),
         DAY => "白天",
@@ -201,7 +203,7 @@ pub fn controls() -> impl Iterator<Item = i32> {
 /// Notices and their recovery action are shown after rebuilding the tree.
 pub fn visible(id: i32, page: i32, design: Design, organize: bool) -> bool {
     match id {
-        HISTORY..=CONFIRM_DELETE => page == ARCHIVES,
+        HISTORY..=OPEN_ARCHIVE_FOLDER => page == ARCHIVES,
         SAVE => page != ARCHIVES,
         ICONS => page == APPEAR,
         ICON_SCOPE..=ADJUST => page == ICONS,

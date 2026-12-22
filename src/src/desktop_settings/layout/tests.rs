@@ -31,6 +31,7 @@ fn archive_controls_fit_at_every_navigation_breakpoint() {
             .chain([
                 HISTORY,
                 STATUS,
+                OPEN_ARCHIVE_FOLDER,
                 CREATE_ARCHIVE,
                 DELETE_ARCHIVE,
                 LOAD_ARCHIVE,
@@ -41,7 +42,12 @@ fn archive_controls_fit_at_every_navigation_breakpoint() {
         disjoint(l, &targets);
         assert!(!l.bounds(LOAD_ARCHIVE).overlaps(l.bounds(CONFIRM_LOAD)));
         assert!(!l.bounds(DELETE_ARCHIVE).overlaps(l.bounds(CONFIRM_DELETE)));
-        for id in [CREATE_ARCHIVE, DELETE_ARCHIVE, CONFIRM_DELETE] {
+        for id in [
+            CREATE_ARCHIVE,
+            DELETE_ARCHIVE,
+            CONFIRM_DELETE,
+            OPEN_ARCHIVE_FOLDER,
+        ] {
             assert!(l.at(id).right - l.at(id).left >= text_width(label(id)) + 12);
         }
     }

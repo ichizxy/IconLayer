@@ -390,6 +390,10 @@ impl Dialog {
             let height = r.bottom - r.top;
             send(ctrl, WM_SETFONT, font.0 as usize, 0);
             match id {
+                STATUS => {
+                    self.place_archive_status()?;
+                    continue;
+                }
                 HISTORY => {
                     send(
                         ctrl,
@@ -532,7 +536,7 @@ impl Dialog {
 
     fn show_control(&self, id: i32) {
         let visible =
-            if self.page.get() == ARCHIVES && matches!(id, SAVE | HISTORY..=CONFIRM_DELETE) {
+            if self.page.get() == ARCHIVES && matches!(id, SAVE | HISTORY..=OPEN_ARCHIVE_FOLDER) {
                 self.archive_visible(id)
             } else {
                 visible(

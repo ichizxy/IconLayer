@@ -214,6 +214,13 @@ impl Archives for Host<'_> {
         store::list(self.root.as_ref().map_err(Clone::clone)?)
     }
 
+    fn open_folder(&self) -> AppResult<()> {
+        store::open_folder(self.root.as_ref().map_err(Clone::clone)?, |folder| {
+            crate::shell::activate(self.surface.dialog_owner(), folder, || self.check())?;
+            Ok(())
+        })
+    }
+
     fn save(&self) -> AppResult<()> {
         store::save(self.root.as_ref().map_err(Clone::clone)?, &self.capture()?)
     }

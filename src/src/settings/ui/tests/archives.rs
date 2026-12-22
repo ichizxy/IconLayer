@@ -6,6 +6,7 @@ struct Host {
     entries: RefCell<Vec<(usize, ArchiveKind)>>,
     fail: Cell<bool>,
     unreadable: Cell<bool>,
+    opened: Cell<usize>,
     loads: RefCell<Vec<String>>,
     deleted: RefCell<Vec<String>>,
 }
@@ -48,6 +49,13 @@ impl Archives for Host {
                 }),
             })
             .collect())
+    }
+    fn open_folder(&self) -> AppResult<()> {
+        if self.fail.get() {
+            return Err("目录不可用".into());
+        }
+        self.opened.set(self.opened.get() + 1);
+        Ok(())
     }
     fn save(&self) -> AppResult<()> {
         if self.fail.get() {
@@ -106,6 +114,11 @@ fn private_archives() -> AppResult<()> {
                 String::from_utf16_lossy(&t[..n as usize])
             };
             let status = || name(STATUS);
+            let bounds = |id| {
+                let mut r = RECT::default();
+                GetWindowRect(ctrl(id), &mut r).unwrap();
+                r
+            };
             let key = |key: VIRTUAL_KEY| {
                 assert!(d.shortcut(&MSG {
                     hwnd: GetFocus(),
@@ -118,6 +131,7 @@ fn private_archives() -> AppResult<()> {
             click(ctrl(ARCHIVES));
             assert!(IsWindowVisible(ctrl(SAVE)).as_bool());
             assert!(!IsWindowVisible(ctrl(CREATE_ARCHIVE)).as_bool());
+            assert!(!IsWindowVisible(ctrl(OPEN_ARCHIVE_FOLDER)).as_bool());
             assert!(status().contains("未保存"));
             click(ctrl(APPEAR));
             click(ctrl(BADGES));
@@ -126,7 +140,16 @@ fn private_archives() -> AppResult<()> {
             assert!(!IsWindowEnabled(ctrl(LOAD_ARCHIVE)).as_bool());
             assert!(!IsWindowEnabled(ctrl(DELETE_ARCHIVE)).as_bool());
             assert!(status().contains("暂无"));
+            assert_eq!(name(OPEN_ARCHIVE_FOLDER), "打开存档位置");
+            assert!(bounds(STATUS).right < bounds(OPEN_ARCHIVE_FOLDER).left);
+            click(ctrl(OPEN_ARCHIVE_FOLDER));
+            d.service_archives(&host)?;
+            assert_eq!(host.opened.get(), 1);
+            assert!(host.entries.borrow().is_empty() && d.answer.get().is_none());
             host.fail.set(true);
+            click(ctrl(OPEN_ARCHIVE_FOLDER));
+            d.service_archives(&host)?;
+            assert!(status().contains("目录不可用"));
             click(ctrl(CREATE_ARCHIVE));
             d.service_archives(&host)?;
             assert!(status().contains("写入失败"));
@@ -165,6 +188,11 @@ fn private_archives() -> AppResult<()> {
             let _ = SetFocus(Some(list));
             send(list, WM_KEYDOWN, VK_DOWN.0 as usize, 0);
             assert_eq!(send(list, LB_GETCURSEL, 0, 0), 1);
+            click(ctrl(OPEN_ARCHIVE_FOLDER));
+            d.service_archives(&host)?;
+            assert_eq!(host.opened.get(), 2);
+            assert_eq!(send(list, LB_GETCURSEL, 0, 0), 1);
+            let _ = SetFocus(Some(list));
             assert!(status().contains("1/3"));
             capture(d.hwnd, &format!("archives-{w}"))?;
             key(VK_DELETE);
@@ -174,12 +202,15 @@ fn private_archives() -> AppResult<()> {
                 ctrl(CONFIRM_DELETE)
             );
             assert!(IsWindowVisible(ctrl(CONFIRM_DELETE)).as_bool());
+            assert!(!IsWindowVisible(ctrl(OPEN_ARCHIVE_FOLDER)).as_bool());
+            assert_eq!(bounds(STATUS).right, bounds(HISTORY).right);
             assert!(!IsWindowVisible(ctrl(DELETE_ARCHIVE)).as_bool());
             assert!(status().contains("2026-12-20 15:01:00") && status().contains("每日自动存档"));
             capture(d.hwnd, &format!("delete-{w}"))?;
             key(VK_ESCAPE);
             d.service_archives(&host)?;
             assert_eq!(GetFocus(), list);
+            assert!(bounds(STATUS).right < bounds(OPEN_ARCHIVE_FOLDER).left);
             assert!(host.deleted.borrow().is_empty());
 
             // LB_SETCURSEL need not send LBN_SELCHANGE; never retarget a prompt.
