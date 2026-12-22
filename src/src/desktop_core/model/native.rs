@@ -6,7 +6,13 @@ use super::*;
 pub(in crate::model) struct NativeGrid {
     seed: Option<Vec<Option<Point>>>,
     base: Pitch,
-    phases: BTreeMap<String, Point>,
+    panels: BTreeMap<String, Calibration>,
+}
+
+#[derive(Clone, Copy)]
+struct Calibration {
+    phase: Point,
+    dpi: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -15,8 +21,14 @@ pub(super) struct Pitch {
     step: Point,
     size: IconSize,
     pub(super) follow: bool,
-    dpi: u32,
-    phase: Point,
+    primary_dpi: u32,
+    panel: Calibration,
+}
+
+struct Projection {
+    first: Point,
+    step: Point,
+    icon: i32,
 }
 
 impl Pitch {
@@ -27,32 +39,44 @@ impl Pitch {
         }
     }
 
-    pub(super) fn geometry(self, screen: &Screen, size: IconSize) -> (Metrics, Point, i32, i32) {
-        // The Explorer list is one physical surface, even on mixed-DPI panels.
-        // A zoom menu category must not round its measured custom icon size.
-        let mut m = metrics(screen.dpi);
-        m.icon = if self.follow {
+    fn projection(self, dpi: u32, size: IconSize) -> Projection {
+        // Explorer's initial snapshot is one physical surface even on mixed
+        // displays. Apply only the change since this panel was first seen,
+        // always from the original pixels (never the rounded last frame).
+        let nominal = if self.follow {
             self.icon
         } else {
-            size.pixels(self.dpi)
+            size.pixels(self.primary_dpi)
         };
-        m.step_x = self.step.x.max(m.icon);
-        m.step_y = self.step.y + m.icon - self.icon;
-        m.text_width = m.text_width.min(m.step_x);
-        let inset = Self::inset(
-            m.icon,
-            Point {
-                x: m.step_x,
-                y: m.step_y,
-            },
-            screen.dpi,
-        );
-        // Zoom about the same item origin; only the inset changes.
-        let measured = Self::inset(self.icon, self.step, screen.dpi);
+        let reference = i64::from(self.panel.dpi);
+        let icon = ((i64::from(nominal) * i64::from(dpi) + reference / 2) / reference)
+            .clamp(1, 4096) as i32;
+        // Menu zoom reflows rows. A display change instead keeps the
+        // physical grid centres, opening the pitch only if images outgrow it.
+        let mut step = Point {
+            x: self.step.x.max(nominal),
+            y: self.step.y + nominal - self.icon,
+        };
+        let measured = Self::inset(self.icon, self.step, dpi);
+        let inset = Self::inset(nominal, step, dpi);
+        let shift = nominal / 2 - icon / 2;
         let first = Point {
-            x: (self.phase.x + inset.x - measured.x).max(0),
-            y: self.phase.y,
+            x: ((self.panel.phase.x + inset.x - measured.x).max(0) + shift).max(0),
+            y: (self.panel.phase.y + shift).max(0),
         };
+        step.x = step.x.max(icon);
+        step.y = step.y.max(icon);
+        Projection { first, step, icon }
+    }
+
+    pub(super) fn geometry(self, screen: &Screen, size: IconSize) -> (Metrics, Point, i32, i32) {
+        let Projection { first, step, icon } = self.projection(screen.physical_dpi, size);
+        let mut m = metrics(screen.dpi);
+        m.icon = icon;
+        m.step_x = step.x;
+        m.step_y = step.y;
+        m.text_width = m.text_width.min(m.step_x);
+        let inset = Self::inset(icon, step, screen.dpi);
         let offset = Point {
             x: first.x - inset.x,
             y: first.y - inset.y,
@@ -114,26 +138,35 @@ impl NativeGrid {
                 step: layout.step,
                 size: IconSize::Medium,
                 follow: true,
-                dpi: 96,
-                phase: Point::default(),
+                primary_dpi: 96,
+                panel: Calibration {
+                    dpi: 96,
+                    phase: Point::default(),
+                },
             },
-            phases: BTreeMap::new(),
+            panels: BTreeMap::new(),
         }
     }
 
     pub(super) fn calibrate(&mut self, screens: &[Screen], view: &mut View) -> Result<(), String> {
         let Some(points) = &self.seed else {
+            for screen in screens {
+                self.panels.entry(screen.id.clone()).or_insert(Calibration {
+                    dpi: screen.physical_dpi,
+                    phase: self.base.panel.phase,
+                });
+            }
             return Ok(());
         };
         let base = &mut self.base;
-        base.dpi = screens[0].physical_dpi;
+        base.primary_dpi = screens[0].physical_dpi;
         base.size = [IconSize::Medium, IconSize::Small, IconSize::Large]
             .into_iter()
-            .min_by_key(|size| size.pixels(base.dpi).abs_diff(base.icon))
+            .min_by_key(|size| size.pixels(base.primary_dpi).abs_diff(base.icon))
             .unwrap();
         view.size = base.size;
-        base.phase = Pitch::inset(base.icon, base.step, base.dpi);
-        base.phase.y += px(base.dpi, 5);
+        let mut phase = Pitch::inset(base.icon, base.step, base.primary_dpi);
+        phase.y += px(base.primary_dpi, 5);
 
         // Infer each axis independently. A blank first column, a sparse
         // desktop, and a single off-grid item must not move the grid origin.
@@ -154,17 +187,21 @@ impl NativeGrid {
                 .map_or(fallback, |(value, _)| value)
         };
         if let Some((xs, ys)) = votes.iter().find(|(xs, _)| !xs.is_empty()) {
-            base.phase = Point {
-                x: mode(xs.clone(), base.phase.x),
-                y: mode(ys.clone(), base.phase.y),
+            phase = Point {
+                x: mode(xs.clone(), phase.x),
+                y: mode(ys.clone(), phase.y),
             };
         }
+        base.panel.phase = phase;
         for (s, (xs, ys)) in screens.iter().zip(votes) {
-            self.phases.insert(
+            self.panels.insert(
                 s.id.clone(),
-                Point {
-                    x: mode(xs, base.phase.x),
-                    y: mode(ys, base.phase.y),
+                Calibration {
+                    dpi: s.physical_dpi,
+                    phase: Point {
+                        x: mode(xs, phase.x),
+                        y: mode(ys, phase.y),
+                    },
                 },
             );
         }
@@ -173,11 +210,7 @@ impl NativeGrid {
 
     pub(super) fn pitch(&self, screen: &Screen) -> Pitch {
         Pitch {
-            phase: self
-                .phases
-                .get(&screen.id)
-                .copied()
-                .unwrap_or(self.base.phase),
+            panel: self.panels[&screen.id],
             ..self.base
         }
     }
@@ -185,9 +218,11 @@ impl NativeGrid {
     pub(in crate::model) fn place(
         &mut self,
         grids: &[Grid],
-        homes: &mut [Option<Home>],
+        homes: &mut Arc<[Option<Home>]>,
+        size: IconSize,
     ) -> Result<Vec<Cell>, ReflowError> {
         let mut cells = vec![None; homes.len()];
+        let mut enlarged = Vec::new();
         if let Some(points) = self.seed.take() {
             for (id, point) in points.into_iter().enumerate() {
                 let Some(p) = point else { continue };
@@ -210,40 +245,142 @@ impl NativeGrid {
                     continue;
                 };
                 let grid = &grids[index];
-                let c = Cell {
+                let mut c = Cell {
                     screen: index,
                     col: h.col,
                     row: h.row,
                     dx: h.dx,
                     dy: h.dy,
                 };
+                if h.physical != grid.screen.physical_dpi {
+                    // A clamped first slot or widened pitch must not shift
+                    // every later row. Reconstruct this item's own centre,
+                    // including edits made while the panel was rescaled.
+                    let old = grid.pitch.unwrap().projection(h.physical, size);
+                    let work = grid.screen.work;
+                    let left = work.left + old.first.x + h.col * old.step.x + h.dx;
+                    let top = work.top + old.first.y + h.row * old.step.y + h.dy;
+                    let before = Rect {
+                        left,
+                        top,
+                        right: left + old.icon,
+                        bottom: top + old.icon,
+                    };
+                    if !work.overlaps(before) {
+                        continue;
+                    }
+                    c = grid.free(index, before.middle());
+                    if grid.m.icon > old.icon {
+                        enlarged.push(id);
+                    }
+                }
                 if !self.following() || grid.screen.work.overlaps(grid.icon(c)) {
                     cells[id] = Some(c);
                 }
             }
         }
-        let cells = if self.following() {
-            // Explorer owns the measured pixels, including partial images
-            // and dense free positions that would not fit a packed grid.
-            fill(grids, cells, std::iter::empty())?
+        // A DPI increase can lose the last canonical row while all the
+        // actual images still fit. Don't treat that as a rejected menu zoom.
+        let dense = !self.following()
+            && cells.len() > capacity(grids)
+            && (!enlarged.is_empty()
+                || grids
+                    .iter()
+                    .any(|g| g.screen.physical_dpi != g.pitch.unwrap().panel.dpi));
+        let cells = if self.following() || dense {
+            let mut placed = fill(grids, cells, std::iter::empty())?;
+            if dense {
+                // Also validate an archive or rescan whose homes already
+                // refer to this DPI; their saved cells need no conversion.
+                enlarged = (0..placed.len()).collect();
+            }
+            enlarged.sort_by_key(|&id| placed[id]);
+            if !enlarged.is_empty()
+                && !separate(grids, &mut placed, enlarged.iter().copied())
+                && dense
+            {
+                return Err(ReflowError::Capacity {
+                    needed: placed.len(),
+                    available: capacity(grids),
+                });
+            }
+            placed
         } else {
             zoom(grids, cells)?
         };
-        for (home, &cell) in homes.iter_mut().zip(&cells) {
-            home.get_or_insert_with(|| Home::new(&grids[cell.screen].screen, cell));
+        // Zoom moves the projection, not the preferred positions. Detach
+        // from the undo stack only when a new item needs a home.
+        if homes.iter().any(Option::is_none) {
+            for (home, &cell) in Arc::make_mut(homes).iter_mut().zip(&cells) {
+                home.get_or_insert_with(|| Home::new(&grids[cell.screen].screen, cell));
+            }
         }
         Ok(cells)
     }
+}
+
+fn capacity(grids: &[Grid]) -> usize {
+    grids
+        .iter()
+        .map(|g| g.cols as usize * g.rows as usize)
+        .sum()
+}
+
+// Reserve unchanged homes first, then all exact fits in caller priority
+// order. Only a growth collision can move a free image.
+pub(super) fn separate(
+    grids: &[Grid],
+    cells: &mut [Cell],
+    enlarged: impl Iterator<Item = usize> + Clone,
+) -> bool {
+    let mut occupied = vec![Vec::<Rect>::new(); grids.len()];
+    let mut moving = vec![false; cells.len()];
+    for id in enlarged.clone() {
+        moving[id] = true;
+    }
+    for (id, &c) in cells.iter().enumerate() {
+        if !moving[id] {
+            occupied[c.screen].push(grids[c.screen].icon(c));
+        }
+    }
+    let mut displaced = Vec::new();
+    for id in enlarged {
+        let c = cells[id];
+        let g = &grids[c.screen];
+        let image = g.icon(c);
+        let work = g.screen.work;
+        let others = &mut occupied[c.screen];
+        if image.left < work.left
+            || image.top < work.top
+            || image.right > work.right
+            || image.bottom > work.bottom
+            || others.iter().any(|r| r.overlaps(image))
+        {
+            displaced.push(id);
+        } else {
+            others.push(image);
+        }
+    }
+    let mut fit = true;
+    for id in displaced {
+        let c = cells[id];
+        let grid = &grids[c.screen];
+        let others = &mut occupied[c.screen];
+        if let Some(next) = grid.nearest_open_image(c, others) {
+            cells[id] = next;
+        } else {
+            fit = false;
+        }
+        others.push(grid.icon(cells[id]));
+    }
+    fit
 }
 
 // Projection only: leave even a displaced item's Home intact for F5 and
 // Follow System. Reserve exact fits before moving overflow on either panel.
 fn zoom(grids: &[Grid], mut cells: Vec<Option<Cell>>) -> Result<Vec<Cell>, ReflowError> {
     let needed = cells.len();
-    let available = grids
-        .iter()
-        .map(|g| g.cols as usize * g.rows as usize)
-        .sum();
+    let available = capacity(grids);
     if needed > available {
         return Err(ReflowError::Capacity { needed, available });
     }
@@ -291,6 +428,51 @@ fn zoom(grids: &[Grid], mut cells: Vec<Option<Cell>>) -> Result<Vec<Cell>, Reflo
 }
 
 impl Grid {
+    // The nearest free rectangle either keeps its y or touches an obstacle.
+    // At each such height scan horizontal gaps, never individual pixels.
+    fn nearest_open_image(&self, c: Cell, others: &mut [Rect]) -> Option<Cell> {
+        let work = self.screen.work;
+        let size = self.m.icon;
+        let wanted = self.icon(c);
+        let origin = Point {
+            x: wanted.left,
+            y: wanted.top,
+        };
+        let mut rows = vec![origin.y, work.top, work.bottom - size];
+        for r in others.iter() {
+            rows.extend([r.top - size, r.bottom]);
+        }
+        rows.retain(|&y| y >= work.top && y <= work.bottom - size);
+        rows.sort_unstable_by_key(|&y| (y.abs_diff(origin.y), y));
+        rows.dedup();
+        others.sort_unstable_by_key(|r| r.left);
+        let mut best = None;
+        for y in rows {
+            if best.is_some_and(|(d, _)| d <= u64::from(y.abs_diff(origin.y)).pow(2)) {
+                break;
+            }
+            let mut gap = |left: i32, right: i32| {
+                if left <= right - size {
+                    let p = Point {
+                        x: origin.x.clamp(left, right - size),
+                        y,
+                    };
+                    let d = distance(origin, p);
+                    if best.is_none_or(|(prev, _)| d < prev) {
+                        best = Some((d, p));
+                    }
+                }
+            };
+            let mut left = work.left;
+            for r in others.iter().filter(|r| r.top < y + size && r.bottom > y) {
+                gap(left, r.left.min(work.right));
+                left = left.max(r.right);
+            }
+            gap(left, work.right);
+        }
+        best.map(|(_, p)| self.at_image(c.screen, p))
+    }
+
     // Quantize the cell index only. Signed residuals keep even a partially
     // visible edge icon pixel-exact, regardless of the alignment checkbox.
     pub(super) fn at_image(&self, screen: usize, p: Point) -> Cell {

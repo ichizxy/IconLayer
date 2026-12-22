@@ -544,7 +544,7 @@ fn manual_sort_does_not_move_other_entries_when_a_file_appears() {
     assert_eq!(d.view().sort, None);
     d.apply(Auto).unwrap();
     assert_eq!(d.cells[3], old[0]);
-    let restored = listed(d.items.clone(), vec![panel(4)], Some(&d.record()));
+    let restored = listed(d.layout_items().to_vec(), vec![panel(4)], Some(&d.record()));
     assert_eq!(restored.cells, d.cells);
     assert!(!restored.can_apply(Undo));
 }

@@ -68,7 +68,7 @@ fn lifted_shadow_saturates_at_the_face_then_fades_row_by_row() {
         &mut Cpu {
             bounds,
             pixels: &mut pixels,
-            backdrop: &[0; 240],
+            backdrop: Backdrop::Solid(0),
             scratch: &mut Vec::new(),
         },
         None,
@@ -109,7 +109,7 @@ fn tall_face_preserves_gradient_phase_in_a_single_pixel_clip() {
         &mut Cpu {
             bounds,
             pixels: &mut pixels,
-            backdrop: &[0],
+            backdrop: Backdrop::Solid(0),
             scratch: &mut Vec::new(),
         },
         None,
@@ -136,7 +136,6 @@ fn underlay_respects_clear_pixel_layer_order_and_partial_transmission() {
         [0x01000000, 0, 0x82113612, 0xffc2763e][(y - bounds.top) as usize]
     });
     for clear in [0, 0x01000000] {
-        let backdrop = vec![clear; previous.len()];
         for weight in [0, 1, 101, 255, 256] {
             s.blur.as_mut().unwrap().weight = weight;
             let mut pixels = previous.clone();
@@ -144,7 +143,7 @@ fn underlay_respects_clear_pixel_layer_order_and_partial_transmission() {
                 &mut Cpu {
                     bounds,
                     pixels: &mut pixels,
-                    backdrop: &backdrop,
+                    backdrop: Backdrop::Solid(clear),
                     scratch: &mut Vec::new(),
                 },
                 Some(Background::Underlay {
@@ -206,7 +205,7 @@ fn backend_light_reads_match_a_fully_transmitting_cpu_face_on_an_offset_clip() {
         let target = Target {
             bounds,
             pixels: &mut pixels,
-            backdrop,
+            backdrop: Backdrop::Pixels(backdrop),
         };
         let mut light = plane(clip, |_, _| 0);
         target.read_light(source, clip, &mut light, &mut scratch);
@@ -223,6 +222,42 @@ fn backend_light_reads_match_a_fully_transmitting_cpu_face_on_an_offset_clip() {
             pixels[((y - bounds.top) * w(bounds) + x - bounds.left) as usize]
         });
         assert_eq!(light, cpu);
+    }
+}
+
+#[test]
+fn uniform_backdrop_matches_a_pixel_plane_under_bevels_and_prior_layers() {
+    let bounds = rect(-45, -19, 117, 65);
+    let s = panel();
+    let patch = s.clip(bounds).unwrap();
+    let face = patch.face.unwrap();
+    let ink = plane(face, |_, _| 0);
+    for clear in [0x01000000, 0xff337755] {
+        let pixels = plane(bounds, |_, _| clear);
+        let render = |backdrop| {
+            let mut dst = pixels.clone();
+            for p in dst.iter_mut().step_by(7) {
+                *p = over(*p, 0x820f3028);
+            }
+            s.clip(bounds).unwrap().draw(
+                &mut Cpu {
+                    bounds,
+                    pixels: &mut dst,
+                    backdrop,
+                    scratch: &mut Vec::new(),
+                },
+                None,
+                Foreground {
+                    bounds: face,
+                    pixels: &ink,
+                },
+            );
+            dst
+        };
+        assert_eq!(
+            render(Backdrop::Solid(clear)),
+            render(Backdrop::Pixels(&pixels))
+        );
     }
 }
 
@@ -265,7 +300,7 @@ fn one_pixel_damage_matches_whole_bevel_foreground_and_shadow() {
                 &mut Cpu {
                     bounds: area,
                     pixels,
-                    backdrop,
+                    backdrop: Backdrop::Pixels(backdrop),
                     scratch: &mut scratch,
                 },
                 source,
@@ -320,7 +355,7 @@ fn filtered_texel_damage_reconstructs_the_next_frame_without_repainting_the_shad
             &mut Cpu {
                 bounds,
                 pixels,
-                backdrop: &backdrop,
+                backdrop: Backdrop::Solid(clear),
                 scratch: &mut Vec::new(),
             },
             Some(Background::Underlay { texture, clear }),

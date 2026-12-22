@@ -304,40 +304,54 @@ impl Look {
     ) -> AppResult<()> {
         let r = draw.rcItem;
         let w = (r.right - r.left) * 96 / self.layout.dpi;
+        let h = archive::ROW_HEIGHT;
+        let top = if row.display.is_some() { 0 } else { 10 };
         let selected = draw.itemState.0 & ODS_SELECTED.0 != 0;
         self.surface(draw.hDC, r, |c| {
             let a = c.layer.colors;
-            c.fill(rect(0, 0, w + 2, 58), a.paper, 0);
+            c.fill(rect(0, 0, w + 2, h + 2), a.paper, 0);
             if selected {
-                c.fill(rect(0, 1, w, 55), mix(a.paper, a.accent, 36), c.radius());
-                c.fill(rect(0, 13, 3, 43), a.accent, 2);
+                c.fill(rect(0, 1, w, h - 1), mix(a.paper, a.accent, 36), c.radius());
+                c.fill(rect(0, 16, 3, h - 16), a.accent, 2);
             }
             c.text(
-                rect(14, 4, w - 8, 29),
+                rect(14, top + 3, w - 116, top + 27),
                 &row.created,
                 &self.heading,
                 a.ink,
                 DT_LEFT,
             );
-            if row.backup {
+            c.text(
+                rect(w - 112, top + 3, w - 14, top + 27),
+                row.kind.label(),
+                &self.body,
+                if selected { a.accent } else { a.muted },
+                DT_RIGHT,
+            );
+            if let Some(display) = &row.display {
+                let limit = if w < 390 && display.screens.len() > 2 {
+                    1
+                } else {
+                    2
+                };
                 c.text(
-                    rect(14, 4, w - 14, 29),
-                    "自动备份",
+                    rect(14, 26, w - 10, 46),
+                    &display.description(limit),
                     &self.body,
-                    a.muted,
-                    DT_RIGHT,
+                    a.ink,
+                    DT_LEFT,
                 );
             }
             c.text(
-                rect(14, 28, w - 6, 51),
+                rect(14, 46 - top, w - 8, 67 - top),
                 &row.details(),
                 &self.body,
-                a.ink,
+                a.muted,
                 DT_LEFT,
             );
             if draw.itemState.0 & ODS_FOCUS.0 != 0 {
                 c.layer
-                    .focus(native(self.layout.scale(rect(1, 1, w - 1, 55))), false);
+                    .focus(native(self.layout.scale(rect(1, 1, w - 1, h - 1))), false);
             }
         })
     }

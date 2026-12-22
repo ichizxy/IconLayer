@@ -13,6 +13,7 @@ mod geometry;
 mod gesture;
 mod liquid;
 mod motion;
+mod projection;
 mod scroll;
 use scroll::{Offset, Track};
 
@@ -226,6 +227,7 @@ pub struct Board {
     workspace: Workspace,
     bindings: Bindings,
     monitors: Vec<Monitor>,
+    projected: HashMap<PanelId, projection::Projection>,
     revision: u64,
     animate: bool,
     frames: Vec<PanelFrame>,
@@ -251,6 +253,7 @@ impl Board {
         monitors: &[Monitor],
         animate: bool,
     ) -> Self {
+        workspace.observe(monitors);
         let mut board = Self {
             enabled: true,
             // The Store owns the original record. Anchor confirmed renames
@@ -261,6 +264,7 @@ impl Board {
             animate,
             ..Self::default()
         };
+        board.project_placements();
         board.refresh(true);
         board
     }
@@ -337,6 +341,19 @@ impl Board {
         self.publish(workspace, None);
     }
 
+    pub(super) fn restore_display(&mut self, saved: Workspace, items: &[LayoutItem]) {
+        if self.enabled {
+            self.restore_adjustments(&saved);
+            self.workspace.restore_display(saved, items);
+            self.revision = self.revision.wrapping_add(1);
+            self.rebind(items);
+        }
+    }
+
+    pub fn reserve_display_ids(&mut self, last: u64) {
+        self.workspace.reserve_ids(last);
+    }
+
     pub(super) fn rebind(&mut self, items: &[LayoutItem]) {
         if !self.enabled {
             return;
@@ -347,12 +364,13 @@ impl Board {
             self.revision = self.revision.wrapping_add(1);
         }
         self.reset_input();
+        self.project_placements();
         self.refresh(true);
     }
 
     pub fn reflow(&mut self, monitors: &[Monitor]) {
-        if self.enabled && self.monitors != monitors {
-            self.monitors = monitors.to_vec();
+        if self.change_displays(monitors).is_some() {
+            self.project_placements();
             self.reset_input();
             self.refresh(true);
         }
@@ -368,12 +386,13 @@ impl Board {
         }
     }
 
-    fn publish(&mut self, workspace: Workspace, release: Option<Release>) {
+    fn publish(&mut self, mut workspace: Workspace, release: Option<Release>) {
         self.glide = None;
         self.press = None;
         self.dropping = false;
         if self.workspace != workspace {
             self.revision = self.revision.wrapping_add(1);
+            workspace.observe(&self.monitors);
             self.workspace = workspace;
             self.offsets.retain(|id, _| {
                 self.workspace
@@ -382,6 +401,7 @@ impl Board {
                     .any(|f| f.tabs.iter().any(|t| t.id == *id))
             });
         }
+        self.project_placements();
         self.refresh_after(false, release);
     }
 

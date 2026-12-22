@@ -88,6 +88,12 @@ impl LayoutRecord {
         self.rows.len()
     }
 
+    /// Wire order, so companion archive sections can refer to a row without
+    /// duplicating its identity or assuming snapshot enumeration order.
+    pub fn keys(&self) -> impl Iterator<Item = &ObjectKey> {
+        self.rows.iter().map(|(key, _)| key)
+    }
+
     pub fn view(&self) -> View {
         self.view
     }
@@ -186,16 +192,18 @@ fn unresolved(items: &[LayoutItem]) -> impl Fn(&ObjectKey) -> Option<usize> + '_
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+// The live desktop and both history stacks share immutable snapshots. Each
+// plan owns its projection option so a reflow can forget it independently.
+#[derive(Clone)]
 struct Plan {
     view: View,
     follow: bool,
-    homes: Vec<Option<Home>>,
-    pending: Pending,
-    priority: Vec<usize>,
+    homes: Arc<[Option<Home>]>,
+    pending: Arc<Pending>,
+    priority: Arc<[usize]>,
     // Exact undo is possible within an unchanged projection, even for a
     // temporary monitor that has no durable ID. Never serialize this.
-    projection: Option<Vec<Cell>>,
+    projection: Option<Arc<Vec<Cell>>>,
 }
 
 #[derive(Clone, Default)]
@@ -215,7 +223,7 @@ impl History {
 impl Desktop {
     pub fn listed(items: Vec<LayoutItem>, view: View) -> Self {
         Self {
-            items,
+            items: items.into(),
             view,
             ..Self::default()
         }
@@ -237,7 +245,7 @@ impl Desktop {
     pub fn record(&self) -> LayoutRecord {
         let mut focus = None;
         let mut rows = Vec::new();
-        for &i in &self.priority {
+        for &i in self.priority.iter() {
             if let Some(deferred) = self.pending.get(&i) {
                 rows.extend(deferred.iter().cloned());
             }
@@ -275,10 +283,11 @@ impl Desktop {
         self.view = record.view;
         self.selected.clear();
         self.focus = None;
-        let (mapping, pending) = record.mapping(&self.items, &mut self.priority);
-        self.pending = pending;
+        let (mapping, pending) = record.mapping(&self.items, Arc::make_mut(&mut self.priority));
+        self.pending = Arc::new(pending);
+        let homes = Arc::make_mut(&mut self.homes);
         for (id, prev) in mapping.into_iter().enumerate() {
-            self.homes[id] = prev.map(|old| {
+            homes[id] = prev.map(|old| {
                 let (key, home) = &record.rows[old];
                 if Some(key) == record.focus.as_ref() {
                     self.focus = Some(id);
@@ -300,18 +309,18 @@ impl Desktop {
             .filter_map(|(id, item)| Some((item.key.as_ref()?, id)))
             .collect();
         let unresolved = unresolved(&self.items);
-        for &old in &prior.priority {
+        for &old in prior.priority.iter() {
             let Some(rows) = prior.pending.get(&old) else {
                 continue;
             };
             for (key, home) in rows {
                 if let Some(&id) = exact.get(key) {
                     if self.homes[id].is_none() {
-                        self.homes[id] = Some(home.clone());
+                        Arc::make_mut(&mut self.homes)[id] = Some(home.clone());
                         order[id] = rank[old];
                     }
                 } else if let Some(id) = unresolved(key) {
-                    self.pending
+                    Arc::make_mut(&mut self.pending)
                         .entry(id)
                         .or_default()
                         .push((key.clone(), home.clone()));
@@ -355,7 +364,7 @@ impl Desktop {
             homes: self.homes.clone(),
             pending: self.pending.clone(),
             priority: self.priority.clone(),
-            projection: Some(self.cells.clone()),
+            projection: Some(Arc::new(self.cells.clone())),
         }
     }
 
@@ -365,7 +374,7 @@ impl Desktop {
             && prior.homes == self.homes
             && prior.pending == self.pending
             && prior.priority == self.priority
-            && prior.projection.as_ref() == Some(&self.cells)
+            && prior.projection.as_deref() == Some(&self.cells)
         {
             return false;
         }
@@ -391,7 +400,7 @@ impl Desktop {
         {
             return;
         }
-        self.homes[id] = Some(Home::new(screen, cell));
+        Arc::make_mut(&mut self.homes)[id] = Some(Home::new(screen, cell));
     }
 
     pub(super) fn remember_visible(&mut self) {
@@ -407,14 +416,15 @@ impl Desktop {
         }
         // A one-shot sort owns local slots even at reduced scale. For
         // guests, reorder only the slots they already own on each display.
-        self.priority.copy_from_slice(order);
+        self.priority = order.into();
         let mut guests: HashMap<_, (Vec<_>, Vec<_>)> = HashMap::new();
         for &id in order {
             let screen = &self.grids[self.cells[id].screen].screen;
             if screen.id.starts_with("transient:") {
                 continue;
             }
-            if let Some(home) = self.homes[id].take_if(|h| h.screen != screen.id) {
+            let slot = &mut Arc::make_mut(&mut self.homes)[id];
+            if let Some(home) = slot.take_if(|h| h.screen != screen.id) {
                 let (ids, slots) = guests.entry(home.screen.clone()).or_default();
                 ids.push(id);
                 slots.push(home);
@@ -425,7 +435,7 @@ impl Desktop {
         for (ids, mut slots) in guests.into_values() {
             slots.sort_by_key(|h| (h.col, h.row, h.dx, h.dy));
             for (id, home) in ids.into_iter().zip(slots) {
-                self.homes[id] = Some(home);
+                Arc::make_mut(&mut self.homes)[id] = Some(home);
             }
         }
     }
@@ -439,7 +449,7 @@ impl Desktop {
         self.view.sort = None;
         // Displacement can be temporary; promoting just the moved selection
         // leaves a guest's original monitor and the other homes recoverable.
-        self.priority.sort_by_key(|&i| {
+        Arc::make_mut(&mut self.priority).sort_by_key(|&i| {
             !(self.selected.contains(&i)
                 && before[i] != self.cells[i]
                 && !self.grids[self.cells[i].screen]
@@ -486,7 +496,7 @@ impl Desktop {
         // Native free placement can fit more images than a packed grid.
         // Restore the actual cells before considering regular grid capacity.
         let native = self.native.as_mut().unwrap();
-        match native.place(&self.grids, &mut self.homes) {
+        match native.place(&self.grids, &mut self.homes, measured) {
             Ok(cells) => {
                 self.replace_cells(cells);
                 self.update_order();
@@ -549,7 +559,7 @@ impl Desktop {
                 self.pending = next.pending;
                 self.priority = next.priority;
                 if let Some(cells) = next.projection {
-                    self.replace_cells(cells);
+                    self.replace_cells(Arc::unwrap_or_clone(cells));
                 } else {
                     self.reproject();
                 }
@@ -560,8 +570,8 @@ impl Desktop {
             Reset => {
                 self.change_size(IconSize::Medium)?;
                 self.view = View::default();
-                self.homes.fill(None);
-                self.pending.clear();
+                self.homes = vec![None; self.cells.len()].into();
+                self.pending = Arc::default();
                 self.priority = (0..self.cells.len()).collect();
                 self.project(None);
             }

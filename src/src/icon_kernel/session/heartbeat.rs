@@ -101,6 +101,12 @@ impl Activity {
             if !scopes.contains(&scope) {
                 continue;
             }
+            // A geometry retry spans multiple timer ticks. Only the
+            // observer may confirm it; retain queued work for the new
+            // frame. Closing still owns its usual completion drains.
+            if self.display_pending() && !self.closed() && !matches!(rule, Admission::Observation) {
+                continue;
+            }
             match rule {
                 Admission::Observation => {
                     let interval = Duration::from_millis(policy.observation_ms.get().into());

@@ -1,3 +1,4 @@
+use super::super::TextKey;
 use super::*;
 use std::{collections::hash_map::Entry, sync::Arc};
 use windows::Win32::Graphics::Gdi::{
@@ -30,7 +31,6 @@ impl Type {
 
 #[derive(Hash, Eq, PartialEq)]
 struct Key {
-    name: String,
     px: i32,
     ink: Option<u32>,
     strong: bool,
@@ -69,10 +69,10 @@ fn resolve(image: Image) -> Image {
 pub(super) struct Cache {
     family: String,
     fonts: HashMap<(i32, bool), text::Font>,
-    widths: HashMap<(String, i32, bool), i32>,
-    glyphs: HashMap<Key, Image>,
+    widths: HashMap<TextKey<'static, str, (i32, bool)>, i32>,
+    glyphs: HashMap<TextKey<'static, str, Key>, Image>,
     // Only one pointer. Retain its run while the icon moves underneath.
-    tooltip: Option<(Key, Arc<Image>)>,
+    tooltip: Option<(TextKey<'static, str, Key>, Arc<Image>)>,
     bytes: usize,
 }
 
@@ -115,37 +115,39 @@ impl Cache {
         })
     }
 
-    fn raster(&mut self, key: &Key) -> AppResult<Image> {
+    fn raster(&mut self, name: &str, key: &Key) -> AppResult<Image> {
         let scale = key.scale();
         let font = self.font(key.px * scale, key.strong)?;
         let (line, size) = if key.tail {
-            text::shelf_name(font, &key.name, key.limit)?
+            text::shelf_name(font, name, key.limit)?
         } else {
-            text::caption(font, &key.name, key.limit)?
+            text::caption(font, name, key.limit)?
         };
         let image = text::raster_width(font, size.cy, &[line], false, key.ink, size.cx + 4)?;
         Ok(if scale == 2 { resolve(image) } else { image })
     }
 
     pub fn tooltip(&mut self, name: &str, px: i32, limit: i32, ink: u32) -> AppResult<Arc<Image>> {
-        let key = Key {
-            name: name.to_owned(),
-            px,
-            limit,
-            ink: Some(ink),
-            strong: false,
-            tail: false,
-        };
+        let key = TextKey::new(
+            name,
+            Key {
+                px,
+                limit,
+                ink: Some(ink),
+                strong: false,
+                tail: false,
+            },
+        );
         if let Some((old, mask)) = &self.tooltip
             && old == &key
         {
             return Ok(mask.clone());
         }
-        let scale = key.scale();
+        let scale = key.style.scale();
         let font = self.font(px * scale, false)?;
         let image = text::shelf_tooltip(font, name, limit * scale, ink)?;
         let mask = Arc::new(if scale == 2 { resolve(image) } else { image });
-        self.tooltip = Some((key, mask.clone()));
+        self.tooltip = Some((key.into_owned(), mask.clone()));
         Ok(mask)
     }
 
@@ -159,7 +161,6 @@ impl Cache {
         // The full run is independent of motion and available width. Only
         // clipped names need an additional (cluster-aware) fitted version.
         let mut key = Key {
-            name: name.to_owned(),
             px: ty.px.max(1),
             ink: ty.ink,
             strong: ty.strong,
@@ -168,7 +169,7 @@ impl Cache {
         };
         let scale = key.scale();
         key.limit *= scale;
-        let measure = (key.name.clone(), key.px * scale, key.strong);
+        let measure = TextKey::new(name, (key.px * scale, key.strong));
         let full = if let Some(&width) = self.widths.get(&measure) {
             width
         } else {
@@ -177,17 +178,18 @@ impl Cache {
             if self.widths.len() >= DESKTOP.limits().glyphs.entries {
                 self.widths.clear();
             }
-            self.widths.insert(measure, size.cx);
+            self.widths.insert(measure.into_owned(), size.cx);
             size.cx
         };
         if full > (w(r) - 4) * scale {
             key.limit = ((w(r) - 4) / 4 * 4).max(1) * scale;
         }
+        let key = TextKey::new(name, key);
         let temporary;
         let mask = if let Some(img) = self.glyphs.get(&key) {
             img
         } else {
-            let image = self.raster(&key)?;
+            let image = self.raster(name, &key.style)?;
             if let Some(slot) =
                 DESKTOP
                     .limits()
@@ -198,7 +200,7 @@ impl Cache {
                     self.glyphs.clear();
                 }
                 self.bytes = slot.bytes;
-                self.glyphs.entry(key).or_insert(image)
+                self.glyphs.entry(key.into_owned()).or_insert(image)
             } else {
                 temporary = image;
                 &temporary

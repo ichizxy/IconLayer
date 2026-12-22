@@ -1,6 +1,8 @@
 //! Diagnostic only: run each ignored test in its own release process.
 //! Compare the local branch of desktop_items on two generated IShellFolders
-//! against the same unmodified dual-root scan used by the P8 window fixture.
+//! against the same dual-root scan used by the P8 window fixture. Round 0
+//! does full opens; subsequent rounds include the cost of building the
+//! automatic reader's short-lived index in shell_us.
 use super::*;
 use crate::{check, fixture, shell, snapshot::Source};
 use std::{
@@ -43,6 +45,8 @@ fn enumerate(
     folder: &IShellFolder,
     rows: &mut Vec<Entry>,
     stamps: &mut Duration,
+    recheck: &impl Fn(&std::ffi::OsStr) -> Option<snapshot::Stamp>,
+    reused: &mut usize,
 ) -> AppResult<()> {
     unsafe {
         let mut list = None;
@@ -69,7 +73,11 @@ fn enumerate(
             let source = name(&item, SIGDN_FILESYSPATH)?;
             assert!(Path::new(&source).parent() == Some(base));
             let start = Instant::now();
-            let version = snapshot::stamp(&source).filter(|v| v.local() && !v.is_directory());
+            let known = recheck(&source);
+            *reused += usize::from(known.is_some());
+            let version = known
+                .or_else(|| snapshot::stamp(&source))
+                .filter(|v| v.local() && !v.is_directory());
             *stamps += start.elapsed();
             assert!(version.is_some());
             let parsing = name(&item, SIGDN_DESKTOPABSOLUTEPARSING)?;
@@ -112,8 +120,12 @@ fn measure(index: usize, count: usize) -> AppResult<()> {
         let start = Instant::now();
         let mut rows = Vec::new();
         let mut stamps = Duration::ZERO;
-        enumerate(&a, &first, &mut rows, &mut stamps)?;
-        enumerate(&b, &second, &mut rows, &mut stamps)?;
+        let mut reused = 0;
+        {
+            let check = source.shell_recheck((round != 0).then_some(&previous));
+            enumerate(&a, &first, &mut rows, &mut stamps, &check, &mut reused)?;
+            enumerate(&b, &second, &mut rows, &mut stamps, &check, &mut reused)?;
+        }
         let mut hints = HashMap::new();
         for row in rows {
             assert!(hints.insert(row.item.source.clone(), row).is_none());
@@ -141,7 +153,7 @@ fn measure(index: usize, count: usize) -> AppResult<()> {
         }
         assert!(hints.is_empty() && previous.len() == count);
         println!(
-            r#"{{"scenario":"N8-v1","pid":{},"round":{round},"expected":{count},"actual":{},"bind_us":{},"shell_us":{},"stamp_us":{},"roots_us":{},"shell_cpu_us":{},"roots_cpu_us":{},"status":"pass","evidence":"{evidence}"}}"#,
+            r#"{{"scenario":"N8-v1","pid":{},"round":{round},"expected":{count},"actual":{},"rechecked":{reused},"bind_us":{},"shell_us":{},"stamp_us":{},"roots_us":{},"shell_cpu_us":{},"roots_cpu_us":{},"status":"pass","evidence":"{evidence}"}}"#,
             id(),
             previous.len(),
             bind.as_micros(),

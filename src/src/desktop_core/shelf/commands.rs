@@ -74,6 +74,7 @@ impl Workspace {
         }
         self.last_id = self
             .last_id
+            .max(self.display.reserved)
             .checked_add((panels + tabs) as u64)
             .ok_or(FULL)?;
         Ok(self.last_id)
@@ -99,6 +100,7 @@ impl Workspace {
                 members: Vec::new(),
             }],
             active,
+            anchor: self.display.edited(&placement),
             placement,
             style: Style::new(layout),
             locked: false,
@@ -141,11 +143,13 @@ impl Workspace {
     }
 
     pub fn place(&mut self, panel: PanelId, placement: Placement) -> AppResult<()> {
+        let anchor = self.display.edited(&placement);
         let panel = self.panel_mut(panel).ok_or(PANEL_MISSING)?;
         panel.unlocked()?;
         if !placement.valid() {
             return Err(POSITION.into());
         }
+        panel.anchor = anchor;
         panel.placement = placement;
         Ok(())
     }
@@ -158,8 +162,8 @@ impl Workspace {
         if (panel.style.layout == Layout::Dock) != dock {
             panel.unlocked()?;
             let old = panel.style;
-            let previous = (panel.placement.clone(), old);
-            (panel.placement, panel.style) =
+            let previous = (panel.placement.clone(), old, panel.anchor);
+            (panel.placement, panel.style, panel.anchor) =
                 panel.alternate.replace(previous).unwrap_or_else(|| {
                     let (width, height) = if dock {
                         placement::DOCK_LIMITS
@@ -189,6 +193,7 @@ impl Workspace {
                             auto_collapse: old.auto_collapse,
                             ..Style::new(layout)
                         },
+                        panel.anchor,
                     )
                 });
         }
@@ -238,6 +243,7 @@ impl Workspace {
         }
         self.panels[p].unlocked()?;
         if self.panels[p].tabs.len() == 1 {
+            self.panels[p].anchor = self.display.edited(&placement);
             self.panels[p].placement = placement;
             return Ok(self.panels[p].id);
         }
@@ -247,6 +253,7 @@ impl Workspace {
             id,
             tabs: vec![source.take(index)],
             active: tab,
+            anchor: self.display.edited(&placement),
             placement,
             style: source.style,
             locked: false,

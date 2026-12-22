@@ -836,8 +836,7 @@ impl Dialog {
             let mut place = ws
                 .panel(self.panel)
                 .ok_or("找不到收纳盒")?
-                .placement
-                .clone();
+                .editable_placement();
             if place.screen == *screen {
                 return Ok(());
             }

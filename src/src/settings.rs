@@ -38,13 +38,36 @@ pub(crate) fn startup_mode() -> Mode {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct ArchiveDisplay {
+    pub screens: Vec<ArchiveScreen>,
+    pub loose: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ArchiveScreen {
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+}
+
+pub(crate) const DAILY_SLOTS: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveKind {
+    Manual,
+    Daily,
+    Recovery,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct ArchiveInfo {
     pub id: String,
     pub created: String,
     pub icons: usize,
     pub custom: usize,
     pub panels: usize,
-    pub backup: bool,
+    pub kind: ArchiveKind,
+    pub display: Option<ArchiveDisplay>,
 }
 
 pub(crate) trait Archives {
@@ -52,6 +75,7 @@ pub(crate) trait Archives {
     fn list(&self) -> AppResult<Vec<ArchiveInfo>>;
     fn save(&self) -> AppResult<()>;
     fn load(&self, id: &str) -> AppResult<()>;
+    fn delete(&self, id: &str) -> AppResult<()>;
 }
 
 pub(crate) struct Session {
@@ -122,15 +146,17 @@ impl Session {
         self.catalog.borrow().current().clone()
     }
 
+    pub(crate) fn storage_ready(&self) -> bool {
+        matches!(*self.store.borrow(), Some(Ok(_)))
+    }
+
     /// Committed choice only; the host also checks its source and active design.
     pub(crate) fn wallpaper_blur(&self) -> bool {
         self.catalog.borrow().current().wallpaper_blur
     }
 
     pub(crate) fn live_wallpaper(&self) -> bool {
-        self.wallpaper_blur()
-            && crate::session::personal()
-            && matches!(*self.store.borrow(), Some(Ok(_)))
+        self.wallpaper_blur() && crate::session::personal() && self.storage_ready()
     }
 
     pub(crate) fn in_menu<R>(&self, f: impl FnOnce() -> R) -> R {

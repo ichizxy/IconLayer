@@ -1,6 +1,7 @@
 //! Only explicit takeover and read-only desktop review enumerate Shell items.
 //! Timed trials still use their independently sealed, generated samples.
 //! The guard and the off-screen fixtures never enumerate personal files.
+pub(crate) mod display;
 #[cfg(test)]
 mod expansion;
 mod guard;
@@ -10,7 +11,6 @@ pub(crate) mod trial;
 use crate::failure::Stop;
 use crate::{
     AppResult, Item,
-    model::Rect,
     snapshot::{self, Entry, Visibility},
 };
 use guard::{Signals, child, ended};
@@ -41,9 +41,12 @@ fn error(e: windows::core::Error) -> String {
     e.to_string()
 }
 
-/// COM is initialized on the UI thread. Ask the desktop namespace for both
-/// filesystem and virtual icons; don't traverse the user's Desktop directory.
-pub fn desktop_items(settings: Visibility) -> AppResult<Vec<Entry>> {
+/// The caller owns the STA and can recheck known local files. Still ask
+/// the namespace for current membership, parsing names and display labels.
+pub fn desktop_items(
+    settings: Visibility,
+    recheck: impl Fn(&std::ffi::OsStr) -> Option<snapshot::Stamp>,
+) -> AppResult<Vec<Entry>> {
     fn name(item: &IShellItem, kind: SIGDN) -> AppResult<OsString> {
         unsafe {
             let text = item.GetDisplayName(kind).map_err(error)?;
@@ -92,14 +95,21 @@ pub fn desktop_items(settings: Visibility) -> AppResult<Vec<Entry>> {
                     };
                     // Physical rows come from the independently verified
                     // roots. Do not ask a cloud provider to materialize one.
-                    let Some(version) = snapshot::stamp(&path).filter(|v| v.local()) else {
+                    let Some(version) = recheck(&path)
+                        .or_else(|| snapshot::stamp(&path))
+                        .filter(|v| v.local())
+                    else {
                         continue;
                     };
                     (path, Some(version))
                 } else {
                     (name(&item, SIGDN_DESKTOPABSOLUTEPARSING)?, None)
                 };
-                let parsing = name(&item, SIGDN_DESKTOPABSOLUTEPARSING)?;
+                let parsing = if version.is_none() {
+                    source.clone()
+                } else {
+                    name(&item, SIGDN_DESKTOPABSOLUTEPARSING)?
+                };
                 items.push(Entry {
                     item: Item {
                         name: name(&item, SIGDN_NORMALDISPLAY)?
@@ -355,6 +365,14 @@ impl Host {
     }
 
     fn available_with(self, layer: Option<HWND>) -> bool {
+        self.usable_with(layer)
+            && (matches!(self.scope, Scope::Probe(_))
+                || covers_work([self.root, self.view, self.native].into_iter().chain(layer)))
+    }
+
+    // During a mode switch only the coverage measurement can be pending.
+    // Identity, enabled state and ancestor visibility remain mandatory.
+    fn usable_with(self, layer: Option<HWND>) -> bool {
         self.valid()
             && [self.root, self.view, self.native]
                 .into_iter()
@@ -364,7 +382,6 @@ impl Host {
                 Scope::Desktop | Scope::Mounted(_) => {
                     unsafe { IsWindowVisible(self.view) }.as_bool()
                         && !unsafe { IsIconic(self.root) }.as_bool()
-                        && covers_work([self.root, self.view, self.native].into_iter().chain(layer))
                 }
                 Scope::Probe(_) => !visible(self.root) && visible(self.view),
             }
@@ -496,35 +513,6 @@ impl Binding {
         self.host.available_with(Some(self.layer))
             && self.managed_layer()
             && unsafe { GetParent(self.layer).ok() == Some(self.host.view) }
-    }
-
-    // Only the previously submitted surface can lag a growing desktop.
-    // Explorer must already cover all *new* work areas. The child may have
-    // moved with its parent when a monitor appeared on the left or above.
-    // This is solely a repaint permission, never an input/operation gate.
-    fn old_frame(self, old: Rect, now: Rect) -> bool {
-        let mut client = RECT::default();
-        !matches!(self.host.scope, Scope::Probe(_))
-            && old.right > old.left
-            && old.bottom > old.top
-            && now.right > now.left
-            && now.bottom > now.top
-            && (now.left < old.left
-                || now.top < old.top
-                || now.right > old.right
-                || now.bottom > old.bottom)
-            && self.host.available()
-            && self.armed()
-            && !visible(self.host.native)
-            && self.managed_layer()
-            && unsafe {
-                GetParent(self.layer).ok() == Some(self.host.view)
-                    && IsWindowEnabled(self.layer).as_bool()
-                    && IsWindowVisible(self.layer).as_bool()
-                    && GetClientRect(self.layer, &mut client).is_ok()
-            }
-            && client.right == old.right - old.left
-            && client.bottom == old.bottom - old.top
     }
 
     fn quiet(self) -> bool {
@@ -659,6 +647,7 @@ fn mount(host: Host, layer: HWND) -> AppResult<()> {
 
 pub struct Session {
     binding: Binding,
+    display: display::Transition,
     signals: Signals,
     guard: Option<Child>,
     shutdown: OnceCell<AppResult<()>>,
@@ -724,6 +713,7 @@ impl Session {
         };
         let mut session = Self {
             binding,
+            display: display::Transition::default(),
             signals,
             guard: None,
             shutdown: OnceCell::new(),
@@ -785,11 +775,14 @@ impl Session {
         self.signals.stop.set() || self.guard.as_ref().is_none_or(ended)
     }
 
-    pub(crate) fn can_reframe(&self, old: Rect, now: Rect) -> bool {
-        self.check().is_ok() || (!self.stopping() && self.binding.old_frame(old, now))
+    pub fn check(&self) -> AppResult<()> {
+        if self.display.pending() {
+            return Err("屏幕正在切换，已暂停操作".into());
+        }
+        self.check_binding()
     }
 
-    pub fn check(&self) -> AppResult<()> {
+    fn check_binding(&self) -> AppResult<()> {
         let b = self.binding;
         if self.stopping()
             || !b.intact()
@@ -807,7 +800,7 @@ impl Session {
     // A deliberate request ends the owner's message loop normally. All
     // operation gates still call check() and immediately refuse new work.
     pub fn exit_requested(&self) -> AppResult<bool> {
-        let Err(fault) = self.check() else {
+        let Err(fault) = self.check_binding() else {
             return Ok(false);
         };
         if self.signals.requested.set()

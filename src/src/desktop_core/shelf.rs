@@ -10,6 +10,7 @@ mod commands;
 pub mod edit;
 pub mod form;
 mod journal;
+mod order;
 pub mod placement;
 pub use journal::{Command, History, Journal};
 #[cfg(test)]
@@ -204,8 +205,10 @@ pub struct Panel {
     pub style: Style,
     pub locked: bool,
     pub collapsed: bool,
+    // A manual placement can have a different reference to its neighbours.
+    pub(crate) anchor: placement::Anchor,
     // Grid and list share one box; Dock remembers a separate presentation.
-    alternate: Option<(Placement, Style)>,
+    alternate: Option<(Placement, Style, placement::Anchor)>,
 }
 
 impl Panel {
@@ -217,13 +220,24 @@ impl Panel {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Workspace {
     /// Paint in this order; the last panel is on top.
     pub panels: Vec<Panel>,
     last_id: u64,
     peers: BTreeSet<ObjectKey>,
+    display: placement::Displays,
 }
+
+// Undo, previews and revision tracking compare user choices. Learning the
+// missing work area of an old record is not a command or a reason to save.
+impl PartialEq for Workspace {
+    fn eq(&self, other: &Self) -> bool {
+        self.panels == other.panels && self.last_id == other.last_id && self.peers == other.peers
+    }
+}
+
+impl Eq for Workspace {}
 
 impl Workspace {
     pub fn panel(&self, id: PanelId) -> Option<&Panel> {

@@ -37,6 +37,230 @@ fn exact(d: &Desktop, id: usize, p: Point) {
     assert_eq!(d.hit(point(p.x + 37, p.y + 37)), Some(id));
 }
 
+fn projected(d: &Desktop, id: usize, center: Point, size: i32) {
+    let f = d.icon_frame(id);
+    assert_eq!(f.image_size, size);
+    assert_eq!(f.icon.right - f.icon.left, size);
+    assert_eq!(f.icon.bottom - f.icon.top, size);
+    assert_eq!(f.icon.middle(), center);
+    assert_eq!(d.hit(center), Some(id));
+    assert!(f.label.middle().x.abs_diff(center.x) <= 1);
+    assert_eq!(f.label.top, f.icon.bottom + px(f.dpi, 3));
+}
+
+#[test]
+fn native_dpi_tracks_each_display_from_its_own_capture_across_reorder_and_replug()
+-> Result<(), String> {
+    let panels = |right, left, n| {
+        vec![
+            screen("main", 0, 0, 920, 650, right, n),
+            screen("left", -800, -150, 780, 720, left, n),
+        ]
+    };
+    let points = [point(632, 385), point(-536, 118)];
+    let mut d = import(
+        native(points.map(Some).into(), false, false),
+        panels(144, 96, 2),
+    );
+    let original = d.frames();
+    let record = d.record();
+    let right = point(669, 422);
+    let left = point(-499, 155);
+    projected(&d, 0, right, 74);
+    projected(&d, 1, left, 74);
+    let mut equal = panels(96, 96, 2);
+    equal.reverse();
+    d.reflow(equal)?;
+    projected(&d, 0, right, 49);
+    projected(&d, 1, left, 74);
+    d.reflow(vec![panel(2)])?;
+    d.reflow(panels(120, 144, 2))?;
+    projected(&d, 0, right, 62);
+    projected(&d, 1, left, 111);
+    assert_eq!(d.record(), record);
+    d.reflow(panels(144, 96, 2))?;
+    assert_eq!(d.frames(), original);
+    Ok(())
+}
+
+#[test]
+fn native_dpi_preserves_zoom_follow_drag_and_new_item_centres() -> Result<(), String> {
+    let right = |dpi, n| screen("main", 0, 0, 920, 650, dpi, n);
+    let mut d = import(
+        native(vec![Some(point(406, 275))], false, false),
+        vec![right(144, 1), second(1)],
+    );
+    d.set_icon_size(Some(IconSize::Large))?;
+    let zoomed = d.icon_frame(0).icon.middle();
+    d.reflow(vec![right(96, 1), second(1)])?;
+    projected(&d, 0, zoomed, 64);
+    d.apply(Undo)?;
+    assert_eq!(d.icon_size(), None);
+    projected(&d, 0, point(443, 312), 49);
+    d.apply(Redo)?;
+    projected(&d, 0, zoomed, 64);
+    d.set_icon_size(None)?;
+    drag(&mut d, 0, point(-340, 200));
+    projected(&d, 0, point(-340, 200), 74);
+    drag(&mut d, 0, point(367, 201));
+    let map = [None, Some(0)];
+    let mut next = d.relisted(vec![row(1, "new"), row(0, "old")], &map)?;
+    next.reflow(vec![right(96, 2), second(2)])?;
+    d.replace(next, &map)?;
+    let new = d.icon_frame(0).icon.middle();
+    for (dpi, size) in [(96, 49), (144, 74), (96, 49)] {
+        d.reflow(vec![right(dpi, 2), second(2)])?;
+        projected(&d, 0, new, size);
+        projected(&d, 1, point(367, 201), size);
+    }
+    Ok(())
+}
+
+#[test]
+fn scaling_up_can_keep_more_native_homes_than_complete_grid_slots() -> Result<(), String> {
+    let screen = |dpi| screen("main", 0, 0, 235, 160, dpi, 4);
+    for size in [None, Some(IconSize::Medium)] {
+        let mut d = import(
+            NativeLayout {
+                points: vec![None; 4],
+                icon: 48,
+                step: point(77, 100),
+                grid: true,
+                auto: false,
+            },
+            vec![screen(96)],
+        );
+        d.set_icon_size(size)?;
+        let before = d.frames();
+        d.reflow(vec![screen(144)])?;
+        assert_eq!(d.grid_centers().count(), 3);
+        check_images(&d, 72, std::iter::repeat_n(screen(144).work, 4));
+        let enlarged = d.frames();
+        let mut restored = d.clone();
+        restored.restore_archive(&d.archive_layout()?, size)?;
+        assert_eq!(restored.frames(), enlarged);
+        assert!(restored.set_icon_size(Some(IconSize::Large)).is_err());
+        let mapping = [Some(0), Some(1), Some(2), Some(3)];
+        let mut next = restored.relisted(items(4), &mapping)?;
+        next.reflow(vec![screen(144)])?;
+        restored.replace(next, &mapping)?;
+        assert_eq!(restored.frames(), enlarged);
+        if size.is_some() {
+            let mut tiny = screen(144);
+            tiny.work.bottom = 90;
+            assert!(matches!(
+                restored.reflow(vec![tiny]),
+                Err(ReflowError::Capacity { .. })
+            ));
+            assert_eq!(restored.frames(), enlarged);
+        }
+        d.reflow(vec![screen(96)])?;
+        assert_eq!(d.frames(), before);
+    }
+    Ok(())
+}
+
+#[test]
+fn free_dpi_growth_uses_the_gap_below_an_exhausted_grid() -> Result<(), String> {
+    let panel = |dpi| screen("main", 0, 0, 235, 160, dpi, 4);
+    let positions = [point(14, 0), point(91, 0), point(168, 0), point(168, 48)];
+    let mut d = import(
+        NativeLayout {
+            points: positions.map(Some).into(),
+            icon: 48,
+            step: point(77, 100),
+            grid: false,
+            auto: false,
+        },
+        vec![panel(96)],
+    );
+    let before = d.frames();
+    d.reflow(vec![panel(144)])?;
+    assert_eq!(d.grid_centers().count(), 3);
+    let images = check_images(&d, 72, std::iter::repeat_n(panel(144).work, 4));
+    assert_eq!((images[3].left, images[3].top), (156, 72));
+    d.reflow(vec![panel(96)])?;
+    assert_eq!(d.frames(), before);
+    Ok(())
+}
+
+#[test]
+fn growing_free_drag_preserves_the_grip_and_only_opens_conflicting_offsets() -> Result<(), String> {
+    let panels = |dpi| {
+        vec![
+            screen("main", 0, 0, 920, 650, 96, 2),
+            screen("target", 920, 0, 920, 650, dpi, 2),
+        ]
+    };
+    for gap in [50, 136] {
+        let mut d = import(
+            NativeLayout {
+                points: vec![Some(point(80, 100)), Some(point(80 + gap, 100))],
+                icon: 48,
+                step: point(77, 100),
+                grid: false,
+                auto: false,
+            },
+            panels(96),
+        );
+        d.reflow(panels(216))?;
+        d.key(Key::All, CTRL);
+        let origin = d.icon_frame(0).icon.middle();
+        let end = point(1270, 330);
+        d.down(origin, PLAIN);
+        d.move_to(end);
+        let ghosts: Vec<_> = d
+            .frames()
+            .into_iter()
+            .filter(|f| f.ghost)
+            .map(|f| {
+                assert_eq!(f.image_size, 108);
+                f.icon
+            })
+            .collect();
+        assert_eq!(ghosts.len(), 2);
+        assert_eq!(ghosts[0].middle(), end);
+        assert_eq!(ghosts[1].middle(), point(end.x + gap.max(108), end.y));
+        d.up(end);
+        let landed = check_images(&d, 108, std::iter::repeat_n(panels(216)[1].work, 2));
+        assert_eq!(ghosts, landed);
+        d.reflow(panels(216))?;
+        assert_eq!(
+            landed,
+            check_images(&d, 108, std::iter::repeat_n(panels(216)[1].work, 2))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn larger_native_images_resolve_local_collisions_without_moving_unrelated_homes()
+-> Result<(), String> {
+    let panels = |dpi| vec![screen("main", 0, 0, 920, 650, dpi, 4), second(4)];
+    let points = [
+        point(20, 7),
+        point(99, 7),
+        point(321, 324),
+        point(-805, -155),
+    ];
+    let mut d = import(native(points.map(Some).into(), false, false), panels(96));
+    let before = d.frames();
+    d.reflow(panels(144))?;
+    let a = d.icon_frame(0).icon;
+    let b = d.icon_frame(1).icon;
+    assert!(!a.overlaps(b));
+    assert_eq!(d.hit(a.middle()), Some(0));
+    assert_eq!(d.hit(b.middle()), Some(1));
+    projected(&d, 2, point(358, 361), 111);
+    exact(&d, 3, points[3]);
+    let enlarged = d.frames();
+    d.reflow(panels(144))?;
+    assert_eq!(d.frames(), enlarged);
+    d.reflow(panels(96))?;
+    assert_eq!(d.frames(), before);
+    Ok(())
+}
+
 #[test]
 fn archive_recalibrates_origin_and_only_reserves_matching_identities() -> Result<(), String> {
     let p = point(379, 229);
@@ -276,7 +500,7 @@ fn native_sort_direction_survives_undo_redo_and_auto_relist() -> Result<(), Stri
     let mut rows = items(3);
     for (id, row) in rows.iter_mut().enumerate() {
         row.kind = row.name.clone();
-        d.items[id].kind = row.kind.clone();
+        Arc::make_mut(&mut d.items)[id].kind = row.kind.clone();
     }
     let order = |d: &Desktop| {
         let mut ids = [0, 1, 2];
@@ -399,6 +623,44 @@ fn occupied_grid_drop_moves_only_the_conflicting_image() {
 }
 
 #[test]
+fn staged_zoom_shares_measurements_and_bounded_history_until_edited() -> Result<(), String> {
+    let mut live = import(native(vec![None; 3], true, false), vec![panel(3)]);
+    let homes = live.homes.clone();
+    let sizes = [IconSize::Medium, IconSize::Small];
+    for size in sizes.into_iter().cycle().take(20) {
+        let mut staged = live.clone();
+        assert!(staged.apply(Size(size))?);
+        assert!(std::ptr::eq(live.layout_items(), staged.layout_items()));
+        assert!(std::ptr::eq(live.screen(0), staged.screen(0)));
+        assert!(Arc::ptr_eq(&homes, &staged.homes));
+        live = staged;
+    }
+    let frames = live.frames();
+    let revision = live.revision();
+    // A failed settings write discards the staged projection and stack.
+    let mut staged = live.clone();
+    for _ in 0..16 {
+        assert!(staged.apply(Undo)?);
+        assert!(Arc::ptr_eq(&homes, &staged.homes));
+    }
+    assert!(!staged.can_apply(Undo));
+    assert!(staged.apply(Redo)?);
+    assert!(staged.apply(Redo)?);
+    assert_eq!(staged.icon_size(), Some(IconSize::Small));
+    assert!(staged.apply(Reset)?);
+    staged.set_checkboxes(false);
+    assert!(!staged.can_apply(Redo));
+    assert!(!Arc::ptr_eq(&homes, &staged.homes));
+    assert!(live.screen(0).checkboxes);
+    assert_eq!(live.frames(), frames);
+    assert_eq!(live.revision(), revision);
+    assert!(!live.can_apply(Redo));
+    assert!(live.apply(Undo)?);
+    assert_eq!(live.icon_size(), Some(IconSize::Medium));
+    Ok(())
+}
+
+#[test]
 fn dense_free_zoom_undo_requires_the_original_projection() {
     let points = [point(0, 7), point(77, 7), point(154, 7)];
     let panel = screen("main", 0, 0, 230, 205, 144, 3);
@@ -423,12 +685,17 @@ fn dense_free_zoom_undo_requires_the_original_projection() {
     );
     d.apply(Redo).unwrap();
     assert_eq!(d.frames(), small);
+    let mut original = d.clone();
     let mut narrower = panel;
     narrower.work.right -= 1;
     d.reflow(vec![narrower]).unwrap();
     assert!(!d.can_apply(Undo));
     assert!(d.apply(Undo).is_err());
     assert_eq!(d.frames(), small);
+    original.apply(Undo).unwrap();
+    for (id, p) in points.into_iter().enumerate() {
+        exact(&original, id, p);
+    }
 }
 
 #[test]

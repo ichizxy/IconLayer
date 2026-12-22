@@ -16,6 +16,10 @@ fn time(value: i64) -> FILETIME {
 // Win32's FileStatBasicByNameInfo is newer than our supported Windows.
 // Unavailable APIs or ambiguous IDs always take the real handle path.
 pub(super) fn single_unchanged(dir: &fs::File, leaf: &[u16], old: &Stamp) -> bool {
+    !old.is_directory() && matches_name(dir, leaf, old)
+}
+
+fn matches_name(dir: &fs::File, leaf: &[u16], old: &Stamp) -> bool {
     use std::sync::OnceLock;
     use windows::{
         Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
@@ -99,13 +103,103 @@ pub(super) fn single_unchanged(dir: &fs::File, leaf: &[u16], old: &Stamp) -> boo
             FILE_STAT_INFORMATION,
         )
     };
-    status == STATUS_SUCCESS
-        && row.links == 1
-        && row.id.to_le_bytes() == id[..8]
-        && time(row.created) == old.created
+    if status != STATUS_SUCCESS
+        || row.id.to_le_bytes() != id[..8]
+        || time(row.created) != old.created
+    {
+        return false;
+    }
+    if old.is_directory() {
+        return row.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && !deferred(row.attributes);
+    }
+    row.links == 1
         && time(row.written) == old.written
         && row.attributes == old.attributes
         && u64::try_from(row.size) == Ok(old.size)
+}
+
+// Anchor both lookups at the drive, not the desktop directory: a handle
+// on the latter either blocks a rename or keeps resolving the moved tree.
+// Ordinary DOS paths only. Ambiguous names, mount points and unsupported
+// volumes fall back to opening the Shell path as before.
+pub(super) struct ShellRoot {
+    drive: fs::File,
+    relative: HSTRING,
+    version: Stamp,
+    files: HashMap<OsString, Stamp>,
+}
+
+impl ShellRoot {
+    pub(super) fn capture(root: &Bound) -> Option<Self> {
+        use std::path::{Component, Prefix};
+        let path = Path::new(&root.source);
+        let Component::Prefix(prefix) = path.components().next()? else {
+            return None;
+        };
+        if !matches!(prefix.kind(), Prefix::Disk(_)) {
+            return None;
+        }
+        let anchor = path.ancestors().last()?;
+        let relative = path.strip_prefix(anchor).ok()?;
+        if relative.as_os_str().is_empty()
+            || !relative
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return None;
+        }
+        let version = root.version?;
+        let drive = fs::File::options()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .custom_flags(
+                (FILE_FLAG_OPEN_REPARSE_POINT
+                    | FILE_FLAG_BACKUP_SEMANTICS
+                    | FILE_FLAG_OPEN_NO_RECALL)
+                    .0,
+            )
+            .open(anchor)
+            .ok()?;
+        let Identity::File(volume, _) = version.id else {
+            return None;
+        };
+        let mut id = FILE_ID_INFO::default();
+        unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(drive.as_raw_handle()),
+                FileIdInfo,
+                (&raw mut id).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+            .ok()?;
+        }
+        if id.VolumeSerialNumber != volume {
+            return None;
+        }
+        let relative = HSTRING::from(relative.as_os_str());
+        let _lease = root.lock_directory().ok()?;
+        if !matches_name(&drive, &relative, &version) {
+            return None;
+        }
+        Some(Self {
+            drive,
+            relative,
+            version,
+            files: read(root)?,
+        })
+    }
+
+    pub(super) fn recheck(&self, leaf: &OsStr, old: &Stamp) -> bool {
+        if self.files.get(leaf) != Some(old) {
+            return false;
+        }
+        use std::os::windows::ffi::OsStrExt;
+        let mut child = self.relative.to_vec();
+        child.push(u16::from(b'\\'));
+        child.extend(leaf.encode_wide());
+        single_unchanged(&self.drive, &child, old)
+            && matches_name(&self.drive, &self.relative, &self.version)
+    }
 }
 
 pub(super) fn read(root: &Bound) -> Option<HashMap<OsString, Stamp>> {

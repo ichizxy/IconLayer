@@ -78,7 +78,7 @@ pub(super) fn deferred(attributes: u32) -> bool {
         != 0
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Entry {
     pub item: Item,        // displayed label and absolute operation path
     pub parsing: OsString, // namespace identity, including virtual entries
@@ -283,7 +283,7 @@ impl Source {
     }
 
     pub fn read(&mut self) -> Vec<Entry> {
-        self.read_from(directory)
+        self.read_from(None, enumerate)
     }
 
     pub(crate) fn omit_initial(&mut self, row: Entry) {
@@ -294,7 +294,54 @@ impl Source {
     // old entries in bulk. Changed rows, uncertain sources, F5 and command
     // validation still open individual handles.
     pub(crate) fn reconcile(&mut self, previous: &HashMap<OsString, Stamp>) -> Vec<Entry> {
-        self.read_from(|root, settings, hints| enumerate(root, settings, hints, Some(previous)))
+        self.read_from(Some(previous), enumerate)
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        baseline: &[Entry],
+        recent_hint: bool,
+    ) -> Option<(Vec<Entry>, bool)> {
+        if self.unchanged(baseline, recent_hint) {
+            return None;
+        }
+        let previous = baseline
+            .iter()
+            .filter_map(|row| row.version.map(|v| (row.item.source.clone(), v)))
+            .collect();
+        let before = self.clone();
+        let rows = self.reconcile(&previous);
+        let changed = self.origin_changed(&before);
+        if self.layer && !self.incomplete() && !changed && same_rows(baseline, &rows) {
+            // Like an unchanged filesystem sweep, avoid a UI-thread merge.
+            return None;
+        }
+        Some((rows, changed))
+    }
+
+    // A namespace hint is only safe for the file observed *before* asking
+    // the Shell for its label. Recheck that file now; enumerate() independently
+    // verifies it again afterwards. Never hold a child handle across COM.
+    pub(crate) fn shell_recheck<'a>(
+        &'a self,
+        previous: Option<&'a HashMap<OsString, Stamp>>,
+    ) -> impl Fn(&OsStr) -> Option<Stamp> + 'a {
+        let roots: Vec<_> = self
+            .roots()
+            .filter(|_| previous.is_some())
+            .filter_map(|root| Some((&root.source, inventory::ShellRoot::capture(root)?)))
+            .collect();
+        move |source| {
+            let old = previous?.get(source)?;
+            if !old.local() || old.is_directory() {
+                return None;
+            }
+            let path = Path::new(source);
+            let parent = path.parent()?.as_os_str();
+            let leaf = path.file_name()?;
+            let (_, root) = roots.iter().find(|(dir, _)| *dir == parent)?;
+            root.recheck(leaf, old).then_some(*old)
+        }
     }
 
     // A plain filesystem catalog has no independent Shell labels or virtual
@@ -348,7 +395,13 @@ impl Source {
 
     fn read_from(
         &mut self,
-        enumerate: impl Fn(&Bound, Visibility, &HashMap<OsString, Entry>) -> AppResult<Vec<Entry>>,
+        previous: Option<&HashMap<OsString, Stamp>>,
+        enumerate: impl Fn(
+            &Bound,
+            Visibility,
+            &HashMap<OsString, Entry>,
+            Option<&HashMap<OsString, Stamp>>,
+        ) -> AppResult<Vec<Entry>>,
     ) -> Vec<Entry> {
         self.unavailable.clear();
         self.missing_namespace = false;
@@ -362,7 +415,8 @@ impl Source {
             }
         };
         let namespace = if self.layer {
-            match live::desktop_items(settings) {
+            let namespace = live::desktop_items(settings, self.shell_recheck(previous));
+            match namespace {
                 Ok(entries) => entries,
                 Err(_) => {
                     self.missing_namespace = true;
@@ -415,7 +469,7 @@ impl Source {
                 Ok(binding)
             });
             match next.and_then(|binding| {
-                let rows = enumerate(&binding, settings, &hints)?;
+                let rows = enumerate(&binding, settings, &hints, previous)?;
                 Ok((binding, rows))
             }) {
                 Ok((binding, rows)) => {
@@ -510,12 +564,15 @@ impl Source {
     }
 }
 
-fn directory(
-    root: &Bound,
-    settings: Visibility,
-    hints: &HashMap<OsString, Entry>,
-) -> AppResult<Vec<Entry>> {
-    enumerate(root, settings, hints, None)
+// Reconciliation restores prior order for all existing paths. An unchanged
+// catalog can therefore arrive in a different directory or namespace order.
+fn same_rows(before: &[Entry], now: &[Entry]) -> bool {
+    if before.len() != now.len() {
+        return false;
+    }
+    let mut index: HashMap<_, _> = before.iter().map(|row| (&row.item.source, row)).collect();
+    now.iter()
+        .all(|row| index.remove(&row.item.source) == Some(row))
 }
 
 fn enumerate(
@@ -601,6 +658,29 @@ mod aliases;
 mod tests {
     use super::*;
     #[test]
+    fn reordered_entries_are_unchanged_but_shell_labels_and_virtuals_are_not() {
+        let entry = |name: &str, source: &str| Entry {
+            item: Item {
+                name: name.into(),
+                source: source.into(),
+            },
+            parsing: source.into(),
+            version: None,
+        };
+        let rows = [entry("a", r"C:\icons\a.txt"), entry("other", "::object")];
+        let mut next = [rows[1].clone(), rows[0].clone()];
+        assert!(same_rows(&rows, &next));
+        next[0].parsing.push("-new");
+        assert!(!same_rows(&rows, &next));
+        next[0] = rows[1].clone();
+        next[1].item.name.push_str(".txt");
+        assert!(!same_rows(&rows, &next));
+        next[1] = next[0].clone();
+        assert!(!same_rows(&rows, &next));
+        assert!(!same_rows(&rows, &rows[..1]));
+    }
+
+    #[test]
     fn display_rules_do_not_modify_operation_paths() {
         let mut v = Visibility {
             hidden: false,
@@ -683,11 +763,11 @@ mod tests {
         let mut source = Source::isolated(&a, &b, Vec::new()).unwrap();
         let old = source.read().pop().unwrap();
         fs::write(b.join("new"), b"live").unwrap();
-        let rows = source.read_from(|root, settings, hints| {
+        let rows = source.read_from(None, |root, settings, hints, previous| {
             if root.source == a.as_os_str() {
                 return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string());
             }
-            directory(root, settings, hints)
+            enumerate(root, settings, hints, previous)
         });
         assert!(source.disconnected(&old.item.source));
         assert!(source.bind(&old.item, old.version).validate().is_err());

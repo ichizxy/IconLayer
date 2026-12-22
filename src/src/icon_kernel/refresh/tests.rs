@@ -128,6 +128,7 @@ fn healthy_sweeps_and_unhealthy_retries_count_from_start_not_completion() {
     assert_eq!(retry.kind, Kind::Retry);
     assert!(!retry.forced() && !retry.scheduled);
     p.started();
+    assert!(p.completed(&retry, at(1099), false, false));
     assert!(p.install(retry, at(1100)));
     assert!(!p.due(at(1799), false, IDLE));
     assert!(p.due(at(1800), false, IDLE));
@@ -283,10 +284,14 @@ fn retired_workers_limit_only_background_reads() {
     };
     assert_eq!(p.plan(at(2850), true, two, Request::Poll), Action::Wait);
     assert_eq!(start(p.plan(at(2850), true, one, Request::Poll)).kind, FULL);
-    assert_eq!(
-        start(p.plan(at(2850), false, two, Request::Poll)).kind,
-        Kind::Retry
-    );
+    assert_eq!(p.plan(at(2850), false, two, Request::Poll), Action::Wait);
+    let retry = start(p.plan(at(2850), false, one, Request::Poll));
+    assert_eq!(retry.kind, Kind::Retry);
+    p.started();
+    let mut stale = at(2870);
+    stale.revision += 1;
+    assert!(!p.completed(&retry, stale, false, false));
+    assert!(p.queued());
     let mut p = Policy::default();
     p.schedule(at(20).now, Hint::Refresh);
     assert!(!p.due(at(169), true, two));

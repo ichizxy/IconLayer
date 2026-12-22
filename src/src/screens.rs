@@ -11,7 +11,9 @@ use windows::Win32::{
     UI::{
         HiDpi::*,
         WindowsAndMessaging::{
-            EDD_GET_DEVICE_INTERFACE_NAME, GetClientRect, GetWindowRect, MONITORINFOF_PRIMARY,
+            EDD_GET_DEVICE_INTERFACE_NAME, GetClientRect, GetSystemMetrics, GetWindowRect,
+            MONITORINFOF_PRIMARY, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
         },
     },
 };
@@ -152,6 +154,35 @@ fn ambiguous_monitors_are_distinct_and_never_persisted() {
 }
 
 impl Layout {
+    // Keep rcWork for placement, but identify modes by rcMonitor: moving
+    // the taskbar does not change the panel resolution. Match each work
+    // area before trusting a second query during a display transition.
+    pub(crate) fn display_bounds(&self) -> Vec<Rect> {
+        self.matched_display_bounds()
+            .unwrap_or_else(|| self.monitors.iter().map(|m| m.work).collect())
+    }
+
+    pub(crate) fn matched_display_bounds(&self) -> Option<Vec<Rect>> {
+        if self.monitors.len() == 1 {
+            return Some(vec![self.bounds]);
+        }
+        self.monitors
+            .iter()
+            .map(|monitor| {
+                let work = monitor.work;
+                let area = RECT {
+                    left: work.left,
+                    top: work.top,
+                    right: work.right,
+                    bottom: work.bottom,
+                };
+                monitor_info(unsafe { MonitorFromRect(&area, MONITOR_DEFAULTTONULL) })
+                    .filter(|info| rect(info.monitorInfo.rcWork) == work)
+                    .map(|info| rect(info.monitorInfo.rcMonitor))
+            })
+            .collect()
+    }
+
     pub fn preview(hwnd: HWND) -> AppResult<Self> {
         if crate::session::isolated()
             && let Some(layout) = crate::check::capacity::preview()
@@ -174,13 +205,39 @@ impl Layout {
     }
 
     pub fn physical() -> AppResult<Self> {
-        unsafe extern "system" fn visit(h: HMONITOR, _: HDC, _: *mut RECT, param: LPARAM) -> BOOL {
+        Self::enumerate::<true>()
+    }
+
+    // The guard only needs to detect a geometry or DPI change. Never
+    // enumerate device interfaces in the recovery process.
+    pub(crate) fn geometry() -> Option<Self> {
+        Self::enumerate::<false>().ok()
+    }
+
+    fn enumerate<const PATHS: bool>() -> AppResult<Self> {
+        unsafe extern "system" fn visit<const PATHS: bool>(
+            h: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            param: LPARAM,
+        ) -> BOOL {
             let layout = unsafe { &mut *(param.0 as *mut Layout) };
             let Some(info) = monitor_info(h) else {
                 return false.into();
             };
             let (mut dx, mut dy) = (0, 0);
-            if unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_err() {
+            let screen = info.monitorInfo.rcMonitor;
+            let work = info.monitorInfo.rcWork;
+            if unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_err()
+                || !(12..=1920).contains(&dx)
+                || !(12..=1920).contains(&dy)
+                || work.left >= work.right
+                || work.top >= work.bottom
+                || work.left < screen.left
+                || work.top < screen.top
+                || work.right > screen.right
+                || work.bottom > screen.bottom
+            {
                 return false.into();
             }
             let end = info
@@ -188,8 +245,13 @@ impl Layout {
                 .iter()
                 .position(|&ch| ch == 0)
                 .unwrap_or(info.szDevice.len());
+            let path = if PATHS {
+                monitor_path(&info.szDevice)
+            } else {
+                None
+            };
             let monitor = Monitor {
-                id: monitor_path(&info.szDevice).unwrap_or_else(|| {
+                id: path.unwrap_or_else(|| {
                     format!(
                         "transient:{}",
                         String::from_utf16_lossy(&info.szDevice[..end])
@@ -214,13 +276,35 @@ impl Layout {
             bounds: Rect::default(),
             monitors: vec![],
         };
-        unsafe { EnumDisplayMonitors(None, None, Some(visit), LPARAM((&raw mut layout) as isize)) }
-            .ok()
-            .map_err(|e| format!("无法枚举显示器: {e}"))?;
+        unsafe {
+            EnumDisplayMonitors(
+                None,
+                None,
+                Some(visit::<PATHS>),
+                LPARAM((&raw mut layout) as isize),
+            )
+        }
+        .ok()
+        .map_err(|e| format!("无法枚举显示器: {e}"))?;
         if layout.monitors.is_empty() {
             return Err("没有可用显示器".into());
         }
-        distinguish(&mut layout.monitors);
+        // A mode switch can straddle the enumeration. Do not reflow a
+        // partial topology (in particular, do not infer a capacity failure).
+        let r = layout.bounds;
+        if unsafe {
+            // Mirroring drivers may enumerate extra pseudo-monitors.
+            (layout.monitors.len() as i32) < GetSystemMetrics(SM_CMONITORS)
+                || r.left != GetSystemMetrics(SM_XVIRTUALSCREEN)
+                || r.top != GetSystemMetrics(SM_YVIRTUALSCREEN)
+                || r.right - r.left != GetSystemMetrics(SM_CXVIRTUALSCREEN)
+                || r.bottom - r.top != GetSystemMetrics(SM_CYVIRTUALSCREEN)
+        } {
+            return Err("显示器布局尚未就绪".into());
+        }
+        if PATHS {
+            distinguish(&mut layout.monitors);
+        }
         Ok(layout)
     }
 

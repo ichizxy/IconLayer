@@ -24,6 +24,7 @@ pub(crate) enum Slot {
     SettingsV1,
     SettingsV2,
     Shelf,
+    Displays,
     Icons,
 }
 
@@ -31,7 +32,7 @@ impl Slot {
     fn directory(&self, root: &Path) -> AppResult<std::path::PathBuf> {
         let folder = match self {
             Self::Settings | Self::SettingsV1 | Self::SettingsV2 => "config",
-            Self::Shelf | Self::Icons => "data",
+            Self::Shelf | Self::Icons | Self::Displays => "data",
         };
         Ok(root.join(crate::fixture::app_folder(root, folder)?))
     }
@@ -42,6 +43,7 @@ impl Slot {
             Self::SettingsV1 => "settings-v1.txt",
             Self::SettingsV2 => "settings-v2.txt",
             Self::Shelf => "shelf.bin",
+            Self::Displays => "displays.bin",
             Self::Icons => "icons.bin",
         }
     }
@@ -89,8 +91,8 @@ impl FixedFile {
         options
             .read(true)
             .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0);
-        // The shelf also requires an unaliased file held against changes.
-        if matches!(self.slot, Slot::Shelf) {
+        // Both workspace files require an unaliased file held against changes.
+        if matches!(self.slot, Slot::Shelf | Slot::Displays) {
             options.share_mode(FILE_SHARE_READ.0);
         }
         let file = match options.open(path) {
@@ -98,7 +100,7 @@ impl FixedFile {
             Err(_) => return Err(self.io.into()),
             Ok(file) => file,
         };
-        if matches!(self.slot, Slot::Shelf) {
+        if matches!(self.slot, Slot::Shelf | Slot::Displays) {
             crate::fixture::fixed::info(&file, false).map_err(|_| self.io)?;
         }
         let meta = file.metadata().map_err(|_| self.io)?;

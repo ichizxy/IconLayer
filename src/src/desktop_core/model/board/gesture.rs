@@ -428,6 +428,7 @@ impl Board {
             self.glide = None;
             p.active = p.tabs[next].id;
             self.revision = self.revision.wrapping_add(1);
+            self.project_placements();
             self.refresh(false);
         }
         true

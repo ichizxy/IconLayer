@@ -154,12 +154,28 @@ pub trait Renderer<B> {
     fn draw_surface(&mut self, draw: Draw<'_, B>);
 }
 
+/// The immutable original behind a composite. Only a nonuniform image
+/// needs a tightly packed premultiplied ARGB plane covering the target.
+#[derive(Clone, Copy)]
+pub enum Backdrop<'a> {
+    Solid(u32),
+    Pixels(&'a [u32]),
+}
+
+impl Backdrop<'_> {
+    pub fn sample(self, index: usize) -> u32 {
+        match self {
+            Self::Solid(color) => color,
+            Self::Pixels(pixels) => pixels[index],
+        }
+    }
+}
+
 /// Borrow the current composite and the immutable, original backdrop.
-/// Both are tightly packed premultiplied ARGB planes covering `bounds`.
 pub struct Target<'a> {
     pub bounds: Rect,
     pub pixels: &'a mut [u32],
-    pub backdrop: &'a [u32],
+    pub backdrop: Backdrop<'a>,
 }
 
 impl<'a> Target<'a> {

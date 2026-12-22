@@ -1,7 +1,32 @@
 //! Owned preview skies and their cached exposures.
 //! Never sample the final exposure, even on a clipped repaint.
-use super::{AppResult, Canvas, Desktop, Images, Rect, Scene, mix};
+use super::{AppResult, Canvas, Desktop, Images, Paint, Rect, Scene, mix};
 use ui_core::material::{Fog, dissolve};
+
+pub(super) enum Base {
+    Solid(u32),
+    Preview {
+        pixels: Vec<u32>,
+        state: Box<Preview>,
+    },
+}
+
+impl Base {
+    pub(super) fn restore(&self, out: &mut Paint<'_>, area: Rect) {
+        match self {
+            Self::Solid(color) => out.clear(area, *color),
+            Self::Preview { pixels, .. } => out.restore(area, pixels),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn preview_pixels(&mut self) -> &mut [u32] {
+        let Self::Preview { pixels, .. } = self else {
+            panic!("expected preview pixels");
+        };
+        pixels
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Preview {
@@ -21,7 +46,11 @@ impl Canvas {
     // Only the sample canvas owns a sky. Do not replace a transparent
     // desktop, a live texture or a system-contrast solid with theme colors.
     pub(super) fn select_preview(&mut self, colors: Option<(u32, u32)>) {
-        let Some(preview) = &mut self.preview else {
+        let Base::Preview {
+            pixels,
+            state: preview,
+        } = &mut self.backdrop
+        else {
             return;
         };
         let colors = colors.filter(|_| self.contrast.is_none());
@@ -31,16 +60,16 @@ impl Canvas {
         let light = preview.daylight;
         // Both cached exposures and both filtered planes belong to the
         // old pair. Keep just the progress of the ongoing transition.
-        *preview = Preview {
+        **preview = Preview {
             colors,
             ..Default::default()
         };
         if let Some((dusk, _)) = colors {
-            self.backdrop.fill(0xff000000 | dusk);
+            pixels.fill(0xff000000 | dusk);
         } else {
-            self.backdrop = super::wallpaper(self.dib.w, self.dib.h);
+            *pixels = super::wallpaper(self.dib.w, self.dib.h);
         }
-        preview.set_light(&mut self.backdrop, self.dib.w, self.dib.h, light);
+        preview.set_light(pixels, self.dib.w, self.dib.h, light);
         self.previous = None;
     }
 
@@ -64,7 +93,7 @@ impl Canvas {
         daylight: Option<u8>,
         damage: &mut Option<Vec<Rect>>,
     ) -> AppResult<()> {
-        let Some(preview) = &mut self.preview else {
+        let Base::Preview { state: preview, .. } = &mut self.backdrop else {
             return Ok(());
         };
         let from = preview.daylight;
@@ -119,8 +148,8 @@ impl Canvas {
             self.dib.pixels().copy_from_slice(pixels);
         } else {
             dissolve(self.dib.pixels(), &frames.dusk, &frames.dawn, light);
-            if let Some(preview) = &mut self.preview {
-                preview.exposures = Some(frames);
+            if let Base::Preview { state, .. } = &mut self.backdrop {
+                state.exposures = Some(frames);
             }
         }
         Ok(())
@@ -218,20 +247,69 @@ fn swapping_preview_colors_preserves_the_light_but_not_the_old_exposures() -> Ap
     };
     let mut sample = Canvas::new(area, super::Background::Preview)?;
     sample.set_preview_light(140);
-    let original = sample.backdrop.clone();
+    let original = sample.backdrop.preview_pixels().to_vec();
     let colors = Some((0x102030, 0x506070));
     sample.select_preview(colors);
     let mut expected = [0];
     dissolve(&mut expected, &[0xff102030], &[0xff506070], 140);
-    assert!(sample.backdrop.iter().all(|&p| p == expected[0]));
+    assert!(
+        sample
+            .backdrop
+            .preview_pixels()
+            .iter()
+            .all(|&p| p == expected[0])
+    );
     sample.set_preview_light(255);
-    assert!(sample.backdrop.iter().all(|&p| p == 0xff506070));
+    assert!(
+        sample
+            .backdrop
+            .preview_pixels()
+            .iter()
+            .all(|&p| p == 0xff506070)
+    );
     sample.select_preview(None);
     sample.set_preview_light(140);
-    assert_eq!(sample.backdrop, original);
+    assert_eq!(sample.backdrop.preview_pixels(), original);
 
     let mut desk = Canvas::new(area, super::Background::Transparent)?;
     desk.select_preview(colors);
-    assert!(desk.backdrop.iter().all(|&p| p == 0x01000000));
+    assert!(matches!(desk.backdrop, Base::Solid(0x01000000)));
+    Ok(())
+}
+
+#[test]
+fn uniform_canvases_restore_only_the_damage_without_a_pixel_plane() -> AppResult<()> {
+    let area = Rect {
+        left: -81,
+        top: -23,
+        right: 79,
+        bottom: 81,
+    };
+    let strip = Rect {
+        left: -5,
+        right: -4,
+        ..area
+    };
+    for (background, clear) in [
+        (super::Background::Transparent, 0x01000000),
+        (super::Background::Solid(0), 0),
+        (super::Background::Solid(0xff509040), 0xff509040),
+    ] {
+        let mut canvas = Canvas::new(area, background)?;
+        assert!(matches!(canvas.backdrop, Base::Solid(p) if p == clear));
+        let pixels = canvas.dib.pixels();
+        pixels.fill(0xffffffff);
+        canvas
+            .backdrop
+            .restore(&mut Paint::new(area, strip, pixels), area);
+        for (i, &pixel) in pixels.iter().enumerate() {
+            let x = area.left + (i % 160) as i32;
+            assert_eq!(pixel, if x == strip.left { clear } else { 0xffffffff });
+        }
+        canvas
+            .backdrop
+            .restore(&mut Paint::new(area, area, pixels), area);
+        assert!(pixels.iter().all(|&pixel| pixel == clear));
+    }
     Ok(())
 }

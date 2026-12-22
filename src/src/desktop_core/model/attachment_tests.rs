@@ -109,6 +109,141 @@ fn ghosts(d: &Desktop) -> Vec<Frame> {
 }
 
 #[test]
+fn display_projection_avoids_only_new_desktop_ink_without_editing_either_home() -> AppResult<()> {
+    let rows = desktop(1, false, false)?.layout_items().to_vec();
+    let mut screen = screens(&rows).remove(0);
+    screen.dpi = 96;
+    screen.physical_dpi = 96;
+    let monitor = Monitor {
+        id: screen.id.clone(),
+        work: screen.work,
+        dpi: 96,
+    };
+    for (x, deliberate) in [(730, false), (550, true)] {
+        let mut d = Desktop::listed_native(
+            rows.clone(),
+            NativeLayout {
+                icon: 48,
+                step: pt(80, 106),
+                grid: false,
+                auto: false,
+                points: vec![Some(pt(x, 360))],
+            },
+        )?;
+        d.reflow(vec![screen.clone()])?;
+        let mut ws = Workspace::default();
+        ws.create(
+            Layout::Grid,
+            "资料",
+            Placement {
+                screen: screen.id.clone(),
+                x: 400,
+                y: 300,
+                width: 300,
+                height: 200,
+            },
+        )?;
+        d.install_board(ws.clone(), std::slice::from_ref(&monitor), false);
+        let initial = d.board.frames()[0].bounds;
+        let cell = d.icon_frame(0).icon;
+        assert_eq!(initial.overlaps(cell), deliberate);
+        let homes = d.record();
+        let mut next = screen.clone();
+        next.dpi = 144;
+        next.physical_dpi = 144;
+        d.reflow(vec![next.clone()])?;
+        let now = d.board.frames()[0].bounds;
+        let icon = d.icon_frame(0).icon;
+        assert_eq!(now.overlaps(icon), deliberate);
+        if deliberate {
+            assert_eq!(now.left, 325);
+        } else {
+            assert_eq!(now.right, d.desktop_ink(0).left);
+            assert_eq!(d.hit(icon.middle()), Some(0));
+            d.board.move_to(now.middle());
+            assert_eq!(d.board.frames()[0].bounds, now);
+            d.reflow(vec![next.clone()])?;
+            assert_eq!(d.board.frames()[0].bounds, now);
+        }
+        assert_eq!(d.record(), homes);
+        assert_eq!(d.board.workspace(), &ws);
+        let positions = codec::encode(&d.display_positions()?, 1)?;
+        let overlay = crate::shelf::codec::encode_display(&d.board.workspace().display_layout())?;
+        d.reflow(vec![screen.clone()])?;
+        assert_eq!(d.board.frames()[0].bounds, initial);
+        assert_eq!(d.icon_frame(0).icon, cell);
+        d.reflow(vec![next])?;
+        d.restore_display(
+            codec::decode_archive(&positions)?,
+            crate::shelf::codec::decode_display(&overlay)?,
+        )?;
+        assert_eq!(d.board.frames()[0].bounds, now);
+        assert_eq!(d.board.workspace(), &ws);
+        assert_eq!(d.hit(icon.middle()) == Some(0), !deliberate);
+    }
+    Ok(())
+}
+
+#[test]
+fn previous_caption_overlap_does_not_allow_a_newly_hidden_image() -> AppResult<()> {
+    let rows = desktop(1, false, false)?.layout_items().to_vec();
+    let mut screen = screens(&rows).remove(0);
+    screen.work.right = 2560;
+    screen.work.bottom = 1410;
+    screen.dpi = 96;
+    screen.physical_dpi = 96;
+    let monitor = Monitor {
+        id: screen.id.clone(),
+        work: screen.work,
+        dpi: 96,
+    };
+    let mut d = Desktop::listed_native(
+        rows,
+        NativeLayout {
+            icon: 74,
+            step: pt(115, 150),
+            grid: false,
+            auto: false,
+            points: vec![Some(pt(1200, 210))],
+        },
+    )?;
+    d.reflow(vec![screen.clone()])?;
+    let mut ws = Workspace::default();
+    let panel = ws.create(
+        Layout::Grid,
+        "资料",
+        Placement {
+            screen: screen.id.clone(),
+            x: 1107,
+            y: 293,
+            width: 719,
+            height: 418,
+        },
+    )?;
+    ws.panel_mut(panel).unwrap().style.auto_collapse = true;
+    d.install_board(ws, &[monitor], false);
+    let original = d.board.frames()[0].bounds;
+    let ink = d.desktop_ink(0);
+    assert!(original.overlaps(ink));
+    assert!(!original.overlaps(d.icon_frame(0).icon));
+    screen.work.bottom = 1394;
+    screen.dpi = 144;
+    screen.physical_dpi = 144;
+    d.reflow(vec![screen])?;
+    let adjusted = d.board.frames()[0].bounds;
+    assert!(!adjusted.overlaps(d.desktop_ink(0)));
+    assert_eq!(d.hit(d.icon_frame(0).icon.middle()), Some(0));
+    d.board.tick(Duration::from_secs(1));
+    let grip = d.board.frames()[0].grip;
+    assert!(d.board.frames()[0].collapsed);
+    assert_eq!((grip.left, grip.top), (adjusted.left, adjusted.top));
+    d.board.move_to(grip.middle());
+    assert_eq!(d.board.frames()[0].bounds, adjusted);
+    assert_eq!(d.board.hit(grip.middle()).unwrap().panel, panel);
+    Ok(())
+}
+
+#[test]
 fn one_projection_for_labels_pointer_keyboard_and_hidden_tabs() -> AppResult<()> {
     let mut d = desktop(4, true, false)?;
     let homes = d.cells.clone();
@@ -323,7 +458,7 @@ fn shelf_drop_is_logical_only_and_rejects_unresolved_items_atomically() -> AppRe
     d.drop_feedback(Some(to), false);
     assert!(d.board.hint().is_none() && !d.shelf_drag(to));
     d.drop_feedback(None, false);
-    d.items[3].key = None;
+    Arc::make_mut(&mut d.items)[3].key = None;
     let before = d.board.workspace().clone();
     d.down(d.center(homes[3]), PLAIN);
     d.move_to(to);

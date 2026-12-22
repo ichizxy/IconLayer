@@ -83,8 +83,8 @@ impl Desktop {
 
     fn projected_group(&self, id: usize, origin: Point, p: Point) -> Option<(usize, Point)> {
         let first = self.cells[id];
-        // A selection already spanning displays has no single DPI. And an
-        // Explorer snapshot always uses one physical pitch, even across DPIs.
+        // A mixed selection has no single DPI. Native groups also keep
+        // their physical grip and spacing across displays.
         if self.native.is_some()
             || self
                 .selected
@@ -200,8 +200,6 @@ impl Desktop {
                     },
                     p,
                 )
-            } else if self.native.is_some() {
-                (cell.screen, raw, raw)
             } else {
                 let Some(screen) = self.nearest_grid(raw) else {
                     continue;
@@ -240,9 +238,34 @@ impl Desktop {
             f.center.y = f.center.y.saturating_add(lo.y + hi.y);
             if group.is_none() {
                 f.screen = self.nearest_grid(f.center).unwrap_or(f.screen);
+                if self.native.is_some() {
+                    f.size = self.grids[f.screen].m.icon;
+                    f.image_size = f.size;
+                }
+            }
+        }
+        if self.enlarged_free_group(&shadows) {
+            // Keep the grip first, then preserve all non-conflicting group
+            // offsets. Use this exact projection again at button-up.
+            let mut cells: Vec<_> = shadows
+                .iter()
+                .map(|s| self.grids[s.screen].free(s.screen, s.center))
+                .collect();
+            native::separate(&self.grids, &mut cells, 0..shadows.len());
+            for (s, c) in shadows.iter_mut().zip(cells) {
+                s.center = self.center(c);
             }
         }
         shadows
+    }
+
+    fn enlarged_free_group(&self, shadows: &[Shadow]) -> bool {
+        self.native.is_some()
+            && !self.view.grid
+            && shadows.len() > 1
+            && shadows
+                .iter()
+                .any(|s| s.size > self.grids[self.cells[s.id].screen].m.icon)
     }
 
     pub(in crate::model) fn drag_frames(
@@ -341,8 +364,15 @@ impl Desktop {
         }
         // Only now assign physical centers to a display. Preserve offsets
         // within each source/destination pair and snap on the receiving grid.
+        let shadows = self.shadows(id, origin, p);
+        if self.enlarged_free_group(&shadows) {
+            for s in shadows {
+                cells[s.id] = self.grids[s.screen].free(s.screen, s.center);
+            }
+            return;
+        }
         let mut groups = BTreeMap::<(usize, usize), (Point, Vec<usize>)>::new();
-        for s in self.shadows(id, origin, p) {
+        for s in shadows {
             if self.grids[s.screen].cols == 0 || self.grids[s.screen].rows == 0 {
                 continue;
             }

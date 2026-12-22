@@ -43,6 +43,7 @@ impl Desktop {
         let design = self.board.design();
         self.board = board::Board::new(workspace, &self.items, monitors, animate);
         self.board.set_design(design);
+        self.clear_new_covers(None, &BTreeMap::new());
         self.compact_titles.take();
         self.sync_board();
     }
@@ -55,7 +56,7 @@ impl Desktop {
 
     /// Rebuild from resolved identities only after a successful replacement,
     /// including the path where the measurement pass supplied a bare Desktop.
-    pub(super) fn rebind_board(&mut self) {
+    pub(super) fn rebind_board(&mut self, prior: Option<(&Self, &[Option<usize>])>) {
         self.arriving = None;
         if !self.board.enabled() {
             return;
@@ -69,8 +70,11 @@ impl Desktop {
                 work: g.screen.work,
             })
             .collect();
-        self.board.reflow(&monitors);
+        let before = self.board.change_displays(&monitors);
         self.board.rebind(&self.items);
+        if let Some(before) = before {
+            self.clear_new_covers(prior, &before);
+        }
         self.compact_titles.take();
         // Reapply after auto-sort, before pruning hidden selections. A
         // natural visible slot or a missing identity retires the exception.
@@ -78,6 +82,25 @@ impl Desktop {
             self.avoid_panels_for_new_item(id);
         }
         self.sync_board();
+    }
+
+    fn clear_new_covers(
+        &mut self,
+        prior: Option<(&Self, &[Option<usize>])>,
+        before: &BTreeMap<PanelId, Rect>,
+    ) {
+        if self.cells.is_empty() || !self.board.has_projection() {
+            return;
+        }
+        let icons: Vec<_> = (0..self.cells.len())
+            .filter(|&id| self.board.owner(id).is_none())
+            .map(|id| {
+                let previous =
+                    prior.and_then(|(d, mapping)| mapping[id].map(|old| d.center(d.cells[old])));
+                (self.desktop_ink(id), previous)
+            })
+            .collect();
+        self.board.clear_new_covers(before, &icons);
     }
 
     pub fn can_target(&self, id: usize) -> bool {

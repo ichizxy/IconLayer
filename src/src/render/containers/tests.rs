@@ -11,6 +11,7 @@ mod backend;
 mod designs;
 mod dock;
 mod gestures;
+mod scaling;
 mod wallpaper;
 
 fn center(r: Rect) -> Point {
@@ -38,8 +39,8 @@ fn placement(m: &Monitor, x: i32, y: i32, width: i32, height: i32) -> Placement 
     }
 }
 
-fn sample(ms: &[Monitor], names: &[&str]) -> AppResult<Desktop> {
-    let rows = names
+fn sample_items(names: &[&str]) -> Vec<LayoutItem> {
+    names
         .iter()
         .enumerate()
         .map(|(i, name)| LayoutItem {
@@ -53,20 +54,24 @@ fn sample(ms: &[Monitor], names: &[&str]) -> AppResult<Desktop> {
             size: None,
             modified: None,
         })
-        .collect();
-    let screens = ms
-        .iter()
-        .map(|m| Screen {
-            id: m.id.clone(),
-            work: m.work,
-            physical_dpi: m.dpi,
-            dpi: m.dpi,
-            line_px: dp(m.dpi, 16),
-            checkboxes: false,
-            labels: names.iter().map(|name| vec![name.to_string()]).collect(),
-        })
-        .collect();
-    let mut desktop = Desktop::listed(rows, View::default());
+        .collect()
+}
+
+fn sample_screen(m: &Monitor, names: &[&str]) -> Screen {
+    Screen {
+        id: m.id.clone(),
+        work: m.work,
+        physical_dpi: m.dpi,
+        dpi: m.dpi,
+        line_px: dp(m.dpi, 16),
+        checkboxes: false,
+        labels: names.iter().map(|name| vec![name.to_string()]).collect(),
+    }
+}
+
+fn sample(ms: &[Monitor], names: &[&str]) -> AppResult<Desktop> {
+    let screens = ms.iter().map(|m| sample_screen(m, names)).collect();
+    let mut desktop = Desktop::listed(sample_items(names), View::default());
     desktop.reflow(screens)?;
     Ok(desktop)
 }
@@ -596,7 +601,7 @@ fn frost_filters_only_owned_light_and_rebuilds_clipped_pixels_exactly() -> AppRe
         images.cache_sample(slot.id, slot.image_size, &art);
         let mut canvas = Canvas::new(area, Background::Preview)?;
         // Fine stripes above the half-tone break, broad light/dark fields below.
-        for (i, p) in canvas.backdrop.iter_mut().enumerate() {
+        for (i, p) in canvas.backdrop.preview_pixels().iter_mut().enumerate() {
             let (x, y) = (i % 537, i / 537);
             let light = if y < 188 { x % 4 < 2 } else { x < 258 };
             *p = if light { 0xfffafafa } else { 0xff020202 };
@@ -612,7 +617,8 @@ fn frost_filters_only_owned_light_and_rebuilds_clipped_pixels_exactly() -> AppRe
             assert_eq!(expected.data[center], art.data[0]);
             if light == 0 {
                 let blue = |x| expected.data[at(x, 132)] & 255;
-                let clear = |x| canvas.backdrop[at(x, 132)] & 255;
+                let backdrop = canvas.backdrop.preview_pixels();
+                let clear = |x| backdrop[at(x, 132)] & 255;
                 let delta = blue(300).abs_diff(blue(302));
                 let raw = clear(300).abs_diff(clear(302));
                 println!("blue stripe difference: source={raw}, frosted={delta}");

@@ -1,4 +1,4 @@
-﻿IconLayer 0.2.0  |  Third-party Rust crates
+﻿IconLayer 0.3.0  |  Third-party Rust crates
 
 License texts from the locked packages compiled for this build, including build tools.
 Identical texts are grouped by package and version.

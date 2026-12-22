@@ -24,6 +24,7 @@ pub struct State {
     pub(super) checkboxes: bool,
     pub(super) settings_open: bool,
     pub(super) shelf: Option<AppResult<containers::Session>>,
+    pub(super) profiles: Option<profiles::Profiles>,
     pub single_click: bool,
     pub(super) focused: bool,
     mouse: mouse::Mouse,
@@ -108,6 +109,7 @@ impl State {
             checkboxes,
             settings_open: false,
             shelf: None,
+            profiles: None,
             single_click: !restricted && shell::single_click(),
             focused: false,
             mouse: mouse::Mouse::default(),
@@ -227,9 +229,11 @@ impl State {
         replacement.icons = self.canvas.icons.clone();
         replacement.label_style = self.canvas.label_style;
         self.cancel_press();
+        self.remember_profile();
         layout.reflow(self.listing.items(), self.checkboxes, &mut self.desktop)?;
         self.canvas = replacement;
         self.layout = layout;
+        self.switch_profile();
         Ok(())
     }
 }
@@ -241,7 +245,11 @@ impl Surface {
         ticket: Ticket,
         outcome: Option<&crate::operations::Outcome>,
     ) -> HostResult<()> {
-        let refresh::Read { source, rows } = read;
+        let refresh::Read {
+            source,
+            rows,
+            watch,
+        } = read;
         let refresh = ticket.kind == Kind::Refresh;
         let force = ticket.forced();
         let thumbnails = (refresh && source.layer && !crate::session::isolated())
@@ -250,16 +258,25 @@ impl Surface {
         // the rendered model is unchanged. A later namesake cannot revive it.
         self.files.observe_history(&rows);
         let changed = source.origin_changed(&self.state.borrow().source);
-        if changed || !self.check_watch_ready() || force && source.incomplete() {
-            let replacement = Watch::new(self.hwnd, &source);
-            if !self.activity.closed() {
-                drop(self.watch.replace(Some(replacement)));
+        let replacement = if !self.activity.closed()
+            && (changed || !self.check_watch_ready() || force && source.incomplete())
+        {
+            if force {
+                Some(Watch::new(self.hwnd, &source))
+            } else {
+                watch.map(|prepared| prepared.attach(self.hwnd))
             }
-        }
+        } else {
+            None
+        };
+        // Registration may dispatch messages. Check the ticket again before
+        // swapping watches; deregister only after releasing the state borrow.
+        let _retired;
         let mut s = self.state.borrow_mut();
         if !s.accept_read(ticket, self.activity.closed() || self.controller.active()) {
             return Ok(());
         }
+        _retired = replacement.and_then(|watch| self.watch.replace(Some(watch)));
         let Some((list, plan)) = source.transition(changed, &s.listing, rows) else {
             if refresh {
                 s.refresh_visuals(true, thumbnails)?;

@@ -6,7 +6,127 @@ use crate::{
     model::{Desktop, Point, Rect, board::Board},
     screens::Monitor,
 };
+use std::collections::HashMap;
 use ui_core::Design;
+
+/// Physical reference for the DIP placement. Work-area origins are deliberately
+/// absent: rearranging monitors only translates the resulting screen-local rect.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) struct Area {
+    pub width: i32,
+    pub height: i32,
+    pub dpi: u32,
+}
+
+impl Area {
+    pub(super) fn valid(self) -> bool {
+        self.width > 0 && self.height > 0 && (12..=1920).contains(&self.dpi)
+    }
+
+    pub(crate) fn of(m: &Monitor) -> Self {
+        Self {
+            width: m.work.right - m.work.left,
+            height: m.work.bottom - m.work.top,
+            dpi: m.dpi,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub(super) struct Displays {
+    pub(super) initial: HashMap<String, Area>,
+    current: HashMap<String, Area>,
+    // An old manual archive may predate IDs still referenced by other
+    // display profiles. This is not a shelf edit or part of its undo stack.
+    pub(super) reserved: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Anchor {
+    pub(super) basis: Option<Area>,
+    // Editor position is the live projection, not a changed preference.
+    pub(crate) origin: Option<Point>,
+    // A temporary collision adjustment belongs only to the display profile.
+    pub(crate) adjustment: Option<(Rect, Rect)>,
+}
+
+impl PartialEq for Anchor {
+    fn eq(&self, other: &Self) -> bool {
+        self.basis == other.basis
+    }
+}
+
+impl Eq for Anchor {}
+
+impl Panel {
+    pub(super) fn origin(&self) -> Point {
+        self.anchor.origin.unwrap_or(Point {
+            x: self.placement.x,
+            y: self.placement.y,
+        })
+    }
+
+    /// Rebase both coordinates when the user edits one dimension. Reading
+    /// them, changing style, or cancelling a preview never commits the rebase.
+    pub fn editable_placement(&self) -> Placement {
+        let Point { x, y } = self.origin();
+        Placement {
+            x,
+            y,
+            ..self.placement.clone()
+        }
+    }
+}
+
+impl Displays {
+    pub(super) fn edited(&self, placement: &Placement) -> Anchor {
+        let key = &placement.screen;
+        let basis = self
+            .current
+            .get(key)
+            .filter(|&a| Some(a) != self.initial.get(key))
+            .copied();
+        Anchor {
+            basis,
+            ..Anchor::default()
+        }
+    }
+}
+
+impl Workspace {
+    pub(crate) fn observe(&mut self, monitors: &[Monitor]) {
+        self.display.current.clear();
+        for m in monitors {
+            let area = Area::of(m);
+            self.display.current.insert(m.id.clone(), area);
+            self.display.initial.entry(m.id.clone()).or_insert(area);
+        }
+    }
+
+    pub(crate) fn basis(&self, panel: &Panel) -> Option<Area> {
+        panel
+            .anchor
+            .basis
+            .or_else(|| self.display.initial.get(&panel.placement.screen).copied())
+    }
+
+    /// The file store must also reject a concurrent change to a learned
+    /// reference. Ignore monitors that are not part of the saved record.
+    pub fn same_record(&self, other: &Self) -> bool {
+        self == other
+            && self.panels.iter().all(|p| {
+                let same = |pos: &Placement, basis: Option<Area>| {
+                    basis.is_some()
+                        || self.display.initial.get(&pos.screen)
+                            == other.display.initial.get(&pos.screen)
+                };
+                same(&p.placement, p.anchor.basis)
+                    && p.alternate
+                        .as_ref()
+                        .is_none_or(|(pos, _, anchor)| same(pos, anchor.basis))
+            })
+    }
+}
 
 // Enough for twelve default icons along either axis. These are limits, not
 // the initial on-screen dimensions; the board projects the actual content.
@@ -71,10 +191,12 @@ impl Workspace {
 }
 
 pub(super) fn detached(source: &Panel) -> Placement {
-    let mut place = source.placement.clone();
+    let mut place = source.editable_placement();
     const OFFSET: i32 = 40;
     const GAP: i32 = 12;
-    place.x += if place.x > place.width {
+    // Keep a cascading detach close to its source even if reprojecting
+    // happened to create a whole panel's worth of space on the left.
+    place.x += if place.x.min(source.placement.x) > place.width {
         -place.width - GAP
     } else {
         OFFSET

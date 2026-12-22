@@ -110,7 +110,27 @@ impl<'a> Paint<'a> {
         }
     }
 
+    /// Replace pixels without blending, including zero and near-zero alpha.
+    pub fn clear(&mut self, r: Rect, color: u32) {
+        let Some(r) = self.clip.intersection(r) else {
+            return;
+        };
+        if r.left == self.area.left && r.right == self.area.right {
+            let start = self.offset(r.left, r.top);
+            let end = self.offset(r.left, r.bottom);
+            self.data[start..end].fill(color);
+        } else {
+            for y in r.top..r.bottom {
+                let span = self.span(r, y);
+                self.data[span].fill(color);
+            }
+        }
+    }
+
     pub fn fill(&mut self, r: Rect, color: u32) {
+        if color >> 24 == 255 {
+            return self.clear(r, color);
+        }
         let Some(r) = self.clip.intersection(r) else {
             return;
         };

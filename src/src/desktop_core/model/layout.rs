@@ -51,8 +51,8 @@ pub(super) struct Cell {
 
 #[derive(Clone)]
 pub(super) struct Grid {
-    pub screen: Screen,
-    titles: Vec<NativeTitle>,
+    pub screen: Arc<Screen>,
+    titles: Arc<[NativeTitle]>,
     m: Metrics,
     cols: i32,
     rows: i32,
@@ -204,8 +204,8 @@ impl Grid {
         m.step_y = m.step_y.max(height);
         let cols = w.saturating_add(1) / m.step_x;
         let mut grid = Self {
-            screen,
-            titles: titles.to_vec(),
+            screen: Arc::new(screen),
+            titles: titles.into(),
             m,
             cols,
             rows: 0,
@@ -559,7 +559,8 @@ impl Desktop {
             } else {
                 // Establish just this new item's in-session home. Explorer's
                 // imported homes and the user's grid/auto flags stay intact.
-                self.homes[id] = Some(Home::new(&self.grids[cell.screen].screen, cell));
+                Arc::make_mut(&mut self.homes)[id] =
+                    Some(Home::new(&self.grids[cell.screen].screen, cell));
             }
         }
     }
@@ -591,7 +592,7 @@ impl Desktop {
         }
         let mut seen = BTreeSet::new();
         if next.native.is_none() {
-            next.homes.fill(None);
+            Arc::make_mut(&mut next.homes).fill(None);
             // Measurement used listing order, before surviving homes were
             // available. Validate a one-shot sort on the final projection.
             if !self.view.auto && !next.view.auto {
@@ -599,6 +600,7 @@ impl Desktop {
             }
         }
         let retry_spills = !self.created_spills.is_empty() && next.auto_packs();
+        let homes = Arc::make_mut(&mut next.homes);
         for (id, old) in previous.iter().copied().enumerate() {
             let Some(old) = old else { continue };
             if old >= self.cells.len() || !seen.insert(old) {
@@ -616,10 +618,10 @@ impl Desktop {
             if retry_spills && self.created_spills.contains(&old) {
                 next.created_spills.insert(id);
             }
-            next.homes[id] = self.homes[old].clone();
+            homes[id] = self.homes[old].clone();
             if let Some(key) = self.items.get(old).and_then(|item| item.key.as_ref())
                 && key.identity.starts_with(b"sample:")
-                && let Some(item) = next.items.get_mut(id)
+                && let Some(item) = Arc::make_mut(&mut next.items).get_mut(id)
             {
                 item.key = Some(key.clone());
             }
@@ -633,7 +635,7 @@ impl Desktop {
             .map(|old| old.map_or(usize::MAX, |old| rank[old]))
             .collect();
         next.retry_pending(self, &rank, &mut order);
-        next.priority.sort_by_key(|&id| order[id]);
+        Arc::make_mut(&mut next.priority).sort_by_key(|&id| order[id]);
         next.revision = self.revision;
         if self.cells.len() == previous.len()
             && previous
@@ -666,7 +668,7 @@ impl Desktop {
         if !next.board.enabled() {
             next.board = std::mem::take(&mut self.board);
         }
-        next.rebind_board();
+        next.rebind_board(Some((self, previous)));
         *self = next;
         Ok(())
     }
@@ -735,9 +737,13 @@ impl Desktop {
         }
         for grid in &mut self.grids {
             let text = &by_dpi[&grid.screen.dpi];
-            grid.screen.line_px = text.line_px;
-            grid.screen.labels.clone_from(&text.labels);
-            grid.titles.clone_from(&text.titles);
+            grid.screen = Arc::new(Screen {
+                id: grid.screen.id.clone(),
+                line_px: text.line_px,
+                labels: text.labels.clone(),
+                ..*grid.screen
+            });
+            grid.titles = text.titles.as_slice().into();
         }
         self.compact_titles.take();
         self.display_names.take();
@@ -799,10 +805,10 @@ impl Desktop {
         let mut homes = if native.is_some() && !self.homes.is_empty() {
             self.homes.clone()
         } else {
-            vec![None; count]
+            vec![None; count].into()
         };
         let cells = if let Some(native) = &mut native {
-            native.place(&grids, &mut homes)?
+            native.place(&grids, &mut homes, view.size)?
         } else {
             let cells: Vec<_> = slots(&grids).take(count).collect();
             if cells.len() < count {
@@ -830,7 +836,7 @@ impl Desktop {
                 next.project(None);
             }
             next.board = std::mem::take(&mut self.board);
-            next.rebind_board();
+            next.rebind_board(None);
             *self = next;
             return Ok(());
         }
@@ -872,7 +878,9 @@ impl Desktop {
 
     pub fn set_checkboxes(&mut self, enabled: bool) {
         for grid in &mut self.grids {
-            grid.screen.checkboxes = enabled;
+            if grid.screen.checkboxes != enabled {
+                Arc::make_mut(&mut grid.screen).checkboxes = enabled;
+            }
         }
     }
 
@@ -880,7 +888,7 @@ impl Desktop {
         // The same residuals must survive a zoom/undo and a subsequent
         // rescan. Only an explicit grid toggle asks us to snap every image.
         if let Some(native) = &mut self.native
-            && let Ok(cells) = native.place(&self.grids, &mut self.homes)
+            && let Ok(cells) = native.place(&self.grids, &mut self.homes, self.view.size)
         {
             self.replace_cells(cells);
             self.update_order();
@@ -905,7 +913,7 @@ impl Desktop {
             rows: Vec::with_capacity(self.items.len()),
             focus: None,
         };
-        for &id in &self.priority {
+        for &id in self.priority.iter() {
             let Some(key) = &self.items[id].key else {
                 continue;
             };
@@ -932,6 +940,48 @@ impl Desktop {
         Ok(record)
     }
 
+    /// A display owns positions, not Explorer's flags, zoom or current focus.
+    pub fn display_positions(&self) -> Result<LayoutRecord, String> {
+        let mut record = self.archive_layout()?;
+        record.view = View::default();
+        record.focus = None;
+        Ok(record)
+    }
+
+    /// Apply only to a candidate after a successful native reflow. Reserve
+    /// existing identities before placing additions, with the current icon
+    /// metrics and view. Neither this nor the board overlay is an undo step.
+    pub fn restore_display(
+        &mut self,
+        mut positions: LayoutRecord,
+        workspace: crate::shelf::Workspace,
+    ) -> Result<(), String> {
+        if self.native.is_none() || self.grids.is_empty() {
+            return Err("需要原生桌面布局".into());
+        }
+        let selected = std::mem::take(&mut self.selected);
+        let (focus, anchor) = (self.focus, self.anchor);
+        positions.view = self.view;
+        self.restore_rows(&positions);
+        self.resolve_archive_cells();
+        let additions: Vec<_> = self
+            .homes
+            .iter()
+            .enumerate()
+            .filter_map(|(id, home)| home.is_none().then_some(id))
+            .collect();
+        self.install_archive_cells()?;
+        self.board.restore_display(workspace, &self.items);
+        for id in additions {
+            self.avoid_panels_for_new_item(id);
+        }
+        self.selected = selected;
+        self.focus = focus;
+        self.anchor = anchor;
+        self.sync_board();
+        Ok(())
+    }
+
     /// Apply to a staged native desktop only. Missing monitors and new items
     /// use the native gap filler after all matching positions are reserved.
     pub fn restore_archive(
@@ -949,7 +999,14 @@ impl Desktop {
         }
         self.restore_rows(record);
         self.resize_grids(size.unwrap_or(measured), size.is_none());
-        for home in &mut self.homes {
+        self.resolve_archive_cells();
+        self.install_archive_cells()?;
+        self.sync_board();
+        Ok(())
+    }
+
+    fn resolve_archive_cells(&mut self) {
+        for home in Arc::make_mut(&mut self.homes) {
             let Some(h) = home else { continue };
             let Some(index) = self.grids.iter().position(|g| g.screen.id == h.screen) else {
                 *home = None;
@@ -968,14 +1025,16 @@ impl Desktop {
             let cell = grid.at_image(index, point);
             *home = Some(Home::new(&grid.screen, cell));
         }
-        let cells = self
-            .native
-            .as_mut()
-            .unwrap()
-            .place(&self.grids, &mut self.homes)?;
+    }
+
+    fn install_archive_cells(&mut self) -> Result<(), String> {
+        let cells =
+            self.native
+                .as_mut()
+                .unwrap()
+                .place(&self.grids, &mut self.homes, self.view.size)?;
         self.replace_cells(cells);
         self.update_order();
-        self.sync_board();
         Ok(())
     }
 
@@ -985,7 +1044,7 @@ impl Desktop {
         let mut cells: Vec<_> = slots(&self.grids).take(self.cells.len()).collect();
         let mut taken = Occupancy::new(&self.grids, cells.len());
         let mut gaps = Vec::new();
-        for &id in &self.priority {
+        for &id in self.priority.iter() {
             let Some(home) = &self.homes[id] else {
                 continue;
             };
@@ -1034,14 +1093,15 @@ impl Desktop {
             gaps.push((id, point, preferred));
         }
         fill_gaps(&self.grids, &mut cells, &mut taken, &gaps);
+        let missing = self.homes.iter().any(Option::is_none);
         let replay = !gaps.is_empty()
             && self.native.is_none()
             && !self.view.auto
             && self.view.sort.is_some()
-            && self.homes.iter().all(Option::is_some);
-        {
+            && !missing;
+        if missing {
             let mut available = slots(&self.grids);
-            for (id, home) in self.homes.iter_mut().enumerate() {
+            for (id, home) in Arc::make_mut(&mut self.homes).iter_mut().enumerate() {
                 if home.is_none() {
                     let c = available
                         .find(|c| taken.vacant(&self.grids, c))
@@ -1058,7 +1118,7 @@ impl Desktop {
         // order, never a fresh sort after a rename or an addition.
         if replay {
             let mut order = self.sorted();
-            if order == self.priority {
+            if order.as_slice() == self.priority.as_ref() {
                 let mut affected = vec![false; self.grids.len()];
                 for (id, ..) in gaps {
                     affected[self.cells[id].screen] = true;
@@ -1167,7 +1227,7 @@ impl Desktop {
                 }
                 reserve(&mut titles, entry.geometry.ink());
             }
-            entries
+            Arc::new(entries)
         })
     }
 
@@ -1228,6 +1288,18 @@ impl Desktop {
             g.hide_title();
         }
         g
+    }
+
+    // Static ink only. A selection, hover or expanded title is not an obstacle
+    // when placing the shelf after a display change.
+    pub(super) fn desktop_ink(&self, id: usize) -> Rect {
+        let c = self.cells[id];
+        let g = self.geometry_in(id, c, self.grids[c.screen].screen.work, false);
+        if g.visible == 0 {
+            g.icon
+        } else {
+            g.icon.enclosing(g.label)
+        }
     }
 
     fn geometry_in(&self, id: usize, c: Cell, area: Rect, front: bool) -> Geometry {
@@ -1307,9 +1379,11 @@ impl Desktop {
         let width = title.map_or(grid.m.text_width, |t| t.width);
         // A title taking the last available pixel fills the usual 1px
         // gutter. Do not let that change the imported image or the pitch.
-        let span = title.map_or(grid.m.step_x - 1, |_| {
-            (grid.m.step_x - 1).max(width + 4).min(grid.m.step_x)
-        });
+        let span = title
+            .map_or(grid.m.step_x - 1, |_| {
+                (grid.m.step_x - 1).max(width + 4).min(grid.m.step_x)
+            })
+            .max(grid.m.icon);
         let bounds = Rect {
             left: p.x,
             right: p.x + span,
@@ -1359,8 +1433,7 @@ impl Desktop {
         let selected = self.selected.contains(&id);
         let hot = self.hot == Some(id) && !ghost;
         let checkbox = (screen.checkboxes && !ghost && (hot || selected)).then(|| {
-            // Explorer uses one physical image size across monitors. A
-            // higher-DPI monitor must not scale the checkbox through the
+            // A higher-DPI monitor must not scale the checkbox through the
             // centre. Keep the usual small-icon ratio (20px on 48px).
             let size = px(screen.dpi, 20).min(((icon.right - icon.left) * 5 / 12).max(1));
             let top = icon.top;

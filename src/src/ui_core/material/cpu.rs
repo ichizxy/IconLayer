@@ -1,6 +1,6 @@
 //! Premultiplied sRGB. Sample only immutable sources behind the artwork;
 //! never feed the composite back into a subsequent frame.
-use super::{Draw, Fog, Renderer, Texture, Tint};
+use super::{Backdrop, Draw, Fog, Renderer, Texture, Tint};
 use crate::Rect;
 use crate::raster::{Paint, fade, mix, over};
 
@@ -73,7 +73,7 @@ pub enum Background<'a> {
 pub struct Cpu<'a> {
     pub bounds: Rect,
     pub pixels: &'a mut [u32],
-    pub backdrop: &'a [u32],
+    pub backdrop: Backdrop<'a>,
     pub scratch: &'a mut Vec<u64>,
 }
 
@@ -95,7 +95,15 @@ impl Renderer<Background<'_>> for Cpu<'_> {
         let backdrop = self.backdrop;
         let pixels = &mut *self.pixels;
         assert_eq!(pixels.len(), w(bounds) as usize * h(bounds) as usize);
-        assert_eq!(pixels.len(), backdrop.len());
+        // A uniform backdrop never changes under displacement. Skip the
+        // refraction samples, but keep the bevel lighting and tint.
+        let refract = match backdrop {
+            Backdrop::Solid(_) => &[][..],
+            Backdrop::Pixels(plane) => {
+                assert_eq!(pixels.len(), plane.len());
+                plane
+            }
+        };
         let (frame, fog, weight) = match background {
             Some((Background::Underlay { texture, clear }, weight)) => {
                 assert_eq!(texture.bounds().intersection(area), Some(area));
@@ -111,7 +119,7 @@ impl Renderer<Background<'_>> for Cpu<'_> {
         let lifted = shadow.is_some_and(|s| s.lifted);
         let shadow = shadow.map_or(0, |s| s.opacity);
         let stride = w(foreground.bounds) as usize;
-        let lens = optics::Bevel::new(contour, edge.bevel, bounds, backdrop);
+        let lens = optics::Bevel::new(contour, edge.bevel, bounds, refract);
         let band = stroke.max(lens.width);
         let rim = edge.color;
         let scratch = &mut *self.scratch;
@@ -152,7 +160,7 @@ impl Renderer<Background<'_>> for Cpu<'_> {
                 } else if let Some(fog) = fog {
                     let col = (x - bounds.left) as usize;
                     let row = (y - bounds.top) as usize;
-                    if backdrop[row * w(bounds) as usize + col] != dst {
+                    if backdrop.sample(row * w(bounds) as usize + col) != dst {
                         return dst;
                     }
                     fog.sample(col, row)

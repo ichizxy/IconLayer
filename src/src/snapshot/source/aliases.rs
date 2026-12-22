@@ -10,6 +10,98 @@ const DISPLAY: Visibility = Visibility {
 };
 
 #[test]
+fn shell_recheck_allows_a_root_move_and_rejects_the_replacement_even_with_the_same_child()
+-> AppResult<()> {
+    crate::session::isolate();
+    let dir = fixture::fresh_dir("sync")?;
+    let primary = dir.join("primary");
+    let public = dir.join("public");
+    let moved = dir.join("moved");
+    fs::create_dir(&primary).unwrap();
+    fs::create_dir(&public).unwrap();
+    let child = primary.join("same.txt");
+    fs::write(&child, b"same").unwrap();
+    let mut source = Source::isolated(&primary, &public, vec![])?;
+    let row = source.read().pop().unwrap();
+    let previous = HashMap::from([(row.item.source.clone(), row.version.unwrap())]);
+    {
+        let check = source.shell_recheck(Some(&previous));
+        let matched = check(child.as_os_str());
+        assert!(matched.is_none() || matched == row.version);
+        fs::rename(&primary, &moved).unwrap();
+        assert!(check(child.as_os_str()).is_none());
+        fs::create_dir(&primary).unwrap();
+        fs::rename(moved.join("same.txt"), &child).unwrap();
+        assert_eq!(stamp(child.as_os_str()), row.version);
+        assert!(check(child.as_os_str()).is_none());
+        assert!(source.root.validate().is_err());
+    }
+    assert!(source.reconcile(&previous).is_empty());
+    assert!(source.incomplete());
+    Ok(())
+}
+
+#[test]
+fn shell_rechecks_only_known_single_files_and_drops_stale_labels() -> AppResult<()> {
+    crate::session::isolate();
+    let dir = fixture::fresh_dir("sync")?;
+    let a = dir.join("primary");
+    let b = dir.join("public");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    let path = a.join("one.txt");
+    let other = b.join("one.txt");
+    let folder = b.join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(&path, b"first").unwrap();
+    fs::write(&other, b"second").unwrap();
+    let mut source = Source::isolated(&a, &b, vec![])?;
+    let before: HashMap<_, _> = source
+        .read()
+        .into_iter()
+        .map(|row| (row.item.source, row.version.unwrap()))
+        .collect();
+    let version = before[path.as_os_str()];
+    assert!(source.shell_recheck(None)(path.as_os_str()).is_none());
+    let supported = inventory::ShellRoot::capture(&source.root).is_some()
+        && inventory::single_unchanged(
+            &source.root.lock_directory()?,
+            &HSTRING::from("one.txt"),
+            &version,
+        );
+    {
+        let check = source.shell_recheck(Some(&before));
+        assert_eq!(check(path.as_os_str()), supported.then_some(version));
+        assert!(check(folder.as_os_str()).is_none());
+        fs::write(&other, b"changed").unwrap();
+        assert!(check(other.as_os_str()).is_none());
+        fs::hard_link(&path, dir.join("outside.txt")).unwrap();
+        assert!(check(path.as_os_str()).is_none());
+    }
+    let hint = Entry {
+        item: Item {
+            source: path.clone().into(),
+            name: "friendly".into(),
+        },
+        parsing: "special".into(),
+        version: Some(version),
+    };
+    let hints = HashMap::from([(hint.item.source.clone(), hint)]);
+    let scan = || enumerate(&source.root, DISPLAY, &hints, Some(&before));
+    assert_eq!(scan()?[0].item.name, "friendly");
+    fs::rename(&path, dir.join("previous.txt")).unwrap();
+    fs::write(&path, b"first").unwrap();
+    let row = scan()?.pop().unwrap();
+    assert_eq!(row.item.name, "one.txt");
+    assert_eq!(row.parsing, path);
+    assert_eq!(row.version, stamp(path.as_os_str()));
+    assert!(!row.version.unwrap().same_file(&version));
+    source.check_redirect(false, Some(&b))?;
+    assert!(source.shell_recheck(Some(&before))(path.as_os_str()).is_none());
+    Ok(())
+}
+
+#[test]
 fn automatic_comparison_checks_late_aliases_and_does_not_follow_redirection() -> AppResult<()> {
     crate::session::isolate();
     let dir = fixture::fresh_dir("sync")?;

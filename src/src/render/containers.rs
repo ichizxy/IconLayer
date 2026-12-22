@@ -337,7 +337,7 @@ impl Canvas {
         self.containers
             .text
             .select(&scene.font, theme.typography.family);
-        let source = if self.preview.is_some() {
+        let source = if matches!(self.backdrop, super::Base::Preview { .. }) {
             Some(surface::Source::Preview)
         } else {
             scene.wallpaper.as_deref().map(surface::Source::Live)

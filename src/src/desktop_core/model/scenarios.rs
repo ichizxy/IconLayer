@@ -139,7 +139,7 @@ fn labels() -> Result<(), String> {
     d.down(toggle, PLAIN);
     d.up(toggle);
     require!(selected(&d) == [0, 2]);
-    let mut no_boxes = d.grids[0].screen.clone();
+    let mut no_boxes = d.screen(0).clone();
     no_boxes.checkboxes = false;
     d.reflow(vec![no_boxes])?;
     d.move_to(toggle);

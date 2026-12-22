@@ -22,7 +22,19 @@ const FILE: FixedFile = FixedFile {
 pub(crate) struct Store {
     root: PathBuf,
     personal: bool,
-    current: Option<Workspace>,
+    current: Option<Record>,
+}
+
+struct Record(Workspace);
+
+impl PartialEq for Record {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_record(&other.0)
+    }
+}
+
+fn read_record(bytes: &[u8]) -> AppResult<Record> {
+    codec::decode(bytes).map(Record)
 }
 
 impl Store {
@@ -46,7 +58,7 @@ impl Store {
     }
 
     fn open(root: PathBuf, personal: bool) -> AppResult<Self> {
-        let current = FILE.load(&root, codec::decode)?;
+        let current = FILE.load(&root, read_record)?;
         Ok(Self {
             root,
             personal,
@@ -56,19 +68,19 @@ impl Store {
 
     /// None means first run. Some(empty) is an explicit choice to have no panels.
     pub(crate) fn record(&self) -> Option<&Workspace> {
-        self.current.as_ref()
+        self.current.as_ref().map(|record| &record.0)
     }
 
     pub(crate) fn save(&mut self, next: &Workspace) -> AppResult<()> {
         if self.personal && !personal() {
             return Err(IO.into());
         }
-        if self.record() == Some(next) {
+        if self.record().is_some_and(|prev| prev.same_record(next)) {
             return Ok(());
         }
         let bytes = codec::encode(next)?;
-        FILE.replace(&self.root, &bytes, self.record(), codec::decode)?;
-        self.current = Some(next.clone());
+        FILE.replace(&self.root, &bytes, self.current.as_ref(), read_record)?;
+        self.current = Some(Record(next.clone()));
         Ok(())
     }
 }

@@ -1,7 +1,7 @@
 //! Resolve host-owned background caches only for patches that need light.
-use super::super::Wallpaper;
+use super::super::{Base, Wallpaper};
 use super::{Canvas, Rect};
-use ui_core::material::{Background, Draw, Renderer, Target};
+use ui_core::material::{Backdrop, Background, Draw, Renderer, Target};
 
 #[cfg(test)]
 pub(super) use ui_core::material::tint_row;
@@ -46,20 +46,24 @@ pub(super) enum Source<'a> {
 impl Renderer<Source<'_>> for Canvas {
     fn draw_surface(&mut self, draw: Draw<'_, Source<'_>>) {
         let bounds = self.bounds;
-        let backdrop = &self.backdrop;
-        let draw = draw.map_background(|source| match source {
-            Source::Live(texture) => Background::Underlay {
-                texture,
-                // Transparent canvases reserve nonzero alpha for input.
-                clear: backdrop[0],
-            },
-            Source::Preview => Background::Fog(
-                self.preview
-                    .as_mut()
-                    .expect("preview source on a preview canvas")
-                    .frost(backdrop, w(bounds) as usize),
-            ),
-        });
+        let (backdrop, draw) = match &mut self.backdrop {
+            Base::Solid(clear) => {
+                let clear = *clear;
+                let draw = draw.map_background(|source| {
+                    let Source::Live(texture) = source else {
+                        unreachable!("preview source on a preview canvas");
+                    };
+                    // Transparent canvases reserve nonzero alpha for input.
+                    Background::Underlay { texture, clear }
+                });
+                (Backdrop::Solid(clear), draw)
+            }
+            Base::Preview { pixels, state } => {
+                let draw = draw
+                    .map_background(|_| Background::Fog(state.frost(pixels, w(bounds) as usize)));
+                (Backdrop::Pixels(pixels), draw)
+            }
+        };
         let target = Target {
             bounds,
             pixels: self.dib.pixels(),

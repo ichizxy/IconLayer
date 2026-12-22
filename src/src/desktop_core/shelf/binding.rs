@@ -39,6 +39,7 @@ impl Checkpoint {
 
     pub fn restore(&self, current: Workspace) -> Workspace {
         let mut restored = self.before.clone();
+        restored.display.reserved = current.display.reserved;
         if self.keep_members {
             let mut members: HashMap<_, _> = current
                 .panels

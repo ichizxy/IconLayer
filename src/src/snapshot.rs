@@ -406,12 +406,33 @@ fn observation<'a>(
 }
 
 pub const CHANGED: u32 = WM_APP + 31;
+
+struct DirectoryEvent(HANDLE);
+
+impl Drop for DirectoryEvent {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FindCloseChangeNotification(self.0);
+        }
+    }
+}
+
+pub(crate) struct PreparedWatch {
+    shell: Vec<(shell::Pidl, SHCNRF_SOURCE)>,
+    files: Vec<DirectoryEvent>,
+}
+
+// SAFETY: the owned ITEMIDLISTs are CoTaskMem buffers, not COM interfaces.
+// Directory change handles are process-wide and have one owner. No HWND or
+// Shell registration crosses apartments, even when a stale read is dropped.
+unsafe impl Send for PreparedWatch {}
+
 pub struct Watch {
     shell: Vec<u32>,
-    files: Vec<HANDLE>,
+    files: Vec<DirectoryEvent>,
 }
-impl Watch {
-    pub fn new(hwnd: HWND, source: &Source) -> Self {
+impl PreparedWatch {
+    pub(crate) fn prepare(source: &Source) -> Self {
         let mut watch = Self {
             shell: Vec::new(),
             files: Vec::new(),
@@ -423,15 +444,45 @@ impl Watch {
             let path = HSTRING::from(&root.source);
             watch.directory(PCWSTR(path.as_ptr()));
             if let Ok(pidl) = shell::Pidl::new(&root.source) {
-                let _ = watch.subscribe(hwnd, pidl, SHCNRF_InterruptLevel | SHCNRF_ShellLevel);
+                watch
+                    .shell
+                    .push((pidl, SHCNRF_InterruptLevel | SHCNRF_ShellLevel));
             }
         }
         if source.layer
             && let Ok(pidl) = shell::Pidl::desktop()
         {
-            let _ = watch.subscribe(hwnd, pidl, SHCNRF_ShellLevel);
+            watch.shell.push((pidl, SHCNRF_ShellLevel));
         }
         watch
+    }
+
+    fn directory(&mut self, path: PCWSTR) {
+        let flags = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_ATTRIBUTES
+            | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        match unsafe { FindFirstChangeNotificationW(path, false, flags) } {
+            Ok(handle) => self.files.push(DirectoryEvent(handle)),
+            Err(e) => eprintln!("operation=watch code={:?}", e.code()),
+        }
+    }
+
+    pub(crate) fn attach(self, hwnd: HWND) -> Watch {
+        let mut watch = Watch {
+            shell: Vec::new(),
+            files: self.files,
+        };
+        for (pidl, source) in self.shell {
+            let _ = watch.subscribe(hwnd, pidl, source);
+        }
+        watch
+    }
+}
+
+impl Watch {
+    pub fn new(hwnd: HWND, source: &Source) -> Self {
+        PreparedWatch::prepare(source).attach(hwnd)
     }
 
     pub fn incomplete(&self, source: &Source) -> bool {
@@ -463,41 +514,21 @@ impl Watch {
 
     // Shell notifications can coalesce or miss a second filesystem change.
     // Rearm native directory events before reading the next snapshot.
-    fn directory(&mut self, path: PCWSTR) {
-        let flags = FILE_NOTIFY_CHANGE_FILE_NAME
-            | FILE_NOTIFY_CHANGE_DIR_NAME
-            | FILE_NOTIFY_CHANGE_ATTRIBUTES
-            | FILE_NOTIFY_CHANGE_LAST_WRITE;
-        match unsafe { FindFirstChangeNotificationW(path, false, flags) } {
-            Ok(handle) => self.files.push(handle),
-            Err(e) => eprintln!("operation=watch code={:?}", e.code()),
-        }
-    }
-
     pub fn changed(&mut self) -> bool {
         let mut changed = false;
-        self.files.retain(|&handle| unsafe {
-            let status = WaitForSingleObject(handle, 0);
+        self.files.retain(|event| unsafe {
+            let status = WaitForSingleObject(event.0, 0);
             if status == WAIT_TIMEOUT {
                 return true;
             }
             changed = true;
-            if status == WAIT_OBJECT_0 && FindNextChangeNotification(handle).is_ok() {
-                return true;
-            }
-            let _ = FindCloseChangeNotification(handle);
-            false
+            status == WAIT_OBJECT_0 && FindNextChangeNotification(event.0).is_ok()
         });
         changed
     }
 }
 impl Drop for Watch {
     fn drop(&mut self) {
-        for &handle in &self.files {
-            unsafe {
-                let _ = FindCloseChangeNotification(handle);
-            }
-        }
         for &id in &self.shell {
             unsafe {
                 let _ = SHChangeNotifyDeregister(id);

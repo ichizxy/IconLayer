@@ -3,6 +3,7 @@
 use crate::text::LabelFont;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 mod attachment;
 #[cfg(test)]
@@ -166,20 +167,22 @@ pub struct Desktop {
     cells: Vec<Cell>,
     // Static placement only. Hover, selection and the unfolded panel are
     // resolved on top of this table, never cached with the measurements.
-    compact_titles: OnceCell<Vec<layout::CompactTitle>>,
+    compact_titles: OnceCell<Arc<Vec<layout::CompactTitle>>>,
     view: View,
     native: Option<NativeGrid>,
-    items: Vec<LayoutItem>,
+    // Staged settings and layout changes share the listing and measurements.
+    // Invalidating a cache on the staged desktop must not touch the live one.
+    items: Arc<[LayoutItem]>,
     // LayoutItem.name is the case-folded search/sort key.
-    display_names: OnceCell<Vec<String>>,
-    homes: Vec<Option<Home>>,
+    display_names: OnceCell<Arc<[String]>>,
+    homes: Arc<[Option<Home>]>,
     // Auto-sort re-packs after every rename. Only retry newly created
     // entries that needed a fallback, remapped like the selection.
     created_spills: BTreeSet<usize>,
-    pending: Pending,
+    pending: Arc<Pending>,
     // Preferred positions can conflict after a temporary capacity change.
     // Most recent explicit moves reserve their position first.
-    priority: Vec<usize>,
+    priority: Arc<[usize]>,
     history: History,
     revision: u64,
     selected: Selection,

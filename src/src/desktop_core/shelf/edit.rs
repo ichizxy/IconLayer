@@ -85,8 +85,8 @@ impl NumberField {
         match self {
             Self::Width => p.placement.width,
             Self::Height => p.placement.height,
-            Self::X => p.placement.x,
-            Self::Y => p.placement.y,
+            Self::X => p.origin().x,
+            Self::Y => p.origin().y,
             Self::Transparency => s.transparency,
             Self::Radius => s.radius,
             Self::Border => s.border,
@@ -116,7 +116,11 @@ impl NumberField {
         let s = &mut p.style;
         match self {
             Self::Width | Self::Height | Self::X | Self::Y => {
-                let mut place = p.placement.clone();
+                p.unlocked()?;
+                if self.get(p) == value {
+                    return Ok(());
+                }
+                let mut place = p.editable_placement();
                 match self {
                     Self::Width => place.width = value,
                     Self::Height => place.height = value,

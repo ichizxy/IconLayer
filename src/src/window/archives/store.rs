@@ -1,24 +1,31 @@
-//! One immutable file per manual save and one replaceable rollback slot.
+//! Immutable manual saves, a pre-load recovery point and independent daily slots.
 mod codec;
+mod daily;
 #[cfg(test)]
 mod tests;
 
-use crate::{AppResult, fixture, settings::ArchiveInfo, snapshot::Bound, storage::handle};
+use crate::{
+    AppResult, fixture,
+    settings::{ArchiveInfo, ArchiveKind},
+    snapshot::Bound,
+    storage::handle,
+};
+pub(super) use daily::{due, save_daily};
 use std::{
     fs::{self, File},
     io::{ErrorKind, Write},
-    os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    },
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::UNIX_EPOCH,
 };
-use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
-    GetFileInformationByHandle,
+use windows::Win32::{
+    Foundation::SYSTEMTIME,
+    Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_SHARE_READ,
+    },
+    System::SystemInformation::GetLocalTime,
 };
 
 const BACKUP: &str = "backup.ila";
@@ -35,6 +42,8 @@ pub(super) struct Snapshot {
     pub artwork: Vec<u8>,
     pub shelf: Vec<u8>,
     pub styles: Vec<u8>,
+    pub display: Vec<u8>,
+    pub loose: Vec<u8>,
 }
 
 struct Directory {
@@ -66,6 +75,23 @@ fn directory(root: &Path, create: bool) -> AppResult<Option<Directory>> {
     Ok(Some(Directory { path, _pins: pins }))
 }
 
+pub(super) fn now() -> SYSTEMTIME {
+    unsafe { GetLocalTime() }
+}
+
+pub(super) fn day(time: SYSTEMTIME) -> AppResult<u32> {
+    codec::date(time.wYear, time.wMonth, time.wDay)
+}
+
+fn id(stamp: u64, kind: ArchiveKind) -> String {
+    let suffix = match kind {
+        ArchiveKind::Manual => 'm',
+        ArchiveKind::Recovery => 'b',
+        ArchiveKind::Daily => 'd',
+    };
+    format!("{stamp:016x}{suffix}")
+}
+
 fn valid(id: &str) -> bool {
     id.len() == 17
         && matches!(id.as_bytes()[16], b'b' | b'm')
@@ -74,12 +100,18 @@ fn valid(id: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn open(path: &Path) -> AppResult<(File, codec::Index)> {
-    checked(path, false)
+// A list selection identifies this indexed file, not just a reusable slot
+// or a name somebody could recreate between confirmation and deletion.
+fn token(file: &File, index: &codec::Index) -> AppResult<String> {
+    let [volume, file, created, written] = fixture::fixed::info(file, false).map_err(|_| STALE)?;
+    Ok(format!(
+        "{}-{:08x}-{volume:x}-{file:x}-{created:x}-{written:x}",
+        index.info.id, index.crc
+    ))
 }
 
-fn checked(path: &Path, retire: bool) -> AppResult<(File, codec::Index)> {
-    let mut file = File::options()
+fn reader(path: &Path, retire: bool) -> AppResult<Option<File>> {
+    let file = File::options()
         .read(true)
         .access_mode(if retire {
             (FILE_GENERIC_READ | DELETE).0
@@ -88,33 +120,47 @@ fn checked(path: &Path, retire: bool) -> AppResult<(File, codec::Index)> {
         })
         .share_mode(FILE_SHARE_READ.0)
         .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
-        .open(path)
-        .map_err(|_| IO)?;
-    let meta = file.metadata().map_err(|_| IO)?;
-    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(IO.into());
+        .open(path);
+    match file {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(IO.into()),
+        Ok(file) => {
+            fixture::fixed::info(&file, false).map_err(|e| match e.kind() {
+                ErrorKind::InvalidData => STALE,
+                _ => IO,
+            })?;
+            Ok(Some(file))
+        }
     }
-    let index = codec::index(&mut file, meta.len())?;
-    if !(index.info.backup && path.file_name() == Some(BACKUP.as_ref()))
-        && path.file_stem() != Some(index.info.id.as_str().as_ref())
+}
+
+fn indexed(mut file: File) -> AppResult<(File, codec::Index)> {
+    let size = file.metadata().map_err(|_| IO)?.len();
+    let index = codec::index(&mut file, size)?;
+    Ok((file, index))
+}
+
+fn open(path: &Path) -> AppResult<(File, codec::Index)> {
+    checked(path, false)
+}
+
+fn checked(path: &Path, retire: bool) -> AppResult<(File, codec::Index)> {
+    let (mut file, index) = indexed(reader(path, retire)?.ok_or(STALE)?)?;
+    let key = &index.info.id;
+    if !(index.info.kind == ArchiveKind::Recovery && path.file_name() == Some(BACKUP.as_ref()))
+        && !(valid(key) && path.file_stem() == Some(key.as_str().as_ref()))
     {
         return Err(STALE.into());
     }
     if retire {
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        unsafe {
-            GetFileInformationByHandle(
-                windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
-                &mut info,
-            )
-        }
-        .map_err(|_| IO)?;
-        if info.nNumberOfLinks != 1 {
-            return Err(STALE.into());
-        }
         index.confirm_previous(&mut file)?;
     }
     Ok((file, index))
+}
+
+fn summary(mut file: File, mut index: codec::Index) -> AppResult<ArchiveInfo> {
+    index.info.id = token(&file, &index)?;
+    index.summary(&mut file)
 }
 
 pub(super) fn list(root: &Path) -> AppResult<Vec<ArchiveInfo>> {
@@ -129,30 +175,54 @@ pub(super) fn list(root: &Path) -> AppResult<Vec<ArchiveInfo>> {
         if name != BACKUP && !name.strip_suffix(".ila").is_some_and(valid) {
             continue;
         }
-        if let Ok((_, index)) = open(&item.path()) {
-            items.push(index.info);
+        if let Ok((file, index)) = open(&item.path())
+            && let Ok(info) = summary(file, index)
+        {
+            items.push(info);
         }
     }
+    items.extend(daily::list(&dir));
     items.sort_unstable_by(|a, b| b.id.cmp(&a.id));
     Ok(items)
 }
 
-pub(super) fn load(root: &Path, id: &str) -> AppResult<Snapshot> {
-    if !valid(id) {
+fn selected(dir: &Directory, selection: &str, retire: bool) -> AppResult<(File, codec::Index)> {
+    let (key, _) = selection.split_once('-').ok_or(STALE)?;
+    if !valid(key) {
         return Err(STALE.into());
     }
-    let dir = directory(root, false)?.ok_or(STALE)?;
-    let (mut file, index) = open(&dir.path.join(format!("{id}.ila"))).or_else(|error| {
-        if id.ends_with('b') {
-            open(&dir.path.join(BACKUP))
+    let check = |path: PathBuf| {
+        let (file, index) = checked(&path, retire)?;
+        if token(&file, &index)? != selection {
+            return Err(STALE.into());
+        }
+        Ok((file, index))
+    };
+    check(dir.path.join(format!("{key}.ila"))).or_else(|error| {
+        if key.ends_with('b') {
+            check(dir.path.join(BACKUP))
         } else {
             Err(error)
         }
-    })?;
-    if index.info.id != id {
-        return Err(STALE.into());
+    })
+}
+
+pub(super) fn load(root: &Path, selection: &str) -> AppResult<Snapshot> {
+    let dir = directory(root, false)?.ok_or(STALE)?;
+    if daily::is_daily(selection) {
+        return daily::load(&dir, selection);
     }
+    let (mut file, index) = selected(&dir, selection, false)?;
     index.read(&mut file)
+}
+
+pub(super) fn delete(root: &Path, selection: &str) -> AppResult<()> {
+    let dir = directory(root, false)?.ok_or(STALE)?;
+    if daily::is_daily(selection) {
+        return daily::delete(&dir, selection);
+    }
+    let (file, _) = selected(&dir, selection, true)?;
+    handle::mark_for_deletion(&file).map_err(|_| "无法删除存档".into())
 }
 
 fn stamp() -> AppResult<u64> {
@@ -166,8 +236,9 @@ fn stamp() -> AppResult<u64> {
     Ok(now.max(last.saturating_add(1)))
 }
 
-pub(super) fn save(root: &Path, data: &Snapshot, backup: bool) -> AppResult<()> {
-    write(root, data, backup)?.commit();
+pub(super) fn save(root: &Path, data: &Snapshot) -> AppResult<()> {
+    let dir = directory(root, true)?.ok_or(IO)?;
+    publish(&dir, data, ArchiveKind::Manual, None)?;
     Ok(())
 }
 
@@ -177,7 +248,6 @@ pub(super) struct Recovery {
     dir: Directory,
     file: File,
     prior: Option<File>,
-    backup: bool,
 }
 
 impl Recovery {
@@ -186,9 +256,6 @@ impl Recovery {
     }
 
     pub(super) fn commit(self) {
-        if !self.backup {
-            return;
-        }
         if let Some(prior) = self.prior {
             let _ = handle::mark_for_deletion(&prior);
         }
@@ -217,46 +284,90 @@ fn previous(dir: &Directory) -> Option<(File, codec::Index)> {
 }
 
 pub(super) fn prepare(root: &Path, data: &Snapshot) -> AppResult<Recovery> {
-    write(root, data, true)
-}
-
-fn write(root: &Path, data: &Snapshot, backup: bool) -> AppResult<Recovery> {
     let dir = directory(root, true)?.ok_or(IO)?;
-    let previous = backup.then(|| previous(&dir)).flatten();
-    let stamp = stamp()?;
-    if previous
-        .as_ref()
-        .is_some_and(|(_, index)| index.info.id == format!("{stamp:016x}b"))
-    {
-        return Err(WRITE.into());
-    }
-    let (index, blocks) = codec::encode(data, stamp, backup)?;
-    let suffix = if backup { 'b' } else { 'm' };
-    let target = dir.path.join(format!("{stamp:016x}{suffix}.ila"));
-    let mut file = File::options()
-        .write(true)
-        .access_mode((FILE_GENERIC_WRITE | DELETE).0)
-        .share_mode(0)
-        .create_new(true)
-        .open(dir.path.join(format!("{stamp:016x}.tmp")))
-        .map_err(|_| WRITE)?;
-    let result = (|| -> AppResult<()> {
-        file.write_all(&index).map_err(|_| WRITE)?;
-        for block in blocks {
-            file.write_all(block).map_err(|_| WRITE)?;
-        }
-        file.sync_all().map_err(|_| WRITE)?;
-        handle::Rename::exclusive(&target)
-            .apply(&file)
-            .map_err(|_| WRITE.into())
-    })();
-    if result.is_err() {
-        let _ = handle::mark_for_deletion(&file);
-    }
-    result.map(|_| Recovery {
+    let previous = previous(&dir);
+    let file = publish(
+        &dir,
+        data,
+        ArchiveKind::Recovery,
+        previous.as_ref().map(|(_, i)| i),
+    )?;
+    Ok(Recovery {
         dir,
         file,
         prior: previous.map(|(file, _)| file),
-        backup,
+    })
+}
+
+fn publish(
+    dir: &Directory,
+    data: &Snapshot,
+    kind: ArchiveKind,
+    prior: Option<&codec::Index>,
+) -> AppResult<File> {
+    let stamp = stamp()?;
+    let key = id(stamp, kind);
+    if prior.is_some_and(|index| index.info.id == key) {
+        return Err(WRITE.into());
+    }
+    let staged = stage(dir, data, kind, stamp, now())?;
+    staged.publish(&dir.path.join(format!("{key}.ila")))
+}
+
+// Until publication the only name owned by this writer is an exclusive
+// temporary file. Cleanup and publication both follow its original handle.
+struct Staged(Option<File>);
+
+impl Staged {
+    fn new(
+        dir: &Directory,
+        stamp: u64,
+        write: impl FnOnce(&mut File) -> std::io::Result<()>,
+    ) -> AppResult<Self> {
+        let file = File::options()
+            .write(true)
+            .access_mode((FILE_GENERIC_WRITE | DELETE).0)
+            .share_mode(0)
+            .create_new(true)
+            .open(dir.path.join(format!("{stamp:016x}.tmp")))
+            .map_err(|_| WRITE)?;
+        let mut staged = Self(Some(file));
+        let file = staged.0.as_mut().unwrap();
+        write(file)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| WRITE)?;
+        Ok(staged)
+    }
+
+    fn publish(mut self, target: &Path) -> AppResult<File> {
+        handle::Rename::exclusive(target)
+            .apply(self.0.as_ref().unwrap())
+            .map_err(|_| WRITE)?;
+        Ok(self.0.take().unwrap())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            let _ = handle::mark_for_deletion(file);
+        }
+    }
+}
+
+fn stage(
+    dir: &Directory,
+    data: &Snapshot,
+    kind: ArchiveKind,
+    stamp: u64,
+    time: SYSTEMTIME,
+) -> AppResult<Staged> {
+    let (index, blocks) = codec::encode(data, stamp, kind, time)?;
+    Staged::new(dir, stamp, |file| {
+        file.write_all(&index)?;
+        for block in blocks {
+            file.write_all(block)?;
+        }
+        Ok(())
     })
 }

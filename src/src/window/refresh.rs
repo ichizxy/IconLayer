@@ -7,6 +7,7 @@ use std::{cell::OnceCell, sync::Arc, thread};
 pub(super) struct Read {
     pub source: Source,
     pub rows: Vec<Entry>,
+    pub watch: Option<snapshot::PreparedWatch>,
 }
 
 struct Pending {
@@ -66,15 +67,21 @@ impl State {
         self.refresh.policy.install(ticket, self.snapshot(blocked))
     }
 
-    fn begin_read(&mut self, ticket: Ticket, recent_hint: bool) -> AppResult<()> {
+    fn begin_read(&mut self, ticket: Ticket) -> AppResult<()> {
         debug_assert!(self.refresh.pending.is_none());
         let mut source = self.source().clone();
         let started = Instant::now();
-        let baseline = self
-            .refresh
-            .baseline
-            .get_or_init(|| self.listing().baseline())
-            .clone();
+        let comparison = match ticket.kind {
+            Kind::Automatic { recent_hint } => {
+                let baseline = self
+                    .refresh
+                    .baseline
+                    .get_or_init(|| self.listing().baseline());
+                Some((baseline.clone(), recent_hint))
+            }
+            Kind::Retry => None,
+            Kind::Refresh | Kind::Check => unreachable!("forced reads run synchronously"),
+        };
         let isolated = crate::session::isolated();
         let task = thread::Builder::new()
             .name("catalog-read".into())
@@ -85,17 +92,32 @@ impl State {
                 #[cfg(test)]
                 assert_eq!(crate::session::isolated(), isolated);
                 let _apartment = source.layer.then(shell::Apartment::enter).transpose()?;
-                let read = if source.unchanged(&baseline, recent_hint) {
-                    None
+                let (rows, rebind) = if let Some((baseline, recent_hint)) = comparison {
+                    let Some(result) = source.poll(&baseline, recent_hint) else {
+                        return Ok((None, started.elapsed()));
+                    };
+                    result
                 } else {
-                    let previous = baseline
-                        .iter()
-                        .filter_map(|r| r.version.map(|v| (r.item.source.clone(), v)))
-                        .collect();
-                    let rows = source.reconcile(&previous);
-                    Some(Read { source, rows })
+                    // Rebuild even an unchanged catalog so installation can
+                    // rebind failed origins and replace missing watchers.
+                    (source.read(), true)
                 };
-                Ok((read, started.elapsed()))
+                let watch = if rebind {
+                    // Isolated sweeps normally need no COM. A watcher repair
+                    // parses the fixture PIDLs on this worker too.
+                    let _sta = (!source.layer).then(shell::Apartment::enter).transpose()?;
+                    Some(snapshot::PreparedWatch::prepare(&source))
+                } else {
+                    None
+                };
+                Ok((
+                    Some(Read {
+                        source,
+                        rows,
+                        watch,
+                    }),
+                    started.elapsed(),
+                ))
             })
             .map_err(|e| e.to_string())?;
         self.refresh.policy.started();
@@ -205,8 +227,8 @@ impl Surface {
             s.refresh.retired.push(old);
         }
         s.refresh.reap(timed);
-        if let Kind::Automatic { recent_hint } = ticket.kind {
-            return Ok(s.begin_read(ticket, recent_hint)?);
+        if !ticket.forced() {
+            return Ok(s.begin_read(ticket)?);
         }
         let mut source = s.source().clone();
         s.refresh.policy.started();
@@ -216,7 +238,15 @@ impl Surface {
         if timed {
             super::metrics::scanned(ticket.scheduled, started.elapsed());
         }
-        self.install_read(Read { source, rows }, ticket, outcome)
+        self.install_read(
+            Read {
+                source,
+                rows,
+                watch: None,
+            },
+            ticket,
+            outcome,
+        )
     }
 }
 
@@ -237,7 +267,14 @@ fn forced_read(app: &Window) -> (Read, Ticket) {
         (s.source().clone(), ticket)
     };
     let rows = source.read();
-    (Read { source, rows }, ticket)
+    (
+        Read {
+            source,
+            rows,
+            watch: None,
+        },
+        ticket,
+    )
 }
 
 #[cfg(test)]
@@ -254,7 +291,14 @@ pub(super) fn reverse_relist(app: &Window) -> AppResult<()> {
         .parsing
         .push("-stale");
     app.install_read(stale, ticket, None)?;
-    let (Read { source, mut rows }, ticket) = forced_read(app);
+    let (
+        Read {
+            source,
+            mut rows,
+            watch,
+        },
+        ticket,
+    ) = forced_read(app);
     let (generation, parsing) = {
         let s = app.state.borrow();
         assert_eq!(rows.len(), s.items().len());
@@ -277,7 +321,15 @@ pub(super) fn reverse_relist(app: &Window) -> AppResult<()> {
         assert!(s.listing().entry(0).parsing != parsing);
         (s.generation(), parsing)
     };
-    app.install_read(Read { source, rows }, ticket, None)?;
+    app.install_read(
+        Read {
+            source,
+            rows,
+            watch,
+        },
+        ticket,
+        None,
+    )?;
     let s = app.state.borrow();
     assert_eq!(s.generation(), generation.wrapping_add(1));
     assert!(s.listing().entry(0).parsing == parsing);
@@ -306,6 +358,56 @@ fn wait_until_due(app: &Window) {
         assert!(start.elapsed() < Duration::from_secs(5));
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn watch_loss_retries_in_a_worker_and_installs_even_an_unchanged_read() -> AppResult<()> {
+    crate::check::menus::process::private_test(|| {
+        let dir = crate::fixture::fresh_dir("sync")?;
+        let primary = dir.join("primary");
+        let public = dir.join("public");
+        std::fs::create_dir(&primary).unwrap();
+        std::fs::create_dir(&public).unwrap();
+        let app = Window::isolated_roots(&primary, &public, vec![])?;
+        app.check_drop_watch()?;
+        start_worker(&app)?;
+        wait_until_due(&app);
+        app.invalidate_operation();
+        app.rescan(false)?;
+        assert!(!app.check_watch_ready());
+        start_worker(&app)?;
+        wait_until_due(&app);
+        assert_eq!(
+            app.state
+                .borrow()
+                .refresh
+                .pending
+                .as_ref()
+                .unwrap()
+                .ticket
+                .kind,
+            Kind::Retry
+        );
+        assert!(!app.check_watch_ready());
+        std::fs::write(public.join("later.txt"), b"later").unwrap();
+        app.rescan(false)?;
+        assert!(app.check_watch_ready());
+        assert!(app.state.borrow().items().is_empty());
+        // The worker armed the native event before the UI attached its
+        // Shell notifications. A fresh synchronous watcher would miss this.
+        let start = Instant::now();
+        while !app.watch.borrow_mut().as_mut().unwrap().changed() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+        queue_due(&mut app.state.borrow_mut());
+        assert!(app.state.borrow().rescan_pending());
+        app.rescan(false)?;
+        wait_until_due(&app);
+        app.rescan(false)?;
+        assert_eq!(app.state.borrow().items().len(), 1);
+        Ok(())
+    })
 }
 
 #[test]

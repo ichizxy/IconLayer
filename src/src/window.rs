@@ -9,6 +9,7 @@ mod event;
 mod heartbeat;
 mod native;
 mod preferences;
+mod profiles;
 use preferences::Preferences;
 mod input;
 pub(crate) mod metrics;
@@ -194,6 +195,7 @@ pub struct Surface {
     composition: typing::Composition,
     pending_rename: RefCell<Option<commands::PendingRename>>,
     settings: crate::settings::Session,
+    daily_archive: Option<archives::Daily>,
     preview_view: shell::view::Preview,
     pub state: Rc<RefCell<State>>,
     pub controller: ole::Controller,
@@ -396,13 +398,17 @@ impl Surface {
     }
 
     fn invalidate_operation(&self) {
+        self.cancel_operation(self.activity.tracks_popup());
+    }
+
+    fn cancel_operation(&self, popup: bool) {
         self.pending_rename.take();
         {
             let mut s = self.state.borrow_mut();
             s.revision = s.revision.wrapping_add(1);
         }
         self.cancel();
-        if self.activity.tracks_popup() || tray::tracking(self.hwnd) {
+        if popup || tray::tracking(self.hwnd) {
             unsafe {
                 let _ = EndMenu();
             }
@@ -422,20 +428,26 @@ impl Surface {
     }
 
     fn observe_session(&self) -> HostResult<()> {
+        use crate::live::display::Frame;
         let session = self.state.borrow().session()?;
         if let Some(guard) = session {
-            let mut submitted = false;
-            if self.trial.is_none() && self.state.borrow().source().layer {
-                let layout = Layout::physical()?;
-                let previous = {
-                    let s = self.state.borrow();
-                    (s.layout != layout).then_some(s.layout.bounds)
-                };
-                if let Some(before) = previous
-                    && guard.can_reframe(before, layout.bounds)
-                {
-                    self.submit_display(layout)?;
-                    submitted = true;
+            let daily = self.trial.is_none() && self.state.borrow().layered;
+            if daily {
+                let frame = |submitted| guard.display_frame(&self.state.borrow().layout, submitted);
+                match frame(false)? {
+                    Frame::Current => {}
+                    Frame::Wait => {
+                        self.submit_display(None)?;
+                        return Ok(());
+                    }
+                    Frame::Submit(layout) => {
+                        if !self.submit_display(Some(layout))?
+                            || self.activity.closed()
+                            || !matches!(frame(true)?, Frame::Current)
+                        {
+                            return Ok(());
+                        }
+                    }
                 }
             }
             // Only the post-submit, strictly covered frame can resume input.
@@ -446,9 +458,12 @@ impl Surface {
             }
             if let Some(trial) = &self.trial {
                 trial.observe(self.hwnd)?;
-            } else if submitted && !self.activity.closed() {
-                self.activity.resume(self, Pause::Display);
-                self.sync_access();
+            } else if daily && !self.activity.closed() {
+                self.state.borrow_mut().confirm_profile();
+                if self.activity.display_pending() {
+                    self.activity.resume(self, Pause::Display);
+                    self.sync_access();
+                }
             }
         }
         Ok(())
@@ -457,19 +472,37 @@ impl Surface {
     // Invalidating the client alone leaves the old HWND size until WM_PAINT.
     // Block OLE, UIA and re-entrant input while cancelling the old gesture
     // and synchronously submitting the new layered bitmap. The caller must
-    // confirm the binding again before clearing suspended.
-    pub(crate) fn submit_display(&self, layout: Layout) -> HostResult<()> {
-        self.activity.pause(self, Pause::Display);
-        self.invalidate_operation();
-        // Cancellation can synchronously close the window. Only the
-        // original phase knows which menu or drag must be dismissed.
+    // confirm the binding again before clearing suspended. False means no
+    // bitmap was submitted; keep the pause for the next observation.
+    pub(crate) fn submit_display(&self, layout: Option<Layout>) -> HostResult<bool> {
+        // ReleaseCapture and EndMenu can re-enter before upload. Remember
+        // the original owner, then close the gate before cancelling once.
+        let popup = self.activity.tracks_popup();
         self.activity
             .quiet(Quiet::Display, || {
+                if !self.activity.display_pending() {
+                    self.activity.pause(self, Pause::Display);
+                    self.cancel_operation(popup);
+                }
+                let Some(layout) = layout.filter(|_| !self.activity.closed()) else {
+                    return Ok(false);
+                };
                 self.state.borrow_mut().resize(layout)?;
                 self.refresh_cut();
-                Ok(self.paint(None)?)
+                if let Err(error) = self.paint(None) {
+                    if self
+                        .state
+                        .borrow()
+                        .session()?
+                        .is_some_and(|s| s.can_retry_upload())
+                    {
+                        return Ok(false);
+                    }
+                    return Err(error.into());
+                }
+                Ok(true)
             })
-            .unwrap_or(Ok(()))
+            .unwrap_or(Ok(false))
     }
 
     fn begin_close(&self) {
@@ -565,7 +598,13 @@ impl Surface {
                     let mut ps = PAINTSTRUCT::default();
                     let dc = BeginPaint(self.hwnd, &mut ps);
                     let layer = self.state.borrow().layered;
-                    let result = self.paint_frame((!layer).then_some(dc), true);
+                    let result = if layer && self.activity.display_pending() {
+                        // Only the explicit full-frame upload may resize a
+                        // suspended layer, never an old queued invalidation.
+                        Ok(())
+                    } else {
+                        self.paint_frame((!layer).then_some(dc), true)
+                    };
                     let _ = EndPaint(self.hwnd, &ps);
                     result?;
                     self.wallpaper.painted();
@@ -592,7 +631,7 @@ impl Surface {
                 WM_SETTINGCHANGE | tray::SYSTEM_CHANGE => {
                     self.publish(Event::SettingsChanged)?;
                 }
-                WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_DPICHANGED_AFTERPARENT => {
                     self.geometry_changed(msg, l)?;
                 }
                 _ => return Ok(self.input(msg, w, l)?),
@@ -605,7 +644,10 @@ impl Surface {
         unsafe {
             // A monitor can disappear while the preview keeps the
             // same client rectangle. Never reuse its menu session.
-            if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED)
+            if matches!(
+                msg,
+                WM_DISPLAYCHANGE | WM_DPICHANGED | WM_DPICHANGED_AFTERPARENT
+            ) && !self.activity.displaying()
                 && (self.activity.cancel_on_screen_change()
                     || self.state.borrow().mouse().panel().is_some())
             {
@@ -635,7 +677,7 @@ impl Surface {
             if !self.activity.closed() && !self.activity.displaying() {
                 let mounted = {
                     let s = self.state.borrow();
-                    self.trial.is_none() && s.source().layer && s.session.is_some()
+                    self.trial.is_none() && s.session.is_some()
                 };
                 if mounted {
                     self.observe_session()?;
@@ -862,6 +904,7 @@ impl Window {
                 }
                 if controls == Controls::Interactive && layer && !restricted && state.files.live() {
                     state.start_shelf();
+                    state.start_profiles();
                     if let Some(shelf) = &state.shelf {
                         use std::io::Write;
                         let event = if shelf.is_ok() { "ready" } else { "unavailable" };
@@ -878,6 +921,7 @@ impl Window {
                         );
                     }
                 }
+                let daily_archive = state.profiles.is_some().then(archives::Daily::default);
                 let state = Rc::new(RefCell::new(state));
                 let source = state.borrow().source().clone();
                 let watch = (!restricted).then(|| Watch::new(hwnd, &source));
@@ -900,6 +944,7 @@ impl Window {
                     composition: Default::default(),
                     pending_rename: Default::default(),
                     settings,
+                    daily_archive,
                     preview_view: Default::default(),
                     state,
                     controller,

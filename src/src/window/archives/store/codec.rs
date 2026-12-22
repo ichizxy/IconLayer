@@ -1,8 +1,8 @@
 //! On-disk container; section contents belong to the host codecs.
-use super::{ArchiveInfo, Snapshot};
+use super::{super::metadata, ArchiveInfo, ArchiveKind, Snapshot};
 use crate::AppResult;
-use std::io::Read;
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use std::io::{Read, Seek, SeekFrom};
+use windows::Win32::Foundation::SYSTEMTIME;
 
 const HEADER: usize = 40;
 const ENTRY: usize = 20;
@@ -41,6 +41,8 @@ sections! {
     artwork: b"ARTW", 1, REQUIRED, 64 << 20;
     shelf:   b"SHLF", 1, REQUIRED, 16 << 20;
     styles:  b"STYL", 1, REQUIRED, 1 << 20;
+    display: b"DISP", 1, OPTIONAL, metadata::DISPLAY_MAX;
+    loose:   b"FREE", 1, OPTIONAL, metadata::LOOSE_MAX;
 }
 
 fn counts(icons: usize, custom: usize, panels: usize) -> AppResult<()> {
@@ -53,18 +55,21 @@ fn counts(icons: usize, custom: usize, panels: usize) -> AppResult<()> {
 pub(super) fn encode(
     data: &Snapshot,
     stamp: u64,
-    backup: bool,
+    kind: ArchiveKind,
+    time: SYSTEMTIME,
 ) -> AppResult<(Vec<u8>, impl Iterator<Item = &[u8]>)> {
-    encode_parts(data, stamp, backup, PARTS.iter().zip(blocks(data)))
+    encode_parts(data, stamp, kind, time, PARTS.iter().zip(blocks(data)))
 }
 
 fn encode_parts<'a>(
     data: &Snapshot,
     stamp: u64,
-    backup: bool,
+    kind: ArchiveKind,
+    time: SYSTEMTIME,
     parts: impl Iterator<Item = (&'a Part, &'a [u8])> + Clone,
 ) -> AppResult<(Vec<u8>, impl Iterator<Item = &'a [u8]>)> {
     counts(data.icons, data.custom, data.panels)?;
+    metadata::validate(data)?;
     let parts = parts.filter(|(part, block)| part.flags == REQUIRED || !block.is_empty());
     let n = parts.clone().count();
     if n > MAX_PARTS {
@@ -75,10 +80,15 @@ fn encode_parts<'a>(
     out.extend(b"ILAR");
     out.extend(1u16.to_le_bytes());
     out.extend((n as u16).to_le_bytes());
-    for n in [backup as usize, data.icons, data.custom, data.panels] {
+    let flag = match kind {
+        ArchiveKind::Manual => 0,
+        ArchiveKind::Recovery => 1,
+        ArchiveKind::Daily => 2,
+    };
+    for n in [flag, data.icons, data.custom, data.panels] {
         out.extend((n as u32).to_le_bytes());
     }
-    let time = unsafe { GetLocalTime() };
+    date(time.wYear, time.wMonth, time.wDay)?;
     out.extend(time.wYear.to_le_bytes());
     out.extend([
         time.wMonth as u8,
@@ -88,6 +98,7 @@ fn encode_parts<'a>(
         time.wSecond as u8,
         0,
     ]);
+    created(&out[24..])?;
     out.extend(stamp.to_le_bytes());
     for (part, block) in parts.clone() {
         if block.len() > part.max || block.len() as u64 > LIMIT - offset as u64 {
@@ -108,12 +119,15 @@ fn encode_parts<'a>(
 struct Entry {
     tag: [u8; 4],
     slot: Option<usize>,
+    offset: u64,
     len: usize,
     crc: u32,
 }
 
 pub(super) struct Index {
     pub info: ArchiveInfo,
+    pub crc: u32,
+    pub day: u32,
     entries: Vec<Entry>,
 }
 
@@ -124,9 +138,7 @@ fn number(b: &[u8]) -> u32 {
     u32::from_le_bytes(b[..4].try_into().unwrap())
 }
 
-fn created(b: &[u8]) -> AppResult<String> {
-    let year = word(b);
-    let [month, day, h, m, s, reserved]: [u8; 6] = b[2..8].try_into().unwrap();
+pub(super) fn date(year: u16, month: u16, day: u16) -> AppResult<u32> {
     let days = match month {
         2 if year.is_multiple_of(400) || year.is_multiple_of(4) && !year.is_multiple_of(100) => 29,
         2 => 28,
@@ -134,7 +146,16 @@ fn created(b: &[u8]) -> AppResult<String> {
         1..=12 => 31,
         _ => 0,
     };
-    if year < 1970 || day == 0 || day > days || h > 23 || m > 59 || s > 59 || reserved != 0 {
+    if year < 1970 || day == 0 || day > days {
+        return Err(BAD.into());
+    }
+    Ok(u32::from(year) * 10_000 + u32::from(month) * 100 + u32::from(day))
+}
+
+fn created(b: &[u8]) -> AppResult<String> {
+    let year = word(b);
+    let [month, day, h, m, s, reserved]: [u8; 6] = b[2..8].try_into().unwrap();
+    if h > 23 || m > 59 || s > 59 || reserved != 0 {
         return Err(BAD.into());
     }
     Ok(format!(
@@ -146,33 +167,50 @@ pub(super) fn index(input: &mut impl Read, size: u64) -> AppResult<Index> {
     index_parts(input, size, PARTS)
 }
 
+pub(super) fn read_error(error: std::io::Error) -> &'static str {
+    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+        BAD
+    } else {
+        super::IO
+    }
+}
+
 fn index_parts(input: &mut impl Read, size: u64, parts: &[Part]) -> AppResult<Index> {
     if size > LIMIT {
         return Err(BAD.into());
     }
     let mut head = [0; HEADER];
-    input.read_exact(&mut head).map_err(|_| BAD)?;
+    input.read_exact(&mut head).map_err(read_error)?;
     let n = word(&head[6..]) as usize;
     let flags = number(&head[8..]);
-    if &head[..4] != b"ILAR" || word(&head[4..]) != 1 || n > MAX_PARTS || flags > 1 {
+    if &head[..4] != b"ILAR" || word(&head[4..]) != 1 || n > MAX_PARTS {
         return Err(BAD.into());
     }
+    let kind = match flags {
+        0 => ArchiveKind::Manual,
+        1 => ArchiveKind::Recovery,
+        2 => ArchiveKind::Daily,
+        _ => return Err(BAD.into()),
+    };
     let mut table = vec![0; n * ENTRY + 4];
-    input.read_exact(&mut table).map_err(|_| BAD)?;
+    input.read_exact(&mut table).map_err(read_error)?;
     let mut hash = crc32fast::Hasher::new();
     hash.update(&head);
     hash.update(&table[..n * ENTRY]);
-    if hash.finalize() != number(&table[n * ENTRY..]) {
+    let crc = number(&table[n * ENTRY..]);
+    if hash.finalize() != crc {
         return Err(BAD.into());
     }
     let stamp = u64::from_le_bytes(head[32..].try_into().unwrap());
+    let day = date(word(&head[24..]), head[26].into(), head[27].into())?;
     let info = ArchiveInfo {
-        id: format!("{stamp:016x}{}", if flags == 1 { "b" } else { "m" }),
+        id: super::id(stamp, kind),
         created: created(&head[24..])?,
         icons: number(&head[12..]) as usize,
         custom: number(&head[16..]) as usize,
         panels: number(&head[20..]) as usize,
-        backup: flags == 1,
+        kind,
+        display: None,
     };
     counts(info.icons, info.custom, info.panels)?;
     let mut offset = (HEADER + table.len()) as u64;
@@ -192,7 +230,11 @@ fn index_parts(input: &mut impl Read, size: u64, parts: &[Part]) -> AppResult<In
         let slot = parts.iter().position(|part| part.tag == tag);
         if let Some(i) = slot {
             let part = parts[i];
-            if len > part.max || version != part.version || flags != part.flags {
+            if len > part.max
+                || version != part.version
+                || flags != part.flags
+                || flags == OPTIONAL && len == 0
+            {
                 return Err(BAD.into());
             }
             if flags == REQUIRED {
@@ -204,6 +246,7 @@ fn index_parts(input: &mut impl Read, size: u64, parts: &[Part]) -> AppResult<In
         entries.push(Entry {
             tag,
             slot,
+            offset,
             len,
             crc: number(&row[16..]),
         });
@@ -212,36 +255,66 @@ fn index_parts(input: &mut impl Read, size: u64, parts: &[Part]) -> AppResult<In
     if missing != 0 || offset != size {
         return Err(BAD.into());
     }
-    Ok(Index { info, entries })
+    Ok(Index {
+        info,
+        entries,
+        crc,
+        day,
+    })
 }
 
 impl Index {
+    pub(super) fn summary(mut self, input: &mut (impl Read + Seek)) -> AppResult<ArchiveInfo> {
+        if let Some(entry) = self.entries.iter().find(|e| &e.tag == b"DISP") {
+            // Seek directly: no artwork, identities or file names in a listing.
+            let mut buf = [0; metadata::DISPLAY_MAX];
+            let bytes = buf.get_mut(..entry.len).ok_or(BAD)?;
+            input.seek(SeekFrom::Start(entry.offset)).map_err(|_| BAD)?;
+            input.read_exact(bytes).map_err(|_| BAD)?;
+            if crc32fast::hash(bytes) != entry.crc {
+                return Err(BAD.into());
+            }
+            self.info.display = Some(metadata::summary(bytes)?);
+        }
+        Ok(self.info)
+    }
+
     // Only retire containers entirely understood by this writer. Stream the
     // payload rather than allocating a third copy of a large artwork table.
     pub(super) fn confirm_previous(&self, input: &mut impl Read) -> AppResult<()> {
-        if !self.info.backup || self.entries.iter().any(|entry| entry.slot.is_none()) {
+        if self.entries.iter().any(|entry| entry.slot.is_none()) {
             return Err(BAD.into());
         }
-        self.read_into(input, &mut [])
+        self.decode(input, false).map(drop)
     }
 
     pub fn read(self, input: &mut impl Read) -> AppResult<Snapshot> {
+        self.decode(input, true)
+    }
+
+    fn decode(&self, input: &mut impl Read, full: bool) -> AppResult<Snapshot> {
         let mut data = Snapshot {
             icons: self.info.icons,
             custom: self.info.custom,
             panels: self.info.panels,
             ..Snapshot::default()
         };
-        self.read_into(input, &mut buffers(&mut data))?;
+        self.read_into(input, &mut buffers(&mut data), full)?;
+        metadata::validate(&data)?;
         Ok(data)
     }
 
-    // An empty target list verifies a backup without keeping any payload.
-    fn read_into(&self, input: &mut impl Read, targets: &mut [&mut Vec<u8>]) -> AppResult<()> {
+    fn read_into(
+        &self,
+        input: &mut impl Read,
+        targets: &mut [&mut Vec<u8>],
+        full: bool,
+    ) -> AppResult<()> {
         let mut scratch = [0u8; 16 << 10];
         for entry in &self.entries {
             let mut hash = crc32fast::Hasher::new();
-            if let Some(buf) = entry.slot.and_then(|i| targets.get_mut(i)) {
+            let keep = full || matches!(&entry.tag, b"DISP" | b"FREE");
+            if keep && let Some(buf) = entry.slot.and_then(|i| targets.get_mut(i)) {
                 buf.try_reserve_exact(entry.len)
                     .map_err(|_| "存档读取内存不足")?;
                 buf.resize(entry.len, 0);
@@ -292,7 +365,8 @@ mod extension {
             .iter()
             .zip(super::blocks(&data))
             .chain(PARTS.iter().zip(blocks(&extra)));
-        let (mut file, payload) = encode_parts(&data, 1, true, parts)?;
+        let (mut file, payload) =
+            encode_parts(&data, 1, ArchiveKind::Recovery, super::super::now(), parts)?;
         for block in payload {
             file.extend(block);
         }
@@ -325,7 +399,7 @@ mod extension {
             let mut extra = Snapshot::default();
             let mut targets = Vec::from(super::buffers(&mut data));
             targets.extend(buffers(&mut extra));
-            new.read_into(&mut input, &mut targets)?;
+            new.read_into(&mut input, &mut targets, true)?;
             assert_eq!(data.styles, [4]);
             assert_eq!(extra.next, next);
         }
@@ -348,7 +422,7 @@ mod extension {
         );
 
         *file.last_mut().unwrap() ^= 1;
-        let row = HEADER + ENTRY * super::PARTS.len();
+        let row = HEADER + ENTRY * (word(&file[6..]) as usize - 1);
         file[row + 6..row + 8].copy_from_slice(&REQUIRED.to_le_bytes());
         let end = row + ENTRY;
         let crc = crc32fast::hash(&file[..end]);

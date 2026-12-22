@@ -1,7 +1,7 @@
 use super::*;
 use ui_core::{
     Contour,
-    material::{Bevel, Edge, Foreground, Shadow, Texture, Tint, Wash},
+    material::{Backdrop, Bevel, Edge, Foreground, Shadow, Texture, Tint, Wash},
     raster::fade,
 };
 
@@ -32,7 +32,7 @@ fn hardware_matches_cpu_with_clips_and_translucent_layers() {
     let color = |i: usize| 0xff000000 | ((i as u32).wrapping_mul(451939) & 0xffffff);
     let texture = Texture::new(bounds, 111, 72, (0..111 * 72).map(color).collect()).unwrap();
     let clear = 0x01000000;
-    let backdrop = vec![clear; count];
+    let backdrop = Backdrop::Solid(clear);
     let mut expected: Vec<_> = (0..count)
         .map(|i| {
             if i % 3 == 0 {
@@ -119,7 +119,7 @@ fn hardware_matches_cpu_with_clips_and_translucent_layers() {
         Target {
             bounds,
             pixels: &mut expected,
-            backdrop: &backdrop,
+            backdrop,
         }
         .cpu(&mut vec![])
         .draw_surface(draw);
@@ -127,7 +127,7 @@ fn hardware_matches_cpu_with_clips_and_translucent_layers() {
             Target {
                 bounds,
                 pixels: &mut actual,
-                backdrop: &backdrop,
+                backdrop,
             },
             draw,
         )

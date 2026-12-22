@@ -622,12 +622,13 @@ pub(super) fn project(
     first: Offset,
     pointer: Option<Point>,
     collapsed: bool,
-    resize: Option<Rect>,
+    bounds_override: Option<Rect>,
 ) -> PanelFrame {
     let s = panel.style;
     let dpi = m.dpi;
     let dp = |v| px(dpi, v);
-    let r = resize.unwrap_or_else(|| bounds(panel, &panel.placement, m, collapsed, items.len()));
+    let r = bounds_override
+        .unwrap_or_else(|| bounds(panel, &panel.placement, m, collapsed, items.len()));
     let grip = rect(r.left, r.top, w(r), dp(rail(panel, collapsed)).min(h(r)));
     let cell = (s.layout != Layout::Dock).then(|| BoxCell::new(s, dpi));
     let (side, bottom) = cell.as_ref().map_or((dp(8), dp(7)), |c| c.padding);

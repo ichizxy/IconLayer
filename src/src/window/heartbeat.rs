@@ -158,6 +158,11 @@ impl Ports for Surface {
         if due && !self.controller.active() {
             self.perform(Mode::Rescan, || self.rescan(false));
         }
+        // Observe directory changes first, including the first tick after a
+        // resume. PollSources also runs during menus, editors and shutdown.
+        if let Some(daily) = &self.daily_archive {
+            daily.tick(self);
+        }
         Ok(())
     }
 }
@@ -214,7 +219,7 @@ fn private_window_keeps_observing_during_pauses_and_revokes_once() -> AppResult<
         assert!(!app.activity.initialize(&*app)?);
         assert!(!app.state.borrow().was_shown && !app.state.borrow().suspended);
         let layout = app.state.borrow().layout.clone();
-        app.submit_display(layout)?;
+        app.submit_display(Some(layout))?;
         visibility(1)?;
         assert!(app.state.borrow().suspended); // not a frame confirmation
         visibility(0)?;

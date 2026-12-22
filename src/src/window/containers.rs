@@ -44,6 +44,28 @@ impl Session {
         self.store.save(workspace)
     }
 
+    pub(super) fn commit_archive(
+        &mut self,
+        live: &Workspace,
+        next: &Workspace,
+        finish: impl FnOnce() -> Result<(), (String, bool)>,
+    ) -> Result<(), (String, bool)> {
+        // A display switch changes the live board without writing shelf.bin.
+        // Compensate only a real write, using the disk base (on first run
+        // preserve the previous board rather than deleting a new file).
+        let prior = self.store.record();
+        let undo = (!prior.is_some_and(|old| old.same_record(next)))
+            .then(|| prior.unwrap_or(live).clone());
+        if undo.is_some() {
+            self.replace_archive(next).map_err(|e| (e, false))?;
+        }
+        if let Err((error, incomplete)) = finish() {
+            let failed = undo.is_some_and(|old| self.replace_archive(&old).is_err());
+            return Err((error, incomplete || failed));
+        }
+        Ok(())
+    }
+
     pub(super) fn reset_history(&mut self) {
         self.journal = Journal::default();
         self.wheel = None;

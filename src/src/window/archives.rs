@@ -1,6 +1,10 @@
 //! A save point belongs to the running IconLayer session. No Explorer writes,
 //! startup policy changes, or menu and command imports.
+mod daily;
+mod metadata;
 mod store;
+#[cfg(test)]
+mod tests;
 
 use super::*;
 use crate::{
@@ -8,6 +12,7 @@ use crate::{
     settings::{ArchiveInfo, Archives, Preferences as Appearance},
     shelf::codec as shelf,
 };
+pub(super) use daily::Daily;
 use std::path::PathBuf;
 use store::Snapshot;
 
@@ -77,9 +82,16 @@ impl<'a> Host<'a> {
     }
 
     fn capture(&self) -> AppResult<Snapshot> {
+        let layout = self.surface.state.borrow().layout.clone();
+        let bounds = layout.display_bounds();
+        self.capture_on(&layout, &bounds)
+    }
+
+    fn capture_on(&self, layout: &Layout, bounds: &[crate::model::Rect]) -> AppResult<Snapshot> {
         self.check()?;
         let state = self.surface.state.borrow();
         let record = state.desktop.archive_layout()?;
+        let (display, loose) = metadata::capture(&state.desktop, &record, layout, bounds)?;
         let workspace = state.desktop.board.workspace();
         let styles = Appearance {
             size: state.desktop.icon_size(),
@@ -95,6 +107,8 @@ impl<'a> Host<'a> {
             artwork,
             shelf: shelf::encode(workspace)?,
             styles: desktop_settings::codec::encode(&styles)?.into_bytes(),
+            display,
+            loose,
         })
     }
 
@@ -119,9 +133,9 @@ impl<'a> Host<'a> {
             size: style.size,
             ..current
         };
-        let mut desktop = s.desktop.clone();
-        desktop.install_board(workspace, &s.layout.monitors, animate);
-        desktop.restore_archive(&record, next.size)?;
+        let desktop = restore(
+            &s.desktop, &s.layout, &record, next.size, workspace, animate,
+        )?;
         Ok(Staged {
             desktop,
             next,
@@ -150,16 +164,14 @@ impl<'a> Host<'a> {
             .map_err(|e| e.clone())?;
         // Each store checks its own base before replacing it. Undo successful
         // writes only; artwork (including its caches) is the last fallible step.
-        if let Err(error) = session.replace_archive(desktop.board.workspace()) {
-            recovery.discard();
-            return Err(error);
-        }
-        if let Err((error, incomplete)) = app
-            .settings
-            .commit_archive(&next, || images.restore_icons(artwork))
+        if let Err((error, incomplete)) =
+            session.commit_archive(live.board.workspace(), desktop.board.workspace(), || {
+                app.settings
+                    .commit_archive(&next, || images.restore_icons(artwork))
+            })
         {
-            if session.replace_archive(live.board.workspace()).is_err() || incomplete {
-                return Err(format!("{error}；未能完全回退，请使用自动备份"));
+            if incomplete {
+                return Err(format!("{error}；未能完全回退，请使用加载前备份"));
             }
             recovery.discard();
             return Err(error);
@@ -167,6 +179,7 @@ impl<'a> Host<'a> {
         session.reset_history();
         *live = desktop;
         s.set_appearance(&next);
+        s.invalidate_profile();
         drop(s);
         recovery.commit();
         app.files.clear_history();
@@ -177,17 +190,36 @@ impl<'a> Host<'a> {
     }
 }
 
+fn restore(
+    live: &Desktop,
+    layout: &Layout,
+    record: &LayoutRecord,
+    size: Option<crate::model::IconSize>,
+    workspace: crate::shelf::Workspace,
+    animate: bool,
+) -> AppResult<Desktop> {
+    let mut desktop = live.clone();
+    // The old board must not prune the restored focus. A projected board
+    // must avoid the restored loose icons, not their pre-load positions.
+    desktop.board = Default::default();
+    desktop.board.set_design(live.board.design());
+    desktop.restore_archive(record, size)?;
+    desktop.install_board(workspace, &layout.monitors, animate);
+    Ok(desktop)
+}
+
 impl Archives for Host<'_> {
     fn list(&self) -> AppResult<Vec<ArchiveInfo>> {
         store::list(self.root.as_ref().map_err(Clone::clone)?)
     }
 
     fn save(&self) -> AppResult<()> {
-        store::save(
-            self.root.as_ref().map_err(Clone::clone)?,
-            &self.capture()?,
-            false,
-        )
+        store::save(self.root.as_ref().map_err(Clone::clone)?, &self.capture()?)
+    }
+
+    fn delete(&self, id: &str) -> AppResult<()> {
+        self.check()?;
+        store::delete(self.root.as_ref().map_err(Clone::clone)?, id)
     }
 
     fn load(&self, id: &str) -> AppResult<()> {

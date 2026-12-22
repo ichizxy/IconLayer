@@ -360,6 +360,7 @@ fn archive_native_surface_roundtrip_and_conflict() -> AppResult<()> {
         host.save()?;
         let entry = host.list()?.remove(0);
         assert_eq!((entry.icons, entry.custom, entry.panels), (3, 1, 2));
+        assert_eq!(entry.display.as_ref().unwrap().loose, 1);
         invoke(&app, Step::Restore)?;
         let artwork_path = root.join("IconLayer/icons.bin");
         let empty_artwork = fs::read(&artwork_path).unwrap();
@@ -389,15 +390,43 @@ fn archive_native_surface_roundtrip_and_conflict() -> AppResult<()> {
         assert_eq!(app.settings.current().icons, style.icons);
         app.state.borrow_mut().desktop.select_item(0);
         assert_eq!(capture(&app, &root, "restored")?, expected);
-        let backup = host.list()?.into_iter().find(|e| e.backup).unwrap();
+        let backup = host
+            .list()?
+            .into_iter()
+            .find(|e| e.kind == crate::settings::ArchiveKind::Recovery)
+            .unwrap();
         assert_eq!((backup.custom, backup.panels), (0, 0));
+        assert_eq!(backup.display.as_ref().unwrap().loose, 3);
+        // Switching displays can change the live order A without touching
+        // shelf.bin B. Failure after loading B (no write) or C (real write)
+        // must preserve both A and B, as well as the existing recovery ID.
+        let disk = Store::isolated(&root)?.record().unwrap().clone();
+        let mut switched = disk.clone();
+        {
+            let mut s = app.state.borrow_mut();
+            let tab = s.desktop.board.owner(1).unwrap();
+            switched.move_items(s.desktop.layout_items(), &[1, 2], Some(tab), 0)?;
+            assert!(!switched.same_record(&disk));
+            s.desktop.set_workspace(switched.clone());
+        }
         // A concurrent artwork update fails *after* shelf and settings writes.
         // Both the live state and the persisted preferences must roll back.
         fs::write(&artwork_path, &empty_artwork).unwrap();
-        assert!(Host::fixture(&app, &root).load(&backup.id).is_err());
-        assert_eq!(host.list()?.len(), 2);
-        assert_eq!(host.list()?[0].id, backup.id);
-        assert_eq!(Store::isolated(&root)?.record(), Some(&workspace));
+        for id in [&entry.id, &backup.id] {
+            assert!(Host::fixture(&app, &root).load(id).is_err());
+            assert_eq!(host.list()?.len(), 2);
+            assert_eq!(host.list()?[0].id, backup.id);
+            assert!(Store::isolated(&root)?.record().unwrap().same_record(&disk));
+            assert!(
+                app.state
+                    .borrow()
+                    .desktop
+                    .board
+                    .workspace()
+                    .same_record(&switched)
+            );
+        }
+        app.state.borrow_mut().desktop.set_workspace(disk);
         assert_eq!(app.settings.current().icons, style.icons);
         let stored = Session::fixture(root.clone()).current();
         assert_eq!(stored.icons, style.icons);

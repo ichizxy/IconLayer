@@ -23,10 +23,11 @@ use crate::{
     shell::Images,
     text,
 };
+use backdrop::Base;
 #[cfg(test)]
 pub(crate) use backend::GPU_PATCHES;
 use backend::SurfaceDriver;
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 use ui_core::budget::DESKTOP;
 use ui_core::damage::{Band, Damage, Sparse};
 use ui_core::material::Backend;
@@ -76,16 +77,43 @@ fn system_color(id: SYS_COLOR_INDEX) -> u32 {
     0xff000000 | (unsafe { GetSysColor(id) }.swap_bytes() >> 8)
 }
 
-type Label = (
-    bool,
-    u32,
-    i32,
-    i32,
-    Vec<String>,
-    bool,
-    Option<u32>,
-    Option<labels::Plate>,
-);
+// Borrow the frame's strings on a cache hit. Only admitted masks and
+// measurements need their own copy, independent of the scene lifetime.
+#[derive(Hash, Eq, PartialEq)]
+struct TextKey<'a, T: ?Sized + ToOwned, S> {
+    text: Cow<'a, T>,
+    style: S,
+}
+
+impl<'a, T: ?Sized + ToOwned + 'static, S> TextKey<'a, T, S> {
+    fn new(text: &'a T, style: S) -> Self {
+        Self {
+            text: Cow::Borrowed(text),
+            style,
+        }
+    }
+
+    fn into_owned(self) -> TextKey<'static, T, S> {
+        TextKey {
+            text: Cow::Owned(self.text.into_owned()),
+            style: self.style,
+        }
+    }
+}
+
+type Label = TextKey<
+    'static,
+    [String],
+    (
+        bool,
+        u32,
+        i32,
+        i32,
+        bool,
+        Option<u32>,
+        Option<labels::Plate>,
+    ),
+>;
 
 /// All cached images share one font choice. Switching families invalidates
 /// the entire bank even when glyph runs, point size and line height match.
@@ -169,8 +197,7 @@ pub struct Canvas {
     pub dib: Dib,
     pub(crate) cut: Vec<usize>,
     pub(crate) editing: Option<usize>,
-    backdrop: Vec<u32>,
-    preview: Option<backdrop::Preview>,
+    backdrop: Base,
     wallpaper: Option<Arc<Wallpaper>>,
     desktop_theme: Option<HashMap<u32, selection::Theme>>,
     labels: Labels,
@@ -587,18 +614,20 @@ impl Canvas {
         let (w, h) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
         let dib = Dib::new(w, h)?;
         let backdrop = match background {
-            Background::Preview => wallpaper(w, h),
+            Background::Preview => Base::Preview {
+                pixels: wallpaper(w, h),
+                state: Box::default(),
+            },
             // Non-zero alpha makes empty pixels take mouse input without
             // replacing Explorer's wallpaper.
-            Background::Transparent => vec![0x01000000; (w * h) as usize],
-            Background::Solid(color) => vec![color; (w * h) as usize],
+            Background::Transparent => Base::Solid(0x01000000),
+            Background::Solid(color) => Base::Solid(color),
         };
         Ok(Self {
             dib,
             bounds,
             backdrop,
             wallpaper: None,
-            preview: matches!(background, Background::Preview).then(backdrop::Preview::default),
             desktop_theme: matches!(background, Background::Transparent).then(HashMap::new),
             cut: Vec::new(),
             editing: None,
@@ -620,8 +649,8 @@ impl Canvas {
     pub(crate) fn set_surface_backend(&mut self, backend: Option<Box<dyn Backend>>) {
         self.surfaces = SurfaceDriver::new(backend);
         self.previous = None;
-        if let Some(preview) = &mut self.preview {
-            preview.discard_exposures();
+        if let Base::Preview { state, .. } = &mut self.backdrop {
+            state.discard_exposures();
         }
     }
 
@@ -629,8 +658,8 @@ impl Canvas {
     /// progress; no wallpaper polling, timers or reads from the window.
     pub(crate) fn set_preview_light(&mut self, daylight: u8) {
         if self.contrast.is_none()
-            && let Some(preview) = &mut self.preview
-            && preview.set_light(&mut self.backdrop, self.dib.w, self.dib.h, daylight)
+            && let Base::Preview { pixels, state } = &mut self.backdrop
+            && state.set_light(pixels, self.dib.w, self.dib.h, daylight)
         {
             self.previous = None;
         }
@@ -732,7 +761,8 @@ impl Canvas {
     fn paint(&mut self, scene: &Scene, images: &Images, clip: Rect) -> AppResult<()> {
         self.mark_dirty(clip);
         self.labels.select(&scene.font);
-        Paint::new(self.bounds, clip, self.dib.pixels()).restore(clip, &self.backdrop);
+        self.backdrop
+            .restore(&mut Paint::new(self.bounds, clip, self.dib.pixels()), clip);
         let frames = &scene.frames[..scene.panels.start];
         let split = if scene.panels.is_empty() {
             frames.len()
@@ -812,7 +842,7 @@ impl Canvas {
             if pass == Pass::Image || f.layer == Layer::Unfolded && !f.ghost {
                 // Rebuild this region over the original background, even
                 // through the transparent corners of an imported image.
-                out.restore(r, &self.backdrop);
+                self.backdrop.restore(&mut out, r);
             }
             let ink = self
                 .contrast
@@ -880,15 +910,9 @@ impl Canvas {
                 let width = f.label.right - f.label.left + 4;
                 let plate =
                     labels::Plate::for_style(scene.label_style, f.dpi, f.label.left - r.left);
-                let key = (
-                    scene.native,
-                    f.dpi,
-                    f.line_px,
-                    width,
-                    f.lines.clone(),
-                    f.clipped,
-                    ink,
-                    plate,
+                let key = TextKey::new(
+                    f.lines.as_slice(),
+                    (scene.native, f.dpi, f.line_px, width, f.clipped, ink, plate),
                 );
                 let temporary;
                 let label = if let Some(mask) = self.labels.masks.get(&key) {
@@ -915,7 +939,7 @@ impl Canvas {
                             self.labels.masks.clear();
                         }
                         self.labels.bytes = slot.bytes;
-                        self.labels.masks.entry(key).or_insert(mask)
+                        self.labels.masks.entry(key.into_owned()).or_insert(mask)
                     } else {
                         temporary = mask;
                         &temporary

@@ -168,6 +168,7 @@ impl Surface {
     }
 
     fn edit_shelf(&self, mut ctx: Context, panel: PanelId, at: POINT) -> AppResult<()> {
+        self.state.borrow_mut().remember_profile();
         let original = self.state.borrow().desktop.clone();
         let before = original.board.workspace();
         let prefs = self.settings.current();
@@ -233,6 +234,7 @@ impl Surface {
                 // A display change may have reflowed the Desktop in the
                 // nested pump. Roll back the preview, not the new monitors.
                 s.desktop.set_workspace(before.clone());
+                s.restore_profile();
             }
         }
         self.redraw();

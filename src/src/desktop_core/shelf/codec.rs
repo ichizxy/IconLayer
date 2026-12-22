@@ -1,16 +1,20 @@
 //! One bounded snapshot. The binary fields are little-endian, with opaque
 //! object keys (not paths) and UTF-8 titles. The CRC includes magic/version.
+use super::placement::{Anchor, Area};
 use super::*;
 use std::collections::HashSet;
 
 const V1: &[u8] = b"IconLayer shelf 1\n";
 const V2: &[u8] = b"IconLayer shelf 2\n";
-const MAGIC: &[u8] = b"IconLayer shelf 3\n";
+const V3: &[u8] = b"IconLayer shelf 3\n";
+const MAGIC: &[u8] = b"IconLayer shelf 4\n";
 // Extend the old label byte without reducing the snapshot capacity.
 const INLINE: u8 = 1;
 const HOVER: u8 = 2;
 const FIT: u8 = 4;
 const TUNING: u8 = 8;
+const AREA: u8 = 16;
+const OVERRIDE: u8 = 32;
 pub const INVALID: &str = "收纳配置损坏或版本不兼容，未覆盖原文件";
 pub const LIMIT: usize = 16 << 20;
 const MAX_KEYS: usize = 100_000;
@@ -38,7 +42,7 @@ fn validate(ws: &Workspace) -> AppResult<()> {
             || !p.placement.valid()
             || !p.style.valid()
             || !p.tabs.iter().any(|t| t.id == p.active)
-            || p.alternate.as_ref().is_some_and(|(pos, style)| {
+            || p.alternate.as_ref().is_some_and(|(pos, style, _)| {
                 !pos.valid()
                     || !style.valid()
                     || (p.style.layout == Layout::Dock) == (style.layout == Layout::Dock)
@@ -93,7 +97,17 @@ fn keys<'a>(
     Ok(())
 }
 
-fn presentation(out: &mut Vec<u8>, p: &Placement, s: Style) -> AppResult<()> {
+fn presentation(
+    out: &mut Vec<u8>,
+    p: &Placement,
+    s: Style,
+    basis: Option<Area>,
+    ws: &Workspace,
+) -> AppResult<()> {
+    let area = basis.or_else(|| ws.display.initial.get(&p.screen).copied());
+    if area.is_some() {
+        out[..MAGIC.len()].copy_from_slice(MAGIC);
+    }
     field(out, p.screen.as_bytes())?;
     for i in [p.x, p.y, p.width, p.height] {
         out.extend(i.to_le_bytes());
@@ -108,11 +122,21 @@ fn presentation(out: &mut Vec<u8>, p: &Placement, s: Style) -> AppResult<()> {
         (s.labels as u8 * INLINE)
             | (s.hover_labels as u8 * HOVER)
             | (s.fit_content as u8 * FIT)
-            | (custom as u8 * TUNING),
+            | (custom as u8 * TUNING)
+            | (area.is_some() as u8 * AREA)
+            | (basis.is_some() as u8 * OVERRIDE),
         s.auto_collapse as u8,
     ]);
     out.extend(s.tint.to_le_bytes());
     out.extend(s.accent.to_le_bytes());
+    if let Some(area) = area {
+        if !area.valid() {
+            return Err(INVALID.into());
+        }
+        out.extend(area.width.to_le_bytes());
+        out.extend(area.height.to_le_bytes());
+        out.extend(area.dpi.to_le_bytes());
+    }
     for i in [
         s.transparency,
         s.header_height,
@@ -125,7 +149,13 @@ fn presentation(out: &mut Vec<u8>, p: &Placement, s: Style) -> AppResult<()> {
         s.duration_ms,
         s.delay_ms,
     ] {
-        out.extend(i.to_le_bytes());
+        // All ten validated fields fit in u16. This buys the reference
+        // without crowding out a single member of a full legacy file.
+        if area.is_some() {
+            out.extend(u16::try_from(i).map_err(|_| INVALID)?.to_le_bytes());
+        } else {
+            out.extend(i.to_le_bytes());
+        }
     }
     if custom {
         for i in tuning(s) {
@@ -137,7 +167,7 @@ fn presentation(out: &mut Vec<u8>, p: &Placement, s: Style) -> AppResult<()> {
 
 pub fn encode(ws: &Workspace) -> AppResult<Vec<u8>> {
     validate(ws)?;
-    let mut out = MAGIC.to_vec();
+    let mut out = V3.to_vec();
     out.extend(ws.last_id.to_le_bytes());
     out.extend((ws.panels.len() as u32).to_le_bytes());
     for p in &ws.panels {
@@ -148,9 +178,9 @@ pub fn encode(ws: &Workspace) -> AppResult<Vec<u8>> {
             p.collapsed as u8,
             p.alternate.is_some() as u8,
         ]);
-        presentation(&mut out, &p.placement, p.style)?;
-        if let Some((pos, style)) = &p.alternate {
-            presentation(&mut out, pos, *style)?;
+        presentation(&mut out, &p.placement, p.style, p.anchor.basis, ws)?;
+        if let Some((pos, style, anchor)) = &p.alternate {
+            presentation(&mut out, pos, *style, anchor.basis, ws)?;
         }
         out.extend((p.tabs.len() as u32).to_le_bytes());
         for t in &p.tabs {
@@ -218,7 +248,11 @@ impl Reader<'_> {
         Ok(result)
     }
 
-    fn presentation(&mut self, allowed: u8) -> AppResult<(Placement, Style)> {
+    fn presentation(
+        &mut self,
+        allowed: u8,
+        ws: &mut Workspace,
+    ) -> AppResult<(Placement, Style, Anchor)> {
         let p = Placement {
             screen: self.text()?,
             x: self.i32()?,
@@ -233,9 +267,40 @@ impl Reader<'_> {
             self.one_of(&[Header::Classic, Header::Pill, Header::Minimal, Header::None])?;
         let dark = self.flag()?;
         let [flags] = self.bytes()?;
-        if flags & !allowed != 0 {
+        if flags & !allowed != 0 || flags & OVERRIDE != 0 && flags & AREA == 0 {
             return Err(INVALID.into());
         }
+        let auto_collapse = self.flag()?;
+        let tint = u32::from_le_bytes(self.bytes()?);
+        let accent = u32::from_le_bytes(self.bytes()?);
+        let mut basis = None;
+        if flags & AREA != 0 {
+            let area = Area {
+                width: self.i32()?,
+                height: self.i32()?,
+                dpi: u32::from_le_bytes(self.bytes()?),
+            };
+            if !area.valid() {
+                return Err(INVALID.into());
+            }
+            if flags & OVERRIDE != 0 {
+                basis = Some(area);
+            } else if ws
+                .display
+                .initial
+                .insert(p.screen.clone(), area)
+                .is_some_and(|old| old != area)
+            {
+                return Err(INVALID.into());
+            }
+        }
+        let mut number = || {
+            if flags & AREA != 0 {
+                Ok(i32::from(u16::from_le_bytes(self.bytes()?)))
+            } else {
+                self.i32()
+            }
+        };
         let mut s = Style {
             layout,
             edge,
@@ -245,19 +310,19 @@ impl Reader<'_> {
             labels: flags & INLINE != 0,
             hover_labels: flags & HOVER != 0,
             fit_content: flags & FIT != 0,
-            auto_collapse: self.flag()?,
-            tint: u32::from_le_bytes(self.bytes()?),
-            accent: u32::from_le_bytes(self.bytes()?),
-            transparency: self.i32()?,
-            header_height: self.i32()?,
-            icon_size: self.i32()?,
-            font_size: self.i32()?,
-            gap: self.i32()?,
-            radius: self.i32()?,
-            border: self.i32()?,
-            zoom: self.i32()?,
-            duration_ms: self.i32()?,
-            delay_ms: self.i32()?,
+            auto_collapse,
+            tint,
+            accent,
+            transparency: number()?,
+            header_height: number()?,
+            icon_size: number()?,
+            font_size: number()?,
+            gap: number()?,
+            radius: number()?,
+            border: number()?,
+            zoom: number()?,
+            duration_ms: number()?,
+            delay_ms: number()?,
             ..Style::new(layout)
         };
         if flags & TUNING != 0 {
@@ -268,7 +333,14 @@ impl Reader<'_> {
             s.edge_speed = self.i32()?;
             s.hover_ms = self.i32()?;
         }
-        Ok((p, s))
+        Ok((
+            p,
+            s,
+            Anchor {
+                basis,
+                ..Anchor::default()
+            },
+        ))
     }
 }
 
@@ -278,6 +350,11 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
         return Err(INVALID.into());
     }
     let (mut r, allowed) = if let Some(data) = body.strip_prefix(MAGIC) {
+        (
+            Reader(data),
+            INLINE | HOVER | FIT | TUNING | AREA | OVERRIDE,
+        )
+    } else if let Some(data) = body.strip_prefix(V3) {
         (Reader(data), INLINE | HOVER | FIT | TUNING)
     } else if let Some(data) = body.strip_prefix(V2) {
         (Reader(data), INLINE | HOVER | FIT)
@@ -295,8 +372,10 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
         let locked = r.flag()?;
         let collapsed = r.flag()?;
         let has_alternate = r.flag()?;
-        let (placement, style) = r.presentation(allowed)?;
-        let alternate = has_alternate.then(|| r.presentation(allowed)).transpose()?;
+        let (placement, style, anchor) = r.presentation(allowed, &mut ws)?;
+        let alternate = has_alternate
+            .then(|| r.presentation(allowed, &mut ws))
+            .transpose()?;
         let mut tabs = Vec::new();
         for _ in 0..r.count(&mut tabs_left)? {
             tabs.push(Tab {
@@ -311,6 +390,7 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
             locked,
             collapsed,
             placement,
+            anchor,
             style,
             alternate,
             tabs,
@@ -321,9 +401,73 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
             return Err(INVALID.into());
         }
     }
-    if !r.0.is_empty() {
+    if !r.0.is_empty()
+        || allowed & AREA != 0
+            && !ws.panels.iter().any(|p| {
+                ws.basis(p).is_some()
+                    || p.alternate.as_ref().is_some_and(|(pos, _, a)| {
+                        a.basis.is_some() || ws.display.initial.contains_key(&pos.screen)
+                    })
+            })
+    {
         return Err(INVALID.into());
     }
     validate(&ws)?;
+    Ok(ws)
+}
+
+// Only displays.bin carries a temporary projection. Keep the ordinary
+// shelf and manual-archive codecs unchanged so the preferred DIP placement
+// is still their sole source of truth. The profile CRC covers this prefix.
+pub fn encode_display(ws: &Workspace) -> AppResult<Vec<u8>> {
+    let body = encode(ws)?;
+    let mut out = vec![0];
+    for (i, panel) in ws.panels.iter().enumerate() {
+        if let Some((preferred, visible)) = panel.anchor.adjustment {
+            out[0] += 1;
+            out.push(i as u8);
+            for r in [preferred, visible] {
+                for v in [r.left, r.top, r.right, r.bottom] {
+                    out.extend(v.to_le_bytes());
+                }
+            }
+        }
+    }
+    out.extend(body);
+    Ok(out)
+}
+
+pub fn decode_display(bytes: &[u8]) -> AppResult<Workspace> {
+    use crate::model::Rect;
+    let mut r = Reader(bytes);
+    let mut adjustments = Vec::new();
+    for _ in 0..r.bytes::<1>()?[0] {
+        let index = r.bytes::<1>()?[0] as usize;
+        let mut rect = || -> AppResult<Rect> {
+            Ok(Rect {
+                left: r.i32()?,
+                top: r.i32()?,
+                right: r.i32()?,
+                bottom: r.i32()?,
+            })
+        };
+        let preferred = rect()?;
+        let visible = rect()?;
+        let extent = |r: Rect| (r.right.checked_sub(r.left), r.bottom.checked_sub(r.top));
+        if preferred.left >= preferred.right
+            || preferred.top >= preferred.bottom
+            || extent(preferred) != extent(visible)
+        {
+            return Err(INVALID.into());
+        }
+        adjustments.push((index, (preferred, visible)));
+    }
+    let mut ws = decode(r.0)?;
+    for (index, value) in adjustments {
+        let panel = ws.panels.get_mut(index).ok_or(INVALID)?;
+        if panel.anchor.adjustment.replace(value).is_some() {
+            return Err(INVALID.into());
+        }
+    }
     Ok(ws)
 }

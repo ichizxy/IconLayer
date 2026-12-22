@@ -147,7 +147,7 @@ impl Policy {
             .queued
             .is_some_and(|(at, _)| elapsed(at) >= self.limits.coalesce)
             || elapsed(self.last_scan) >= interval;
-        due && (!healthy || refresh || readers.retiring < self.limits.max_readers)
+        due && (refresh || readers.retiring < self.limits.max_readers)
     }
 
     pub fn plan(
@@ -202,7 +202,9 @@ impl Policy {
         healthy: bool,
         unchanged: bool,
     ) -> bool {
-        if !healthy || ticket.stale(current) || current.blocked {
+        // A retry is a full read precisely because the old listing or its
+        // watcher is unhealthy. Only its installation can restore coverage.
+        if (!healthy && ticket.kind != Kind::Retry) || ticket.stale(current) || current.blocked {
             self.schedule(current.now, Hint::Changed);
             return false;
         }

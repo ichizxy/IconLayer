@@ -1,5 +1,5 @@
 use super::*;
-use crate::session::heartbeat::{Scope::Interactive, Service::*};
+use crate::session::heartbeat::{Scope::Interactive, Service, Service::*};
 use core::time::Duration;
 
 struct Fixture<'a> {
@@ -109,6 +109,39 @@ fn failed_or_interrupted_start_rolls_back_once_and_never_restarts() {
     };
     assert_eq!(gate.initialize(&host), Ok(false));
     host.assert_stopped();
+}
+
+#[test]
+fn waiting_for_a_display_frame_keeps_observing_without_committing_stale_work() {
+    let gate = Activity::uninitialized();
+    let host = Fixture::new(&gate);
+    assert!(gate.initialize(&host).unwrap());
+    gate.clipboard_changed();
+    let tick = |millis, expected: &[Service]| {
+        let mut pending = expected.iter().copied();
+        gate.heartbeat::<()>(Interactive, Duration::from_millis(millis), |service| {
+            assert_eq!(pending.next(), Some(service));
+            if service == Observe {
+                match millis {
+                    250 => gate.pause(&host, Pause::Display),
+                    750 => gate.resume(&host, Pause::Display),
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(pending.next(), None);
+    };
+    tick(250, &[Observe]);
+    tick(310, &[]);
+    tick(500, &[Observe]);
+    assert!(gate.display_pending() && host.paused.get());
+    tick(
+        750,
+        &[Observe, RetryFrames, FinishPending, Clipboard, PollSources],
+    );
+    assert!(!gate.display_pending() && !host.paused.get());
 }
 
 #[test]

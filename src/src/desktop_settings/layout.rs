@@ -425,8 +425,11 @@ impl Layout {
             APPEAR..=ARCHIVES => self.nav(id),
             HISTORY => rect(m, self.tabs() + 10, end, self.footer() - 64),
             STATUS => rect(m, self.footer() - 56, end, self.footer() - 4),
-            // Keep confirmation away from Load so a double click cannot restore.
-            CREATE_ARCHIVE | CONFIRM_LOAD => self.at(ICONS),
+            // Neither action shares a hit target with its confirmation.
+            CREATE_ARCHIVE | CONFIRM_LOAD | CONFIRM_DELETE => {
+                rect(m, mid - 17, (m + 112).min(end - 272), mid + 17)
+            }
+            DELETE_ARCHIVE => rect(end - 262, mid - 17, end - 208, mid + 17),
             LOAD_ARCHIVE => self.at(SAVE),
             FIRST_THEME..=LAST_THEME
             | RENDERER_TITLE..=CUSTOM_MENU

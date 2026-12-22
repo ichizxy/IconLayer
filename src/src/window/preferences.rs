@@ -1,4 +1,4 @@
-//! Only preview modes have a persistent layout. Explorer owns the desktop.
+//! Preview layout stores are separate from the live layer's display profiles.
 //! Every acceptance window is stateless unless it owns a fresh fixture.
 use super::*;
 use crate::model::{IconSize, LayoutAction, LayoutItem, LayoutRecord, LayoutStore, ObjectKey};
@@ -103,8 +103,7 @@ impl Window {
         theme: menu::Mode,
         root: impl FnOnce() -> AppResult<PathBuf>,
     ) -> HostResult<Self> {
-        // Never open, restore or overwrite a previous desktop layout, even
-        // when a preview has a valid store or a writer is still running.
+        // The live layer must never open a preview store.
         let Some(name) = preview_scope(mode) else {
             let source = Source::new(&items, true)?;
             return Self::create(
@@ -255,6 +254,9 @@ impl Surface {
     pub(crate) fn save_layout(&self) -> AppResult<u64> {
         let mut session = self.preferences.borrow_mut();
         let Some(prefs) = session.as_mut() else {
+            if !self.controller.active() && !self.activity.display_pending() {
+                self.state.borrow_mut().save_profile();
+            }
             return Ok(0);
         };
         let (state, record) = {

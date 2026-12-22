@@ -819,7 +819,8 @@ impl Board {
             {
                 press.preview(p, panel, monitor, items, first)
             } else {
-                geometry::project(panel, monitor, items, first, pointer, collapsed, None)
+                let bounds = self.projected.get(&id).map(|p| p.bounds(collapsed));
+                geometry::project(panel, monitor, items, first, pointer, collapsed, bounds)
             };
             target.design = self.design();
             target.paint.scrolling = scrolling;

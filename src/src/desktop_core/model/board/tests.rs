@@ -4,6 +4,7 @@ use geometry::{center, rect, w};
 
 mod designs;
 mod liquid;
+mod projection;
 mod transitions;
 mod tuning;
 

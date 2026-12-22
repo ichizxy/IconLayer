@@ -1,18 +1,41 @@
 //! Commands queue work for the modal pump. No host reference escapes into HWND state.
-use super::super::{ArchiveInfo, Archives};
+use super::super::{ArchiveDisplay, ArchiveInfo, ArchiveKind, Archives, DAILY_SLOTS};
 use super::*;
 use windows::Win32::System::SystemServices::SS_NOPREFIX;
+
+pub(super) const ROW_HEIGHT: i32 = 72;
 
 enum Request {
     List,
     Save,
+    Confirmed(Action),
+}
+
+// Bind the prompt to an archive ID, not a possibly stale list position.
+enum Action {
     Load(String),
+    Delete { id: String, index: usize },
+}
+
+impl Action {
+    fn button(&self) -> i32 {
+        match self {
+            Self::Load(_) => CONFIRM_LOAD,
+            Self::Delete { .. } => CONFIRM_DELETE,
+        }
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::Load(id) | Self::Delete { id, .. } => id,
+        }
+    }
 }
 
 pub(super) struct Page {
     original: Preferences,
     rows: RefCell<Vec<ArchiveInfo>>,
-    confirm: Cell<bool>,
+    confirm: RefCell<Option<Action>>,
     request: Cell<Option<Request>>,
 }
 
@@ -21,14 +44,58 @@ impl Page {
         Self {
             original: current.clone(),
             rows: Default::default(),
-            confirm: Cell::new(false),
+            confirm: RefCell::new(None),
             request: Cell::new(None),
         }
+    }
+
+    fn summary(&self) -> String {
+        let rows = self.rows.borrow();
+        if rows.is_empty() {
+            return "暂无桌面存档".into();
+        }
+        let daily = rows.iter().filter(|r| r.kind == ArchiveKind::Daily).count();
+        format!("每日自动存档  {daily}/{DAILY_SLOTS}")
+    }
+}
+
+impl ArchiveKind {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "手动存档",
+            Self::Daily => "每日自动存档",
+            Self::Recovery => "加载前备份",
+        }
+    }
+}
+
+impl ArchiveDisplay {
+    pub(super) fn description(&self, limit: usize) -> String {
+        let mut text = self
+            .screens
+            .iter()
+            .take(limit)
+            .map(|screen| {
+                let percent = (screen.dpi * 100 + 48) / 96;
+                format!("{}×{}  {percent}%", screen.width, screen.height)
+            })
+            .collect::<Vec<_>>()
+            .join("    ·    ");
+        if self.screens.len() > limit {
+            text.push_str(&format!("    +{} 屏", self.screens.len() - limit));
+        }
+        text
     }
 }
 
 impl ArchiveInfo {
     pub(super) fn details(&self) -> String {
+        if let Some(display) = &self.display {
+            return format!(
+                "散落图标 {}   收纳盒 {}   自定义 {}   可定位 {}",
+                display.loose, self.panels, self.custom, self.icons
+            );
+        }
         format!(
             "图标 {}     自定义 {}     收纳盒 {}",
             self.icons, self.custom, self.panels
@@ -48,7 +115,7 @@ impl Dialog {
     pub(super) fn control_ids(&self) -> impl Iterator<Item = i32> {
         controls()
             .chain(self.archives.is_some().then_some(ARCHIVES))
-            .chain((HISTORY..=CONFIRM_LOAD).filter(|_| self.archives.is_some()))
+            .chain((HISTORY..=CONFIRM_DELETE).filter(|_| self.archives.is_some()))
     }
 
     pub(super) fn create_archives(&self) -> AppResult<()> {
@@ -64,7 +131,13 @@ impl Dialog {
                 ),
         )?;
         self.add(WC_STATIC, STATUS, WINDOW_STYLE(SS_NOPREFIX.0))?;
-        for id in [CREATE_ARCHIVE, LOAD_ARCHIVE, CONFIRM_LOAD] {
+        for id in [
+            CREATE_ARCHIVE,
+            DELETE_ARCHIVE,
+            LOAD_ARCHIVE,
+            CONFIRM_LOAD,
+            CONFIRM_DELETE,
+        ] {
             self.add(WC_BUTTON, id, WS_TABSTOP | WS_GROUP)?;
         }
         Ok(())
@@ -79,8 +152,12 @@ impl Dialog {
         }
         match id {
             SAVE => false,
-            CONFIRM_LOAD => p.confirm.get(),
-            CREATE_ARCHIVE | LOAD_ARCHIVE => !p.confirm.get(),
+            CONFIRM_LOAD | CONFIRM_DELETE => p
+                .confirm
+                .borrow()
+                .as_ref()
+                .is_some_and(|a| a.button() == id),
+            CREATE_ARCHIVE | LOAD_ARCHIVE | DELETE_ARCHIVE => p.confirm.borrow().is_none(),
             _ => true,
         }
     }
@@ -98,7 +175,7 @@ impl Dialog {
         let Some(p) = &self.archives else {
             return Ok(());
         };
-        p.confirm.set(false);
+        p.confirm.take();
         if page != ARCHIVES {
             return Ok(());
         }
@@ -108,14 +185,15 @@ impl Dialog {
         self.queue(p, Request::List)
     }
 
-    fn confirming(&self, p: &Page, yes: bool, message: &str) -> AppResult<()> {
-        p.confirm.set(yes);
-        for id in CREATE_ARCHIVE..=CONFIRM_LOAD {
+    fn confirming(&self, p: &Page, action: Option<Action>, message: &str) -> AppResult<()> {
+        let focus = if action.is_some() { CANCEL } else { HISTORY };
+        p.confirm.replace(action);
+        for id in CREATE_ARCHIVE..=CONFIRM_DELETE {
             self.show_control(id);
         }
         self.status(message)?;
         unsafe {
-            let _ = SetFocus(Some(child(self.hwnd, if yes { CANCEL } else { HISTORY })));
+            let _ = SetFocus(Some(child(self.hwnd, focus)));
         }
         Ok(())
     }
@@ -128,30 +206,40 @@ impl Dialog {
             return Ok(false);
         }
         let list = child(self.hwnd, HISTORY);
-        let selected = || {
-            p.rows
-                .borrow()
-                .get(send(list, LB_GETCURSEL, 0, 0) as usize)
-                .cloned()
-        };
+        let index = send(list, LB_GETCURSEL, 0, 0) as usize;
+        let pending = p.confirm.borrow().as_ref().map(Action::button);
         match (id, code) {
             (SAVE, BN_CLICKED) => {}
-            (CANCEL, BN_CLICKED) if p.confirm.get() => self.confirming(p, false, "")?,
-            (HISTORY, LBN_SELCHANGE) => self.confirming(p, false, "")?,
-            (CREATE_ARCHIVE, BN_CLICKED) if !p.confirm.get() => self.queue(p, Request::Save)?,
-            (LOAD_ARCHIVE, BN_CLICKED) if !p.confirm.get() => {
-                if let Some(row) = selected() {
-                    self.confirming(
-                        p,
-                        true,
-                        &format!("加载 {}？\r\n当前桌面布局将被替换。", row.created),
-                    )?;
+            (CANCEL, BN_CLICKED) if pending.is_some() => self.confirming(p, None, &p.summary())?,
+            (HISTORY, LBN_SELCHANGE) => self.confirming(p, None, &p.summary())?,
+            (CREATE_ARCHIVE, BN_CLICKED) if pending.is_none() => self.queue(p, Request::Save)?,
+            (LOAD_ARCHIVE | DELETE_ARCHIVE, BN_CLICKED) if pending.is_none() => {
+                let row = p.rows.borrow().get(index).cloned();
+                if let Some(row) = row {
+                    let target = format!("{} 的{}", row.created, row.kind.label());
+                    let (action, message) = if id == DELETE_ARCHIVE {
+                        (
+                            Action::Delete { id: row.id, index },
+                            format!("删除 {target}？\r\n删除后无法恢复。"),
+                        )
+                    } else {
+                        (
+                            Action::Load(row.id),
+                            format!("加载 {target}？\r\n当前桌面布局将被替换。"),
+                        )
+                    };
+                    self.confirming(p, Some(action), &message)?;
                 }
             }
-            (CONFIRM_LOAD, BN_CLICKED) if p.confirm.get() => {
-                if let Some(row) = selected() {
-                    self.confirming(p, false, "")?;
-                    self.queue(p, Request::Load(row.id))?;
+            (CONFIRM_LOAD | CONFIRM_DELETE, BN_CLICKED) if pending == Some(id) => {
+                let action = p.confirm.take().unwrap();
+                self.confirming(p, None, &p.summary())?;
+                if p.rows
+                    .borrow()
+                    .get(index)
+                    .is_some_and(|r| r.id == action.id())
+                {
+                    self.queue(p, Request::Confirmed(action))?;
                 }
             }
             _ => return Ok(false),
@@ -169,9 +257,8 @@ impl Dialog {
         if self.page.get() != ARCHIVES || *self.draft.borrow() != p.original {
             return Ok(());
         }
-        let mut message = "";
-        match request {
-            Request::Load(id) => {
+        let (message, index) = match request {
+            Request::Confirmed(Action::Load(id)) => {
                 return match host.load(&id) {
                     Ok(()) => {
                         self.finish(false);
@@ -180,43 +267,61 @@ impl Dialog {
                     Err(e) => self.status(&format!("加载失败：{e}")),
                 };
             }
+            Request::Confirmed(Action::Delete { id, index }) => match host.delete(&id) {
+                Ok(()) => ("已删除存档", index),
+                Err(e) => return self.status(&format!("删除失败：{e}")),
+            },
             Request::Save => match host.save() {
-                Ok(()) => message = "存档已保存",
+                Ok(()) => ("存档已保存", 0),
                 Err(e) => return self.status(&format!("保存失败：{e}")),
             },
-            Request::List => {}
-        }
+            Request::List => ("", 0),
+        };
         let list = child(self.hwnd, HISTORY);
         send(list, LB_RESETCONTENT, 0, 0);
         p.rows.borrow_mut().clear();
-        unsafe {
-            let _ = EnableWindow(child(self.hwnd, LOAD_ARCHIVE), false);
-        }
+        let enable = |yes| unsafe {
+            for id in [LOAD_ARCHIVE, DELETE_ARCHIVE] {
+                let _ = EnableWindow(child(self.hwnd, id), yes);
+            }
+        };
+        enable(false);
         let rows = match host.list() {
             Ok(rows) => rows,
             Err(e) => return self.status(&format!("{message}  读取存档失败：{e}")),
         };
         if rows.is_empty() {
-            return self.status("暂无桌面存档");
+            unsafe {
+                if GetFocus() == list {
+                    let _ = SetFocus(Some(child(self.hwnd, CREATE_ARCHIVE)));
+                }
+            }
+            return self.status(&p.summary());
         }
         for row in &rows {
             let text = HSTRING::from(format!(
-                "{} {} {}",
+                "{} {} {} {}",
                 row.created,
-                if row.backup { "自动备份" } else { "" },
+                row.kind.label(),
+                row.display
+                    .as_ref()
+                    .map_or_else(String::new, |d| d.description(d.screens.len())),
                 row.details()
             ));
             if send(list, LB_ADDSTRING, 0, text.as_ptr() as isize) < 0 {
                 return Err("无法显示桌面存档".into());
             }
         }
+        let selected = index.min(rows.len() - 1);
         p.rows.replace(rows);
-        send(list, LB_SETCURSEL, 0, 0);
-        unsafe {
-            let _ = EnableWindow(child(self.hwnd, LOAD_ARCHIVE), true);
-        }
+        send(list, LB_SETCURSEL, selected, 0);
+        enable(true);
         invalidate(list);
-        self.status(message)
+        if message.is_empty() {
+            self.status(&p.summary())
+        } else {
+            self.status(message)
+        }
     }
 
     pub(super) fn paint_archive(&self, draw: &DRAWITEMSTRUCT) -> AppResult<()> {

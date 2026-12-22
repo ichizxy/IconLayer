@@ -92,6 +92,10 @@ impl Activity {
         self.set_pause(host, reason, true);
     }
 
+    pub fn display_pending(&self) -> bool {
+        self.services.pauses.get().display
+    }
+
     pub fn resume(&self, host: &impl Host, reason: Pause) {
         self.set_pause(host, reason, false);
     }

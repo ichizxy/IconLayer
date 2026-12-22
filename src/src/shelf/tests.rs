@@ -155,14 +155,23 @@ fn busy_writer_corruption_unknown_schema_and_invalid_edits_do_not_overwrite() ->
         .unwrap()
         .parse()
         .unwrap();
-    let mut future = format!("IconLayer shelf {}", version + 1).into_bytes();
-    future.extend_from_slice(body);
-    let payload = future.len() - 4;
-    let crc = crc32fast::hash(&future[..payload]);
-    future[payload..].copy_from_slice(&crc.to_le_bytes());
+    let relabel = |version| {
+        let mut future = format!("IconLayer shelf {version}").into_bytes();
+        future.extend_from_slice(body);
+        let payload = future.len() - 4;
+        let crc = crc32fast::hash(&future[..payload]);
+        future[payload..].copy_from_slice(&crc.to_le_bytes());
+        future
+    };
     let mut damaged = original.clone();
     damaged[20] ^= 1;
-    for bad in [future, damaged, original[..10].to_vec()] {
+    // V4 requires a placement reference; a future schema is also rejected.
+    for bad in [
+        relabel(version + 1),
+        relabel(5),
+        damaged,
+        original[..10].to_vec(),
+    ] {
         fs::write(&path, &bad).unwrap();
         assert!(Store::isolated(&root).is_err());
         assert!(writer.save(&ws).is_err());

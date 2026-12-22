@@ -138,6 +138,7 @@ pub(super) fn run() -> AppResult<()> {
     }
     for case in [
         "focused_esc",
+        "display_retry",
         "nonzero_quit",
         "capture_loss",
         "invalid_popup",
@@ -169,7 +170,7 @@ pub(super) fn run() -> AppResult<()> {
             send_owned(hwnd, WM_LBUTTONDOWN, 1, pos as isize);
             require!(unsafe { GetFocus() } == hwnd && unsafe { GetCapture() } == hwnd);
             require!(surface.state.borrow().desktop.selection().eq([0]));
-            if case != "capture_loss" {
+            if !matches!(case, "capture_loss" | "display_retry") {
                 send_owned(hwnd, WM_KEYDOWN, VK_ESCAPE.0.into(), 1);
                 require!(unsafe { GetCapture() }.is_invalid());
                 let mut pending = MSG::default();
@@ -179,6 +180,36 @@ pub(super) fn run() -> AppResult<()> {
                 );
             }
             match case {
+                "display_retry" => {
+                    use crate::ole::Host as _;
+                    let current = Layout::physical()?;
+                    let owner = surface.state.borrow().session.as_ref().and_then(|s| s.upgrade())
+                        .ok_or("隔离会话已失效")?;
+                    // No real display settings are changed. Simulate a failed
+                    // read while captured; drive the actual owner and guard
+                    // with the forwarded display event and child DPI message.
+                    require!(matches!(owner.display.observe(
+                        owner.binding, &current, None, false, std::time::Instant::now()
+                    )?, display::Frame::Wait));
+                    require!(owner.check().is_err() && !surface.state.can_commit());
+                    send_owned(hwnd, WM_DISPLAYCHANGE, 0, 0);
+                    require!(unsafe { GetCapture() }.is_invalid());
+                    require!(owner.check().is_ok() && surface.state.can_commit());
+                    let mut previous = current.clone();
+                    previous.monitors[0].dpi += 48;
+                    surface.state.borrow_mut().resize(previous)?;
+                    send_owned(hwnd, WM_DPICHANGED_AFTERPARENT, 0, 0);
+                    require!(owner.check().is_ok() && surface.state.can_commit());
+                    require!(owner.binding.aligned(&current) && !visible(native.0));
+                    send_owned(hwnd, WM_LBUTTONDOWN, 1, pos as isize);
+                    require!(unsafe { GetCapture() } == hwnd);
+                    send_owned(hwnd, WM_KEYDOWN, VK_ESCAPE.0.into(), 1);
+                    require!(unsafe { GetCapture() }.is_invalid());
+                    println!(r#"{{"case":"display_retry","stale_input":false,"capture_resumed":true,"native_hidden":true}}"#);
+                    deadline = unsafe { SetTimer(Some(hwnd), 18, 3000, Some(close_timeout)) };
+                    require!(deadline != 0);
+                    send_owned(hwnd, WM_CLOSE, 0, 0);
+                }
                 "focused_esc" => {
                     // The first Escape released capture. A fresh Escape
                     // clears selection; another, on empty space, is inert.
@@ -234,7 +265,7 @@ pub(super) fn run() -> AppResult<()> {
         if deadline != 0 {
             unsafe { KillTimer(Some(hwnd), deadline) }.map_err(error)?;
         }
-        let expected_ok = case == "focused_esc";
+        let expected_ok = matches!(case, "focused_esc" | "display_retry");
         println!(
             r#"{{"case":"{case}","exercised":{exercised},"expected_ok":{expected_ok},"actual_ok":{},"native_visible":{},"layer_visible":{},"capture_released":{}}}"#,
             result.is_ok(),

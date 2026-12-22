@@ -347,7 +347,12 @@ impl Dialog {
             send(ctrl, WM_SETFONT, font.0 as usize, 0);
             match id {
                 HISTORY => {
-                    send(ctrl, LB_SETITEMHEIGHT, 0, layout.px(56) as isize);
+                    send(
+                        ctrl,
+                        LB_SETITEMHEIGHT,
+                        0,
+                        layout.px(archive::ROW_HEIGHT) as isize,
+                    );
                 }
                 OPACITY | RADIUS => {
                     send(ctrl, TBM_SETTHUMBLENGTH, layout.px(18) as _, 0);
@@ -482,17 +487,17 @@ impl Dialog {
     }
 
     fn show_control(&self, id: i32) {
-        let visible = if self.page.get() == ARCHIVES && matches!(id, SAVE | HISTORY..=CONFIRM_LOAD)
-        {
-            self.archive_visible(id)
-        } else {
-            visible(
-                id,
-                self.page.get(),
-                self.look.borrow().design,
-                self.draft.borrow().menu_organization,
-            )
-        };
+        let visible =
+            if self.page.get() == ARCHIVES && matches!(id, SAVE | HISTORY..=CONFIRM_DELETE) {
+                self.archive_visible(id)
+            } else {
+                visible(
+                    id,
+                    self.page.get(),
+                    self.look.borrow().design,
+                    self.draft.borrow().menu_organization,
+                )
+            };
         unsafe {
             let _ = ShowWindow(
                 child(self.hwnd, id),
@@ -660,9 +665,16 @@ impl Dialog {
             return false;
         }
         let key = VIRTUAL_KEY(msg.wParam.0 as u16);
-        if key == VK_RETURN && self.page.get() == ARCHIVES && msg.hwnd == child(self.hwnd, HISTORY)
+        if matches!(key, VK_RETURN | VK_DELETE)
+            && self.page.get() == ARCHIVES
+            && msg.hwnd == child(self.hwnd, HISTORY)
         {
-            send(child(self.hwnd, LOAD_ARCHIVE), BM_CLICK, 0, 0);
+            let id = if key == VK_DELETE {
+                DELETE_ARCHIVE
+            } else {
+                LOAD_ARCHIVE
+            };
+            send(child(self.hwnd, id), BM_CLICK, 0, 0);
             return true;
         }
         if self.editing_tree() && self.tree_key(msg.hwnd, key) {
