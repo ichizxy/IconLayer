@@ -713,7 +713,7 @@ impl Session {
         };
         let mut session = Self {
             binding,
-            display: display::Transition::default(),
+            display: display::Transition::new(scope),
             signals,
             guard: None,
             shutdown: OnceCell::new(),

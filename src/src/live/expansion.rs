@@ -1,5 +1,5 @@
 //! Exercise both observers on the same real, privately mounted HWND. Only
-//! the reported display samples and the monotonic clock are synthetic.
+//! the reported display/session samples and monotonic clock are synthetic.
 use super::*;
 use crate::{
     model::Rect,
@@ -72,13 +72,9 @@ fn expansion() -> AppResult<()> {
     assert!(!lease.intact());
     let previous = Layout {
         bounds: old,
-        monitors: vec![Monitor {
-            id: current.monitors[0].id.clone(),
-            work: old,
-            dpi: 96,
-        }],
+        monitors: current.monitors.clone(),
     };
-    let mut coverage = guard::Coverage::new(Some(previous.clone()));
+    let mut coverage = guard::Coverage::new(scope, Some(previous.clone()));
     let now = Instant::now();
     let stalled = Transition::default();
     let geometry = || Some(current.clone());
@@ -133,7 +129,7 @@ fn expansion() -> AppResult<()> {
         ("dpi_only", dpi, host.native),
     ] {
         let transition = Transition::default();
-        let mut guard = guard::Coverage::new(Some(before.clone()));
+        let mut guard = guard::Coverage::new(scope, Some(before.clone()));
         width(layer, before.bounds.right - before.bounds.left, r)?;
         app.state.borrow_mut().resize(before.clone())?;
         width(delayed, w / 2, r)?;
@@ -177,6 +173,8 @@ fn expansion() -> AppResult<()> {
         println!("{case}: host_lag=wait incomplete_snapshot=retry full_frame=confirmed");
     }
     consecutive_changes(lease, &app, &current)?;
+    session_changes(lease, &app, &current)?;
+    dock_and_resume(lease, &app, &current)?;
     dense_free_positions(lease, &app, r)?;
     unsafe {
         let _ = ShowWindow(layer, SW_HIDE);
@@ -188,13 +186,201 @@ fn expansion() -> AppResult<()> {
     Ok(())
 }
 
+fn dock_and_resume(lease: Binding, app: &Window, current: &Layout) -> AppResult<()> {
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let r = current.bounds;
+    let w = r.right - r.left;
+    let mut docked = current.clone();
+    docked.bounds.left -= w;
+    docked.monitors.push(Monitor {
+        id: "dock".into(),
+        work: Rect {
+            left: r.left - w,
+            right: r.left,
+            ..r
+        },
+        dpi: 144,
+    });
+    let mut moved = docked.clone();
+    moved.bounds.left = r.left;
+    moved.bounds.right += w;
+    moved.monitors.last_mut().unwrap().work = Rect {
+        left: r.right,
+        right: r.right + w,
+        ..r
+    };
+    for (case, from, to) in [
+        ("attach", current, &docked),
+        ("move", &docked, &moved),
+        ("detach", &moved, current),
+        ("wake", current, current),
+    ] {
+        let owner = Transition::default();
+        let mut guard = guard::Coverage::new(lease.host.scope, Some(from.clone()));
+        width(lease.host.view, w / 2, r)?;
+        let sleep = |guard: &guard::Coverage, ms, elapsed| {
+            owner.budget.observe_sleep(at(ms), elapsed);
+            guard.budget.observe_sleep(at(ms), elapsed);
+        };
+        sleep(&guard, 0, 1000);
+        assert!(guard.check(lease, true, None, now));
+        assert!(matches!(
+            owner.observe(lease, from, None, false, now)?,
+            Frame::Wait
+        ));
+        let base = if case == "wake" {
+            // Sleep in the middle of a failed read, then wake on the same display.
+            sleep(&guard, 60_000, 60_800);
+            60_000
+        } else {
+            0
+        };
+        for ms in [base + 200, base + 1500] {
+            assert!(guard.check(lease, true, Some(to.clone()), at(ms)));
+            assert!(matches!(
+                owner.observe(lease, from, Some(to.clone()), false, at(ms))?,
+                Frame::Wait
+            ));
+        }
+        // The dock may bounce back to the actual physical mode. Submit only
+        // that mode on the private HWND; no real monitor is ever changed.
+        width(lease.host.view, w, r)?;
+        if to != current {
+            assert!(matches!(
+                owner.observe(lease, from, Some(current.clone()), false, at(base + 1600))?,
+                Frame::Wait
+            ));
+        }
+        let Frame::Submit(frame) =
+            owner.observe(lease, from, Some(current.clone()), false, at(base + 1900))?
+        else {
+            panic!("{case}: final layout was not submitted");
+        };
+        assert_eq!(&frame, current);
+        assert!(app.submit_display(Some(frame))?);
+        assert!(matches!(
+            owner.observe(lease, current, Some(current.clone()), true, at(base + 1910))?,
+            Frame::Current
+        ));
+        assert!(guard.check(lease, true, Some(current.clone()), at(base + 2000)));
+        println!(
+            "owner+guard: {case} partial_sample=held lag_at_1500ms=admitted final_frame=confirmed"
+        );
+    }
+    Ok(())
+}
+
+fn session_changes(lease: Binding, app: &Window, current: &Layout) -> AppResult<()> {
+    let r = current.bounds;
+    let w = r.right - r.left;
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let sample = || Some(current.clone());
+    let mut before = current.clone();
+    before.bounds.right += 128;
+    app.state.borrow_mut().resize(before.clone())?;
+    width(lease.layer, w + 128, r)?;
+    let owner = Transition::default();
+    let mut guard = guard::Coverage::new(lease.host.scope, Some(before.clone()));
+    let edge = |guard: &guard::Coverage, ms| {
+        owner.budget.handoff(at(ms));
+        guard.budget.handoff(at(ms));
+    };
+
+    // The shell clips first, while enumeration still reports the old mode.
+    edge(&guard, 0);
+    width(lease.host.view, w / 2, r)?;
+    for ms in [0, 250, 1000] {
+        assert!(guard.check(lease, true, Some(before.clone()), at(ms)));
+        assert!(matches!(
+            owner.observe(lease, &before, Some(before.clone()), false, at(ms))?,
+            Frame::Wait
+        ));
+        assert!(!app.submit_display(None)?);
+        assert!(owner.pending() && !app.state.available() && !app.state.can_commit());
+    }
+    // A valid intermediate mode and two broadcasts cannot trigger reflow.
+    width(lease.host.view, w, r)?;
+    let mut temp = current.clone();
+    temp.monitors[0].dpi += 48;
+    for ms in [1100, 1101] {
+        assert!(matches!(
+            owner.observe(lease, &before, Some(temp.clone()), false, at(ms))?,
+            Frame::Wait
+        ));
+    }
+    assert!(matches!(
+        owner.observe(lease, &before, None, false, at(1200))?,
+        Frame::Wait
+    ));
+    assert!(matches!(
+        owner.observe(lease, &before, sample(), false, at(1300))?,
+        Frame::Wait
+    ));
+    assert!(lease.aligned(&before) && !lease.aligned(current));
+    let Frame::Submit(frame) = owner.observe(lease, &before, sample(), false, at(1550))? else {
+        panic!("stable RDP mode did not submit");
+    };
+    assert!(app.submit_display(Some(frame))?);
+    assert!(matches!(
+        owner.observe(lease, current, sample(), true, at(1560))?,
+        Frame::Current
+    ));
+    assert!(!owner.pending() && guard.check(lease, true, sample(), at(1600)));
+    assert!(lease.intact() && lease.aligned(current));
+    println!(
+        "rdp: coverage_first=wait transient_mode=held input=blocked full_frame_at_1560ms=confirmed"
+    );
+
+    // Returning to the console: both processes see geometry before WTS.
+    // Further changes cannot buy time for a continuously clipped host.
+    let mut guard = guard::Coverage::new(lease.host.scope, Some(before.clone()));
+    width(lease.host.view, w / 2, r)?;
+    for ms in [6000, 6600, 7000, 10999] {
+        if ms == 6600 || ms == 10999 {
+            edge(&guard, ms);
+        }
+        assert!(guard.check(lease, true, sample(), at(ms)));
+        assert!(matches!(
+            owner.observe(lease, &before, sample(), false, at(ms))?,
+            Frame::Wait
+        ));
+    }
+    // Even an active handoff cannot excuse a broken visibility contract.
+    unsafe {
+        let _ = ShowWindow(lease.host.native, SW_SHOWNOACTIVATE);
+    }
+    assert!(!guard.check(lease, true, sample(), at(10999)));
+    assert!(
+        owner
+            .observe(lease, &before, sample(), false, at(10999))
+            .is_err()
+    );
+    unsafe {
+        let _ = ShowWindow(lease.host.native, SW_HIDE);
+    }
+    assert!(lease.present() && !lease.intact());
+    assert!(!guard.check(lease, true, sample(), at(11000)));
+    assert!(
+        owner
+            .observe(lease, &before, sample(), false, at(11000))
+            .is_err()
+    );
+    width(lease.host.view, w, r)?;
+    println!(
+        "owner+guard: geometry_first=upgraded_at_600ms native_visible=denied repeated_edge_at_4999ms=bounded stalled_at_5000ms=denied"
+    );
+    Ok(())
+}
+
 fn consecutive_changes(lease: Binding, app: &Window, current: &Layout) -> AppResult<()> {
     let now = Instant::now();
     let at = |ms| now + Duration::from_millis(ms);
     let mut before = current.clone();
     before.monitors[0].dpi += 48;
     let owner = Transition::default();
-    let mut guard = guard::Coverage::new(Some(before.clone()));
+    let mut guard = guard::Coverage::new(lease.host.scope, Some(before.clone()));
     let sample = || Some(current.clone());
     assert!(guard.check(lease, true, sample(), now));
     let Frame::Submit(frame) = owner.observe(lease, &before, sample(), false, now)? else {
@@ -226,6 +412,66 @@ fn consecutive_changes(lease: Binding, app: &Window, current: &Layout) -> AppRes
         }
     }
     println!("owner+guard: second_change_at_810ms=admitted uninterrupted_lag_at_1610ms=denied");
+    Ok(())
+}
+
+fn repeat_handoff(
+    lease: Binding,
+    app: &Window,
+    stable: &Layout,
+    temporary: &Layout,
+) -> AppResult<()> {
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let owner = Transition::default();
+    let mut guard = guard::Coverage::new(lease.host.scope, Some(stable.clone()));
+    let frame =
+        |layout: &Layout, ms| owner.observe(lease, stable, Some(layout.clone()), false, at(ms));
+    let r = stable.bounds;
+    let w = r.right - r.left;
+
+    // The clip comes before the first changed layout. The transient ID
+    // fits neither the native free positions nor the durable profile.
+    owner.budget.handoff(now);
+    guard.budget.handoff(now);
+    width(lease.host.view, w / 2, r)?;
+    assert!(guard.check(lease, true, Some(stable.clone()), now));
+    assert!(matches!(frame(stable, 0)?, Frame::Wait));
+    width(lease.host.view, w, r)?;
+    for ms in [50, 300] {
+        assert!(matches!(frame(temporary, ms)?, Frame::Wait));
+    }
+    assert!(matches!(frame(stable, 400)?, Frame::Wait));
+    let Frame::Submit(recovered) = frame(stable, 650)? else {
+        panic!("durable mode was not resubmitted");
+    };
+    assert_eq!(&recovered, stable);
+    assert!(app.submit_display(Some(recovered))?);
+    assert!(matches!(
+        owner.observe(lease, stable, Some(stable.clone()), true, at(660))?,
+        Frame::Current
+    ));
+    assert!(guard.check(lease, true, Some(stable.clone()), at(660)));
+
+    // A new loss starts while the previous edge is still recent. WTS
+    // catches up after that edge expires. Only the new loss sets its cap.
+    let mut next = stable.clone();
+    next.bounds.right += 128;
+    width(lease.host.view, w / 2, r)?;
+    for ms in [4800, 5100, 5600, 9799] {
+        if ms == 5100 || ms == 9799 {
+            owner.budget.handoff(at(ms));
+            guard.budget.handoff(at(ms));
+        }
+        assert!(guard.check(lease, true, Some(next.clone()), at(ms)));
+        assert!(matches!(frame(&next, ms)?, Frame::Wait));
+    }
+    assert!(!guard.check(lease, true, Some(next.clone()), at(9800)));
+    assert!(frame(&next, 9800).is_err());
+    width(lease.host.view, w, r)?;
+    println!(
+        "owner+guard: clip_first transient_id_at_300ms=held durable_at_400ms=preserved second_loss=4800ms late_edge=5100ms at_5600ms=admitted at_9800ms=denied"
+    );
     Ok(())
 }
 
@@ -266,6 +512,8 @@ fn dense_free_positions(lease: Binding, app: &Window, bounds: Rect) -> AppResult
     assert!(app.submit_display(Some(stable.clone()))?);
     let positions = || [0, 1, 2].map(|id| app.state.borrow().desktop.icon_frame(id).icon);
     let original = positions();
+    repeat_handoff(lease, app, &stable, &temporary)?;
+    assert_eq!(positions(), original);
     let owner = Transition::default();
     let now = Instant::now();
     let at = |ms| now + Duration::from_millis(ms);

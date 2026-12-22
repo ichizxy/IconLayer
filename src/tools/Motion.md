@@ -121,7 +121,7 @@ cargo test --manifest-path src/Cargo.toml --target-dir target --release --offlin
 
 ## 主题与动效入口
 
-在 [themes](../src/ui_core/themes) 下新增 `<id>.rs`，仿照[默认](../src/ui_core/themes/default.rs)导出 `DAY`、`NIGHT` 两个 `ThemeDefinition`，在 [designs.tsv](../src/ui_core/designs.tsv) 末尾追加主题名、稳定 ID、显示名与壁纸模糊能力。见[完整示例](../../主题开发指南.md)。重新构建后，[预览](../src/motion_preview/rail.rs)、[导出](Export-Motion.ps1)和[测量](Measure-Motion.ps1)共用清单顺序。最多 9 个主题包（含默认、原生），17 条轨道。首个新增包占 **4 / 5**，第 10–17 轨按 **A–H**，前九轨也支持小键盘。
+在 [themes](../src/ui_core/themes) 下新增 `<id>.rs`，仿照[默认](../src/ui_core/themes/default.rs)导出 `DAY`、`NIGHT` 两个 `ThemeDefinition`，在 [designs.tsv](../src/ui_core/designs.tsv) 末尾追加主题名、稳定 ID、显示名与壁纸模糊能力。内置主题与外部样式的边界见[开发计划](../../doc/开发计划.md#内置主题与壁纸)。重新构建后，[预览](../src/motion_preview/rail.rs)、[导出](Export-Motion.ps1)和[测量](Measure-Motion.ps1)共用清单顺序。最多 9 个主题包（含默认、原生），17 条轨道。首个新增包占 **4 / 5**，第 10–17 轨按 **A–H**，前九轨也支持小键盘。
 
 - [主题定义](../src/ui_core/themes/definition.rs)里的 `background.panel` 和 `background.dock` 分别指定盒体和 Dock 的上下两端 RGB，`local_tint` 控制局部颜色的混入量。未指定渐变，或混色后任一端与面板明暗不符时，使用对应明暗的材质配方。局部实色不混入主题渐变，透明度与强调色仍由对象控制。`shadow` 决定外阴影和重绘范围，`panel_radius` 只在新建或重置时写入局部圆角。
 - `background.preview` 可将样本的暮色和晨光替换为一对 RGB；不会替换桌面壁纸，也不授予采样权限。高对比度使用系统色。实际采样还取决于已保存的用户授权、玻璃材质和宿主运行条件。
@@ -138,7 +138,7 @@ cargo test --manifest-path src/Cargo.toml --target-dir target --release --offlin
 
 Windows 的「动画效果」开关由 `SPI_GETCLIENTAREAANIMATION` 读取；关闭动画或启用高对比度时，预览和设置控件直接到位。容器「动效」时长设为 0 时，滚轮直接到位，快速样式也不做过渡。无悬停时直接展开、点标签。
 
-在项目根目录核对清单顺序，先测动效涉及的两个库，再运行 Windows 宿主的定向测试。改动跨库边界时，按[设计指南的验证入口](../../设计指南.md#验证入口)检查五个库及完整工作区。
+在项目根目录核对清单顺序，先测动效涉及的两个库，再运行 Windows 宿主的定向测试。改动跨库边界时，按[开发计划的验证入口](../../doc/开发计划.md#性能基线与验证入口)检查五个库及完整工作区。
 
 ```powershell
 .\src\tools\Get-MotionDesign.ps1

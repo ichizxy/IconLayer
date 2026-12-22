@@ -242,14 +242,14 @@ pub(super) fn wait_exit(guard: &Child) -> AppResult<()> {
 
 pub(super) struct Coverage {
     last: Option<Layout>,
-    budget: display::Budget,
+    pub(super) budget: display::Budget,
 }
 
 impl Coverage {
-    pub(super) fn new(last: Option<Layout>) -> Self {
+    pub(super) fn new(scope: Scope, last: Option<Layout>) -> Self {
         Self {
             last,
-            budget: display::Budget::default(),
+            budget: display::Budget::new(scope),
         }
     }
 
@@ -266,10 +266,15 @@ impl Coverage {
         if !b.present() {
             return false;
         }
-        let changed = layout.is_none() || self.last != layout;
         let waiting = layout.as_ref().is_none_or(|l| !b.aligned(l)) || !b.intact();
-        self.last = layout;
-        self.budget.allows(now, changed, waiting)
+        let allowed = self
+            .budget
+            .allows(now, self.last.as_ref(), layout.as_ref(), waiting);
+        // Keep the last complete topology across an incomplete enumeration.
+        if layout.is_some() {
+            self.last = layout;
+        }
+        allowed
     }
 }
 
@@ -278,7 +283,7 @@ fn guard(scope: Scope, owner: u32) -> AppResult<()> {
     let host = Host::find(scope)?;
     let layer = find_child(host.view, scope.layer()).ok_or("找不到已挂靠的自绘层")?;
     let b = Binding { host, owner, layer };
-    let mut coverage = Coverage::new(Layout::geometry());
+    let mut coverage = Coverage::new(scope, Layout::geometry());
     if !b.intact()
         || signals.ready.set()
         || signals.stop.set()
