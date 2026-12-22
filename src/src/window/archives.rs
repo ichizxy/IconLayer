@@ -95,6 +95,7 @@ impl<'a> Host<'a> {
         let workspace = state.desktop.board.workspace();
         let styles = Appearance {
             size: state.desktop.icon_size(),
+            grid_spacing: state.desktop.grid_spacing(),
             icons: self.surface.settings.current().icons,
             ..Appearance::default()
         };
@@ -131,11 +132,10 @@ impl<'a> Host<'a> {
         let next = Appearance {
             icons: style.icons,
             size: style.size,
+            grid_spacing: style.grid_spacing,
             ..current
         };
-        let desktop = restore(
-            &s.desktop, &s.layout, &record, next.size, workspace, animate,
-        )?;
+        let desktop = restore(&s.desktop, &s.layout, &record, &next, workspace, animate)?;
         Ok(Staged {
             desktop,
             next,
@@ -194,7 +194,7 @@ fn restore(
     live: &Desktop,
     layout: &Layout,
     record: &LayoutRecord,
-    size: Option<crate::model::IconSize>,
+    style: &Appearance,
     workspace: crate::shelf::Workspace,
     animate: bool,
 ) -> AppResult<Desktop> {
@@ -203,7 +203,8 @@ fn restore(
     // must avoid the restored loose icons, not their pre-load positions.
     desktop.board = Default::default();
     desktop.board.set_design(live.board.design());
-    desktop.restore_archive(record, size)?;
+    desktop.restore_archive_with_spacing(record, style.size, style.grid_spacing)?;
+    desktop.align_grid()?;
     desktop.install_board(workspace, &layout.monitors, animate);
     Ok(desktop)
 }

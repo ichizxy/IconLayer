@@ -10,6 +10,24 @@ pub const LOAD_ARCHIVE: i32 = 113;
 pub const CONFIRM_LOAD: i32 = 114;
 pub const DELETE_ARCHIVE: i32 = 115;
 pub const CONFIRM_DELETE: i32 = 116;
+pub const GRID_SYSTEM: i32 = 120;
+pub const GRID_COMPACT: i32 = 121;
+pub const GRID_STANDARD: i32 = 122;
+pub const GRID_LOOSE: i32 = 123;
+pub const GRID_CUSTOM: i32 = 124;
+pub const GRID_WIDTH: i32 = 125;
+pub const GRID_HEIGHT: i32 = 126;
+pub const GRID_PRESETS: [(u16, u16); 3] = [(72, 84), (80, 96), (96, 112)];
+
+pub fn grid_choice(spacing: Option<(u16, u16)>) -> i32 {
+    match spacing {
+        None => GRID_SYSTEM,
+        Some(pair) => GRID_PRESETS
+            .iter()
+            .position(|&p| p == pair)
+            .map_or(GRID_CUSTOM, |i| GRID_COMPACT + i as i32),
+    }
+}
 pub const SAVE: i32 = 1;
 pub const CANCEL: i32 = 2;
 pub const APPEAR: i32 = 10;
@@ -103,6 +121,13 @@ pub fn label(id: i32) -> &'static str {
         DAY => "白天",
         NIGHT => "黑夜",
         SYSTEM..=LARGE => SIZES[(id - SYSTEM) as usize].1,
+        GRID_SYSTEM => "跟随系统",
+        GRID_COMPACT => "紧凑",
+        GRID_STANDARD => "标准",
+        GRID_LOOSE => "宽松",
+        GRID_CUSTOM => "自定义",
+        GRID_WIDTH => "桌面网格宽度",
+        GRID_HEIGHT => "桌面网格高度",
         PLAIN..=DARK => LABELS[(id - PLAIN) as usize].1,
         BADGES => "显示角标",
         CHECKS => "显示复选框",
@@ -160,6 +185,7 @@ pub fn appearance() -> impl Iterator<Item = i32> {
         .chain(RENDERER_TITLE..=CUSTOM_MENU)
         .chain([DAY, NIGHT, WALLPAPER_BLUR])
         .chain(SYSTEM..=LARGE)
+        .chain(GRID_SYSTEM..=GRID_HEIGHT)
         .chain([BADGES, CHECKS, SHOW_LABELS])
         .chain([FAMILY_TITLE, FAMILY, POINTS_TITLE, POINTS, PLATE_TITLE])
         .chain(PLAIN..=DARK)
@@ -179,7 +205,7 @@ pub fn visible(id: i32, page: i32, design: Design, organize: bool) -> bool {
         SAVE => page != ARCHIVES,
         ICONS => page == APPEAR,
         ICON_SCOPE..=ADJUST => page == ICONS,
-        SYSTEM..=PLATE_TITLE => page == APPEAR,
+        SYSTEM..=PLATE_TITLE | GRID_SYSTEM..=GRID_HEIGHT => page == APPEAR,
         FIRST_THEME..=LAST_THEME | RENDERER_TITLE..=CUSTOM_MENU => page == THEME,
         DAY | NIGHT => page == THEME && design.theme().supports_scheme(),
         WALLPAPER_BLUR => page == THEME && design.capabilities().wallpaper_blur,

@@ -204,6 +204,7 @@ pub struct Canvas {
     containers: containers::Cache,
     surfaces: SurfaceDriver,
     previous: Option<Scene>,
+    pub(crate) grid_motion: Option<crate::animation::grid::Motion>,
     pending: Option<Rect>,
     sparse: Option<Sparse>,
     raster: u64,
@@ -277,7 +278,9 @@ impl Caption {
         };
         let screen = desktop.screen(id);
         let work = screen.work;
-        let icon = desktop.icon_frame(id).icon;
+        let Some(icon) = frames.iter().find(|f| f.id == id).map(|f| f.icon) else {
+            return Ok(None);
+        };
         let name = screen.labels[id].concat();
         let mut dpi = screen.physical_dpi;
         loop {
@@ -389,6 +392,9 @@ impl Scene {
             frame.layer = Layer::Front;
         }
         let panels = containers::Projection::capture(desktop, &mut frames, canvas)?;
+        if let Some(motion) = &canvas.grid_motion {
+            motion.apply(&mut frames[..panels.start]);
+        }
         // Keep the lookup order local to the scene, independent of the
         // clipboard source. Window IDs normally arrive sorted already.
         let mut cut = canvas.cut.clone();
@@ -635,6 +641,7 @@ impl Canvas {
             containers: containers::Cache::default(),
             surfaces: SurfaceDriver::desktop(),
             previous: None,
+            grid_motion: None,
             pending: None,
             sparse: None,
             raster: 0,
@@ -663,6 +670,20 @@ impl Canvas {
         {
             self.previous = None;
         }
+    }
+
+    pub(crate) fn transition_grid(&mut self, desktop: &Desktop, enabled: bool) {
+        self.grid_motion = self
+            .previous
+            .as_ref()
+            .filter(|_| enabled)
+            .and_then(|scene| {
+                crate::animation::grid::Motion::between(
+                    &scene.frames[..scene.panels.start],
+                    desktop,
+                    std::time::Instant::now(),
+                )
+            });
     }
 
     pub fn draw(&mut self, desktop: &Desktop, images: &mut Images, focused: bool) -> AppResult<()> {

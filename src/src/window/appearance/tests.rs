@@ -5,6 +5,7 @@ use desktop_settings::layout::controls::{DAY, DEFAULT_THEME, NIGHT, ORGANIZE, TH
 use std::cell::RefCell;
 use windows::Win32::{System::Threading::GetCurrentThreadId, UI::Controls::BST_CHECKED};
 
+mod grid;
 mod labels;
 
 type EditorProbe = Box<dyn FnOnce(HWND) -> AppResult<()>>;

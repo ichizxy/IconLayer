@@ -2,9 +2,10 @@
 use super::*;
 
 pub const V1_LIMIT: u64 = 256 * 1024;
-// Even a full v1 record must have room for the extra line on upgrade.
+// Leave room to upgrade a full v1 record and set the largest desktop cell.
 const SUBMENU: &str = "desktop-submenu";
-pub const LIMIT: u64 = V1_LIMIT + "popup native off\n".len() as u64 + SUBMENU.len() as u64 + 1;
+pub const LIMIT: u64 =
+    V1_LIMIT + "popup native off\ngrid 256 256\n".len() as u64 + SUBMENU.len() as u64 + 1;
 pub const INVALID: &str = "桌面设置格式无效或版本不兼容，未覆盖原文件";
 
 // Persist only opaque semantic identifiers. Never accept labels, verbs,
@@ -94,6 +95,11 @@ fn read_nodes<'a>(
 // encountered in this session. A hidden folder must exist in that scope.
 fn validate(prefs: &Preferences) -> AppResult<()> {
     prefs.label_font.validate().map_err(|_| INVALID)?;
+    if let Some((width, height)) = prefs.grid_spacing
+        && (!GRID_RANGE.contains(&width) || !GRID_RANGE.contains(&height))
+    {
+        return Err(INVALID.into());
+    }
     fn check<'a>(
         nodes: &'a [MenuNode],
         depth: usize,
@@ -198,6 +204,9 @@ pub fn encode_version(prefs: &Preferences, keep_v3: bool) -> AppResult<String> {
         "IconLayer {version}\nmode {mode}\npopup {renderer} {organize}\nsize {size}\nbadges {}\ncheckboxes {}\n",
         prefs.badges, prefs.checkboxes
     );
+    if let Some((width, height)) = prefs.grid_spacing {
+        text.push_str(&format!("grid {width} {height}\n"));
+    }
     if prefs.desktop_submenu {
         text.push_str(SUBMENU);
         text.push('\n');
@@ -314,6 +323,15 @@ pub fn decode(text: &str) -> AppResult<Preferences> {
     let badges = flag("badges ")?;
     let checkboxes = flag("checkboxes ")?;
     let mut lines = lines.peekable();
+    let grid_spacing = if !legacy && let Some(line) = lines.next_if(|s| s.starts_with("grid ")) {
+        let (w, h) = line["grid ".len()..].split_once(' ').ok_or(INVALID)?;
+        Some((
+            w.parse().map_err(|_| INVALID)?,
+            h.parse().map_err(|_| INVALID)?,
+        ))
+    } else {
+        None
+    };
     let desktop_submenu = !legacy && lines.next_if_eq(&SUBMENU).is_some();
     let mut icons = icons::Styles::default();
     let mut seen = BTreeSet::new();
@@ -456,6 +474,7 @@ pub fn decode(text: &str) -> AppResult<Preferences> {
         desktop_submenu,
         wallpaper_blur,
         size,
+        grid_spacing,
         icons,
         label_style,
         label_font: LabelFont { family, points },

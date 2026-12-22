@@ -4,6 +4,7 @@ use super::*;
 use crate::pixels::Dib;
 mod archives;
 mod design;
+mod grid;
 mod lettering;
 mod organize;
 mod scene;
@@ -437,6 +438,7 @@ fn appearance_tree_search_scroll_and_commit(owner: HWND) -> AppResult<()> {
         assert!(IsDialogMessageW(d.hwnd, &tab).as_bool());
         assert_eq!(GetFocus(), ctrl(SYSTEM));
         for (key, target) in [
+            (VK_TAB, GRID_SYSTEM),
             (VK_TAB, BADGES),
             (VK_TAB, CHECKS),
             (VK_TAB, SHOW_LABELS),

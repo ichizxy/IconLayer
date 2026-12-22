@@ -18,12 +18,12 @@ impl Grid {
         let (x, y, w, h) = if self.pitch.is_some() {
             (half, half, self.m.icon, self.m.icon)
         } else {
-            let w = self.m.step_x - 1;
+            let w = self.span - 1;
             (
                 (w - self.m.icon) / 2 + half,
                 px(self.screen.dpi, 2) + half,
                 w,
-                self.height,
+                self.footprint_height(),
             )
         };
         (

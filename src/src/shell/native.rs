@@ -137,7 +137,10 @@ fn screen_images(list: HWND, step: Point, icon: i32) -> AppResult<Vec<(i32, i32)
             }
             // SysListView32 centers the image on the slot, with 2 physical
             // pixels above it. The enclosing text rectangle may be wider.
-            images.push((x + (step.x - icon) / 2, y + 2));
+            images.push((
+                x.checked_add((step.x - icon) / 2).ok_or(CHANGED)?,
+                y.checked_add(2).ok_or(CHANGED)?,
+            ));
         }
         Ok(images)
     }
@@ -170,11 +173,17 @@ fn to_screen(items: &mut [Position], mut images: Vec<(i32, i32)>) -> AppResult<(
     Ok(())
 }
 
-pub(crate) fn read() -> AppResult<Layout> {
-    if crate::session::isolated() {
-        return Err("隔离视图不可读取桌面布局".into());
-    }
-    let (list, view) = desktop().map_err(error("视图"))?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Metrics {
+    list: HWND,
+    dpi: u32,
+    zoom: i32,
+    icon: i32,
+    step: Point,
+    flags: u32,
+}
+
+fn metrics(list: HWND, view: &IFolderView2) -> AppResult<Metrics> {
     let mut mode = FOLDERVIEWMODE::default();
     let mut size = 0;
     let mut spacing = POINT::default();
@@ -194,12 +203,50 @@ pub(crate) fn read() -> AppResult<Layout> {
         x: spacing.x,
         y: spacing.y,
     };
-    if mode != FVM_ICON || icon <= 0 || step.x < icon || step.y < icon {
+    if mode != FVM_ICON {
         return Err("原生桌面不是可识别的图标视图".into());
     }
+    if dpi == 0 || icon <= 0 || step.x < icon || step.y < icon {
+        return Err(CHANGED.into());
+    }
+    Ok(Metrics {
+        list,
+        dpi,
+        zoom: size,
+        icon,
+        step,
+        flags: flags & (FWF_SNAPTOGRID.0 | FWF_AUTOARRANGE.0) as u32,
+    })
+}
+
+fn verify(
+    before: Metrics,
+    after: Metrics,
+    mut images: Vec<(i32, i32)>,
+    mut repeated: Vec<(i32, i32)>,
+) -> AppResult<Vec<(i32, i32)>> {
+    // A taskbar or DPI change can translate the entire list while leaving
+    // all PIDL positions in its local coordinate space exactly unchanged.
+    images.sort_unstable();
+    repeated.sort_unstable();
+    if before != after || images != repeated {
+        return Err(CHANGED.into());
+    }
+    Ok(images)
+}
+
+fn sample() -> AppResult<Layout> {
+    let (list, view) = desktop().map_err(error("视图"))?;
+    let before = metrics(list, &view)?;
+    let Metrics {
+        step, icon, flags, ..
+    } = before;
     let mut items = positions(&view)?;
     let images = screen_images(list, step, icon)?;
+    let (list, view) = desktop().map_err(error("视图"))?;
     stable_positions(&items, &positions(&view)?)?;
+    let repeated = screen_images(list, step, icon)?;
+    let images = verify(before, metrics(list, &view)?, images, repeated)?;
     to_screen(&mut items, images)?;
     Ok(Layout {
         items,
@@ -208,6 +255,77 @@ pub(crate) fn read() -> AppResult<Layout> {
         grid: flags & FWF_SNAPTOGRID.0 as u32 != 0,
         auto: flags & FWF_AUTOARRANGE.0 as u32 != 0,
     })
+}
+
+// Never combine good parts of different attempts or retry a COM error.
+fn stable_read<T>(mut sample: impl FnMut() -> AppResult<T>) -> AppResult<T> {
+    for _ in 0..2 {
+        match sample() {
+            Err(e) if e == CHANGED => continue,
+            result => return result,
+        }
+    }
+    sample()
+}
+
+pub(crate) fn read() -> AppResult<Layout> {
+    if crate::session::isolated() {
+        return Err("隔离视图不可读取桌面布局".into());
+    }
+    stable_read(sample)
+}
+
+#[test]
+fn whole_view_retries_only_transient_drift_and_never_mixes_attempts() {
+    let base = Metrics {
+        list: HWND::default(),
+        dpi: 144,
+        zoom: 49,
+        icon: 74,
+        step: Point { x: 115, y: 150 },
+        flags: 0,
+    };
+    let images = vec![(50, 10), (-1000, 7)];
+    let reordered = vec![(-1000, 7), (50, 10)];
+    for changed in [
+        Metrics { dpi: 145, ..base },
+        Metrics { zoom: 50, ..base },
+        Metrics {
+            step: Point { x: 116, y: 150 },
+            ..base
+        },
+        Metrics {
+            flags: FWF_SNAPTOGRID.0 as u32,
+            ..base
+        },
+        Metrics {
+            flags: FWF_AUTOARRANGE.0 as u32,
+            ..base
+        },
+    ] {
+        let mut calls = 0;
+        let positions = stable_read(|| {
+            calls += 1;
+            match calls {
+                1 => verify(base, changed, images.clone(), images.clone()),
+                2 => verify(base, base, images.clone(), vec![(51, 10), (-999, 7)]),
+                _ => verify(base, base, images.clone(), reordered.clone()),
+            }
+        });
+        assert_eq!(calls, 3);
+        assert_eq!(positions.as_ref().unwrap(), &reordered);
+    }
+    for (error, expected) in [(CHANGED, 3), ("COM error", 1)] {
+        let mut calls = 0;
+        assert_eq!(
+            stable_read::<()>(|| {
+                calls += 1;
+                Err(error.into())
+            }),
+            Err(error.into())
+        );
+        assert_eq!(calls, expected);
+    }
 }
 
 #[test]

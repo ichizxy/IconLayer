@@ -23,6 +23,9 @@ pub struct State {
     pub(super) refresh: refresh::Refresh,
     pub(super) checkboxes: bool,
     pub(super) settings_open: bool,
+    // Presentation only. Saves, display handoffs, OLE and accessibility
+    // continue to observe the committed desktop during the modal loop.
+    pub(super) grid_preview: Option<Desktop>,
     pub(super) shelf: Option<AppResult<containers::Session>>,
     pub(super) profiles: Option<profiles::Profiles>,
     pub single_click: bool,
@@ -108,6 +111,7 @@ impl State {
             layout,
             checkboxes,
             settings_open: false,
+            grid_preview: None,
             shelf: None,
             profiles: None,
             single_click: !restricted && shell::single_click(),
@@ -148,6 +152,8 @@ impl State {
     // Only a directory read changes the watched source and invalidates the
     // worker baseline. A copy fixture has neither watchers nor workers.
     fn install_listing(&mut self, listing: Listing, read: Option<Source>) -> u64 {
+        self.grid_preview = None;
+        self.canvas.grid_motion = None;
         self.listing = listing;
         if let Some(source) = read {
             self.source = source;

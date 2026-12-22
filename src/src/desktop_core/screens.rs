@@ -50,6 +50,7 @@ impl Desktop {
             let minimum = native || monitors.iter().all(|m| scale(m) == MIN_GRID_DPI);
             let size = self.view().size;
             if !minimum
+                && self.grid_spacing().is_none()
                 && monitors
                     .iter()
                     .map(|m| size.capacity_ceiling(m.work, scale(m)))

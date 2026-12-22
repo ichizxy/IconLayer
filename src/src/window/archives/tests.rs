@@ -197,7 +197,7 @@ fn archive_loose_icons_tabs_and_dock_survive_manual_save_and_recovery() -> AppRe
             &live,
             &layout,
             &record,
-            None,
+            &Appearance::default(),
             shelf::decode(&loaded.shelf)?,
             false,
         )?;
@@ -234,7 +234,7 @@ fn archive_loose_icons_tabs_and_dock_survive_manual_save_and_recovery() -> AppRe
         &live,
         &other,
         &layout::decode_archive(&old.layout)?,
-        None,
+        &Appearance::default(),
         shelf::decode(&old.shelf)?,
         false,
     )?;

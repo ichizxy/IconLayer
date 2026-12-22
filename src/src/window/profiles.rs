@@ -5,7 +5,7 @@ use crate::{model::Rect, screens::Monitor};
 mod store;
 use store::Store;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const STABLE: Duration = Duration::from_millis(800);
 
@@ -85,7 +85,11 @@ impl State {
             return;
         };
         let mut next = self.desktop.clone();
-        if next.restore_display(positions, shelf).is_ok() {
+        if next
+            .restore_display(positions, shelf)
+            .and_then(|_| next.align_grid())
+            .is_ok()
+        {
             self.desktop = next;
             if let Some(Ok(session)) = &mut self.shelf {
                 session.reset_history();

@@ -10,6 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub(crate) mod clock;
+pub(crate) mod grid;
 pub(crate) use clock::FrameClock;
 
 /// Input outranks WM_PAINT. Coalesce captured moves normally, but if another

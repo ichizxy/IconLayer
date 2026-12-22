@@ -240,7 +240,7 @@ impl Look {
             if dialog.page.get() == ICONS {
                 c.icon_settings(dialog);
             } else if dialog.page.get() == APPEAR {
-                c.properties();
+                c.properties(dialog.draft.borrow().grid_spacing);
                 c.label_preview(layout.preview(), &dialog.draft.borrow());
             } else if dialog.page.get() == THEME {
                 let day = layout.at(DAY);
@@ -370,7 +370,7 @@ impl Look {
         if self.contrast || label(id).is_empty() {
             return false;
         }
-        if matches!(id, OPACITY | RADIUS) {
+        if matches!(id, OPACITY | RADIUS | GRID_WIDTH | GRID_HEIGHT) {
             let mut r = RECT::default();
             if unsafe { GetClientRect(draw.hdr.hwndFrom, &mut r) }.is_err() {
                 return false;
@@ -380,7 +380,7 @@ impl Look {
                     let a = c.layer.colors;
                     c.layer.fill(
                         r,
-                        if self.layout.sidebar() {
+                        if self.layout.sidebar() || matches!(id, GRID_WIDTH | GRID_HEIGHT) {
                             a.paper
                         } else {
                             a.soft
@@ -476,6 +476,7 @@ impl Look {
                         DAY
                         | NIGHT
                         | SYSTEM..=LARGE
+                        | GRID_SYSTEM..=GRID_CUSTOM
                         | PLAIN..=DARK
                         | WINDOWS_MENU
                         | SHAPE..=PICK

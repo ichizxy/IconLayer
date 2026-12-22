@@ -251,9 +251,11 @@ fn temporary_mode_and_fallback_size_never_leak_into_unrelated_saves() -> AppResu
     session.start_view(Mode::Custom, None);
     let mut effective = session.current();
     effective.size = Some(IconSize::Large);
+    effective.grid_spacing = Some((69, 101));
     session.commit(effective.clone())?;
     let mut saved = Preferences {
         size: Some(IconSize::Large),
+        grid_spacing: Some((69, 101)),
         ..Default::default()
     };
     assert_eq!(open().current(), saved);
@@ -261,7 +263,7 @@ fn temporary_mode_and_fallback_size_never_leak_into_unrelated_saves() -> AppResu
 
     // Neither the fallback nor the launch option is a change by the user.
     let session = open();
-    session.start_view(Mode::Native, None);
+    session.start_view_with_grid(Mode::Native, None, None);
     let mut effective = session.current();
     effective.badges = false;
     effective.label_style = LabelStyle::Light;
@@ -281,6 +283,10 @@ fn temporary_mode_and_fallback_size_never_leak_into_unrelated_saves() -> AppResu
     saved.mode = Mode::Custom;
     assert_eq!(open().current(), saved);
     effective.size = Some(IconSize::Small);
+    effective.grid_spacing = Some((72, 84));
+    session.commit(effective.clone())?;
+    assert_eq!(open().current(), effective);
+    effective.grid_spacing = None;
     session.commit(effective.clone())?;
     assert_eq!(open().current(), effective);
     println!(

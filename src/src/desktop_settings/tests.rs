@@ -42,6 +42,7 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
                 desktop_submenu: false,
                 wallpaper_blur: size.is_some(),
                 size,
+                grid_spacing: size.map(|_| (73, 107)),
                 icons: Default::default(),
                 label_style: LabelStyle::Native,
                 label_font: LabelFont::default(),
@@ -201,6 +202,43 @@ fn popup_choices_roundtrip_independently_from_rules_and_theme() -> AppResult<()>
 const V1: &str = "IconLayer 1\nmode day\nsize system\nbadges true\ncheckboxes true\n";
 
 #[test]
+fn desktop_grid_roundtrip_and_capacity_fallback() -> AppResult<()> {
+    assert_eq!(codec::decode(V1)?.grid_spacing, None);
+    let stored = Preferences {
+        grid_spacing: Some((48, 256)),
+        ..Default::default()
+    };
+    for keep_v3 in [false, true] {
+        let text = codec::encode_version(&stored, keep_v3)?;
+        assert_eq!(codec::decode(&text)?, stored);
+        let old = text.replace("grid 48 256\n", "");
+        assert_eq!(codec::decode(&old)?, Preferences::default());
+        for invalid in ["47 256", "80 257", "72", "80 96 0", "48 256\ngrid 80 96"] {
+            assert!(codec::decode(&text.replace("48 256", invalid)).is_err());
+        }
+    }
+    let mut active = catalog::Catalog::new(stored.clone());
+    active.start_view_with_grid(Mode::Builtin, None, None);
+    active.start_view(Mode::Builtin, Some(IconSize::Small));
+    let current = active.current();
+    let mut edited = current.clone();
+    edited.show_labels = false;
+    let saved = edited.for_save(current, Some(&stored));
+    assert_eq!(saved.grid_spacing, stored.grid_spacing);
+    assert!(!saved.show_labels);
+    edited.grid_spacing = Some((256, 48));
+    assert_eq!(
+        edited.for_save(current, Some(&stored)).grid_spacing,
+        edited.grid_spacing
+    );
+    edited.grid_spacing = None;
+    assert_eq!(edited.for_save(&stored, Some(&stored)).grid_spacing, None);
+    edited.grid_spacing = Some((256, 257));
+    assert!(codec::encode(&edited).is_err());
+    Ok(())
+}
+
+#[test]
 fn legacy_pickers_are_read_only_and_never_override_mode() -> AppResult<()> {
     for mode in Mode::ALL {
         let base = V1.replace("day", mode.id());
@@ -280,6 +318,7 @@ fn inclusive_capacity_counts_utf8_bytes_in_both_directions() -> AppResult<()> {
     prefs.menu_organization = false;
     assert!(!prefs.desktop_submenu);
     prefs.desktop_submenu = true;
+    prefs.grid_spacing = Some((256, 256));
     assert_eq!(codec::decode(&codec::encode(&prefs)?)?, prefs);
     assert_eq!(codec::encode(&prefs)?.len(), codec::LIMIT as usize);
     let oversized = text.replace(&name, &format!("{name}a"));

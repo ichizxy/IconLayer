@@ -54,6 +54,11 @@ pub(super) struct Grid {
     pub screen: Arc<Screen>,
     titles: Arc<[NativeTitle]>,
     m: Metrics,
+    // Artwork, text and hit testing use the measured cell, not the
+    // distance between two neighbouring images.
+    span: i32,
+    // Actual projection. Desktop::spacing keeps the unmodified request.
+    custom: bool,
     cols: i32,
     rows: i32,
     height: i32,
@@ -177,6 +182,7 @@ impl Grid {
         pitch: Option<Pitch>,
         titles: &[NativeTitle],
         slot_height: Option<i32>,
+        spacing: Option<(u16, u16)>,
     ) -> Result<Self, String> {
         let work = screen.work;
         let w = work.right.saturating_sub(work.left);
@@ -193,60 +199,95 @@ impl Grid {
         {
             return Err(format!("invalid screen, scale or label set: {}", screen.id));
         }
-        let mut m = metrics(screen.dpi);
-        let icon = size.pixels(screen.dpi);
-        m.step_y += icon - m.icon;
-        m.icon = icon;
+        let m = metrics(screen.dpi);
         let height = m.icon
             + px(screen.dpi, 7)
             + slot_height
                 .unwrap_or_else(|| crate::screens::compact_height(&screen.labels, screen.line_px));
-        m.step_y = m.step_y.max(height);
-        let cols = w.saturating_add(1) / m.step_x;
         let mut grid = Self {
             screen: Arc::new(screen),
             titles: titles.into(),
             m,
-            cols,
+            span: m.step_x,
+            custom: false,
+            cols: 0,
             rows: 0,
             height,
             pitch,
             offset: Point::default(),
         };
-        grid.resize(size);
+        grid.resize(size, spacing);
         Ok(grid)
     }
 
-    fn capacity_at(&self, size: IconSize, follow: bool) -> usize {
-        if let Some(mut pitch) = self.pitch {
+    fn capacity_at(&self, size: IconSize, follow: bool, spacing: Option<(u16, u16)>) -> usize {
+        let mut grid = self.clone();
+        if let Some(pitch) = &mut grid.pitch {
             pitch.follow = follow;
-            let (_, _, cols, rows) = pitch.geometry(&self.screen, size);
-            return cols as usize * rows as usize;
         }
-        self.cols as usize * self.rows_at(size) as usize
+        grid.resize(size, spacing);
+        grid.capacity()
     }
 
-    fn resize(&mut self, size: IconSize) {
+    fn capacity(&self) -> usize {
+        self.cols as usize * self.rows as usize
+    }
+
+    fn resize(&mut self, size: IconSize, spacing: Option<(u16, u16)>) {
+        self.custom = spacing.is_some();
+        let dpi = self.screen.dpi;
+        let work = self.screen.work;
+        let w = work.right.saturating_sub(work.left);
+        let h = work.bottom.saturating_sub(work.top);
         if let Some(pitch) = self.pitch {
             (self.m, self.offset, self.cols, self.rows) = pitch.geometry(&self.screen, size);
+            self.span = self.m.step_x;
             self.height = self.m.step_y;
-            return;
+        } else {
+            let icon = size.pixels(dpi);
+            self.height += icon - self.m.icon;
+            self.m = metrics(dpi);
+            self.m.step_y = (self.m.step_y + icon - self.m.icon).max(self.height);
+            self.m.icon = icon;
+            self.span = self.m.step_x;
         }
-        self.rows = self.rows_at(size);
-        let icon = size.pixels(self.screen.dpi);
-        let shift = icon - self.m.icon;
-        self.m.icon = icon;
-        self.m.step_y += shift;
-        self.height += shift;
+        let count = |room: i32, step| if room < 0 { 0 } else { 1 + room / step };
+        if let Some((x, y)) = spacing {
+            // Keep the calibrated first image fixed. Reserve room for a
+            // compact line even on a blank desktop; a rename cannot change
+            // the grid. A narrower column may clip text, never the image.
+            let dip = |v: u16| (i32::from(v) * dpi as i32 + 48) / 96;
+            let icon = self.m.icon;
+            let first = self.offset.x + (self.span - 1 - icon) / 2;
+            self.m.step_x = dip(x).max(icon + px(dpi, 4));
+            self.m.step_y = dip(y).max(icon + px(dpi, 7) + px(dpi, 24));
+            self.span = self.span.min(self.m.step_x);
+            if self.pitch.is_some() {
+                self.offset.x = first - (self.span - 1 - icon) / 2;
+                self.cols = count(w - first - icon, self.m.step_x);
+                self.rows = count(h - self.offset.y - px(dpi, 2) - icon, self.m.step_y);
+                self.height = self.m.step_y;
+            }
+        }
+        if self.pitch.is_none() {
+            self.cols = count(w - (self.span - 1), self.m.step_x);
+            self.rows = count(h - self.footprint_height(), self.m.step_y);
+        }
     }
 
-    fn rows_at(&self, size: IconSize) -> i32 {
-        let shift = size.pixels(self.screen.dpi) - self.m.icon;
-        let h = self.screen.work.bottom.saturating_sub(self.screen.work.top) - self.height - shift;
-        if h < 0 {
-            0
-        } else {
-            1 + h / (self.m.step_y + shift)
+    fn footprint_height(&self) -> i32 {
+        self.height.min(self.m.step_y)
+    }
+
+    // Try the requested pitch on every projection, then the system pitch
+    // once. The caller still validates capacity before installing cells.
+    fn fit_pitch(grids: &mut [Self], size: IconSize, count: usize) {
+        if grids.first().is_some_and(|g| g.custom)
+            && grids.iter().map(Self::capacity).sum::<usize>() < count
+        {
+            for grid in grids {
+                grid.resize(size, None);
+            }
         }
     }
 
@@ -274,8 +315,8 @@ impl Grid {
         Rect {
             left: p.x,
             top: p.y,
-            right: p.x + self.m.step_x - 1,
-            bottom: p.y + self.height,
+            right: p.x + self.span - 1,
+            bottom: p.y + self.footprint_height(),
         }
     }
 
@@ -294,7 +335,7 @@ impl Grid {
 
     fn icon(&self, c: Cell) -> Rect {
         let p = self.origin(c);
-        let left = p.x + (self.m.step_x - 1 - self.m.icon) / 2;
+        let left = p.x + (self.span - 1 - self.m.icon) / 2;
         let top = p.y + px(self.screen.dpi, 2);
         Rect {
             left,
@@ -468,6 +509,10 @@ impl Desktop {
     // A free Explorer arrangement may contain more images than canonical
     // slots on one display. Sorting cannot silently move its overflow offscreen.
     pub(super) fn can_pack(&self) -> bool {
+        self.fits_each_screen(Grid::capacity)
+    }
+
+    fn fits_each_screen(&self, capacity: impl Fn(&Grid) -> usize) -> bool {
         if self.native.is_none() {
             return true;
         }
@@ -475,10 +520,24 @@ impl Desktop {
         for cell in &self.cells {
             counts[cell.screen] += 1;
         }
-        self.grids
-            .iter()
-            .zip(counts)
-            .all(|(g, n)| n <= g.capacity_at(self.view.size, self.icon_size().is_none()))
+        self.grids.iter().zip(counts).all(|(g, n)| n <= capacity(g))
+    }
+
+    pub(super) fn can_enable_grid(&self) -> bool {
+        let view = View {
+            grid: true,
+            ..self.view
+        };
+        if self.native.is_none()
+            || self.spacing.is_none()
+            || self.view.grid
+            || !self.fits_layout(view, self.icon_size().is_none(), self.spacing)
+        {
+            return self.can_pack();
+        }
+        self.fits_each_screen(|g| {
+            g.capacity_at(self.view.size, self.icon_size().is_none(), self.spacing)
+        })
     }
 
     /// Only IDs change cells. Selections, anchors, labels and caches keep
@@ -591,11 +650,11 @@ impl Desktop {
             return Err("snapshot identity count mismatch".into());
         }
         let mut seen = BTreeSet::new();
-        if next.native.is_none() {
+        if next.native.is_none() || next.projects_grid() {
             Arc::make_mut(&mut next.homes).fill(None);
             // Measurement used listing order, before surviving homes were
             // available. Validate a one-shot sort on the final projection.
-            if !self.view.auto && !next.view.auto {
+            if next.native.is_none() && !self.view.auto && !next.view.auto {
                 next.view.sort = next.view.sort.or(self.view.sort);
             }
         }
@@ -657,7 +716,7 @@ impl Desktop {
                 next.history.forget_projection();
             }
         }
-        if next.native.is_some() {
+        if next.native.is_some() && !next.projects_grid() {
             // relisted measured these same identities before filling gaps.
             next.update_order();
         } else {
@@ -793,22 +852,34 @@ impl Desktop {
         if let Some(native) = &mut native {
             native.calibrate(&screens, &mut view)?;
         }
-        let grids = screens
+        let spacing = self.active_spacing(view, self.spacing);
+        let mut grids = screens
             .into_iter()
             .map(|s| {
                 let pitch = native.as_ref().map(|n| n.pitch(&s));
                 let measured = titles.get(&s.dpi).map_or(&[][..], Vec::as_slice);
                 let slot_height = slot_heights.get(&s.dpi).copied();
-                Grid::new(s, count, view.size, pitch, measured, slot_height)
+                Grid::new(s, count, view.size, pitch, measured, slot_height, spacing)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        Grid::fit_pitch(&mut grids, view.size, count);
         let mut homes = if native.is_some() && !self.homes.is_empty() {
             self.homes.clone()
         } else {
             vec![None; count].into()
         };
-        let cells = if let Some(native) = &mut native {
-            native.place(&grids, &mut homes, view.size)?
+        let snap = self.snap_native
+            && (view.grid || view.auto)
+            && (spacing.is_some() || grids.iter().map(Grid::capacity).sum::<usize>() >= count);
+        let cells = if let Some(native) = &mut native
+            && !snap
+        {
+            native.place(
+                &grids,
+                &mut homes,
+                view.size,
+                self.snap_native && !view.grid && !view.auto,
+            )?
         } else {
             let cells: Vec<_> = slots(&grids).take(count).collect();
             if cells.len() < count {
@@ -822,6 +893,8 @@ impl Desktop {
         let mut next = Self {
             grids,
             cells,
+            spacing: self.spacing,
+            snap_native: self.snap_native,
             label_font: self.label_font.clone(),
             hide_labels: self.hide_labels,
             homes,
@@ -832,7 +905,7 @@ impl Desktop {
             ..Self::default()
         };
         if self.grids.is_empty() {
-            if next.native.is_none() {
+            if next.native.is_none() || next.projects_grid() {
                 next.project(None);
             }
             next.board = std::mem::take(&mut self.board);
@@ -844,12 +917,36 @@ impl Desktop {
             .map_err(Into::into)
     }
 
-    pub(super) fn fits_size(&self, size: IconSize, follow: bool) -> bool {
+    // Explorer free placement can be denser than any rectangular grid.
+    // Keep its physical coordinate system until alignment is enabled.
+    fn active_spacing(&self, view: View, spacing: Option<(u16, u16)>) -> Option<(u16, u16)> {
+        if self.native.is_some() && !view.grid && !view.auto {
+            None
+        } else {
+            spacing
+        }
+    }
+
+    pub(super) fn fits_layout(
+        &self,
+        view: View,
+        follow: bool,
+        spacing: Option<(u16, u16)>,
+    ) -> bool {
+        let spacing = self.active_spacing(view, spacing);
         self.grids
             .iter()
-            .map(|g| g.capacity_at(size, follow))
+            .map(|g| g.capacity_at(view.size, follow, spacing))
             .sum::<usize>()
             >= self.cells.len()
+    }
+
+    pub(super) fn fits_size(&self, size: IconSize, follow: bool) -> bool {
+        let view = View { size, ..self.view };
+        self.fits_layout(view, follow, self.spacing)
+            || self.spacing.is_some()
+                && self.grids.first().is_some_and(|g| !g.custom)
+                && self.fits_layout(view, follow, None)
     }
 
     pub(super) fn change_size(&mut self, size: IconSize) -> Result<(), String> {
@@ -864,6 +961,7 @@ impl Desktop {
     }
 
     pub(super) fn resize_grids(&mut self, size: IconSize, follow: bool) {
+        let spacing = self.active_spacing(self.view, self.spacing);
         if let Some(native) = &mut self.native {
             native.follow(follow);
         }
@@ -871,8 +969,9 @@ impl Desktop {
             if let Some(pitch) = &mut grid.pitch {
                 pitch.follow = follow;
             }
-            grid.resize(size);
+            grid.resize(size, spacing);
         }
+        Grid::fit_pitch(&mut self.grids, size, self.cells.len());
         self.view.size = size;
     }
 
@@ -884,11 +983,71 @@ impl Desktop {
         }
     }
 
+    pub(super) fn projects_grid(&self) -> bool {
+        self.snap_native
+            && (self.view.grid || self.view.auto)
+            && self.grids.iter().map(Grid::capacity).sum::<usize>() >= self.cells.len()
+    }
+
+    /// Start normal placement after the host's pixel-exact import check.
+    /// A dense Explorer layout has no lossless grid projection; leave it
+    /// untouched until enough slots are available. Never create undo here.
+    pub fn align_grid(&mut self) -> Result<bool, String> {
+        if self.native.is_none() {
+            return Ok(false);
+        }
+        if self.grids.is_empty() {
+            return Err("请先测量原生桌面布局".into());
+        }
+        self.snap_native = true;
+        if !self.projects_grid() {
+            return Ok(false);
+        }
+        let before = self.cells.clone();
+        self.project(None);
+        if self.cells == before {
+            return Ok(false);
+        }
+        self.cancel();
+        self.sync_board();
+        Ok(true)
+    }
+
+    // When toggling alignment the visible positions, not the previous
+    // grid indices, are the starting point for nearest-slot placement.
+    pub(super) fn rebase_spacing(&mut self, size: IconSize, follow: bool) {
+        let images: Vec<_> = self
+            .cells
+            .iter()
+            .map(|&c| self.grids[c.screen].icon(c))
+            .collect();
+        self.resize_grids(size, follow);
+        for (c, image) in self.cells.iter_mut().zip(images) {
+            *c = self.grids[c.screen].at_image(
+                c.screen,
+                Point {
+                    x: image.left,
+                    y: image.top,
+                },
+            );
+        }
+        self.compact_titles.take();
+        for (id, &cell) in self.cells.iter().enumerate() {
+            let screen = &self.grids[cell.screen].screen;
+            if self.homes[id]
+                .as_ref()
+                .is_none_or(|h| h.screen == screen.id)
+            {
+                Arc::make_mut(&mut self.homes)[id] = Some(Home::new(screen, cell));
+            }
+        }
+    }
+
     pub(super) fn reproject(&mut self) {
-        // The same residuals must survive a zoom/undo and a subsequent
-        // rescan. Only an explicit grid toggle asks us to snap every image.
-        if let Some(native) = &mut self.native
-            && let Ok(cells) = native.place(&self.grids, &mut self.homes, self.view.size)
+        if self.projects_grid() {
+            self.project(None);
+        } else if let Some(native) = &mut self.native
+            && let Ok(cells) = native.place(&self.grids, &mut self.homes, self.view.size, false)
         {
             self.replace_cells(cells);
             self.update_order();
@@ -989,6 +1148,31 @@ impl Desktop {
         record: &LayoutRecord,
         size: Option<IconSize>,
     ) -> Result<(), String> {
+        self.load_archive(record, size, self.spacing)
+    }
+
+    /// Resolve work-relative image pixels against the final size and pitch
+    /// in one pass. The archive format remains independent of preferences.
+    pub fn restore_archive_with_spacing(
+        &mut self,
+        record: &LayoutRecord,
+        size: Option<IconSize>,
+        spacing: Option<(u16, u16)>,
+    ) -> Result<(), String> {
+        Self::validate_spacing(spacing)?;
+        let mut next = self.clone();
+        next.snap_native = true;
+        next.load_archive(record, size, spacing)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn load_archive(
+        &mut self,
+        record: &LayoutRecord,
+        size: Option<IconSize>,
+        spacing: Option<(u16, u16)>,
+    ) -> Result<(), String> {
         let measured = self
             .native
             .as_ref()
@@ -998,6 +1182,7 @@ impl Desktop {
             return Err("图标尺寸与布局不一致".into());
         }
         self.restore_rows(record);
+        self.spacing = spacing;
         self.resize_grids(size.unwrap_or(measured), size.is_none());
         self.resolve_archive_cells();
         self.install_archive_cells()?;
@@ -1028,11 +1213,19 @@ impl Desktop {
     }
 
     fn install_archive_cells(&mut self) -> Result<(), String> {
-        let cells =
-            self.native
-                .as_mut()
-                .unwrap()
-                .place(&self.grids, &mut self.homes, self.view.size)?;
+        if self.projects_grid() {
+            self.project(None);
+            return Ok(());
+        }
+        if self.active_spacing(self.view, self.spacing).is_some() {
+            return Err(ReflowError::CAPACITY_MESSAGE.into());
+        }
+        let cells = self.native.as_mut().unwrap().place(
+            &self.grids,
+            &mut self.homes,
+            self.view.size,
+            self.snap_native && !self.view.grid && !self.view.auto,
+        )?;
         self.replace_cells(cells);
         self.update_order();
         Ok(())
@@ -1044,7 +1237,20 @@ impl Desktop {
         let mut cells: Vec<_> = slots(&self.grids).take(self.cells.len()).collect();
         let mut taken = Occupancy::new(&self.grids, cells.len());
         let mut gaps = Vec::new();
-        for &id in self.priority.iter() {
+        // An old pixel archive or Explorer snapshot can quantize two
+        // images to the same slot. Reserve exact hits before residuals.
+        let mut order = self.priority.clone();
+        let snapping = self.native.is_some()
+            && (self.view.grid || self.view.auto)
+            && self.homes.iter().flatten().any(|h| h.dx != 0 || h.dy != 0);
+        if snapping {
+            Arc::make_mut(&mut order).sort_by_key(|&id| {
+                self.homes[id]
+                    .as_ref()
+                    .map(|h| distance(Point::default(), Point { x: h.dx, y: h.dy }))
+            });
+        }
+        for &id in order.iter() {
             let Some(home) = &self.homes[id] else {
                 continue;
             };
@@ -1060,7 +1266,7 @@ impl Desktop {
                         dy: 0,
                     };
                     let mut desired = center(&self.grids, cell);
-                    if !self.view.grid {
+                    if !self.view.grid && !self.view.auto {
                         let scale = |v: i32| {
                             (f64::from(v) * f64::from(grid.screen.dpi) / f64::from(home.measured))
                                 .round() as i32
@@ -1068,6 +1274,9 @@ impl Desktop {
                         desired.x = desired.x.saturating_add(scale(home.dx));
                         desired.y = desired.y.saturating_add(scale(home.dy));
                         cell = grid.free(screen, desired);
+                    } else if self.native.is_some() {
+                        desired.x = desired.x.saturating_add(home.dx);
+                        desired.y = desired.y.saturating_add(home.dy);
                     }
                     if home.col < grid.cols
                         && home.row < grid.rows
@@ -1093,6 +1302,9 @@ impl Desktop {
             gaps.push((id, point, preferred));
         }
         fill_gaps(&self.grids, &mut cells, &mut taken, &gaps);
+        if !gaps.is_empty() && self.native.is_some() && self.view.auto && self.view.sort.is_none() {
+            self.preserve_native_order(&mut cells);
+        }
         let missing = self.homes.iter().any(Option::is_none);
         let replay = !gaps.is_empty()
             && self.native.is_none()
@@ -1128,12 +1340,39 @@ impl Desktop {
             }
         }
         self.update_order();
+        if snapping {
+            // The next drag must displace the occupant of the slot it
+            // actually sees, not the old colliding pixel preference.
+            self.remember_visible();
+        }
     }
 
     fn auto_packs(&self) -> bool {
         // Explorer's auto flag does not tell us its sort column. Until an
         // explicit in-session sort, its existing holes and order are authoritative.
         self.view.auto && (self.native.is_none() || self.view.sort.is_some()) && self.can_pack()
+    }
+
+    // Explorer did not supply a sort column. Preserve its sequence in
+    // the available slots even when a pitch change removed the last row.
+    fn preserve_native_order(&self, cells: &mut [Cell]) {
+        for (screen, grid) in self.grids.iter().enumerate() {
+            let mut residents = Vec::new();
+            for (id, &c) in cells.iter().enumerate() {
+                if c.screen == screen
+                    && let Some(h) = &self.homes[id]
+                    && h.screen == grid.screen.id
+                {
+                    residents.push((h.col, h.row, id));
+                }
+            }
+            residents.sort_unstable();
+            let mut positions: Vec<_> = residents.iter().map(|&(_, _, id)| cells[id]).collect();
+            positions.sort_unstable();
+            for ((_, _, id), c) in residents.into_iter().zip(positions) {
+                cells[id] = c;
+            }
+        }
     }
 
     pub(super) fn update_order(&mut self) {
@@ -1342,7 +1581,7 @@ impl Desktop {
         let full = screen.labels[id].len();
         let mut compact = full.min(title.map_or(2, |t| t.compact_lines));
         let mut compact_row = line;
-        if self.label_font != LabelFont::default() {
+        if self.label_font != LabelFont::default() || grid.custom {
             // Fold to one line before fitting the mask into a partial row.
             // A free icon can sit flush with the bottom: in that case let
             // the ordinary upward placement use full-size lines instead.
@@ -1376,12 +1615,15 @@ impl Desktop {
         let (visible, row, upwards) = placement;
         let height = row * visible as i32;
         let top = if upwards { p.y - height } else { p.y };
-        let width = title.map_or(grid.m.text_width, |t| t.width);
+        let mut width = title.map_or(grid.m.text_width, |t| t.width);
+        if grid.custom {
+            width = width.min((grid.span - 4).max(1));
+        }
         // A title taking the last available pixel fills the usual 1px
         // gutter. Do not let that change the imported image or the pitch.
         let span = title
-            .map_or(grid.m.step_x - 1, |_| {
-                (grid.m.step_x - 1).max(width + 4).min(grid.m.step_x)
+            .map_or(grid.span - 1, |_| {
+                (grid.span - 1).max(width + 4).min(grid.span)
             })
             .max(grid.m.icon);
         let bounds = Rect {

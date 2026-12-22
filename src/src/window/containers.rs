@@ -185,9 +185,14 @@ impl State {
 
 impl Surface {
     pub(super) fn update_shelf_motion(&self) {
-        if self.state.borrow().desktop.board.enabled() {
+        if self.state.borrow().desktop.board.enabled()
+            || self.state.borrow().canvas.grid_motion.is_some()
+        {
             let enabled = motion_enabled();
             let mut state = self.state.borrow_mut();
+            if !enabled {
+                state.canvas.grid_motion = None;
+            }
             state.desktop.board.set_motion(enabled);
             state.desktop.sync_board();
             drop(state);
@@ -207,7 +212,11 @@ impl Surface {
         {
             return None;
         }
-        state.desktop.board.frame_delay()
+        if state.canvas.grid_motion.is_some() {
+            Some(Duration::ZERO)
+        } else {
+            state.desktop.board.frame_delay()
+        }
     }
 
     // Charge time already spent waiting to the old fold timers, not to a
@@ -255,6 +264,7 @@ impl Surface {
         if !self.shelf_pulse.arm(delay) {
             self.stop_shelf();
             let mut state = self.state.borrow_mut();
+            state.canvas.grid_motion = None;
             state.desktop.board.set_motion(false);
             state.desktop.sync_board();
         }
@@ -279,21 +289,39 @@ impl Surface {
         }
         let now = Instant::now();
         self.shelf_frame.set(Some(now));
+        // Grid shifts and panel animations share this HWND's one-shot pulse.
+        // Even the final tick needs a redraw at the exact logical positions.
+        let grid_changed = state.canvas.grid_motion.is_some();
+        if let Some(motion) = &mut state.canvas.grid_motion
+            && !motion.advance(now)
+        {
+            state.canvas.grid_motion = None;
+        }
         let mut changed = state.desktop.board.tick(now - last);
-        let delay = state.desktop.board.frame_delay();
+        let delay = self.shelf_delay(&state);
         let armed = delay.is_some_and(|d| self.shelf_pulse.arm(d));
         if !armed && delay.is_some() {
+            state.canvas.grid_motion = None;
             state.desktop.board.set_motion(false);
             changed = true;
         }
         if changed {
             state.desktop.sync_board();
+            let State {
+                desktop,
+                grid_preview,
+                ..
+            } = &mut *state;
+            if let Some(preview) = grid_preview {
+                preview.board.clone_from(&desktop.board);
+                preview.sync_board();
+            }
         }
         drop(state);
         if !armed {
             self.stop_shelf();
         }
-        if changed {
+        if changed || grid_changed {
             self.redraw();
         } else {
             // Rounding can leave the pose unchanged, with no WM_PAINT.

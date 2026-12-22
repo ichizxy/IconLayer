@@ -248,14 +248,19 @@ impl Surface {
             let State {
                 canvas,
                 desktop,
+                grid_preview,
                 images,
                 focused,
                 layered,
                 ..
             } = &mut *state;
             images.poll();
-            canvas.draw(desktop, images, *focused)?;
-            desktop.painted_caption = canvas.caption().map(|c| (c.id, c.rect));
+            if let Some(preview) = grid_preview {
+                canvas.draw(preview, images, *focused)?;
+            } else {
+                canvas.draw(desktop, images, *focused)?;
+                desktop.painted_caption = canvas.caption().map(|c| (c.id, c.rect));
+            }
             (*layered, canvas.layer_frame(), sample)
         };
         // OLE feedback can invalidate the HWND directly, bypassing redraw().
@@ -403,11 +408,17 @@ impl Surface {
 
     fn cancel_operation(&self, popup: bool) {
         self.pending_rename.take();
-        {
+        let repaint = {
             let mut s = self.state.borrow_mut();
             s.revision = s.revision.wrapping_add(1);
-        }
+            let preview = s.grid_preview.take();
+            let motion = s.canvas.grid_motion.take();
+            !s.suspended && (preview.is_some() || motion.is_some())
+        };
         self.cancel();
+        if repaint && !self.activity.closed() {
+            self.redraw();
+        }
         if popup || tray::tracking(self.hwnd) {
             unsafe {
                 let _ = EndMenu();
@@ -539,6 +550,17 @@ impl Surface {
                 | crate::accessibility::ACTION
         ) {
             self.account_shelf_wait();
+            // A new gesture targets the real layout, not an in-flight pose.
+            if matches!(
+                msg,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_KEYDOWN | WM_CONTEXTMENU
+            ) && let Ok(mut s) = self.state.try_borrow_mut()
+                && !s.settings_open
+                && s.canvas.grid_motion.take().is_some()
+            {
+                drop(s);
+                self.redraw();
+            }
         }
         if msg == WM_GETOBJECT
             && let Some(result) = self.access.object(self, w, l)

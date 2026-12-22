@@ -220,6 +220,7 @@ impl NativeGrid {
         grids: &[Grid],
         homes: &mut Arc<[Option<Home>]>,
         size: IconSize,
+        preserve_free: bool,
     ) -> Result<Vec<Cell>, ReflowError> {
         let mut cells = vec![None; homes.len()];
         let mut enlarged = Vec::new();
@@ -287,7 +288,16 @@ impl NativeGrid {
                 || grids
                     .iter()
                     .any(|g| g.screen.physical_dpi != g.pitch.unwrap().panel.dpi));
-        let cells = if self.following() || dense {
+        // Disabling a compact custom grid can leave more valid, freely
+        // placed images than the system pitch can pack. A rescan is not
+        // a new zoom request, even when the image size was set explicitly.
+        let exact_free = preserve_free && !self.following() && enlarged.is_empty() && {
+            let mut occupied = vec![Vec::new(); grids.len()];
+            cells.iter().all(|cell| {
+                cell.is_some_and(|c| grids[c.screen].reserve_image(c, &mut occupied[c.screen]))
+            })
+        };
+        let cells = if self.following() || dense || exact_free {
             let mut placed = fill(grids, cells, std::iter::empty())?;
             if dense {
                 // Also validate an archive or rescan whose homes already
@@ -346,19 +356,8 @@ pub(super) fn separate(
     let mut displaced = Vec::new();
     for id in enlarged {
         let c = cells[id];
-        let g = &grids[c.screen];
-        let image = g.icon(c);
-        let work = g.screen.work;
-        let others = &mut occupied[c.screen];
-        if image.left < work.left
-            || image.top < work.top
-            || image.right > work.right
-            || image.bottom > work.bottom
-            || others.iter().any(|r| r.overlaps(image))
-        {
+        if !grids[c.screen].reserve_image(c, &mut occupied[c.screen]) {
             displaced.push(id);
-        } else {
-            others.push(image);
         }
     }
     let mut fit = true;
@@ -428,6 +427,21 @@ fn zoom(grids: &[Grid], mut cells: Vec<Option<Cell>>) -> Result<Vec<Cell>, Reflo
 }
 
 impl Grid {
+    fn reserve_image(&self, c: Cell, others: &mut Vec<Rect>) -> bool {
+        let image = self.icon(c);
+        let work = self.screen.work;
+        if image.left < work.left
+            || image.top < work.top
+            || image.right > work.right
+            || image.bottom > work.bottom
+            || others.iter().any(|r| r.overlaps(image))
+        {
+            return false;
+        }
+        others.push(image);
+        true
+    }
+
     // The nearest free rectangle either keeps its y or touches an obstacle.
     // At each such height scan horizontal gaps, never individual pixels.
     fn nearest_open_image(&self, c: Cell, others: &mut [Rect]) -> Option<Cell> {
@@ -484,7 +498,8 @@ impl Grid {
             dy: 0,
         });
         let split = |v: i32, step: i32, n: i32| {
-            let index = ((v + step / 2) / step).clamp(0, (n - 1).max(0));
+            // The drag path visits the lower slot first on an exact tie.
+            let index = ((v + (step - 1) / 2) / step).clamp(0, (n - 1).max(0));
             (index, v - index * step)
         };
         let (col, dx) = split(p.x - first.left, self.m.step_x, self.cols);

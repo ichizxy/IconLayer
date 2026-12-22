@@ -172,13 +172,7 @@ impl Session {
         owner: HWND,
         current: &Preferences,
     ) -> AppResult<Option<Preferences>> {
-        ui::show(
-            owner,
-            current,
-            catalog::directory(&self.catalog),
-            IconTargets::default(),
-            None,
-        )
+        self.edit_desktop(owner, current, IconTargets::default(), None)
     }
     pub(crate) fn edit_desktop(
         &self,
@@ -187,12 +181,25 @@ impl Session {
         targets: IconTargets,
         archives: Option<&dyn Archives>,
     ) -> AppResult<Option<Preferences>> {
+        self.edit_desktop_with_grid(owner, current, targets, archives, &mut |_| Ok(()))
+    }
+
+    /// Preview the draft on the owner thread; only a returned Some can be committed.
+    pub(crate) fn edit_desktop_with_grid(
+        &self,
+        owner: HWND,
+        current: &Preferences,
+        targets: IconTargets,
+        archives: Option<&dyn Archives>,
+        preview: &mut dyn FnMut(&Preferences) -> AppResult<()>,
+    ) -> AppResult<Option<Preferences>> {
         ui::show(
             owner,
             current,
             catalog::directory(&self.catalog),
             targets,
             archives,
+            preview,
         )
     }
 
@@ -221,6 +228,7 @@ impl Session {
             let prior = store.record().cloned().unwrap_or_default();
             let saved = Preferences {
                 size: next.size,
+                grid_spacing: next.grid_spacing,
                 icons: next.icons.clone(),
                 ..prior.clone()
             };
@@ -241,6 +249,17 @@ impl Session {
     /// A launch option or a capacity fallback affects this session only.
     pub(crate) fn start_view(&self, mode: Mode, size: Option<IconSize>) {
         self.catalog.borrow_mut().start_view(mode, size);
+    }
+
+    pub(crate) fn start_view_with_grid(
+        &self,
+        mode: Mode,
+        size: Option<IconSize>,
+        spacing: Option<(u16, u16)>,
+    ) {
+        self.catalog
+            .borrow_mut()
+            .start_view_with_grid(mode, size, spacing);
     }
 }
 

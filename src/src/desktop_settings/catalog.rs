@@ -89,6 +89,16 @@ impl Catalog {
         self.rules.current.size = size;
     }
 
+    pub fn start_view_with_grid(
+        &mut self,
+        mode: Mode,
+        size: Option<IconSize>,
+        spacing: Option<(u16, u16)>,
+    ) {
+        self.start_view(mode, size);
+        self.rules.current.grid_spacing = spacing;
+    }
+
     pub fn hidden(&self, scope: MenuScope, key: &str) -> bool {
         self.rules.hidden(scope, key)
     }

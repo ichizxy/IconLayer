@@ -162,6 +162,10 @@ enum Gesture {
 pub struct Desktop {
     pub board: board::Board,
     grids: Vec<Grid>,
+    // Requested pitch in DIP. Native capture stays pixel-exact until the
+    // host has compared the measured images with Explorer's snapshot.
+    spacing: Option<(u16, u16)>,
+    snap_native: bool,
     label_font: LabelFont,
     hide_labels: bool,
     cells: Vec<Cell>,
@@ -236,6 +240,8 @@ impl Desktop {
             return Err("snapshot identity count mismatch".into());
         }
         let mut next = Self::listed(items, self.view);
+        next.spacing = self.spacing;
+        next.snap_native = self.snap_native;
         next.label_font.clone_from(&self.label_font);
         next.hide_labels = self.hide_labels;
         if self.native.is_some() {

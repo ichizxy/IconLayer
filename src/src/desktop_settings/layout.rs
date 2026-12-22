@@ -146,8 +146,12 @@ impl Layout {
         self.h - (self.h / 9).clamp(46, 64)
     }
 
+    fn option_rows(self) -> i32 {
+        if self.sidebar() { 5 } else { 4 }
+    }
+
     pub fn row(self) -> i32 {
-        let rows = if self.sidebar() { 7 } else { 6 };
+        let rows = self.option_rows() + 4;
         let space = self.footer() - self.header - self.gap() * if self.sidebar() { 2 } else { 3 };
         (space / rows).min(64)
     }
@@ -159,7 +163,7 @@ impl Layout {
     pub fn options(self) -> DipRect {
         let letter = self.lettering();
         let bottom = letter.top - if self.sidebar() { 0 } else { self.gap() };
-        let rows = if self.sidebar() { 3 } else { 2 };
+        let rows = self.option_rows();
         rect(
             self.left(),
             bottom - rows * self.row(),
@@ -169,7 +173,7 @@ impl Layout {
     }
 
     pub fn lettering(self) -> DipRect {
-        let count = if self.sidebar() { 7 } else { 6 };
+        let count = self.option_rows() + 4;
         let bottom = (self.footer() + self.header + count * self.row()) / 2;
         rect(
             self.left(),
@@ -319,7 +323,7 @@ impl Layout {
     fn switch(self, id: i32) -> DipRect {
         let card = self.options();
         if self.sidebar() {
-            let top = card.top + self.row() * (1 + id - BADGES);
+            let top = card.top + self.row() * (3 + id - BADGES);
             return rect(card.left - 8, top + 1, card.right + 8, top + self.row() - 2);
         }
         if id == SHOW_LABELS {
@@ -337,7 +341,7 @@ impl Layout {
         } else {
             (mid + 1, card.right - 6)
         };
-        rect(left, card.top + self.row() + 1, right, card.bottom - 2)
+        rect(left, card.bottom - self.row() + 1, right, card.bottom - 2)
     }
 
     // Reserve both options even when the selected package hides them.
@@ -441,7 +445,7 @@ impl Layout {
                 let start = if self.sidebar() {
                     field
                 } else {
-                    field.min(x - 204)
+                    field.min(x - 248)
                 };
                 // The four-character first label needs the longest slot
                 // even when the sheet grows past the original 576 DIP.
@@ -453,6 +457,45 @@ impl Layout {
                 let right = x - (LARGE - id) * slot;
                 let left = if id == SYSTEM { start } else { right - slot };
                 rect(left, y - half, right, y + half)
+            }
+            GRID_SYSTEM..=GRID_CUSTOM => {
+                let first = self.at(SYSTEM);
+                let width = self.at(LARGE).right - first.left;
+                // Leave 4 and 3 ideographs for the end segments, 2 inside.
+                let edge = |i| {
+                    first.left
+                        + i * (width - 42) / 5
+                        + if i == 5 {
+                            42
+                        } else if i > 0 {
+                            28
+                        } else {
+                            0
+                        }
+                };
+                let i = id - GRID_SYSTEM;
+                rect(
+                    edge(i),
+                    first.top + self.row(),
+                    edge(i + 1),
+                    first.bottom + self.row(),
+                )
+            }
+            GRID_WIDTH | GRID_HEIGHT => {
+                let first = self.at(SYSTEM);
+                let end = self.at(LARGE).right;
+                let middle = (first.left + end) / 2;
+                let (left, right) = if id == GRID_WIDTH {
+                    (first.left, middle - 8)
+                } else {
+                    (middle + 8, end)
+                };
+                rect(
+                    left + 20,
+                    first.top + 2 * self.row(),
+                    right - 32,
+                    first.bottom + 2 * self.row(),
+                )
             }
             BADGES | CHECKS | SHOW_LABELS => self.switch(id),
             FAMILY..=PLATE_TITLE | PLAIN..=DARK => {

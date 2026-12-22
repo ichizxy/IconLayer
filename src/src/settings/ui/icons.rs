@@ -78,16 +78,8 @@ impl Dialog {
                 self.add(WC_BUTTON, ADJUST, WS_GROUP | WS_TABSTOP)?;
             }
         }
-        for (id, max) in [(OPACITY, 100), (RADIUS, 32)] {
-            let h = self.add(
-                TRACKBAR_CLASSW,
-                id,
-                WS_GROUP | WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS | TBS_FIXEDLENGTH),
-            )?;
-            theme::style_track(h)?;
-            send(h, TBM_SETRANGEMAX, 0, max);
-            send(h, TBM_SETPAGESIZE, 0, if id == OPACITY { 5 } else { 2 });
-        }
+        self.track(OPACITY, 0, 100, 5)?;
+        self.track(RADIUS, 0, 32, 2)?;
         self.sync_icons();
         Ok(())
     }
@@ -140,17 +132,7 @@ impl Dialog {
             s.check as i32,
             i32::from(s.color.is_some()),
         ]) {
-            for id in start..=end {
-                let h = child(self.hwnd, id);
-                let on = id == start + idx;
-                send(h, BM_SETCHECK, on as usize, 0);
-                unsafe {
-                    let bits = GetWindowLongW(h, GWL_STYLE);
-                    let tab = WS_TABSTOP.0 as i32;
-                    SetWindowLongW(h, GWL_STYLE, if on { bits | tab } else { bits & !tab });
-                }
-                invalidate(h);
-            }
+            self.radio(start..=end, start + idx);
         }
         for (id, n) in [(OPACITY, s.opacity), (RADIUS, s.radius)] {
             send(child(self.hwnd, id), TBM_SETPOS, 1, n as _);

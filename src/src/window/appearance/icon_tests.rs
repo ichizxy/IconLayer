@@ -344,6 +344,7 @@ fn archive_native_surface_roundtrip_and_conflict() -> AppResult<()> {
         invoke(&app, Step::Apply(source))?;
         let mut style = app.settings.current();
         style.icons.global.radius = 17;
+        style.grid_spacing = Some((97, 112));
         app.apply_settings(&app.settings.current(), style.clone())?;
         let (workspace, icon) = {
             let mut s = app.state.borrow_mut();
@@ -383,6 +384,7 @@ fn archive_native_surface_roundtrip_and_conflict() -> AppResult<()> {
             let s = app.state.borrow();
             assert_eq!(s.desktop.icon_frame(0).icon, icon);
             assert_eq!(s.desktop.icon_size(), None);
+            assert_eq!(s.desktop.grid_spacing(), style.grid_spacing);
             assert_eq!(s.desktop.board.workspace(), &workspace);
             assert_eq!(s.desktop.board.owner(1), s.desktop.board.owner(2));
             assert!(s.desktop.board.owner(1).is_some());
@@ -431,6 +433,7 @@ fn archive_native_surface_roundtrip_and_conflict() -> AppResult<()> {
         let stored = Session::fixture(root.clone()).current();
         assert_eq!(stored.icons, style.icons);
         assert_eq!(stored.size, None);
+        assert_eq!(stored.grid_spacing, style.grid_spacing);
         assert!(fs::read(&artwork_path).unwrap() == empty_artwork);
         let mut concurrent = workspace.clone();
         concurrent.panels[0].locked = !concurrent.panels[0].locked;

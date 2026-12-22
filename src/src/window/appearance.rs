@@ -11,16 +11,25 @@ mod size_tests;
 #[cfg(test)]
 mod tests;
 
-fn start_size(desktop: &mut Desktop, settings: &Session, prefs: &Appearance) {
-    if let Some(size) = prefs.size {
-        if desktop.set_icon_size(Some(size)).is_err() {
-            // A saved zoom that no longer fits must not prevent a
-            // pixel-exact start on a smaller desktop or overwrite it.
-            eprintln!(r#"{{"settings":"size","fallback":"system"}}"#);
-            settings.start_view(prefs.mode, None);
+fn start_layout(desktop: &mut Desktop, settings: &Session, prefs: &Appearance) -> AppResult<()> {
+    let (size, spacing) = (prefs.size, prefs.grid_spacing);
+    // Restore keeps an overfull pitch dormant so a later F5 or monitor
+    // change can resume it. Interactive edits still use strict validation.
+    if (size.is_some() || spacing.is_some()) && desktop.restore_icon_layout(size, spacing).is_err()
+    {
+        // Even the system grid could not fit that zoom. Keep the imported
+        // image size without overwriting the user's stored choice.
+        if size.is_some() && spacing.is_some() {
+            let _ = desktop.restore_icon_layout(None, spacing);
         }
-        desktop.clear_history();
+        settings.start_view_with_grid(prefs.mode, desktop.icon_size(), desktop.grid_spacing());
+        eprintln!(r#"{{"settings":"icon_layout","fallback":"capacity"}}"#);
     }
+    // The native import was checked pixel for pixel. Only the interactive
+    // layer adopts the drag grid; supervised comparisons retain the import.
+    desktop.align_grid()?;
+    desktop.clear_history();
+    Ok(())
 }
 
 impl State {
@@ -41,7 +50,7 @@ impl State {
 
     fn restore_appearance(&mut self, settings: &Session) -> AppResult<()> {
         let prefs = settings.current();
-        start_size(&mut self.desktop, settings, &prefs);
+        start_layout(&mut self.desktop, settings, &prefs)?;
         self.apply_labels(&prefs)?;
         self.set_appearance(&prefs);
         Ok(())
@@ -65,6 +74,44 @@ impl State {
 }
 
 impl Surface {
+    fn preview_grid(&self, revision: u64, draft: &Appearance) -> AppResult<()> {
+        let animate = crate::animation::motion_enabled();
+        let mut state = self.state.borrow_mut();
+        if !state.settings_open
+            || state.suspended
+            || self.activity.closed()
+            || state.revision != revision
+        {
+            return Err("窗口或屏幕已改变，已取消操作".into());
+        }
+        // Never reproject an earlier preview: dragging a control back to
+        // its starting value must restore even a displaced icon exactly.
+        let mut candidate = state.desktop.clone();
+        if (candidate.icon_size(), candidate.grid_spacing()) != (draft.size, draft.grid_spacing)
+            && candidate
+                .set_icon_layout(draft.size, draft.grid_spacing)
+                .is_err()
+        {
+            // A transiently overfull grid must not dismiss the editor.
+            // Keep the last valid frame; OK checks the final choice again.
+            return Ok(());
+        }
+        state.canvas.transition_grid(&candidate, animate);
+        state.grid_preview = Some(candidate);
+        drop(state);
+        self.redraw();
+        Ok(())
+    }
+
+    fn end_grid_preview(&self) {
+        let mut state = self.state.borrow_mut();
+        if state.grid_preview.take().is_some() {
+            state.canvas.grid_motion = None;
+            drop(state);
+            self.redraw();
+        }
+    }
+
     // OLE sees only State. Mark the actual editor lifetime (not the outer
     // command) so its guard can be rechecked immediately after the dialog.
     pub(super) fn with_editor<T, E: From<&'static str>>(
@@ -235,15 +282,17 @@ impl Surface {
         let targets = crate::settings::IconTargets::from_desktop(&self.state.borrow().desktop);
         let archives = archives::Host::daily(self, revision);
         let answer = self.with_editor(|| {
-            self.settings.edit_desktop(
+            self.settings.edit_desktop_with_grid(
                 self.dialog_owner(),
                 &current,
                 targets,
                 archives
                     .as_ref()
                     .map(|a| a as &dyn crate::settings::Archives),
+                &mut |draft| self.preview_grid(revision, draft),
             )
         });
+        self.end_grid_preview();
         if !self.activity.closed()
             && let Some(next) = answer?
             && (next != current || self.settings.needs_migration())
@@ -255,14 +304,15 @@ impl Surface {
     }
 
     fn apply_settings(&self, current: &Appearance, next: Appearance) -> AppResult<()> {
-        let resize = next.size != current.size;
+        let resize = next.size != current.size || next.grid_spacing != current.grid_spacing;
+        let animate = resize && crate::animation::motion_enabled();
         let relabel =
             next.label_font != current.label_font || next.show_labels != current.show_labels;
         let mut staged = None;
         if resize || relabel {
             let state = self.state.borrow();
             let mut desktop = state.desktop.clone();
-            let resized = resize && desktop.set_icon_size(next.size)?;
+            let resized = resize && desktop.set_icon_layout(next.size, next.grid_spacing)?;
             if relabel {
                 state.layout.apply_labels(
                     state.items(),
@@ -277,11 +327,12 @@ impl Surface {
         {
             let mut state = self.state.borrow_mut();
             if let Some((desktop, resized)) = staged {
-                state.desktop = desktop;
                 // Label changes are presentation only, not a layout action.
                 if resized {
                     self.files.clear_history();
+                    state.canvas.transition_grid(&desktop, animate);
                 }
+                state.desktop = desktop;
             }
             state.set_appearance(&next);
         }
@@ -290,7 +341,7 @@ impl Surface {
         Ok(())
     }
 
-    // Zoom, Reset and Undo/Redo are also size selectors. A sort, drag or
+    // Zoom, Reset and Undo/Redo can change the stored pitch or size. A sort, drag or
     // folder rescan must never trigger a write to desktop preferences.
     pub(super) fn apply_arrangement(&self, action: LayoutAction) -> AppResult<bool> {
         use LayoutAction::*;
@@ -298,15 +349,22 @@ impl Surface {
             return self.state.borrow_mut().desktop.apply(action);
         }
         let mut desktop = self.state.borrow().desktop.clone();
-        let before = desktop.icon_size();
+        let before = (desktop.icon_size(), desktop.grid_spacing());
         let changed = desktop.apply(action)?;
-        if desktop.icon_size() != before {
+        let resize = (desktop.icon_size(), desktop.grid_spacing()) != before;
+        let animate = resize && crate::animation::motion_enabled();
+        if resize {
             self.settings.commit(Appearance {
                 size: desktop.icon_size(),
+                grid_spacing: desktop.grid_spacing(),
                 ..self.settings.current()
             })?;
         }
-        self.state.borrow_mut().desktop = desktop;
+        let mut state = self.state.borrow_mut();
+        if resize {
+            state.canvas.transition_grid(&desktop, animate);
+        }
+        state.desktop = desktop;
         Ok(changed)
     }
 }

@@ -102,6 +102,22 @@ fn all_pages_have_disjoint_targets_after_dpi_rounding() {
 }
 
 #[test]
+fn desktop_grid_has_legible_presets_and_two_independent_tracks() {
+    for width in 380..=672 {
+        let l = Layout::fit(96, width, 312, HEADER);
+        for id in GRID_SYSTEM..=GRID_CUSTOM {
+            let r = l.at(id);
+            assert!(r.right - r.left >= text_width(label(id)) + 12);
+            assert!(r.top > l.at(SYSTEM).bottom && r.bottom < l.at(GRID_WIDTH).top);
+        }
+        for id in [GRID_WIDTH, GRID_HEIGHT] {
+            let r = l.at(id);
+            assert!(r.right - r.left >= 64 && r.bottom < l.at(BADGES).top);
+        }
+    }
+}
+
+#[test]
 fn registered_cards_fit_every_supported_picker_size() {
     for count in 2..=9 {
         for (dpi, w, h) in [

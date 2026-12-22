@@ -20,6 +20,7 @@ mod archive;
 mod drag;
 mod edit;
 mod fonts;
+mod grid;
 mod icons;
 mod item;
 pub(crate) use icons::IconTargets;
@@ -70,6 +71,8 @@ struct Dialog {
     caption: frame::CaptionDrag,
     directory: Directory,
     draft: RefCell<Preferences>,
+    grid_pending: Cell<bool>,
+    custom_grid: Cell<Option<(u16, u16)>>,
     fonts: fonts::Families,
     dropdown: Cell<Option<(i32, usize)>>,
     look: RefCell<Look>,
@@ -91,6 +94,7 @@ pub(super) fn show(
     directory: Directory,
     targets: IconTargets,
     archives: Option<&dyn super::Archives>,
+    preview: &mut dyn FnMut(&Preferences) -> AppResult<()>,
 ) -> AppResult<Option<Preferences>> {
     let dialog = open_editor(
         owner,
@@ -100,7 +104,7 @@ pub(super) fn show(
         archives.is_some(),
     )?;
     let _ = dialog.targets.set(targets);
-    dialog.pump(owner, archives)
+    dialog.pump(owner, archives, preview)
 }
 
 #[cfg(test)]
@@ -135,6 +139,12 @@ fn open_editor(
         hwnd,
         caption: frame::CaptionDrag::default(),
         draft: RefCell::new(current.clone()),
+        grid_pending: Cell::new(false),
+        custom_grid: Cell::new(
+            current
+                .grid_spacing
+                .filter(|_| grid_choice(current.grid_spacing) == GRID_CUSTOM),
+        ),
         fonts,
         dropdown: Cell::default(),
         directory,
@@ -209,6 +219,33 @@ impl Dialog {
         Ok(h)
     }
 
+    fn track(&self, id: i32, min: u16, max: u16, page: u16) -> AppResult<HWND> {
+        let h = self.add(
+            TRACKBAR_CLASSW,
+            id,
+            WS_GROUP | WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS | TBS_FIXEDLENGTH),
+        )?;
+        theme::style_track(h)?;
+        send(h, TBM_SETRANGEMAX, 0, max as _);
+        send(h, TBM_SETRANGEMIN, 0, min as _);
+        send(h, TBM_SETPAGESIZE, 0, page as _);
+        Ok(h)
+    }
+
+    fn radio(&self, ids: std::ops::RangeInclusive<i32>, selected: i32) {
+        for id in ids {
+            let h = child(self.hwnd, id);
+            let on = id == selected;
+            send(h, BM_SETCHECK, on as usize, 0);
+            unsafe {
+                let bits = GetWindowLongW(h, GWL_STYLE);
+                let tab = WS_TABSTOP.0 as i32;
+                SetWindowLongW(h, GWL_STYLE, if on { bits | tab } else { bits & !tab });
+            }
+            invalidate(h);
+        }
+    }
+
     fn controls(&self, p: &Preferences) -> AppResult<()> {
         let menus = self.directory.initial.is_some();
         self.motion.set_design(p.mode.design());
@@ -232,6 +269,11 @@ impl Dialog {
                 DAY => p.mode.fixed_scheme() != Some(ColorScheme::Dark),
                 NIGHT => p.mode.fixed_scheme() == Some(ColorScheme::Dark),
                 SYSTEM..=LARGE => p.size == SIZES[(id - SYSTEM) as usize].0,
+                GRID_SYSTEM..=GRID_CUSTOM => grid_choice(p.grid_spacing) == id,
+                GRID_WIDTH | GRID_HEIGHT => {
+                    self.grid_track(id)?;
+                    continue;
+                }
                 PLAIN..=DARK => p.label_style == LABELS[(id - PLAIN) as usize].0,
                 BADGES => p.badges,
                 CHECKS => p.checkboxes,
@@ -258,6 +300,7 @@ impl Dialog {
                     | FIRST_THEME
                     | DAY
                     | SYSTEM
+                    | GRID_SYSTEM
                     | PLAIN
                     | BADGES
                     | CHECKS
@@ -277,6 +320,7 @@ impl Dialog {
                 send(button, BM_SETCHECK, BST_CHECKED.0 as usize, 0);
             }
         }
+        self.sync_grid(p.grid_spacing);
         self.create_icons()?;
         self.enable_labels(p.show_labels);
         let combo = self.add(
@@ -354,7 +398,7 @@ impl Dialog {
                         layout.px(archive::ROW_HEIGHT) as isize,
                     );
                 }
-                OPACITY | RADIUS => {
+                OPACITY | RADIUS | GRID_WIDTH | GRID_HEIGHT => {
                     send(ctrl, TBM_SETTHUMBLENGTH, layout.px(18) as _, 0);
                 }
                 TREE => {
@@ -531,6 +575,7 @@ impl Dialog {
             APPEAR..=self.last_tab(),
             DAY..=NIGHT,
             SYSTEM..=LARGE,
+            GRID_SYSTEM..=GRID_CUSTOM,
             PLAIN..=DARK,
             WINDOWS_MENU..=CUSTOM_MENU,
         ]
@@ -578,9 +623,13 @@ impl Dialog {
             (APPEAR..=ARCHIVES, BN_CLICKED) if self.page.get() != id => self.page(id)?,
             (FIRST_THEME..=LAST_THEME | DAY | NIGHT, BN_CLICKED) => self.change_mode(id)?,
             (SYSTEM..=LARGE, BN_CLICKED) => {
-                self.draft.borrow_mut().size = SIZES[(id - SYSTEM) as usize].0;
-                invalidate(self.hwnd);
+                let size = SIZES[(id - SYSTEM) as usize].0;
+                if self.draft.borrow().size != size {
+                    self.draft.borrow_mut().size = size;
+                    self.grid_changed();
+                }
             }
+            (GRID_SYSTEM..=GRID_CUSTOM, BN_CLICKED) => self.grid_command(id),
             (PLAIN..=DARK, BN_CLICKED) => {
                 self.draft.borrow_mut().label_style = LABELS[(id - PLAIN) as usize].0;
                 invalidate(self.hwnd);
@@ -642,7 +691,7 @@ impl Dialog {
             _ => {}
         }
         if code == BN_CLICKED
-            && matches!(id, APPEAR..=ARCHIVES | FIRST_THEME..=LAST_THEME | DAY | NIGHT | SYSTEM..=SHOW_LABELS | WALLPAPER_BLUR | WINDOWS_MENU..=DESKTOP_SUBMENU)
+            && matches!(id, APPEAR..=ARCHIVES | FIRST_THEME..=LAST_THEME | DAY | NIGHT | SYSTEM..=SHOW_LABELS | GRID_SYSTEM..=GRID_CUSTOM | WALLPAPER_BLUR | WINDOWS_MENU..=DESKTOP_SUBMENU)
         {
             self.select();
         }
@@ -742,16 +791,24 @@ impl Dialog {
 
     #[cfg(test)]
     fn run(&self, owner: HWND) -> AppResult<Option<Preferences>> {
-        self.pump(owner, None)
+        self.pump(owner, None, &mut |_| Ok(()))
     }
     fn pump(
         &self,
         owner: HWND,
         archives: Option<&dyn super::Archives>,
+        preview: &mut dyn FnMut(&Preferences) -> AppResult<()>,
     ) -> AppResult<Option<Preferences>> {
         unsafe {
             let mut msg = MSG::default();
             while self.answer.get().is_none() && IsWindow(Some(owner)).as_bool() {
+                // Never call the owner from a control notification or across
+                // a draft borrow. Synchronous events share the newest draft.
+                if self.grid_pending.take() {
+                    let draft = self.draft.borrow().clone();
+                    preview(&draft)?;
+                    continue;
+                }
                 if let Some(host) = archives {
                     self.service_archives(host)?;
                     if self.answer.get().is_some() {
@@ -877,7 +934,12 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     d.finish(false);
                 }
                 WM_HSCROLL if l.0 != 0 => {
-                    d.style_scroll(HWND(l.0 as _));
+                    let control = HWND(l.0 as _);
+                    if matches!(GetDlgCtrlID(control), GRID_WIDTH | GRID_HEIGHT) {
+                        d.grid_scroll();
+                    } else {
+                        d.style_scroll(control);
+                    }
                     return LRESULT(0);
                 }
                 WM_COMMAND => {

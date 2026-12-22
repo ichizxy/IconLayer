@@ -198,6 +198,7 @@ fn unresolved(items: &[LayoutItem]) -> impl Fn(&ObjectKey) -> Option<usize> + '_
 struct Plan {
     view: View,
     follow: bool,
+    spacing: Option<(u16, u16)>,
     homes: Arc<[Option<Home>]>,
     pending: Arc<Pending>,
     priority: Arc<[usize]>,
@@ -361,6 +362,7 @@ impl Desktop {
         Plan {
             view: self.view,
             follow: self.icon_size().is_none(),
+            spacing: self.spacing,
             homes: self.homes.clone(),
             pending: self.pending.clone(),
             priority: self.priority.clone(),
@@ -371,6 +373,7 @@ impl Desktop {
     fn changed(&mut self, prior: Plan) -> bool {
         if prior.view == self.view
             && prior.follow == self.icon_size().is_none()
+            && prior.spacing == self.spacing
             && prior.homes == self.homes
             && prior.pending == self.pending
             && prior.priority == self.priority
@@ -480,6 +483,102 @@ impl Desktop {
         (!self.native.as_ref().is_some_and(NativeGrid::following)).then_some(self.view.size)
     }
 
+    /// Requested horizontal and vertical pitch in DIP. None follows the
+    /// calibrated system grid. Temporary capacity fallback never changes
+    /// this preference; grid_centers() describes the effective projection.
+    pub fn grid_spacing(&self) -> Option<(u16, u16)> {
+        self.spacing
+    }
+
+    pub(super) fn validate_spacing(spacing: Option<(u16, u16)>) -> Result<(), String> {
+        if let Some((x, y)) = spacing
+            && (!(48..=256).contains(&x) || !(48..=256).contains(&y))
+        {
+            return Err("网格宽度和高度须在 48 到 256 之间".into());
+        }
+        Ok(())
+    }
+
+    pub fn set_grid_spacing(&mut self, spacing: Option<(u16, u16)>) -> Result<bool, String> {
+        self.set_icon_layout(self.icon_size(), spacing)
+    }
+
+    /// Changing the image and pitch together must fit only the final grid,
+    /// and produces one undo step, even if neither intermediate state fits.
+    pub fn set_icon_layout(
+        &mut self,
+        size: Option<IconSize>,
+        spacing: Option<(u16, u16)>,
+    ) -> Result<bool, String> {
+        self.update_icon_layout(size, spacing, false)
+    }
+
+    /// Reapply a previously saved choice at startup. Unlike a new edit,
+    /// this may temporarily need the system pitch on a smaller display.
+    pub fn restore_icon_layout(
+        &mut self,
+        size: Option<IconSize>,
+        spacing: Option<(u16, u16)>,
+    ) -> Result<bool, String> {
+        self.update_icon_layout(size, spacing, true)
+    }
+
+    fn update_icon_layout(
+        &mut self,
+        size: Option<IconSize>,
+        spacing: Option<(u16, u16)>,
+        restoring: bool,
+    ) -> Result<bool, String> {
+        Self::validate_spacing(spacing)?;
+        if self.spacing == spacing {
+            if self.icon_size() == size {
+                return Ok(false);
+            }
+            return self.set_icon_size(size);
+        }
+        if self.native.is_some() && self.grids.is_empty() {
+            return Err("请先测量原生桌面布局".into());
+        }
+        if self.native.is_some() && !self.view.grid && !self.view.auto {
+            if self.icon_size() != size {
+                self.set_icon_size(size)?;
+                self.spacing = spacing;
+                return Ok(true);
+            }
+            let prior = self.plan();
+            self.spacing = spacing;
+            return Ok(self.changed(prior));
+        }
+        let follow = self.native.is_some() && size.is_none();
+        let size = size.unwrap_or_else(|| {
+            self.native
+                .as_ref()
+                .map_or(IconSize::Medium, NativeGrid::measured_size)
+        });
+        let view = View { size, ..self.view };
+        if !self.fits_layout(view, follow, spacing)
+            && !(restoring && spacing.is_some() && self.fits_layout(view, follow, None))
+        {
+            return Err("工作区不足，无法应用网格间距".into());
+        }
+        let prior = self.plan();
+        self.cancel();
+        self.spacing = spacing;
+        if self.view.grid || self.view.auto {
+            self.snap_native = self.native.is_some();
+            self.resize_grids(size, follow);
+            self.project(None);
+        } else {
+            self.rebase_spacing(size, follow);
+            // A generated free layout reserves its compact title as well
+            // as the image. A larger footprint may collide or cross an edge.
+            self.project(None);
+            self.remember_visible();
+        }
+        self.sync_board();
+        Ok(self.changed(prior))
+    }
+
     pub fn set_icon_size(&mut self, size: Option<IconSize>) -> Result<bool, String> {
         if let Some(size) = size {
             return self.apply(LayoutAction::Size(size));
@@ -491,23 +590,34 @@ impl Desktop {
             return Ok(false);
         }
         let measured = native.measured_size();
+        if self.spacing.is_some()
+            && (self.view.grid || self.view.auto)
+            && !self.fits_size(measured, true)
+        {
+            return Err(ReflowError::CAPACITY_MESSAGE.into());
+        }
         let prior = self.plan();
         self.resize_grids(measured, true);
         // Native free placement can fit more images than a packed grid.
         // Restore the actual cells before considering regular grid capacity.
-        let native = self.native.as_mut().unwrap();
-        match native.place(&self.grids, &mut self.homes, measured) {
-            Ok(cells) => {
-                self.replace_cells(cells);
-                self.update_order();
-            }
-            Err(_) if self.fits_size(measured, true) => self.reproject(),
-            Err(error) => {
-                self.resize_grids(prior.view.size, false);
-                return Err(error.into());
+        if self.projects_grid() {
+            self.project(None);
+        } else {
+            let native = self.native.as_mut().unwrap();
+            match native.place(&self.grids, &mut self.homes, measured, false) {
+                Ok(cells) => {
+                    self.replace_cells(cells);
+                    self.update_order();
+                }
+                Err(_) if self.fits_size(measured, true) => self.reproject(),
+                Err(error) => {
+                    self.resize_grids(prior.view.size, false);
+                    return Err(error.into());
+                }
             }
         }
         self.cancel();
+        self.sync_board();
         Ok(self.changed(prior))
     }
 
@@ -516,18 +626,19 @@ impl Desktop {
         // An exact native projection already fit these screens, even when
         // the number of free-position images exceeds the regular grid.
         let can_restore = |p: &Plan| {
-            self.fits_size(p.view.size, p.follow)
+            self.fits_layout(p.view, p.follow, p.spacing)
+                || p.spacing.is_some() && self.fits_layout(p.view, p.follow, None)
                 || (self.native.is_some() || p.view.size == self.view.size)
                     && p.projection.is_some()
         };
         match action {
-            Grid => !self.view.auto && (self.view.grid || self.can_pack()),
+            Grid => !self.view.auto && (self.view.grid || self.can_enable_grid()),
             Sort(_) => !self.cells.is_empty() && self.can_pack(),
             Size(size) => self.fits_size(size, false),
             Undo => self.history.undo.last().is_some_and(can_restore),
             Redo => self.history.redo.last().is_some_and(can_restore),
-            Reset => self.fits_size(IconSize::Medium, false),
-            Auto => self.view.auto || self.can_pack(),
+            Reset => self.fits_layout(View::default(), false, None),
+            Auto => self.view.auto || self.can_enable_grid(),
             Visible => true,
         }
     }
@@ -549,12 +660,9 @@ impl Desktop {
                     self.history.redo.pop()
                 }
                 .expect("checked history");
-                if self.native.is_some() {
-                    self.resize_grids(next.view.size, next.follow);
-                } else {
-                    self.change_size(next.view.size)?;
-                }
                 self.view = next.view;
+                self.spacing = next.spacing;
+                self.resize_grids(next.view.size, next.follow);
                 self.homes = next.homes;
                 self.pending = next.pending;
                 self.priority = next.priority;
@@ -568,8 +676,9 @@ impl Desktop {
                 return Ok(true);
             }
             Reset => {
-                self.change_size(IconSize::Medium)?;
                 self.view = View::default();
+                self.spacing = None;
+                self.resize_grids(self.view.size, false);
                 self.homes = vec![None; self.cells.len()].into();
                 self.pending = Arc::default();
                 self.priority = (0..self.cells.len()).collect();
@@ -583,16 +692,30 @@ impl Desktop {
                 self.view.auto = !self.view.auto;
                 if self.view.auto {
                     self.view.grid = true;
+                    if self.spacing.is_some() && !prior.view.grid && self.native.is_some() {
+                        self.rebase_spacing(self.view.size, prior.follow);
+                    }
                     self.view.sort.get_or_insert(super::Sort::Name);
                     self.arrange(&self.sorted())?;
                 } else {
+                    if self.native.is_some() && !self.view.grid && self.spacing.is_some() {
+                        self.rebase_spacing(self.view.size, prior.follow);
+                    }
                     self.remember_visible();
                 }
             }
             Grid => {
                 self.view.grid = !self.view.grid;
+                if self.native.is_some() {
+                    self.snap_native = true;
+                    if self.spacing.is_some() {
+                        self.rebase_spacing(self.view.size, prior.follow);
+                    }
+                }
                 if self.view.grid {
                     self.project(None);
+                    self.remember_visible();
+                } else if self.native.is_some() {
                     self.remember_visible();
                 }
             }

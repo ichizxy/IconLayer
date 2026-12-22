@@ -21,6 +21,8 @@ pub use ui_core::{Design, Theme, text::LabelFont};
 
 type AppResult<T> = Result<T, String>;
 
+pub const GRID_RANGE: std::ops::RangeInclusive<u16> = 48..=256;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LabelStyle {
     Native,
@@ -96,6 +98,8 @@ pub struct Preferences {
     pub desktop_submenu: bool,
     pub wallpaper_blur: bool,
     pub size: Option<IconSize>,
+    /// Desktop cell width and height in DIPs; None tracks Explorer on each display.
+    pub grid_spacing: Option<(u16, u16)>,
     pub icons: icons::Styles,
     pub label_style: LabelStyle,
     pub label_font: LabelFont,
@@ -115,6 +119,7 @@ impl Default for Preferences {
             desktop_submenu: false,
             wallpaper_blur: false,
             size: None,
+            grid_spacing: None,
             icons: Default::default(),
             label_style: LabelStyle::Native,
             label_font: LabelFont::default(),
@@ -137,7 +142,7 @@ impl Preferences {
         })
     }
 
-    /// The editor shows the effective mode and icon size. Persist only actual
+    /// The editor shows the effective mode, icon size and grid. Persist only actual
     /// edits to these fields, not CLI overrides or temporary capacity fallbacks.
     pub fn for_save(&self, current: &Self, stored: Option<&Self>) -> Self {
         let defaults = Self::default();
@@ -154,6 +159,9 @@ impl Preferences {
         }
         if self.size == current.size {
             next.size = saved.size;
+        }
+        if self.grid_spacing == current.grid_spacing {
+            next.grid_spacing = saved.grid_spacing;
         }
         next
     }

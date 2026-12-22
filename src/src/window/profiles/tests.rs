@@ -111,23 +111,88 @@ fn open(root: &Path, layout: Layout, n: usize) -> AppResult<Window> {
         shelf.save(&ws)?;
     }
     s.install_test_shelf(root, ws, false)?;
+    mount(&mut s, root)?;
+    drop(s);
+    Ok(app)
+}
+
+pub(in crate::window) fn mount(s: &mut State, root: &Path) -> AppResult<()> {
     assert!(crate::session::isolated() && root.parent() == Some(fixture::target()?.as_path()));
     s.profiles = Some(Profiles {
         store: Store::open(root.to_owned())?,
         ..Profiles::default()
     });
     s.switch_profile();
-    drop(s);
-    Ok(app)
+    Ok(())
 }
 
-fn settle(app: &Window) -> AppResult<()> {
+pub(in crate::window) fn settle(app: &Window) -> AppResult<()> {
     let mut s = app.state.borrow_mut();
     s.confirm_profile();
     *s.profiles.as_mut().unwrap().confirmed.as_mut().unwrap() -= STABLE;
     drop(s);
     app.save_layout()?;
     Ok(())
+}
+
+#[test]
+fn old_display_pixels_and_drag_use_the_same_custom_grid_on_reopen() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let root = fixture::fresh_dir("profile-grid")?;
+        let panel = mode(2560, 144);
+        let old = open(&root, panel.clone(), 8)?;
+        let manual = drag(&mut old.state.borrow_mut(), 439, 363);
+        settle(&old)?;
+        drop(old);
+        let start = || -> AppResult<Window> {
+            let app = open(&root, panel.clone(), 8)?;
+            let mut s = app.state.borrow_mut();
+            s.desktop.apply(LayoutAction::Grid)?;
+            s.desktop.set_grid_spacing(Some((97, 112)))?;
+            s.desktop.clear_history();
+            s.restore_profile();
+            assert!(!s.desktop.can_apply(LayoutAction::Undo));
+            drop(s);
+            Ok(app)
+        };
+        let app = start()?;
+        let (first, moved) = {
+            let mut s = app.state.borrow_mut();
+            let d = &mut s.desktop;
+            let first = d.icon_frame(0).icon.middle();
+            assert_ne!(first, manual.middle());
+            let slots: Vec<_> = d.grid_centers().collect();
+            assert!(slots.contains(&first));
+            assert_eq!(d.hit(first), Some(0));
+            let dest = slots
+                .iter()
+                .copied()
+                .find(|&p| {
+                    p.x > 1800 && p.y > 300 && d.board.hit(p).is_none() && d.hit(p).is_none()
+                })
+                .unwrap();
+            let near = Point {
+                x: dest.x + 7,
+                y: dest.y - 3,
+            };
+            d.down(first, Mods::default());
+            d.move_to(near);
+            d.up(near);
+            assert_eq!(d.icon_frame(0).icon.middle(), dest);
+            (first, dest)
+        };
+        settle(&app)?;
+        drop(app);
+        let again = start()?;
+        let state = again.state.borrow();
+        assert_eq!(state.desktop.icon_frame(0).icon.middle(), moved);
+        assert_eq!(state.desktop.hit(moved), Some(0));
+        println!(
+            "old={:?} first={first:?} drag=reopen={moved:?}",
+            manual.middle()
+        );
+        Ok(())
+    })
 }
 
 #[test]

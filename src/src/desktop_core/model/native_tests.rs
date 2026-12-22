@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "motion_tests.rs"]
 mod motion_tests;
+#[path = "spacing_tests.rs"]
+mod spacing_tests;
 
 fn point(x: i32, y: i32) -> Point {
     Point { x, y }

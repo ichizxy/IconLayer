@@ -243,7 +243,7 @@ fn private_archives() -> AppResult<()> {
             host.fail.set(false);
             click(ctrl(LOAD_ARCHIVE));
             click(ctrl(CONFIRM_LOAD));
-            assert!(d.pump(owner, Some(&host))?.is_none());
+            assert!(d.pump(owner, Some(&host), &mut |_| Ok(()))?.is_none());
             assert_eq!(*host.loads.borrow(), ["0"]);
         }
         Ok(())

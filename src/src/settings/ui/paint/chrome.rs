@@ -49,7 +49,7 @@ impl Canvas<'_> {
         self.line(0, l.w, l.footer(), a.line);
     }
 
-    pub(super) fn properties(&mut self) {
+    pub(super) fn properties(&mut self, grid: Option<(u16, u16)>) {
         let l = self.look.layout;
         let a = self.layer.colors;
         let card = l.options();
@@ -61,10 +61,40 @@ impl Canvas<'_> {
             }
         }
         self.text(l.size_title(), "图标大小", &self.look.body, a.ink, DT_LEFT);
+        let row = l.at(GRID_SYSTEM);
+        self.text(
+            rect(l.size_title().left, row.top, row.left - 4, row.bottom),
+            "桌面网格",
+            &self.look.body,
+            a.ink,
+            DT_LEFT,
+        );
+        let ink = if grid.is_some() { a.ink } else { a.muted };
+        for (id, axis, value) in [
+            (GRID_WIDTH, "宽", grid.map(|v| v.0)),
+            (GRID_HEIGHT, "高", grid.map(|v| v.1)),
+        ] {
+            let r = l.at(id);
+            let number = value.map_or_else(|| "自动".into(), |v| v.to_string());
+            self.text(
+                rect(r.left - 20, r.top, r.left, r.bottom),
+                axis,
+                &self.look.body,
+                ink,
+                DT_LEFT,
+            );
+            self.text(
+                rect(r.right, r.top, r.right + 32, r.bottom),
+                &number,
+                &self.look.body,
+                ink,
+                DT_RIGHT,
+            );
+        }
         if l.sidebar() {
             self.line(left, card.right, field.top, a.line);
         } else {
-            let y = card.top + l.row();
+            let y = card.bottom - l.row();
             self.line(left + 14, card.right - 14, y, a.line);
             self.fill(
                 rect(l.w / 2, y + 6, l.w / 2 + 1, card.bottom - 6),
