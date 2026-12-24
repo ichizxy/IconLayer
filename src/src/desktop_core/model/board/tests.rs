@@ -1095,3 +1095,228 @@ fn vertical_undock_centers_actual_content_not_the_saved_limits() {
         }
     }
 }
+
+#[test]
+fn columns_flow_down_then_across_and_use_horizontal_clipping() -> AppResult<()> {
+    let mut ws = Workspace::default();
+    let panel = ws.create(
+        Layout::Columns,
+        "列",
+        Placement {
+            width: 390,
+            ..placement(20, 30)
+        },
+    )?;
+    let tab = ws.panel(panel).unwrap().active;
+    let items = items(30);
+    ws.move_items(&items, &(0..30).collect::<Vec<_>>(), Some(tab), 0)?;
+    let mut board = Board::new(ws.clone(), &items, &screens(), false);
+    let f = frame(&board, panel);
+    assert_eq!(f.slots[0].icon.left, f.slots[1].icon.left);
+    assert!(f.slots[0].icon.top < f.slots[1].icon.top);
+    let second = f
+        .slots
+        .iter()
+        .find(|s| s.icon.left > f.slots[0].icon.left)
+        .unwrap();
+    assert_eq!(second.icon.top, f.slots[0].icon.top);
+    let p = center(second.label.unwrap());
+    assert_eq!(board.hit(p).unwrap().part, Part::Item(second.id));
+    assert!(f.scroll.is_some_and(|r| w(r) > geometry::h(r)));
+    assert!(board.wheel(p, -100));
+    let f = frame(&board, panel);
+    assert_eq!(f.slots.last().unwrap().id, 29);
+    assert_eq!(f.track.limit, f.track.position);
+    let p = center(f.slots.last().unwrap().icon);
+    assert_ne!(board.drop_target(p).unwrap().at, usize::MAX);
+    ws.panels[0].tabs[0].sort = Some(crate::model::Sort::Name);
+    board.replace(ws, &items);
+    assert_eq!(board.drop_target(p).unwrap().at, usize::MAX);
+    Ok(())
+}
+
+#[test]
+fn details_drag_and_pan_only_move_metadata_and_header_clicks_toggle_sort() -> AppResult<()> {
+    let mut ws = Workspace::default();
+    let id = ws.create(Layout::Details, "文件", placement(40, 30))?;
+    let tab = ws.panel(id).unwrap().active;
+    let items = items(28);
+    ws.move_items(&items, &(0..28).collect::<Vec<_>>(), Some(tab), 0)?;
+    let mut board = Board::new(ws.clone(), &items, &screens(), false);
+    let f = frame(&board, id);
+    let table = f.details().unwrap();
+    assert!(table.limit > 0);
+    let initial = f.slots[1];
+    let from = center(table.thumb);
+    let to = Point {
+        x: table.track.right,
+        y: from.y,
+    };
+    assert_eq!(board.hit(from).unwrap().part, Part::Pan);
+    let before = board.revision();
+    assert!(board.down(from));
+    board.move_to(to);
+    assert_eq!(board.up(to)?, None);
+    assert_eq!(board.revision(), before);
+    let f = frame(&board, id);
+    let t = f.details().unwrap();
+    assert_eq!(t.offset, table.limit);
+    assert_eq!(initial, f.slots[1]);
+    assert_eq!(t.columns[4].1.right, f.content.right);
+    let point = center(t.columns[4].1);
+    assert_eq!(board.hit(point).unwrap().part, Part::Column(Sort::Size));
+    assert!(board.down(point));
+    assert_eq!(board.up(point)?, Some(Intent::Sort(tab, Sort::Size)));
+    ws.panels[0].tabs[0].sort = Some(Sort::Size);
+    board.replace(ws.clone(), &items);
+    assert!(board.down(point));
+    assert_eq!(
+        board.up(point)?,
+        Some(Intent::Sort(tab, Sort::SizeDescending))
+    );
+    assert!(board.down(point));
+    assert_eq!(board.up(center(initial.icon))?, None);
+    assert!(board.wheel(center(initial.icon), -100));
+    let f = frame(&board, id);
+    assert_eq!(f.details().unwrap().offset, table.limit);
+    assert_eq!(f.slots.last().unwrap().id, 27);
+    assert!(board.pan_details(center(initial.icon), 12000));
+    assert_eq!(frame(&board, id).details().unwrap().offset, 0);
+    ws.panels[0].style.hide_heading = true;
+    board.replace(ws, &items);
+    let f = frame(&board, id);
+    assert_eq!(f.content.top, f.grip.bottom);
+    assert_eq!(board.hit(point).unwrap().part, Part::Item(f.slots[0].id));
+    Ok(())
+}
+
+#[test]
+fn every_nonempty_details_column_combination_projects_only_checked_fields() -> AppResult<()> {
+    let mut ws = Workspace::default();
+    let id = ws.create(Layout::Details, "文件", placement(20, 20))?;
+    let tab = ws.panel(id).unwrap().active;
+    let entries = items(3);
+    ws.move_items(&entries, &[0, 1, 2], Some(tab), 0)?;
+    for mask in 1..32 {
+        let style = &mut ws.panels[0].style;
+        style.columns = crate::shelf::DetailColumns::ALL;
+        for (i, (field, _)) in crate::shelf::DETAIL_FIELDS.into_iter().enumerate() {
+            if mask & (1 << i) == 0 {
+                style.columns = style.columns.toggled(field).unwrap();
+            }
+        }
+        let ws = crate::shelf::codec::decode(&crate::shelf::codec::encode(&ws)?)?;
+        let mut board = Board::new(ws, &entries, &screens(), false);
+        for _ in 0..2 {
+            let f = frame(&board, id);
+            let t = f.details().unwrap();
+            assert_eq!(f.slots[0].label.is_some(), mask & 1 != 0);
+            assert_eq!(t.columns[4].1.right, f.content.right + t.limit - t.offset);
+            for (i, (field, r)) in t.columns.iter().enumerate() {
+                assert_eq!(w(*r) > 0, mask & (1 << i) != 0);
+                if w(*r) > 0
+                    && f.content.right > center(*r).x
+                    && (i == 0 || center(*r).x >= t.split())
+                {
+                    assert_eq!(board.hit(center(*r)).unwrap().part, Part::Column(*field));
+                }
+            }
+            let point = f.content.middle();
+            board.pan_details(point, -12000);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn view_wheel_wraps_both_ways_and_only_edits_the_target_view() -> AppResult<()> {
+    let mut ws = Workspace::default();
+    let panel = add(&mut ws, 20);
+    let dock = ws.create(Layout::Dock, "工具", placement(610, 40))?;
+    ws.panels[1].style.edge = Edge::Right;
+    ws.panels[1].style.icon_size = 192;
+    let items = items(32);
+    let tab = ws.panel(panel).unwrap().active;
+    ws.move_items(&items, &(0..32).collect::<Vec<_>>(), Some(tab), 0)?;
+    let first = ws.panel_mut(panel).unwrap();
+    first.locked = true;
+    first.style.hide_heading = true;
+    first.style.columns = first.style.columns.toggled(Sort::Type).unwrap();
+    first.tabs[0].sort = Some(Sort::NameDescending);
+    let mut board = Board::new(ws, &items, &screens(), false);
+    let original = board.workspace().clone();
+    let p = center(frame(&board, panel).grip);
+    let levels = [
+        (Layout::Grid, 32),
+        (Layout::Grid, 24),
+        (Layout::Grid, 16),
+        (Layout::Columns, 16),
+        (Layout::List, 16),
+        (Layout::Details, 16),
+        (Layout::Grid, 192),
+        (Layout::Grid, 160),
+        (Layout::Grid, 128),
+        (Layout::Grid, 96),
+        (Layout::Grid, 80),
+        (Layout::Grid, 64),
+        (Layout::Grid, 48),
+        (Layout::Grid, 40),
+    ];
+    for (layout, size) in levels {
+        assert!(board.step_view(p, -1));
+        let style = frame(&board, panel).style;
+        assert_eq!((style.layout, style.icon_size), (layout, size));
+    }
+    assert_eq!(board.workspace(), &original);
+    assert!(!board.step_view(p, levels.len() as i32));
+    assert!(board.step_view(p, 7));
+    assert_eq!(frame(&board, panel).style.icon_size, 192);
+    assert!(board.step_view(p, 1));
+    assert_eq!(frame(&board, panel).style.layout, Layout::Details);
+    assert!(board.step_view(p, 6));
+    assert_eq!(board.workspace(), &original);
+
+    let p = center(frame(&board, dock).grip);
+    assert!(board.step_view(p, 1));
+    let style = frame(&board, dock).style;
+    assert_eq!(
+        (style.layout, style.edge, style.icon_size),
+        (Layout::Dock, Edge::Right, 16)
+    );
+    assert!(board.step_view(center(frame(&board, dock).grip), -1));
+    assert_eq!(board.workspace(), &original);
+    Ok(())
+}
+
+#[test]
+fn view_wheel_respects_custom_sizes_and_isolates_partial_detents() {
+    let mut ws = Workspace::default();
+    let a = add(&mut ws, 10);
+    let b = add(&mut ws, 340);
+    ws.panels[0].style.icon_size = 41;
+    let mut board = Board::new(ws, &[], &screens(), true);
+    let p = center(frame(&board, a).grip);
+    let q = center(frame(&board, b).grip);
+    let mut wheel = WheelSteps::default();
+    assert_eq!(wheel.filter(&board, p, true, 60), Some(0));
+    assert_eq!(wheel.filter(&board, q, true, 60), Some(0));
+    assert_eq!(wheel.filter(&board, q, false, 60), Some(0));
+    assert_eq!(wheel.filter(&board, q, false, 60), Some(120));
+    assert_eq!(wheel.filter(&board, p, true, -60), Some(0));
+    assert_eq!(wheel.filter(&board, p, true, -180), Some(-240));
+    assert_eq!(
+        wheel.filter(&board, center(frame(&board, a).content), false, 15),
+        Some(15)
+    );
+
+    let mut down = board.clone();
+    assert!(down.step_view(p, -1));
+    assert_eq!(down.workspace().panel(a).unwrap().style.icon_size, 40);
+    for size in [48, 64, 80] {
+        assert!(board.step_view(p, 1));
+        assert_eq!(board.workspace().panel(a).unwrap().style.icon_size, size);
+    }
+    assert!(board.down(p));
+    assert!(!board.step_view(p, -1));
+    assert!(board.capturing());
+}

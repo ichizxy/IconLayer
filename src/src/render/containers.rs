@@ -19,6 +19,7 @@ use ui_core::material::{Foreground, Surface};
 
 mod chrome;
 mod design;
+mod details;
 mod frost;
 mod liquid;
 mod palette;
@@ -38,6 +39,7 @@ struct Panel {
     colors: Palette,
     surface: Surface,
     items: Range<usize>,
+    rows: Vec<details::Row>,
     /// Live slot indices in back-to-front order. Never reorder the tab,
     /// image serials, or the outgoing/incoming pairs of a rolling transfer.
     lifted: Vec<usize>,
@@ -158,6 +160,20 @@ impl Projection {
                 colors,
                 surface: colors.surface(panel),
                 items: from..frames.len(),
+                rows: if panel.details().is_some() {
+                    panel
+                        .artwork()
+                        .map(|slot| {
+                            details::Row::new(
+                                &desktop.layout_items()[slot.id],
+                                board.folder_size(slot.id),
+                                board.size_hint(slot.id),
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 lifted,
                 foreground: Cell::default(),
             });
@@ -244,6 +260,7 @@ pub(super) fn damage(old: &Scene, new: &Scene, include: &mut impl FnMut(Rect)) {
     let retained = Cell::new(0);
     let unchanged = |x: &Panel, y: &Panel| {
         let same = x.frame == y.frame
+            && x.rows == y.rows
             && (a.dragging == b.dragging
                 || !old.frames[x.items.clone()].iter().any(|f| f.selected))
             && (a.pressed == b.pressed
@@ -302,6 +319,7 @@ pub(super) fn damage(old: &Scene, new: &Scene, include: &mut impl FnMut(Rect)) {
 #[derive(Default)]
 pub(super) struct Cache {
     text: typography::Cache,
+    types: HashMap<String, String>,
     // Reused, patch-sized foreground. Applying the contour *after* painting
     // clips labels, selection and entering content to the same rounded shape.
     scratch: Vec<u32>,
@@ -430,6 +448,10 @@ impl Cache {
         let f = &panel.frame;
         let colors = panel.colors;
         chrome::header(layer, &mut self.text, f, colors)?;
+        let table = f.details();
+        if let Some(table) = &table {
+            details::chrome(layer, &mut self.text, f, colors, table)?;
+        }
         if let Some(view) = f.viewport() {
             if panel.lifted.is_empty() && colors.high.is_none() && f.design.panel_motion().magnetic
             {
@@ -467,7 +489,7 @@ impl Cache {
                         || intersection(slot.icon, layer.clip()).is_some())
                 {
                     if live
-                        && f.style.layout != Layout::List
+                        && !f.style.layout.list()
                         && view.intersection(slot.icon) == Some(slot.icon)
                         && f.paint.turn_left.is_none()
                     {
@@ -481,6 +503,22 @@ impl Cache {
                     && let Some(mut viewport) = layer.clipped(view)
                 {
                     content_layer.name(&mut viewport, &mut self.text, slot, frame, r)?;
+                }
+                if let Some(table) = &table
+                    && let Some(mut viewport) = layer.clipped(Rect {
+                        left: table.split(),
+                        ..view
+                    })
+                    && slot.bounds.overlaps(viewport.clip())
+                {
+                    content_layer.metadata(
+                        &mut viewport,
+                        self,
+                        slot,
+                        frame,
+                        table,
+                        &panel.rows[index],
+                    )?;
                 }
             }
         }
@@ -535,7 +573,7 @@ impl Content<'_> {
             frost::mark(out, panel, colors, slot, f.selected, focus, pressed);
         } else if mark {
             let r = colors.focus_ring(panel, slot);
-            let radius = if panel.style.layout == Layout::List {
+            let radius = if panel.style.layout.list() {
                 design::radius(panel)
             } else {
                 w(r) / 4
@@ -617,7 +655,7 @@ impl Content<'_> {
             } else {
                 u32::from(slot.alpha)
             };
-            let list = panel.style.layout == Layout::List;
+            let list = panel.style.layout.list();
             let ink = match scene.contrast {
                 Some(c) if list && f.selected => Some(c.active_text),
                 _ => colors.text(colors.ink),

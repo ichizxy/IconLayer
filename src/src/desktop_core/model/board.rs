@@ -1,6 +1,6 @@
 //! Physical projections shared by hit testing, painting and accessibility.
 //! A slot references the current LayoutItem index, never a visual position.
-use super::{LayoutItem, Point, Rect};
+use super::{LayoutItem, Point, Rect, Sort};
 use crate::{
     AppResult,
     screens::Monitor,
@@ -9,12 +9,15 @@ use crate::{
 use std::{collections::HashMap, time::Duration};
 use ui_core::Design;
 
+mod details;
+pub use details::Details;
 mod geometry;
 mod gesture;
 mod liquid;
 mod motion;
 mod projection;
 mod scroll;
+pub use scroll::WheelSteps;
 use scroll::{Offset, Track};
 
 use gesture::Press;
@@ -29,6 +32,8 @@ pub struct PanelFrame {
     pub id: PanelId,
     pub design: Design,
     pub active: TabId,
+    pub sort: Option<Sort>,
+    pan: i32,
     pub name: String,
     pub dpi: u32,
     pub style: Style,
@@ -178,6 +183,8 @@ pub struct Hit {
 pub enum Part {
     Item(usize),
     Tab(TabId),
+    Column(Sort),
+    Pan,
     Fold,
     More,
     Grip,
@@ -192,6 +199,7 @@ pub enum Part {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
     More(PanelId),
+    Sort(TabId, Sort),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +234,8 @@ pub struct Board {
     design: Design,
     workspace: Workspace,
     bindings: Bindings,
+    folder_sizes: std::sync::Arc<HashMap<usize, u64>>,
+    size_hints: std::sync::Arc<HashMap<usize, u64>>,
     monitors: Vec<Monitor>,
     projected: HashMap<PanelId, projection::Projection>,
     revision: u64,
@@ -234,6 +244,7 @@ pub struct Board {
     motion: HashMap<PanelId, Motion>,
     away: HashMap<PanelId, motion::FoldTimer>,
     offsets: HashMap<TabId, Offset>,
+    pans: HashMap<TabId, i32>,
     glide: Option<scroll::Glide>,
     pointer: Option<Point>,
     press: Option<Press>,
@@ -293,6 +304,53 @@ impl Board {
         self.hint.as_ref()
     }
 
+    pub fn folder_size(&self, id: usize) -> Option<u64> {
+        self.folder_sizes.get(&id).copied()
+    }
+
+    /// An older archive has no live notification coverage. Display its
+    /// estimate separately, never as a size sort key or a verified fact.
+    pub fn size_hint(&self, id: usize) -> Option<u64> {
+        self.size_hints.get(&id).copied()
+    }
+
+    pub fn restore_size_hints(&mut self, hints: HashMap<usize, u64>) {
+        self.size_hints = std::sync::Arc::new(hints);
+    }
+
+    pub fn page_items(&self, tab: TabId) -> &[usize] {
+        self.bindings.indices(tab)
+    }
+
+    pub(super) fn clear_sizes(&mut self) {
+        self.folder_sizes = Default::default();
+        self.size_hints = Default::default();
+    }
+
+    pub(super) fn update_sizes(
+        &mut self,
+        items: &[LayoutItem],
+        updates: &[(usize, Option<u64>)],
+    ) -> bool {
+        let sizes = std::sync::Arc::make_mut(&mut self.folder_sizes);
+        for &(id, value) in updates {
+            if !items.get(id).is_some_and(|i| i.kind == "1") {
+                continue;
+            }
+            std::sync::Arc::make_mut(&mut self.size_hints).remove(&id);
+            if let Some(n) = value {
+                sizes.insert(id, n);
+            } else {
+                sizes.remove(&id);
+            }
+        }
+        if self.bindings.sort_sizes(&self.workspace, items, sizes) {
+            self.refresh(false);
+            return true;
+        }
+        false
+    }
+
     pub fn owner(&self, id: usize) -> Option<TabId> {
         self.bindings.owner(id)
     }
@@ -338,6 +396,10 @@ impl Board {
     /// Only a *different listing* needs to throw away old slot identities.
     pub fn replace(&mut self, mut workspace: Workspace, items: &[LayoutItem]) {
         self.bindings = workspace.refresh(items);
+        if !self.folder_sizes.is_empty() {
+            self.bindings
+                .sort_sizes(&workspace, items, &self.folder_sizes);
+        }
         self.publish(workspace, None);
     }
 
@@ -360,6 +422,10 @@ impl Board {
         }
         let old = self.workspace.clone();
         self.bindings = self.workspace.refresh(items);
+        if !self.folder_sizes.is_empty() {
+            self.bindings
+                .sort_sizes(&self.workspace, items, &self.folder_sizes);
+        }
         if old != self.workspace {
             self.revision = self.revision.wrapping_add(1);
         }
@@ -394,12 +460,14 @@ impl Board {
             self.revision = self.revision.wrapping_add(1);
             workspace.observe(&self.monitors);
             self.workspace = workspace;
-            self.offsets.retain(|id, _| {
+            let present = |id: &TabId| {
                 self.workspace
                     .panels
                     .iter()
                     .any(|f| f.tabs.iter().any(|t| t.id == *id))
-            });
+            };
+            self.offsets.retain(|id, _| present(id));
+            self.pans.retain(|id, _| present(id));
         }
         self.project_placements();
         self.refresh_after(false, release);

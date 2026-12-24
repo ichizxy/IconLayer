@@ -18,6 +18,8 @@ pub enum Sort {
     TypeDescending,
     SizeDescending,
     ModifiedAscending,
+    Extension,
+    ExtensionDescending,
 }
 
 impl Sort {
@@ -28,6 +30,7 @@ impl Sort {
             Self::TypeDescending => Self::Type,
             Self::SizeDescending => Self::Size,
             Self::ModifiedAscending => Self::Modified,
+            Self::ExtensionDescending => Self::Extension,
             other => other,
         }
     }
@@ -224,6 +227,7 @@ impl Action {
                     Sort(S::Modified | S::ModifiedAscending) => "modified",
                     Sort(S::Name | S::NameDescending) => "name",
                     Sort(S::Type | S::TypeDescending) => "type",
+                    Sort(S::Extension | S::ExtensionDescending) => "extension",
                     Size(I::Small) => "small",
                     Size(I::Medium) => "medium",
                     Size(I::Large) => "large",

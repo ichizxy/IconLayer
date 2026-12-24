@@ -185,7 +185,7 @@ impl Preview {
         }
     }
 
-    pub(super) fn wheel(&mut self, delta: i32) -> bool {
+    pub(super) fn wheel(&mut self, delta: i32, horizontal: bool) -> bool {
         let Some(stage) = &mut self.stage else {
             return false;
         };
@@ -203,7 +203,8 @@ impl Preview {
             .pointer
             .filter(|&p| f.content.contains(p))
             .unwrap_or(f.content.middle());
-        let handled = board.wheel_delta(point, delta);
+        let handled =
+            horizontal && board.pan_details(point, delta) || board.wheel_delta(point, delta);
         if !self.animate || self.pointer != Some(point) {
             board.leave();
             if let Some(p) = self.pointer {

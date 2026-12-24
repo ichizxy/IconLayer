@@ -44,6 +44,7 @@ pub(super) struct Snapshot {
     pub styles: Vec<u8>,
     pub display: Vec<u8>,
     pub loose: Vec<u8>,
+    pub sizes: Vec<u8>,
 }
 
 struct Directory {

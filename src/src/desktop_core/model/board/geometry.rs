@@ -92,16 +92,29 @@ impl BoxCell {
 
     fn new(s: Style, dpi: u32) -> Self {
         let dp = |v| px(dpi, v);
-        let nominal = dp(s.icon_size);
+        let nominal = dp(if s.layout == Layout::Details {
+            (s.icon_size / 2).max(16)
+        } else {
+            s.icon_size
+        });
         let zoomed = (nominal * (100 + s.zoom) + 50) / 100;
-        let line = if s.labels { dp(label_height(s)) } else { 0 };
+        let line = if s.labels || s.layout == Layout::Details {
+            dp(label_height(s))
+        } else {
+            0
+        };
         let caption = if s.layout == Layout::Grid && s.labels {
             line + dp(2)
         } else {
             0
         };
         let image_column = (nominal + dp(8)).max(zoomed);
-        let (width, height) = if s.layout == Layout::List {
+        let (width, height) = if s.layout == Layout::Details {
+            (
+                image_column + dp(12 + 2 * s.font_size),
+                (nominal.max(line) + dp(10)).max(zoomed),
+            )
+        } else if s.layout.list() {
             // Keep the whole text column still, even on a one-row list.
             let text = if s.labels {
                 dp(12 + 2 * s.font_size)
@@ -147,7 +160,8 @@ pub(super) fn minimum(panel: &Panel, dpi: u32, edge: Edge) -> (i32, i32) {
         Layout::Dock if s.edge.vertical() => ((s.icon_size + 20).max(68), strip + cell.max(94)),
         Layout::Dock => (142, strip + cell - 4),
         Layout::Grid => (150, strip + cell.max(72)),
-        Layout::List => (166, strip + s.icon_size.max(s.font_size) + 16),
+        Layout::Details => (244, strip),
+        Layout::List | Layout::Columns => (166, strip + s.icon_size.max(s.font_size) + 16),
     };
     let (width, height) = (px(dpi, x), px(dpi, y));
     if s.layout == Layout::Dock {
@@ -161,7 +175,17 @@ pub(super) fn minimum(panel: &Panel, dpi: u32, edge: Edge) -> (i32, i32) {
     let (side, bottom) = cell.padding;
     (
         width.max(2 * side + cell.width),
-        height.max(px(dpi, strip) + cell.height + bottom),
+        height.max(
+            px(dpi, strip)
+                + details::heading(s, dpi)
+                + cell.height
+                + bottom
+                + if s.layout == Layout::Details {
+                    px(dpi, 12)
+                } else {
+                    0
+                },
+        ),
     )
 }
 
@@ -186,7 +210,11 @@ pub(super) fn projected_size(
             ..panel.style
         };
         let dp = |n| px(dpi, n);
-        let gap = dp(s.gap);
+        let gap = dp(if s.layout == Layout::Details {
+            s.gap / 4
+        } else {
+            s.gap
+        });
         let length = |size: i32, n: usize| (size + gap).saturating_mul(n.max(1) as i32) - gap;
         let rail = dp(rail(panel, false));
         if s.layout == Layout::Dock {
@@ -210,7 +238,15 @@ pub(super) fn projected_size(
             };
             height = height.min(
                 length(cell.height, total.div_ceil(columns))
-                    .saturating_add(rail + bottom)
+                    .saturating_add(
+                        rail + details::heading(s, dpi)
+                            + bottom
+                            + if s.layout == Layout::Details {
+                                dp(12)
+                            } else {
+                                0
+                            },
+                    )
                     .max(min_h),
             );
         }
@@ -480,6 +516,12 @@ impl PanelFrame {
         if self.collapsed && !self.paint.peek.is_empty() {
             return Part::Grip;
         }
+        if let Some(table) = self.details()
+            && (self.content.left..self.content.right).contains(&p.x)
+            && let Some(part) = table.hit(p)
+        {
+            return part;
+        }
         if !self.collapsed
             && self.viewport().is_some_and(|r| r.contains(p))
             && let Some(slot) = self
@@ -496,7 +538,8 @@ impl PanelFrame {
     }
 
     pub(super) fn horizontal(&self) -> bool {
-        self.style.layout == Layout::Dock && !self.style.edge.vertical()
+        self.style.layout == Layout::Columns
+            || self.style.layout == Layout::Dock && !self.style.edge.vertical()
     }
 
     fn header(&mut self, panel: &Panel) {
@@ -643,6 +686,8 @@ pub(super) fn project(
         id: panel.id,
         design: Design::default(),
         active: panel.active,
+        sort: panel.active_tab().sort,
+        pan: 0,
         name: panel.active_tab().name.clone(),
         dpi,
         style: s,
@@ -673,7 +718,13 @@ pub(super) fn project(
             ..TransitionPaint::default()
         },
     };
-    if !collapsed && w(content) > 0 && h(content) > 0 && !items.is_empty() {
+    if let Some(table) = frame.details() {
+        frame.content.top += details::heading(s, dpi).min(h(content).saturating_sub(1).max(0));
+        if table.limit > 0 {
+            frame.content.bottom -= dp(12).min((h(frame.content) - 1).max(0));
+        }
+    }
+    if !collapsed && w(frame.content) > 0 && h(frame.content) > 0 && !items.is_empty() {
         if let Some(cell) = cell {
             frame.box_items(items, first, pointer, cell);
         } else {
@@ -768,9 +819,13 @@ impl PanelFrame {
         metrics: BoxCell,
     ) {
         let s = self.style;
-        let list = s.layout == Layout::List;
+        let list = s.layout.list();
         let r = self.content;
-        let column_gap = px(self.dpi, s.gap);
+        let table = self.details();
+        let column_gap = px(self.dpi, if table.is_some() { s.gap / 4 } else { s.gap });
+        // The same track handles rows and columns: its group size is
+        // the number of items perpendicular to the scrolling direction.
+        let across = s.layout == Layout::Columns;
         let columns = if list {
             1
         } else {
@@ -780,16 +835,37 @@ impl PanelFrame {
         let gap = scroll_gap(column_gap, h(r), cell_h, metrics.nominal);
         // A full zoomed row may exceed the monitor. The track and the
         // visible cells must still agree, especially at the final detent.
-        self.track(first, columns, cell_h + gap, gap);
-        let (first, delta, count) = self.track.window(h(r));
-        let cell_w = (w(r) + column_gap) / columns as i32 - column_gap;
+        let (stride, cell_w, length) = if across {
+            let rows = ((h(r) + gap) / (cell_h + gap)).max(1) as usize;
+            let preferred = metrics.width.max(px(self.dpi, 148));
+            let visible = ((w(r) + column_gap) / (preferred + column_gap)).max(1);
+            let width = (w(r) + column_gap) / visible - column_gap;
+            self.track(first, rows, width + column_gap, column_gap);
+            (rows, width, w(r))
+        } else {
+            self.track(first, columns, cell_h + gap, gap);
+            (
+                columns,
+                (w(r) + column_gap) / columns as i32 - column_gap,
+                h(r),
+            )
+        };
+        let (first, delta, count) = self.track.window(length);
         let caption = if metrics.caption < cell_h {
             metrics.caption
         } else {
             0
         };
         let zone = cell_h - caption;
-        let image_w = if list {
+        let image_w = if let Some(t) = &table {
+            if !s.columns.shows(Sort::Name) {
+                t.split() - r.left
+            } else {
+                metrics
+                    .image_column
+                    .min((t.split() - r.left - px(self.dpi, 40)).max(1))
+            }
+        } else if list {
             // The screen can be narrower than the requested zoom. Preserve
             // the name column before spending spare width on magnification.
             let text = metrics.width - metrics.image_column;
@@ -801,12 +877,19 @@ impl PanelFrame {
             cell_w
         };
         for (local, &id) in items.iter().skip(first).take(count).enumerate() {
-            let cell = rect(
-                r.left + (local % columns) as i32 * (cell_w + column_gap),
-                r.top - delta + (local / columns) as i32 * (cell_h + gap),
-                cell_w,
-                cell_h,
-            );
+            let (major, minor) = ((local / stride) as i32, (local % stride) as i32);
+            let (x, y) = if across {
+                (
+                    major * (cell_w + column_gap) - delta,
+                    minor * (cell_h + gap),
+                )
+            } else {
+                (
+                    minor * (cell_w + column_gap),
+                    major * (cell_h + gap) - delta,
+                )
+            };
+            let cell = rect(r.left + x, r.top + y, cell_w, cell_h);
             if !r.overlaps(cell) {
                 continue;
             }
@@ -816,9 +899,16 @@ impl PanelFrame {
             let x = cell.left + image_w / 2 - size / 2;
             let y = cell.top + zone / 2 - size / 2;
             let icon = rect(x, y, size, size);
-            let label = if list && s.labels {
+            let label = if list
+                && table
+                    .as_ref()
+                    .map_or(s.labels, |_| s.columns.shows(Sort::Name))
+            {
                 let left = cell.left + image_w + px(self.dpi, 4);
-                (left < cell.right).then(|| rect(left, cell.top, cell.right - left, cell_h))
+                let right = table
+                    .as_ref()
+                    .map_or(cell.right, |t| t.split() - px(self.dpi, 8));
+                (left < right).then(|| rect(left, cell.top, right - left, cell_h))
             } else if caption > 0 {
                 Some(rect(
                     cell.left,

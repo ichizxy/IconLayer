@@ -20,7 +20,7 @@ pub mod ids {
     pub const LAST_PAGE: i32 = PAGE + PAGE_COUNT as i32 - 1;
     pub const NAME: i32 = 20;
     pub const MODE: i32 = 30;
-    pub const SIZING: i32 = 35;
+    pub const SIZING: i32 = 37;
     pub const LOCK: i32 = 40;
     pub const SCREEN: i32 = 41;
     pub const EDGE: i32 = 50;

@@ -153,9 +153,13 @@ impl Stage {
                 }),
                 unresolved_leaf: None,
                 name: title.into(),
-                kind: String::new(),
-                modified: None,
-                size: None,
+                kind: name
+                    .rsplit_once('.')
+                    .map_or_else(|| "1".into(), |(_, ext)| format!("2{ext}")),
+                modified: Some(134_425_815_000_000_000 - i as u64 * 606_000_000_000),
+                size: name
+                    .rsplit_once('.')
+                    .map(|(_, ext)| (i as u64 + 1) * if ext == "png" { 538_142 } else { 1054 }),
             });
             art.push(image);
         }

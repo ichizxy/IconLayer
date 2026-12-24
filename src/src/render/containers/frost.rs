@@ -184,7 +184,7 @@ pub(super) fn mark(
 ) {
     let r = colors.focus_ring(panel, slot);
     let line = dp(panel.dpi, 1).max(1);
-    let radius = if panel.style.layout != Layout::List {
+    let radius = if !panel.style.layout.list() {
         // A pressed or selected cell takes over the same illuminated
         // silhouette when the moving lens centres over it.
         w(r).min(h(r)) / 4

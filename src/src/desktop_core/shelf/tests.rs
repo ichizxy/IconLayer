@@ -118,6 +118,8 @@ fn switching_dock_preserves_both_presentations_across_reopen() -> AppResult<()> 
         icon_size: 96,
         labels: false,
         hover_labels: false,
+        hide_heading: false,
+        columns: DetailColumns::ALL,
         fit_content: false,
         font_size: 24,
         gap: 32,

@@ -83,7 +83,9 @@ pub(super) fn fit(
     let row = cell.bottom - cell.top;
     let vertical = style.layout == Layout::Dock && style.edge.vertical();
     let height = match style.layout {
-        Layout::List => min_height.max(rail + 2 * row + style.gap + 7),
+        Layout::List | Layout::Columns | Layout::Details => {
+            min_height.max(rail + 2 * row + style.gap + 7)
+        }
         Layout::Dock if vertical => min_height.max(rail + 3 * row + 2 * style.gap + 7),
         _ => min_height,
     };
@@ -106,7 +108,8 @@ pub(super) fn fit(
         Layout::Grid => room
             .min(16 * (style.icon_size + 8 + style.gap))
             .max(min_width),
-        Layout::List => room.min(360).max(min_width),
+        Layout::Details => room.max(min_width),
+        Layout::List | Layout::Columns => room.min(360).max(min_width),
     };
     let place = &mut workspace.panels[0].placement;
     place.width = width;

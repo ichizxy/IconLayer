@@ -994,8 +994,8 @@ impl Dialog {
                 }
                 if (msg.hwnd == self.hwnd || IsChild(self.hwnd, msg.hwnd).as_bool())
                     && (self.caption.filter(self.hwnd, &msg)
-                        || (msg.message == WM_MOUSEWHEEL
-                            && self.sample_wheel(msg.wParam, msg.lParam))
+                        || (matches!(msg.message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
+                            && self.sample_wheel(msg.message, msg.wParam, msg.lParam))
                         || (msg.message == WM_KEYDOWN && self.key(&msg)?)
                         || IsDialogMessageW(self.hwnd, &msg).as_bool())
                 {
@@ -1075,7 +1075,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 WM_NCHITTEST => return frame::hit(hwnd, l, d.look.borrow().scale.dpi),
                 WM_MOUSEMOVE => d.sample_hover(Some(point(l))),
                 WM_MOUSELEAVE | WM_CANCELMODE => d.sample_hover(None),
-                WM_MOUSEWHEEL if d.sample_wheel(w, l) => return LRESULT(0),
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL if d.sample_wheel(msg, w, l) => return LRESULT(0),
                 WM_COMMAND if w.0 == frame::CLOSE as usize => {
                     d.finish(false);
                     return LRESULT(0);

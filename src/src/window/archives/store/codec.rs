@@ -43,6 +43,7 @@ sections! {
     styles:  b"STYL", 1, REQUIRED, 1 << 20;
     display: b"DISP", 1, OPTIONAL, metadata::DISPLAY_MAX;
     loose:   b"FREE", 1, OPTIONAL, metadata::LOOSE_MAX;
+    sizes:   b"FSIZ", 1, OPTIONAL, metadata::SIZES_MAX;
 }
 
 fn counts(icons: usize, custom: usize, panels: usize) -> AppResult<()> {
@@ -313,7 +314,7 @@ impl Index {
         let mut scratch = [0u8; 16 << 10];
         for entry in &self.entries {
             let mut hash = crc32fast::Hasher::new();
-            let keep = full || matches!(&entry.tag, b"DISP" | b"FREE");
+            let keep = full || matches!(&entry.tag, b"DISP" | b"FREE" | b"FSIZ");
             if keep && let Some(buf) = entry.slot.and_then(|i| targets.get_mut(i)) {
                 buf.try_reserve_exact(entry.len)
                     .map_err(|_| "存档读取内存不足")?;

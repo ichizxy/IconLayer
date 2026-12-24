@@ -69,6 +69,26 @@ impl Bindings {
         self.owners.get(index).copied().filter(|id| *id != 0)
     }
 
+    pub(crate) fn sort_sizes(
+        &mut self,
+        ws: &Workspace,
+        items: &[LayoutItem],
+        sizes: &HashMap<usize, u64>,
+    ) -> bool {
+        let mut sorted = false;
+        for tab in ws.panels.iter().flat_map(|p| &p.tabs) {
+            if let Some(sort @ (Sort::Size | Sort::SizeDescending)) = tab.sort
+                && let Some(order) = self.visible.get_mut(&tab.id)
+            {
+                crate::model::sort_with_sizes(order, items, sort, true, |id| {
+                    items[id].size.or_else(|| sizes.get(&id).copied())
+                });
+                sorted = true;
+            }
+        }
+        sorted
+    }
+
     pub fn indices(&self, tab: TabId) -> &[usize] {
         self.visible.get(&tab).map_or(&[], Vec::as_slice)
     }
@@ -145,6 +165,12 @@ impl<'a> Matches<'a> {
 }
 
 impl Workspace {
+    pub fn has_rules(&self) -> bool {
+        self.panels
+            .iter()
+            .flat_map(|p| &p.tabs)
+            .any(|t| t.binding != 0)
+    }
     pub(super) fn members(&self) -> impl Iterator<Item = &ObjectKey> {
         self.panels
             .iter()
@@ -163,16 +189,20 @@ impl Workspace {
             .map(|k| &k.identity)
             .collect();
         self.peers.retain(|k| retained.contains(&k.identity));
-        self.peers.extend(
-            removed
-                .into_iter()
-                .filter(|k| retained.contains(&k.identity)),
-        );
+        let remember = self.has_rules();
+        for item in removed {
+            if remember {
+                self.exempt.insert(item.identity.clone());
+            }
+            if retained.contains(&item.identity) {
+                self.peers.insert(item);
+            }
+        }
     }
 
-    fn project(&self, matches: &Matches<'_>, count: usize) -> Bindings {
+    fn project(&self, matches: &Matches<'_>, items: &[LayoutItem]) -> Bindings {
         let mut result = Bindings {
-            owners: vec![0; count],
+            owners: vec![0; items.len()],
             ..Bindings::default()
         };
         for tab in self.panels.iter().flat_map(|p| &p.tabs) {
@@ -181,6 +211,11 @@ impl Workspace {
                     result.visible.entry(tab.id).or_default().push(index);
                     result.owners[index] = tab.id;
                 }
+            }
+            if let Some(sort) = tab.sort
+                && let Some(order) = result.visible.get_mut(&tab.id)
+            {
+                crate::model::sort_indices(order, items, sort, true);
             }
         }
         result
@@ -192,7 +227,7 @@ impl Workspace {
         if self.members().next().is_none() {
             return Bindings::default();
         }
-        self.project(&Matches::new(self, items), items.len())
+        self.project(&Matches::new(self, items), items)
     }
 
     /// Re-anchor unambiguous renames in memory. Missing and ambiguous members
@@ -202,7 +237,7 @@ impl Workspace {
             return Bindings::default();
         }
         let matches = Matches::new(self, items);
-        let bound = self.project(&matches, items.len());
+        let bound = self.project(&matches, items);
         self.reanchor(items, &matches);
         bound
     }
@@ -265,6 +300,26 @@ impl Workspace {
         to: Option<TabId>,
         at: usize,
     ) -> AppResult<()> {
+        self.transfer(items, ids, to, at, true)
+    }
+
+    pub(super) fn append_batch(
+        &mut self,
+        items: &[LayoutItem],
+        ids: &[usize],
+        tab: TabId,
+    ) -> AppResult<()> {
+        self.transfer(items, ids, Some(tab), usize::MAX, false)
+    }
+
+    fn transfer(
+        &mut self,
+        items: &[LayoutItem],
+        ids: &[usize],
+        to: Option<TabId>,
+        at: usize,
+        manual: bool,
+    ) -> AppResult<()> {
         let target = to.map(|tab| self.location(tab)).transpose()?;
         if ids.is_empty() {
             return Ok(());
@@ -279,6 +334,23 @@ impl Workspace {
             }
             moving.push(current.clone());
         }
+        // A sorted view has no manual insertion index. A drop onto the same
+        // page must not silently change the order revealed by "manual".
+        let mut at = at;
+        if manual
+            && let Some((p, t)) = target
+            && self.panels[p].tabs[t].sort.is_some()
+        {
+            at = usize::MAX;
+            for k in &self.panels[p].tabs[t].members {
+                if let Some(i) = matches.get(k)
+                    && let Some(key) = key(&items[i])
+                {
+                    selected.remove(key);
+                }
+            }
+            moving.retain(|k| selected.contains(k));
+        }
         // Find the first stationary item after the gap, before removing any
         // rows. Dormant entries do not count toward a visible slot.
         let before = target.and_then(|(p, t)| {
@@ -290,8 +362,24 @@ impl Workspace {
                 .find(|k| !selected.contains(k))
         });
         self.reanchor(items, &matches);
+        // Automatic batches can append loose files only. Never disturb
+        // the active page or mistake an automatic arrival for a manual move.
+        let track = manual && self.has_rules();
         for tab in self.panels.iter_mut().flat_map(|p| &mut p.tabs) {
-            tab.members.retain(|k| !selected.contains(k));
+            if !manual && tab.members.iter().any(|key| selected.contains(key)) {
+                return Err("项目已有归属，请重新预览".into());
+            }
+            if track && Some(tab.id) != to {
+                self.exempt.extend(
+                    tab.members
+                        .iter()
+                        .filter(|k| selected.contains(*k))
+                        .map(|k| k.identity.clone()),
+                );
+            }
+            if manual {
+                tab.members.retain(|k| !selected.contains(k));
+            }
         }
         if let Some((p, t)) = target {
             let panel = &mut self.panels[p];
@@ -300,7 +388,9 @@ impl Workspace {
                 .and_then(|next| tab.members.iter().position(|k| k == next))
                 .unwrap_or(tab.members.len());
             tab.members.splice(index..index, moving);
-            panel.active = tab.id;
+            if manual {
+                panel.active = tab.id;
+            }
 
             let identities: HashSet<_> = selected.iter().map(|k| &k.identity).collect();
             let assigned: HashSet<_> = self

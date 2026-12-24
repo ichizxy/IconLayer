@@ -42,7 +42,7 @@ fn identities_and_tab_order_are_independent_of_presentation() {
     // static labels. A new geometry must never change the keyboard order.
     let pages: [&[i32]; 5] = [
         &[
-            20, 30, 31, 32, 33, 35, 36, 40, 41, 50, 51, 52, 53, 54, 60, 61, 62, 63,
+            20, 30, 31, 32, 33, 34, 35, 37, 38, 40, 41, 50, 51, 52, 53, 54, 60, 61, 62, 63,
         ],
         &[
             70, 71, 80, 81, 82, 290, 90, 101, 102, 103, 104, 105, 106, 100, 111, 112, 113, 114,

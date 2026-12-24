@@ -33,7 +33,15 @@ impl Menu {
             room_for_tab: workspace.has_room(0, 1),
         };
         let rows = match scope {
-            Scope::Panel(id) => builder.panel(workspace.panel(id).ok_or("找不到收纳盒")?, false),
+            Scope::Panel(id) => {
+                let mut rows = builder.panel(workspace.panel(id).ok_or("找不到收纳盒")?, false);
+                if history.undo || history.redo {
+                    rows.push(Row::default());
+                    rows.push(builder.item(HISTORY.0, "\u{e7a7}", Command::Undo, history.undo));
+                    rows.push(builder.item(HISTORY.1, "\u{e7a6}", Command::Redo, history.redo));
+                }
+                rows
+            }
             Scope::Manage | Scope::Collect { .. } => builder.overview(panels, scope, history),
         };
         Ok(Self {
@@ -134,9 +142,18 @@ impl Builder {
             rows.push(self.item("移除当前页", "", RemoveTab(active), true));
         }
         rows.push(Row::default());
-        let layouts = ARRANGEMENTS
-            .iter()
-            .map(|&(choice, name)| {
+        // Keep file views together without renumbering editor controls.
+        let mut views = ARRANGEMENTS.to_vec();
+        views.sort_by_key(|(choice, _)| matches!(choice, Choice::Dock { .. }));
+        let layouts = views
+            .into_iter()
+            .map(|(choice, name)| {
+                let name = match choice {
+                    Choice::Layout(Layout::List) => "单列列表",
+                    Choice::Layout(Layout::Columns) => "多列列表",
+                    Choice::Layout(Layout::Details) => "详细信息",
+                    _ => name,
+                };
                 let checked = choice.checked(panel);
                 let enabled = !checked && choice.enabled(panel);
                 let command = match choice {
@@ -151,6 +168,28 @@ impl Builder {
             })
             .collect();
         rows.push(branch("布局", layouts));
+        rows.push(self.sorting(panel.active_tab()));
+        if panel.style.layout == Layout::Details {
+            let columns = panel.style.columns;
+            let choices = crate::shelf::DETAIL_FIELDS
+                .into_iter()
+                .map(|(field, label)| Row {
+                    checked: columns.shows(field),
+                    ..self.item(
+                        label,
+                        "",
+                        ToggleColumn(id, field),
+                        columns.toggled(field).is_some(),
+                    )
+                })
+                .collect();
+            rows.push(branch("显示列", choices));
+            rows.push(Row {
+                checked: !panel.style.hide_heading,
+                ..self.item("显示表头", "", Heading(id, panel.style.hide_heading), true)
+            });
+        }
+        rows.push(self.item("自动收纳…", "", Organize(active), true));
         let (title, glyph) = if locked {
             ("解锁位置", "\u{e785}")
         } else {
@@ -169,6 +208,40 @@ impl Builder {
         };
         rows.push(self.item(title, "", Dissolve(id), true));
         rows
+    }
+
+    fn sorting(&mut self, tab: &crate::shelf::Tab) -> Row {
+        use icon_kernel::command::Sort::*;
+        let mut radio = |name, order| {
+            let checked = tab.sort == order;
+            Row {
+                checked,
+                ..self.item(name, "", Command::SortPage(tab.id, order), !checked)
+            }
+        };
+        let mut rows = vec![radio("手动排序", None), Row::default()];
+        let mut direction = None;
+        for (name, asc, desc, default) in [
+            ("名称", Name, NameDescending, Name),
+            ("类型", Type, TypeDescending, Type),
+            ("大小", Size, SizeDescending, Size),
+            ("修改日期", ModifiedAscending, Modified, Modified),
+            ("扩展名", Extension, ExtensionDescending, Extension),
+        ] {
+            let current = tab.sort.filter(|&s| s == asc || s == desc);
+            if current.is_some() {
+                direction = Some((asc, desc));
+            }
+            rows.push(radio(name, Some(current.unwrap_or(default))));
+        }
+        if let Some((asc, desc)) = direction {
+            rows.extend([
+                Row::default(),
+                radio("升序", Some(asc)),
+                radio("降序", Some(desc)),
+            ]);
+        }
+        branch("排序方式", rows)
     }
 
     fn tabs(&mut self, panel: &Panel, collect: bool) -> Vec<Row> {

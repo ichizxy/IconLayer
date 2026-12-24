@@ -22,6 +22,10 @@ pub enum Command {
     Collect(TabId),
     Release,
     Edit(PanelId),
+    SortPage(TabId, Option<crate::model::Sort>),
+    Heading(PanelId, bool),
+    ToggleColumn(PanelId, crate::model::Sort),
+    Organize(TabId),
     NewTab(PanelId),
     /// Also expand and raise the target, even for its current tab.
     Activate(TabId),
@@ -179,6 +183,15 @@ impl Journal {
                 Choice::Dock { vertical }.apply(&mut next, id)?;
                 Some(id)
             }
+            ToggleColumn(id, field) => {
+                let style = &mut next.target(id)?.style;
+                style.columns = style.columns.toggled(field).ok_or("至少保留一列")?;
+                None
+            }
+            Heading(id, visible) => {
+                next.target(id)?.style.hide_heading = !visible;
+                None
+            }
             Lock(id, locked) => {
                 next.target(id)?.locked = locked;
                 None
@@ -210,7 +223,12 @@ impl Journal {
                 }
                 return Ok(());
             }
-            Edit(_) => return Err("请通过收纳盒设置编辑".into()),
+            SortPage(tab, sort) => {
+                let (p, t) = next.location(tab)?;
+                next.panels[p].tabs[t].sort = sort;
+                None
+            }
+            Organize(_) | Edit(_) => return Err("请通过收纳盒设置编辑".into()),
         };
         // Stage visibility with its own layout history. A failed shelf save
         // must not unhide the desktop or add a layout undo step.

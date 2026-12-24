@@ -206,3 +206,176 @@ fn dock_creation_and_detach_respect_monitor_scale_and_active_page() -> AppResult
     assert_eq!(d.board.workspace().panel(panel).unwrap().active, old);
     Ok(())
 }
+
+#[test]
+fn sort_is_a_per_page_projection_and_manual_order_survives_reopen() -> AppResult<()> {
+    use crate::model::Sort;
+    let (mut ws, p, a) = start();
+    let b = ws.add_tab(p, "其他")?;
+    let mut items = vec![row(1, "图10"), row(2, "图2"), row(3, "图1"), row(4, "图12")];
+    for (i, item) in items.iter_mut().enumerate() {
+        item.size = Some(i as u64);
+        item.modified = Some(7 - i as u64);
+    }
+    ws.move_items(&items, &[0, 2, 1], Some(a), 0)?;
+    let mut d = desktop(items.clone(), ws)?;
+    let mut j = Journal::default();
+    run(&mut j, &mut d, SortPage(a, Some(Sort::Name)), &[])?;
+    let mut ws = codec::decode(&codec::encode(d.board.workspace())?)?;
+    assert_eq!(ws.bind(&items).indices(a), [2, 1, 0]);
+    assert_eq!(ws.panel(p).unwrap().tabs[1].sort, None);
+    ws.move_items(&items, &[1], Some(a), 0)?;
+    ws.move_items(&items, &[3], Some(a), 0)?;
+    assert_eq!(ws.bind(&items).indices(a), [2, 1, 0, 3]);
+    ws.convert(p, Layout::Columns)?;
+    ws.activate(b)?;
+    ws = codec::decode(&codec::encode(&ws)?)?;
+    d.set_workspace(ws);
+    run(&mut j, &mut d, SortPage(a, Some(Sort::SizeDescending)), &[])?;
+    assert_eq!(d.board.workspace().bind(&items).indices(a), [3, 2, 1, 0]);
+    run(&mut j, &mut d, SortPage(a, None), &[])?;
+    assert_eq!(d.board.workspace().bind(&items).indices(a), [0, 2, 1, 3]);
+    run(&mut j, &mut d, Undo, &[])?;
+    assert_eq!(d.board.workspace().bind(&items).indices(a), [3, 2, 1, 0]);
+    assert_eq!(d.board.workspace().panel(p).unwrap().active, b);
+    Ok(())
+}
+
+#[test]
+fn collection_is_atomic_reversible_and_keeps_hidden_page_state() -> AppResult<()> {
+    let (mut ws, p, a) = start();
+    let b = ws.add_tab(p, "第二页")?;
+    let panel = ws.panel_mut(p).unwrap();
+    panel.tabs[0].binding = 42;
+    panel.tabs[1].binding = 43;
+    panel.collapsed = true;
+    let items = vec![
+        row(1, "图"),
+        row(2, "文档"),
+        row(3, "同源"),
+        row(3, "链接"),
+        row(4, "已有"),
+    ];
+    ws.move_items(&items, &[4], Some(b), 0)?;
+    let choose = |item: &LayoutItem| {
+        Some(if item.name == "图" {
+            (p, a, 42)
+        } else {
+            (p, b, 43)
+        })
+    };
+    let plan = ws.plan_collection(&items, None, choose);
+    assert_eq!(plan.indices().collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(
+        ws.plan_collection(&items, None, |_| Some((p, b, 100)))
+            .groups
+            .len(),
+        0
+    );
+    let next = ws.collected(&items, &plan)?;
+    assert_eq!(next.bind(&items).indices(b), [4, 1]);
+    assert!(next.panel(p).unwrap().collapsed);
+    assert_eq!(next.panel(p).unwrap().active, b);
+    assert!(next.plan_collection(&items, None, choose).groups.is_empty());
+    let mut j = Journal::default();
+    assert!(
+        j.commit_arrivals(&ws, &next, &items, &plan, |_| Err("busy".into()))
+            .is_err()
+    );
+    assert_eq!(j.history(), History::default());
+    let mut commits = 0;
+    j.commit_arrivals(&ws, &next, &items, &plan, |_| {
+        commits += 1;
+        Ok(())
+    })?;
+    assert_eq!(commits, 1);
+    let mut d = desktop(items.clone(), next.clone())?;
+    run(&mut j, &mut d, Undo, &[])?;
+    let mut restored = codec::decode(&codec::encode(d.board.workspace())?)?;
+    assert!(
+        restored
+            .plan_collection(&items, None, choose)
+            .groups
+            .is_empty()
+    );
+    assert_eq!(restored.exemptions(), 2);
+    assert_eq!(restored.display_layout().exemptions(), 0);
+    restored.clear_exemptions();
+    assert_eq!(restored.plan_collection(&items, None, choose), plan);
+    run(&mut j, &mut d, Redo, &[])?;
+    assert_eq!(d.board.workspace().bind(&items).indices(b), [4, 1]);
+    let mut ws = next;
+    ws.move_items(&items, &[0], None, 0)?;
+    assert!(ws.plan_collection(&items, None, choose).groups.is_empty());
+    let mut replaced = items;
+    replaced[0] = row(11, "图");
+    assert_eq!(
+        ws.plan_collection(&replaced, None, choose)
+            .indices()
+            .collect::<Vec<_>>(),
+        [0]
+    );
+    Ok(())
+}
+
+#[test]
+fn details_heading_and_extension_sort_survive_history_and_reopen() -> AppResult<()> {
+    use crate::model::Sort;
+    let (mut ws, panel, tab) = start();
+    let mut items = vec![row(1, "a.zip"), row(2, "b.cmd"), row(3, "c")];
+    for (item, kind) in items.iter_mut().zip(["2zip", "2cmd", "1"]) {
+        item.kind = kind.into();
+    }
+    ws.move_items(&items, &[0, 1, 2], Some(tab), 0)?;
+    let mut d = desktop(items.clone(), ws)?;
+    let mut j = Journal::default();
+    run(&mut j, &mut d, Convert(panel, Layout::Details), &[])?;
+    run(&mut j, &mut d, SortPage(tab, Some(Sort::Extension)), &[])?;
+    run(&mut j, &mut d, Heading(panel, false), &[])?;
+    let ws = codec::decode(&codec::encode(d.board.workspace())?)?;
+    assert!(ws.panel(panel).unwrap().style.hide_heading);
+    assert_eq!(ws.panel(panel).unwrap().style.layout, Layout::Details);
+    assert_eq!(ws.bind(&items).indices(tab), [2, 1, 0]);
+    run(&mut j, &mut d, Undo, &[])?;
+    assert!(!d.board.frames()[0].style.hide_heading);
+    run(&mut j, &mut d, Redo, &[])?;
+    assert!(d.board.frames()[0].style.hide_heading);
+    Ok(())
+}
+
+#[test]
+fn details_sizes_resort_without_changing_file_facts_or_manual_order() -> AppResult<()> {
+    use crate::model::Sort;
+    let (mut ws, p, tab) = start();
+    let mut items = vec![row(1, "目录"), row(2, "文件"), row(3, "目录2")];
+    items[0].kind = "1".into();
+    items[1].kind = "2txt".into();
+    items[1].size = Some(30);
+    items[2].kind = "1".into();
+    ws.convert(p, Layout::Details)?;
+    ws.move_items(&items, &[0, 1, 2], Some(tab), 0)?;
+    let mut d = desktop(items, ws)?;
+    let mut j = Journal::default();
+    run(&mut j, &mut d, SortPage(tab, Some(Sort::Size)), &[])?;
+    d.update_folder_sizes(&[(0, Some(40)), (2, Some(0))]);
+    assert_eq!(d.board.page_items(tab), [2, 1, 0]);
+    d.update_folder_sizes(&[(0, Some(5))]);
+    assert_eq!(d.board.page_items(tab), [2, 0, 1]);
+    assert_eq!(d.layout_items()[0].size, None);
+    run(
+        &mut j,
+        &mut d,
+        SortPage(tab, Some(Sort::SizeDescending)),
+        &[],
+    )?;
+    assert_eq!(d.board.page_items(tab), [1, 0, 2]);
+    run(&mut j, &mut d, SortPage(tab, None), &[])?;
+    assert_eq!(d.board.page_items(tab), [0, 1, 2]);
+    for (col, _) in crate::shelf::DETAIL_FIELDS.into_iter().skip(1) {
+        run(&mut j, &mut d, ToggleColumn(p, col), &[])?;
+    }
+    assert!(run(&mut j, &mut d, ToggleColumn(p, Sort::Name), &[]).is_err());
+    run(&mut j, &mut d, Undo, &[])?;
+    assert!(d.board.frames()[0].style.columns.shows(Sort::Size));
+    Ok(())
+}

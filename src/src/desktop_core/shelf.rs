@@ -1,11 +1,15 @@
 //! Ordered, logical containers. No operation here moves a file or alters Explorer.
 //! Edit a clone for previews/undo, then publish it only after a successful save.
 //! Rebuild Bindings on membership changes and refresh on a new Shell listing.
-use crate::{AppResult, model::ObjectKey};
+use crate::{
+    AppResult,
+    model::{ObjectKey, Sort},
+};
 use std::collections::BTreeSet;
 
 mod binding;
 pub mod codec;
+pub mod collect;
 mod commands;
 pub mod edit;
 pub mod form;
@@ -30,6 +34,14 @@ pub enum Layout {
     Grid,
     List,
     Dock,
+    Columns,
+    Details,
+}
+
+impl Layout {
+    pub fn list(self) -> bool {
+        matches!(self, Self::List | Self::Columns | Self::Details)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +74,38 @@ pub enum Header {
     None,
 }
 
+/// The order also defines the stable on-disk bit positions.
+pub const DETAIL_FIELDS: [(Sort, &str); 5] = [
+    (Sort::Name, "名称"),
+    (Sort::Modified, "修改日期"),
+    (Sort::Type, "类型"),
+    (Sort::Extension, "扩展名"),
+    (Sort::Size, "大小"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetailColumns(u8);
+
+impl DetailColumns {
+    pub const ALL: Self = Self((1 << DETAIL_FIELDS.len()) - 1);
+
+    fn bit(field: Sort) -> u8 {
+        1 << DETAIL_FIELDS
+            .iter()
+            .position(|&(s, _)| s == field.default_order())
+            .unwrap()
+    }
+
+    pub fn shows(self, field: Sort) -> bool {
+        self.0 & Self::bit(field) != 0
+    }
+
+    pub fn toggled(self, field: Sort) -> Option<Self> {
+        let mask = self.0 ^ Self::bit(field);
+        (mask != 0).then_some(Self(mask))
+    }
+}
+
 /// All sizes are DIPs. RGB colors use 0xRRGGBB, independent of transparency.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Style {
@@ -79,6 +123,8 @@ pub struct Style {
     /// Inline labels and hover-only labels are mutually exclusive.
     pub labels: bool,
     pub hover_labels: bool,
+    pub hide_heading: bool,
+    pub columns: DetailColumns,
     /// Placement dimensions are upper bounds rather than fixed dimensions.
     pub fit_content: bool,
     pub font_size: i32,
@@ -117,6 +163,8 @@ impl Style {
             icon_size: if dock { 48 } else { 40 },
             labels: !dock,
             hover_labels: dock,
+            hide_heading: false,
+            columns: DetailColumns::ALL,
             fit_content: dock,
             font_size: 12,
             gap: 10,
@@ -193,6 +241,9 @@ impl Placement {
 pub struct Tab {
     pub id: TabId,
     pub name: String,
+    pub sort: Option<crate::model::Sort>,
+    /// Allocated when a rule first targets this page. A reused numeric ID is not proof.
+    pub binding: u128,
     members: Vec<ObjectKey>,
 }
 
@@ -226,6 +277,7 @@ pub struct Workspace {
     pub panels: Vec<Panel>,
     last_id: u64,
     peers: BTreeSet<ObjectKey>,
+    exempt: BTreeSet<Vec<u8>>,
     display: placement::Displays,
 }
 
@@ -233,7 +285,10 @@ pub struct Workspace {
 // missing work area of an old record is not a command or a reason to save.
 impl PartialEq for Workspace {
     fn eq(&self, other: &Self) -> bool {
-        self.panels == other.panels && self.last_id == other.last_id && self.peers == other.peers
+        self.panels == other.panels
+            && self.last_id == other.last_id
+            && self.peers == other.peers
+            && self.exempt == other.exempt
     }
 }
 

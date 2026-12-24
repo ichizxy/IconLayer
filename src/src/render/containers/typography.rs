@@ -11,7 +11,7 @@ pub(super) struct Type {
     pub ink: Option<u32>,
     pub strong: bool,
     pub tail: bool,
-    /// Horizontal alignment: 0 = flush left, 255 = centred.
+    /// Horizontal alignment: 0 = flush left, 255 = centred, 510 = flush right.
     pub center: u32,
     pub alpha: u32,
 }

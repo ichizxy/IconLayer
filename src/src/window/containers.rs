@@ -4,12 +4,13 @@ use super::*;
 use crate::{
     animation::motion_enabled,
     menu::containers::{Command, History, Scope},
-    model::board::{Board, Intent, Part},
+    model::board::{Board, Intent, Part, WheelSteps},
     shelf::{Journal, Layout as Shape, PanelId, Store, Workspace, placement},
 };
 
 mod actions;
 mod input;
+mod organize;
 mod pulse;
 pub(super) use pulse::Pulse;
 #[cfg(test)]
@@ -28,7 +29,8 @@ pub(super) struct Context {
 pub(super) struct Session {
     store: Store,
     journal: Journal,
-    wheel: Option<(PanelId, i32)>,
+    pending: std::collections::BTreeSet<crate::model::ObjectKey>,
+    wheel: WheelSteps,
 }
 
 fn session(value: &mut Option<AppResult<Session>>) -> AppResult<&mut Session> {
@@ -66,9 +68,13 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn reset_arrivals(&mut self) {
+        self.pending.clear();
+    }
+
     pub(super) fn reset_history(&mut self) {
         self.journal = Journal::default();
-        self.wheel = None;
+        self.wheel = WheelSteps::default();
     }
 
     fn history(&self) -> History {
@@ -107,7 +113,8 @@ impl State {
         self.shelf = Some(Ok(Session {
             store,
             journal: Journal::default(),
-            wheel: None,
+            pending: Default::default(),
+            wheel: WheelSteps::default(),
         }));
     }
 

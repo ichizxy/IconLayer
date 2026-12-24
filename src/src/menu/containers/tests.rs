@@ -64,9 +64,18 @@ fn edit_locked_convert_and_restore_empty() -> AppResult<()> {
             Activate(old),
             RemoveTab(active),
             Convert(id, Layout::List),
+            Convert(id, Layout::Columns),
+            Convert(id, Layout::Details),
+            SortPage(active, Some(icon_kernel::command::Sort::Name)),
+            SortPage(active, Some(icon_kernel::command::Sort::Type)),
+            SortPage(active, Some(icon_kernel::command::Sort::Size)),
+            SortPage(active, Some(icon_kernel::command::Sort::Modified)),
+            SortPage(active, Some(icon_kernel::command::Sort::Extension)),
+            Organize(active),
             Lock(id, false),
             Collapse(id, false),
             Dissolve(id),
+            Undo,
         ]
     );
     let mut manage = Menu::build(&ws, Scope::Manage, history)?;
@@ -151,3 +160,23 @@ fn pages_bound_maximum_capacity_and_keep_distinct_targets() -> AppResult<()> {
 }
 
 mod private;
+
+#[test]
+fn details_columns_can_each_toggle_but_not_remove_the_last_field() -> AppResult<()> {
+    use crate::model::Sort;
+    let mut ws = Workspace::default();
+    let id = ws.create(Layout::Details, "详细", placement())?;
+    let actions = |ws: &Workspace| {
+        Menu::build(ws, Scope::Panel(id), History::default()).map(|m| commands(&m))
+    };
+    let all = actions(&ws)?;
+    for (col, _) in crate::shelf::DETAIL_FIELDS {
+        assert!(all.contains(&ToggleColumn(id, col)));
+        if col != Sort::Size {
+            let style = &mut ws.panel_mut(id).unwrap().style;
+            style.columns = style.columns.toggled(col).unwrap();
+        }
+    }
+    assert!(!actions(&ws)?.contains(&ToggleColumn(id, Sort::Size)));
+    Ok(())
+}

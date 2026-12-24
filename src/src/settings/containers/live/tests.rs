@@ -28,6 +28,7 @@ fn real_slots_hit_scroll_and_repaint_without_motion() -> AppResult<()> {
         for (layout, edge) in [
             (Layout::Grid, Edge::Free),
             (Layout::List, Edge::Free),
+            (Layout::Details, Edge::Free),
             (Layout::Dock, Edge::Bottom),
             (Layout::Dock, Edge::Left),
         ] {
@@ -61,9 +62,9 @@ fn real_slots_hit_scroll_and_repaint_without_motion() -> AppResult<()> {
                     .write(std::fs::File::create_new(path).map_err(|e| e.to_string())?)?;
             }
             sample.hover(None);
-            assert!(sample.wheel(-30));
+            assert!(sample.wheel(-30, false));
             assert_ne!(sample.frame().slots[0].bounds, slot.bounds);
-            assert!(sample.wheel(30));
+            assert!(sample.wheel(30, false));
             assert_eq!(sample.frame().slots[0].bounds, slot.bounds);
             assert!(!sample.active());
         }

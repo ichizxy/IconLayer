@@ -945,3 +945,242 @@ fn cancelling_more_on_a_lower_panel_preserves_order_storage_and_redo() -> AppRes
         app.check_error()
     })
 }
+
+#[test]
+fn details_header_sort_and_both_horizontal_inputs_use_the_installed_board() -> AppResult<()> {
+    check::menus::process::private_test(|| {
+        use crate::model::Sort;
+        let root = fixture::fresh_dir("host-details")?;
+        let app = Window::new(vec![item(&root)?], false)?;
+        let (panel, tab) = {
+            let mut s = app.state.borrow_mut();
+            let bounds = Rect {
+                left: 0,
+                top: 0,
+                right: 1024,
+                bottom: 768,
+            };
+            s.resize(Layout {
+                bounds,
+                monitors: vec![Monitor {
+                    id: "main".into(),
+                    work: bounds,
+                    dpi: 96,
+                }],
+            })?;
+            let mut ws = Workspace::default();
+            let id = ws.create(
+                Shape::Details,
+                "资料",
+                crate::shelf::Placement {
+                    screen: "main".into(),
+                    x: 50,
+                    y: 60,
+                    width: 320,
+                    height: 220,
+                },
+            )?;
+            let tab = ws.panel(id).unwrap().active;
+            ws.move_items(s.desktop.layout_items(), &[0], Some(tab), 0)?;
+            s.install_test_shelf(&root, ws, false)?;
+            (id, tab)
+        };
+        let frame = || app.state.borrow().desktop.board.frames()[0].clone();
+        let start = frame();
+        let p = center(start.details().unwrap().columns[0].1);
+        for order in [Sort::Name, Sort::NameDescending] {
+            send(app.hwnd, WM_LBUTTONDOWN, 1, p);
+            send(app.hwnd, WM_LBUTTONUP, 0, p);
+            assert_eq!(frame().sort, Some(order));
+            assert_eq!(
+                Store::isolated(&root)?
+                    .record()
+                    .unwrap()
+                    .panel(panel)
+                    .unwrap()
+                    .active_tab()
+                    .sort,
+                Some(order)
+            );
+        }
+        let pos = screen(app.hwnd, center(start.slots[0].bounds))?;
+        let at = Point { x: pos.x, y: pos.y };
+        send(app.hwnd, WM_MOUSEHWHEEL, 120 << 16, at);
+        let offset = frame().details().unwrap().offset;
+        assert!(offset > 0);
+        send(app.hwnd, WM_MOUSEWHEEL, (120 << 16) | 4, at);
+        assert_eq!(frame().details().unwrap().offset, 0);
+        let mut s = app.state.borrow_mut();
+        s.apply_shelf_command(Command::Heading(panel, false), &[], p)?;
+        assert_eq!(s.desktop.board.frames()[0].content.top, start.grip.bottom);
+        assert_eq!(s.desktop.board.owner(0), Some(tab));
+        Ok(())
+    })
+}
+
+#[test]
+fn details_folder_worker_tracks_live_rows_and_size_sort_without_touching_rules() -> AppResult<()> {
+    check::menus::process::private_test(|| {
+        use crate::model::Sort;
+        let root = fixture::fresh_dir("host-folder-sizes")?;
+        let folder = root.join("docs");
+        std::fs::create_dir_all(folder.join("inner")).unwrap();
+        let file = folder.join("inner/readme");
+        std::fs::write(&file, [0; 3]).unwrap();
+        let app = Window::new(
+            vec![
+                Item {
+                    name: "docs".into(),
+                    source: folder.into(),
+                },
+                item(&root)?,
+            ],
+            false,
+        )?;
+        let (id, tab) = {
+            let mut s = app.state.borrow_mut();
+            let bounds = Rect {
+                left: 0,
+                top: 0,
+                right: 1024,
+                bottom: 768,
+            };
+            s.resize(Layout {
+                bounds,
+                monitors: vec![Monitor {
+                    id: "main".into(),
+                    work: bounds,
+                    dpi: 96,
+                }],
+            })?;
+            let mut ws = Workspace::default();
+            let id = ws.create(
+                Shape::Details,
+                "项目",
+                crate::shelf::Placement {
+                    screen: "main".into(),
+                    x: 30,
+                    y: 30,
+                    width: 500,
+                    height: 210,
+                },
+            )?;
+            let tab = ws.panel(id).unwrap().active;
+            ws.move_items(s.desktop.layout_items(), &[0, 1], Some(tab), 0)?;
+            s.install_test_shelf(&root, ws, false)?;
+            s.apply_shelf_command(Command::ToggleColumn(id, Sort::Size), &[], Point::default())?;
+            assert!(!s.poll_folder_sizes(true, Instant::now()));
+            s.apply_shelf_command(
+                Command::SortPage(tab, Some(Sort::Size)),
+                &[],
+                Point::default(),
+            )?;
+            (id, tab)
+        };
+        let wait = |bytes| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut s = app.state.borrow_mut();
+                s.poll_folder_sizes(true, Instant::now());
+                if s.desktop.board.folder_size(0) == Some(bytes) {
+                    break;
+                }
+                drop(s);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        };
+        wait(3);
+        assert_eq!(app.state.borrow().desktop.board.page_items(tab), [0, 1]);
+        std::fs::write(file, [0; 72]).unwrap();
+        wait(72);
+        let mut s = app.state.borrow_mut();
+        assert_eq!(s.desktop.board.page_items(tab), [1, 0]);
+        assert_eq!(s.desktop.layout_items()[0].size, None);
+        s.apply_shelf_command(Command::ToggleColumn(id, Sort::Size), &[], Point::default())?;
+        assert_eq!(s.desktop.board.folder_size(0), Some(72));
+        Ok(())
+    })
+}
+
+#[test]
+fn ctrl_wheel_routes_to_hovered_shelf_and_commits_whole_steps_only() -> AppResult<()> {
+    check::menus::process::private_test(|| {
+        let root = fixture::fresh_dir("host-view-wheel")?;
+        let app = Window::new(vec![item(&root)?], false)?;
+        let (panel, at, desktop_size) = {
+            let mut s = app.state.borrow_mut();
+            let bounds = Rect {
+                left: 0,
+                top: 0,
+                right: 1024,
+                bottom: 768,
+            };
+            s.resize(Layout {
+                bounds,
+                monitors: vec![Monitor {
+                    id: "main".into(),
+                    work: bounds,
+                    dpi: 96,
+                }],
+            })?;
+            let mut ws = Workspace::default();
+            let id = ws.create(
+                Shape::Details,
+                "文件",
+                crate::shelf::Placement {
+                    screen: "main".into(),
+                    x: 50,
+                    y: 60,
+                    width: 520,
+                    height: 390,
+                },
+            )?;
+            let tab = ws.panel(id).unwrap().active;
+            ws.move_items(s.desktop.layout_items(), &[0], Some(tab), 0)?;
+            s.install_test_shelf(&root, ws, false)?;
+            let at = center(s.desktop.board.frames()[0].slots[0].icon);
+            (id, at, s.desktop.view().size)
+        };
+        let pos = screen(app.hwnd, at)?;
+        let wheel = |delta: i16| {
+            send(
+                app.hwnd,
+                WM_MOUSEWHEEL,
+                ((delta as u16 as usize) << 16) | 8,
+                Point { x: pos.x, y: pos.y },
+            )
+        };
+        let style = || {
+            app.state
+                .borrow()
+                .desktop
+                .board
+                .workspace()
+                .panel(panel)
+                .unwrap()
+                .style
+        };
+        wheel(-60);
+        assert!(Store::isolated(&root)?.record().is_none());
+        wheel(-60);
+        assert_eq!((style().layout, style().icon_size), (Shape::Grid, 192));
+        assert_eq!(
+            Store::isolated(&root)?
+                .record()
+                .unwrap()
+                .panel(panel)
+                .unwrap()
+                .style,
+            style()
+        );
+        wheel(120);
+        assert_eq!(style().layout, Shape::Details);
+        wheel(240);
+        assert_eq!(style().layout, Shape::Columns);
+        assert_eq!(app.state.borrow().desktop.view().size, desktop_size);
+        app.run_shelf_command(app.shelf_context(), Command::Undo, &[], pos)?;
+        assert_eq!(style().layout, Shape::Details);
+        Ok(())
+    })
+}

@@ -47,7 +47,7 @@ fn displayed(root: HMENU, menu: HMENU, id: u32, item: &MENUITEMINFOW) -> AppResu
 // A reopened skin page can be invalid as an HMENU while USER32 still
 // holds its contents via the visible parent. Query outside all tree borrows:
 // GetMenuBarInfo can dispatch messages back into the owner.
-pub(super) fn visible_parent(owner: HWND) -> Option<HMENU> {
+pub(in crate::menu) fn visible_parent(owner: HWND) -> Option<HMENU> {
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as _,
         ..Default::default()
@@ -76,7 +76,7 @@ pub(super) fn visible_parent(owner: HWND) -> Option<HMENU> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) struct Edge(pub HMENU, pub i32, pub HMENU);
+pub(in crate::menu) struct Edge(pub HMENU, pub i32, pub HMENU);
 
 pub(super) struct Visit {
     pub edge: Edge,
@@ -86,15 +86,71 @@ pub(super) struct Visit {
     leaves: Vec<(Lineage, usize)>,
 }
 
-impl Tree {
+// Both the organized menu and the original desktop provider can be
+// displayed through detached, owner-drawn pages. Track visits separately
+// from command authority: the caller supplies only its own bound stamps.
+#[derive(Default)]
+pub(in crate::menu) struct Pages {
+    pub(super) active: Vec<HMENU>,
+    pub(super) trace: bool,
+    visits: Vec<Visit>,
+    reopened: Option<Edge>,
+}
+
+impl Pages {
+    pub(in crate::menu) fn init(&mut self, menu: HMENU) {
+        // WM_MENUSELECT is a transient hover, not the lifetime of a page.
+        // A separator, a disabled row or a different submenu can interrupt
+        // that stream. Bind INIT to the previously witnessed parent edge;
+        // witness() checks the actual visible highlight before accepting it.
+        if self.active.contains(&menu) {
+            return;
+        }
+        self.reopened = self.active.last().and_then(|&parent| {
+            if unsafe { IsMenu(menu) }.as_bool() {
+                return None;
+            }
+            self.visits.iter().map(|v| v.edge).find(|e| {
+                e.0 == parent
+                    && e.2 == menu
+                    && e.1 >= 0
+                    && unsafe { GetSubMenu(parent, e.1) } == menu
+            })
+        });
+        self.active.push(menu);
+    }
+
+    pub(in crate::menu) fn candidate(&self, menu: HMENU, flags: u32) -> bool {
+        self.reopened.is_some_and(|edge| edge.2 == menu)
+            && flags & (MF_OWNERDRAW | MF_HILITE).0 == (MF_OWNERDRAW | MF_HILITE).0
+    }
+
+    pub(in crate::menu) fn close(
+        &mut self,
+        root: HMENU,
+        menu: HMENU,
+        stamp: impl Fn(u32) -> Option<usize>,
+    ) {
+        // Fold descendants into their parent's reservation before retiring
+        // their records. UNINIT arrives from the inside out.
+        self.remember(root, menu, stamp);
+        self.visits.retain(|v| v.edge.0 != menu);
+        if self
+            .reopened
+            .is_some_and(|edge| edge.0 == menu || edge.2 == menu)
+        {
+            self.reopened = None;
+        }
+        self.active.retain(|&h| h != menu);
+    }
+
     // Capture membership, not selection. Never learn a binding from a
     // dead handle, nor from a command returned by TrackPopupMenuEx.
-    pub(super) fn remember(&mut self, menu: HMENU) {
-        self.visits.retain(|v| v.edge.0 != menu);
+    fn remember(&mut self, root: HMENU, menu: HMENU, stamp: impl Fn(u32) -> Option<usize>) {
         let [.., parent, child] = self.active.as_slice() else {
             return;
         };
-        if *child != menu || *parent == self.root {
+        if *child != menu || *parent == root {
             return;
         }
         let pos = (0..unsafe { GetMenuItemCount(Some(*parent)) })
@@ -113,7 +169,13 @@ impl Tree {
         if pos.is_none() {
             return;
         }
-        let (Ok(source), Ok(page)) = (Lineage::snapshot(self.root), Lineage::snapshot(menu)) else {
+        let Ok(page) = Lineage::display_paths(menu, |parent, pos, child| {
+            let edge = Edge(parent, pos as i32, child);
+            self.visits.iter().find(|v| v.edge == edge)?.ids.as_deref()
+        }) else {
+            return;
+        };
+        let Ok(source) = Lineage::snapshot(root) else {
             return;
         };
         let mut leaves = Vec::new();
@@ -122,41 +184,51 @@ impl Tree {
                 return;
             };
             if item.fType.contains(MFT_OWNERDRAW)
-                && self
-                    .binding(item.wID)
-                    .is_ok_and(|b| b.stamp == item.dwItemData)
-                && matches!(page.paths.get(&item.wID),Some(Some(p)) if p.parent==menu)
+                && stamp(item.wID) == Some(item.dwItemData)
+                && matches!(page.get(&item.wID),Some(Some(p)) if p.parent==menu)
                 && let Some(Some(path)) = source.paths.get(&item.wID)
             {
                 leaves.push((path.clone(), item.dwItemData));
             }
         }
         let visit = self.visits.last_mut().unwrap();
-        visit.ids = Some(page.paths.into_keys().collect());
+        visit.ids = Some(page.into_keys().collect());
         visit.leaves = leaves;
     }
 
-    pub(super) fn reopened_leaf(&self, parent: HMENU, menu: HMENU, id: u32) -> AppResult<Receipt> {
-        let key = self.binding(id)?;
-        if unsafe { IsMenu(menu) }.as_bool()
-            || !self.active.ends_with(&[parent, menu])
-            || !key.valid(id)
-        {
+    pub(in crate::menu) fn witness(
+        &self,
+        parent: HMENU,
+        menu: HMENU,
+        path: &Lineage,
+        stamp: usize,
+    ) -> AppResult<Edge> {
+        if unsafe { IsMenu(menu) }.as_bool() || !self.active.ends_with(&[parent, menu]) {
             return Err(INVALID.into());
         }
-        let pos = crate::menu::layout::mirror_parent(parent, menu, id)?;
+        let pos = crate::menu::layout::mirror_parent(parent, menu, path.id)?;
         let edge = Edge(parent, pos as i32, menu);
-        let path = Lineage::displayed(self.root, key.menu, id)?;
         if self.reopened != Some(edge) {
             return Err(INVALID.into());
         }
-        self.check_edge(edge, &path, key.stamp, true)?;
-        Ok(Receipt {
-            path,
-            menu,
-            closed: false,
-            via: Some(edge),
-        })
+        self.check_edge(edge, path, stamp, true)?;
+        Ok(edge)
+    }
+
+    pub(in crate::menu) fn verify_close(
+        &self,
+        edge: Edge,
+        path: &Lineage,
+        stamp: usize,
+    ) -> AppResult<()> {
+        let Edge(parent, pos, menu) = edge;
+        if unsafe { IsMenu(menu) }.as_bool()
+            || !self.active.contains(&parent)
+            || crate::menu::layout::mirror_parent(parent, menu, path.id)? != pos as u32
+        {
+            return Err(INVALID.into());
+        }
+        self.check_edge(edge, path, stamp, false)
     }
 
     fn unique_visit(&self, edge: Edge, path: &Lineage, stamp: usize) -> bool {
@@ -182,19 +254,23 @@ impl Tree {
             || (highlight && !branch.fState.contains(MFS_HILITE))
             || !branch.fType.contains(MFT_OWNERDRAW)
         {
-            self.log("edge", id, false);
+            if self.trace {
+                log("edge", id, false);
+            }
             return Err(INVALID.into());
         }
         let result = Self::recursive_leaf(parent, id, stamp, highlight);
-        self.log(
-            if highlight {
-                "recursive"
-            } else {
-                "recursive-close"
-            },
-            id,
-            result.is_ok(),
-        );
+        if self.trace {
+            log(
+                if highlight {
+                    "recursive"
+                } else {
+                    "recursive-close"
+                },
+                id,
+                result.is_ok(),
+            );
+        }
         result
     }
 
@@ -227,11 +303,41 @@ impl Tree {
         }
         Ok(())
     }
+}
+
+fn log(event: &str, id: u32, ok: bool) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "mirror-menu {event} id={id} ok={ok}");
+}
+
+impl Tree {
+    pub(super) fn remember(&mut self, menu: HMENU) {
+        self.pages.close(self.root, menu, |id| {
+            self.commands
+                .get(id.wrapping_sub(1) as usize)?
+                .as_ref()
+                .map(|b| b.stamp)
+        });
+    }
+
+    pub(super) fn reopened_leaf(&self, parent: HMENU, menu: HMENU, id: u32) -> AppResult<Receipt> {
+        let key = self.binding(id)?;
+        if !key.valid(id) {
+            return Err(INVALID.into());
+        }
+        let path = Lineage::displayed(self.root, key.menu, id)?;
+        let via = self.pages.witness(parent, menu, &path, key.stamp)?;
+        Ok(Receipt {
+            path,
+            menu,
+            closed: false,
+            via: Some(via),
+        })
+    }
 
     pub(super) fn log(&self, event: &str, id: u32, ok: bool) {
         if self.trace {
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "mirror-menu {event} id={id} ok={ok}");
+            log(event, id, ok);
         }
     }
 
@@ -245,7 +351,7 @@ impl Tree {
     pub(super) fn witness(&self, menu: HMENU, id: u32) -> AppResult<Receipt> {
         let key = self.binding(id);
         let item = displayed_slot(menu, id);
-        let active = self.active.contains(&menu);
+        let active = self.pages.active.contains(&menu);
         if self.trace {
             use std::io::Write;
             let _ = writeln!(
@@ -311,14 +417,9 @@ impl Receipt {
             return false;
         }
         if let Some(edge) = self.via {
-            let parent = edge.0;
             return !unsafe { IsMenu(self.menu) }.as_bool()
                 && self.path.verify(tree.root, false).is_ok()
-                && (self.closed
-                    || (tree.active.contains(&parent)
-                        && crate::menu::layout::mirror_parent(parent, self.menu, id).ok()
-                            == Some(edge.1 as u32)
-                        && tree.check_edge(edge, &self.path, key.stamp, false).is_ok()));
+                && (self.closed || tree.pages.verify_close(edge, &self.path, key.stamp).is_ok());
         }
         if self.closed && !unsafe { IsMenu(self.menu) }.as_bool() {
             return self.path.verify(tree.root, false).is_ok();
@@ -344,14 +445,14 @@ fn recursive_close_rechecks_membership_stamp_and_enabled_state() -> AppResult<()
             ids: Some(vec![path.id]),
             leaves: vec![(path.clone(), stamp)],
         };
-        tree.visits.push(visit(edge));
-        assert!(tree.unique_visit(edge, &path, stamp));
-        tree.visits.push(visit(Edge(root.0, 1, root.0)));
-        assert!(!tree.unique_visit(edge, &path, stamp));
+        tree.pages.visits.push(visit(edge));
+        assert!(tree.pages.unique_visit(edge, &path, stamp));
+        tree.pages.visits.push(visit(Edge(root.0, 1, root.0)));
+        assert!(!tree.pages.unique_visit(edge, &path, stamp));
         tree.remember(root.0);
-        assert!(tree.visits.is_empty());
+        assert!(tree.pages.visits.is_empty());
 
-        let check = || Tree::recursive_leaf(root.0, 1, stamp, false);
+        let check = || Pages::recursive_leaf(root.0, 1, stamp, false);
         let set = |data, state| {
             let item = MENUITEMINFOW {
                 cbSize: size_of::<MENUITEMINFOW>() as _,
@@ -407,19 +508,63 @@ fn nested_sibling_reserves_recursive_id_even_without_direct_leaves() -> AppResul
         };
         unsafe { SetMenuItemInfoW(nested, 0, true, &data) }.map_err(error)?;
         let edge = Edge(display.0, 0, unsafe { GetSubMenu(display.0, 0) });
-        tree.visits.push(Visit {
+        tree.pages.visits.push(Visit {
             edge,
             ids: Some(vec![1]),
             leaves: vec![(path.clone(), stamp)],
         });
-        assert!(tree.unique_visit(edge, &path, stamp));
-        tree.active.extend([display.0, sibling]);
+        assert!(tree.pages.unique_visit(edge, &path, stamp));
+        tree.pages.active.extend([display.0, sibling]);
         tree.remember(sibling);
-        assert!(tree.visits[1].leaves.is_empty());
-        assert!(tree.visits[1].ids.as_ref().unwrap().contains(&1));
-        assert!(!tree.unique_visit(edge, &path, stamp));
-        tree.visits[1].ids = None;
-        assert!(!tree.unique_visit(edge, &path, stamp));
+        assert!(tree.pages.visits[1].leaves.is_empty());
+        assert!(tree.pages.visits[1].ids.as_ref().unwrap().contains(&1));
+        assert!(!tree.pages.unique_visit(edge, &path, stamp));
+        tree.pages.visits[1].ids = None;
+        assert!(!tree.pages.unique_visit(edge, &path, stamp));
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn closing_nested_display_reserves_only_proven_descendants() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        for (id, record, expected) in [(2, true, true), (1, true, false), (2, false, false)] {
+            let mut tree = Tree::default();
+            let original = tree.build(&[super::tests::leaf(1)], true)?;
+            let path = Lineage::displayed(original.0, original.0, 1)?;
+            let stamp = tree.binding(1)?.stamp;
+            let folder = |children: Vec<Row>| Row {
+                lazy: children.is_empty().then_some(0),
+                label: "branch".into(),
+                folder: true,
+                enabled: true,
+                children,
+                ..Default::default()
+            };
+            let root =
+                Tree::default().build(&[folder(vec![]), folder(vec![folder(vec![])])], true)?;
+            let edge = Edge(root.0, 0, unsafe { GetSubMenu(root.0, 0) });
+            let sibling = unsafe { GetSubMenu(root.0, 1) };
+            let nested = unsafe { GetSubMenu(sibling, 0) };
+            unsafe { AppendMenuW(nested, MF_OWNERDRAW, id, None) }.map_err(error)?;
+            tree.pages.visits.push(Visit {
+                edge,
+                ids: Some(vec![1]),
+                leaves: vec![(path.clone(), stamp)],
+            });
+            tree.pages.init(root.0);
+            tree.pages.init(sibling);
+            if record {
+                tree.pages.init(nested);
+                tree.remember(nested);
+            }
+            unsafe { DestroyMenu(nested) }.map_err(error)?;
+            assert!(Lineage::snapshot(sibling).is_err());
+            tree.remember(sibling);
+            assert_eq!(tree.pages.unique_visit(edge, &path, stamp), expected);
+            assert!(tree.pages.visits.iter().all(|v| v.edge.0 == root.0));
+        }
         Ok(())
     })
 }

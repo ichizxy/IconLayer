@@ -48,7 +48,7 @@ impl Palette {
     /// A cell is a hit target, not a selection plate. Only a list selects
     /// the whole row; a taller Dock must never stretch the icon highlight.
     pub(super) fn focus_ring(self, panel: &PanelFrame, slot: &Slot) -> Rect {
-        if panel.style.layout == Layout::List {
+        if panel.style.layout.list() {
             slot.bounds
         } else {
             panel.lens_footprint(slot)
@@ -73,7 +73,7 @@ impl Palette {
         let glass = theme.material.glass(style.dark);
         let stops = match style.layout {
             Layout::Dock => background.dock,
-            Layout::Grid | Layout::List => background.panel,
+            Layout::Grid | Layout::List | Layout::Columns | Layout::Details => background.panel,
         };
         if high.is_some() {
             // Keep completely hidden chrome hidden. Visible material

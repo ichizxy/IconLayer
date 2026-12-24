@@ -664,3 +664,195 @@ fn frost_filters_only_owned_light_and_rebuilds_clipped_pixels_exactly() -> AppRe
         Ok(())
     })
 }
+
+#[test]
+fn sorted_columns_raster_and_hit_testing_share_slot_ids() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let ms = [monitor(rect(0, 0, 820, 480), 144)];
+        let names = [
+            "项目10",
+            "项目2",
+            "项目1",
+            "笔记",
+            "海岸",
+            "文档",
+            "快捷方式",
+            "开发工具",
+            "资料",
+            "工作",
+            "桌面",
+        ];
+        let mut d = sample(&ms, &names)?;
+        let mut ws = Workspace::default();
+        let p = ws.create(Layout::Columns, "常用", placement(&ms[0], 10, 10, 520, 285))?;
+        let tab = ws.panel(p).unwrap().active;
+        ws.move_items(
+            d.layout_items(),
+            &(0..names.len()).collect::<Vec<_>>(),
+            Some(tab),
+            0,
+        )?;
+        ws.panels[0].tabs[0].sort = Some(icon_kernel::command::Sort::Name);
+        d.install_board(ws, &ms, false);
+        let mut images = Images::stock()?;
+        let mut canvas = Canvas::new(ms[0].work, Background::Transparent)?;
+        canvas.draw(&d, &mut images, true)?;
+        for slot in &d.board.frames()[0].slots {
+            let pos = center(slot.label.unwrap());
+            assert_eq!(
+                d.board.hit(pos).unwrap().part,
+                crate::model::board::Part::Item(slot.id)
+            );
+            assert_eq!(d.display_name(slot.id), names[slot.id]);
+        }
+        let path = crate::fixture::fresh_dir("shelf-columns")?.join("columns.png");
+        canvas.dib.image().save(&path)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn details_raster_freezes_names_and_scrolls_visible_facts() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let dir = crate::fixture::fresh_dir("shelf-details")?;
+        let names = [
+            "开发资料",
+            "构建.cmd",
+            "设计稿 02.png",
+            "项目说明.txt",
+            "工作记录.xlsx",
+            "调试输出.log",
+            "版本归档.zip",
+            "本周会议纪要.docx",
+            "文件夹",
+        ];
+        for (width, hidden, file) in [
+            (760, false, "wide.png"),
+            (320, false, "narrow.png"),
+            (320, true, "hidden.png"),
+            (420, false, "selected.png"),
+            (400, false, "no-name.png"),
+        ] {
+            let ms = [monitor(rect(0, 0, (width + 24) * 3 / 2, 474), 144)];
+            let mut items = sample_items(&names);
+            for (i, item) in items.iter_mut().enumerate() {
+                item.kind = names[i]
+                    .split_once('.')
+                    .map_or("1".into(), |(_, e)| format!("2{e}"));
+                item.size = (item.kind != "1")
+                    .then_some([0, 333, 6_501_950, 0, 35_842, 1551, 7_100_200_334, 100, 0][i]);
+                item.modified = Some(134_425_815_000_000_000 - i as u64 * 606_000_000_000);
+            }
+            let mut d = Desktop::listed(items, View::default());
+            d.reflow(vec![sample_screen(&ms[0], &names)])?;
+            let mut ws = Workspace::default();
+            let p = ws.create(
+                Layout::Details,
+                "项目文件",
+                placement(&ms[0], 12, 12, width, 292),
+            )?;
+            let tab = ws.panel(p).unwrap().active;
+            ws.move_items(
+                d.layout_items(),
+                &(0..names.len()).collect::<Vec<_>>(),
+                Some(tab),
+                0,
+            )?;
+            ws.panels[0].style.hide_heading = hidden;
+            if width == 420 || width == 400 {
+                use crate::model::Sort;
+                let style = &mut ws.panels[0].style;
+                for col in [Sort::Type, Sort::Extension] {
+                    style.columns = style.columns.toggled(col).unwrap();
+                }
+                if width == 400 {
+                    style.columns = style.columns.toggled(Sort::Name).unwrap();
+                }
+            }
+            ws.panels[0].tabs[0].sort = Some(crate::model::Sort::Modified);
+            d.install_board(ws, &ms, false);
+            d.select_item(2);
+            let mut images = Images::stock()?;
+            let mut canvas = Canvas::new(ms[0].work, Background::Transparent)?;
+            canvas.draw(&d, &mut images, true)?;
+            d.update_folder_sizes(&[(0, Some(14_002_130))]);
+            canvas.draw(&d, &mut images, true)?;
+            if width == 320 {
+                let slot = d.board.frames()[0].slots[1];
+                assert!(d.board.pan_details(slot.icon.middle(), -2400));
+                d.sync_board();
+                assert_eq!(slot.label, d.board.frames()[0].slots[1].label);
+                canvas.draw(&d, &mut images, true)?;
+            }
+            let f = &d.board.frames()[0];
+            let table = f.details().unwrap();
+            assert_eq!(table.columns[4].1.right, f.content.right);
+            assert_eq!(f.content.top == f.grip.bottom, hidden);
+            for slot in &f.slots {
+                let at = Point {
+                    x: f.content.right - 5,
+                    y: center(slot.bounds).y,
+                };
+                if f.content.contains(at) {
+                    assert_eq!(d.board.hit(at).unwrap().part, Part::Item(slot.id));
+                }
+            }
+            canvas.dib.image().save(&dir.join(file))?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn view_cycle_keeps_the_pointed_item_visible_across_layouts() -> AppResult<()> {
+    crate::check::menus::private(|| {
+        let dir = crate::fixture::fresh_dir("shelf-cycle")?;
+        let ms = [monitor(rect(0, 0, 816, 540), 144)];
+        let names = [
+            "项目文件",
+            "构建.cmd",
+            "设计稿.png",
+            "项目说明.txt",
+            "工作记录.xlsx",
+            "报告",
+            "桌面",
+            "下载",
+            "笔记",
+            "快捷方式",
+            "开发工具",
+            "资料",
+            "归档",
+        ];
+        let mut d = sample(&ms, &names)?;
+        let mut ws = Workspace::default();
+        let p = ws.create(Layout::Details, "工作", placement(&ms[0], 12, 12, 520, 336))?;
+        let tab = ws.panel(p).unwrap().active;
+        ws.move_items(
+            d.layout_items(),
+            &(0..names.len()).collect::<Vec<_>>(),
+            Some(tab),
+            0,
+        )?;
+        d.install_board(ws, &ms, false);
+        d.select_item(3);
+        let mut images = Images::stock()?;
+        let mut canvas = Canvas::new(ms[0].work, Background::Transparent)?;
+        for (steps, file) in [
+            (-1, "large.png"),
+            (1, "details.png"),
+            (1, "list.png"),
+            (1, "columns.png"),
+            (1, "small.png"),
+            (5, "grid.png"),
+        ] {
+            let at = center(d.board.slot(3).unwrap().icon);
+            assert!(d.board.step_view(at, steps));
+            d.sync_board();
+            let icon = d.board.slot(3).unwrap().icon;
+            assert_eq!(d.board.hit(center(icon)).unwrap().part, Part::Item(3));
+            canvas.draw(&d, &mut images, true)?;
+            canvas.dib.image().save(&dir.join(file))?;
+        }
+        Ok(())
+    })
+}

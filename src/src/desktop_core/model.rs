@@ -27,6 +27,7 @@ pub use layout::ReflowError;
 use layout::{Cell, Grid, NativeGrid};
 use memory::{History, Home, Pending};
 pub use memory::{LayoutItem, LayoutRecord, ObjectKey, UnresolvedLeaf, View};
+pub(crate) use memory::{sort_indices, sort_with_sizes};
 pub use scenarios::check_scenarios;
 
 pub use ui_core::{Point, Rect};
@@ -967,7 +968,11 @@ impl Desktop {
                 }
             }
             _ => {
-                if let Some(id) = self.next(key) {
+                let next = self
+                    .focus
+                    .and_then(|id| self.board.column_neighbor(id, key))
+                    .or_else(|| self.next(key));
+                if let Some(id) = next {
                     if mods.ctrl && !mods.shift {
                         self.focus_item(id);
                     } else {

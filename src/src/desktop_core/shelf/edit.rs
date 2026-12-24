@@ -184,6 +184,38 @@ impl ColorField {
 }
 
 impl Style {
+    /// Ctrl + wheel walks the box views from compact to large. A Dock
+    /// shares the size stops but never converts to a box.
+    pub(crate) fn step_view(&mut self, steps: i32) {
+        const COMPACT: [Layout; 3] = [Layout::Details, Layout::List, Layout::Columns];
+        const SIZES: [i32; 11] = [16, 24, 32, 40, 48, 64, 80, 96, 128, 160, 192];
+        let dock = self.layout == Layout::Dock;
+        let prefix = if dock { 0 } else { COMPACT.len() };
+        let count = (prefix + SIZES.len()) as i32;
+        let steps = steps % count;
+        if steps == 0 {
+            return;
+        }
+
+        // A custom size between two stops advances to its nearest neighbour
+        // in the requested direction, without rounding past it.
+        let current = match COMPACT.iter().position(|&layout| layout == self.layout) {
+            Some(i) => i as i32,
+            None => {
+                let i = SIZES.partition_point(|&size| size < self.icon_size);
+                (prefix + i) as i32 - i32::from(steps > 0 && SIZES.get(i) != Some(&self.icon_size))
+            }
+        };
+        let next = (current + steps).rem_euclid(count) as usize;
+        if next < prefix {
+            self.layout = COMPACT[next];
+            self.icon_size = SIZES[0];
+        } else {
+            self.layout = if dock { Layout::Dock } else { Layout::Grid };
+            self.icon_size = SIZES[next - prefix];
+        }
+    }
+
     /// Only creation and explicit reset take theme defaults. The persisted
     /// radius drives both the painted contour and its hit test thereafter.
     pub fn reset(&mut self, design: Design) {
@@ -227,9 +259,11 @@ pub enum Choice {
 /// Shared by the settings segments and both menu presenters.
 pub const ARRANGEMENTS: &[(Choice, &str)] = &[
     (Choice::Layout(Layout::Grid), "网格"),
-    (Choice::Layout(Layout::List), "列表"),
+    (Choice::Layout(Layout::List), "单列"),
     (Choice::Dock { vertical: false }, "横向 Dock"),
     (Choice::Dock { vertical: true }, "纵向 Dock"),
+    (Choice::Layout(Layout::Columns), "多列"),
+    (Choice::Layout(Layout::Details), "详细"),
 ];
 
 impl Choice {

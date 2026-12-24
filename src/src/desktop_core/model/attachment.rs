@@ -23,6 +23,15 @@ impl Desktop {
         &self.items
     }
 
+    /// Supplemental facts never mutate the Shell listing or the desktop's
+    /// own size order, automatic rules, or persistent membership.
+    pub fn update_folder_sizes(&mut self, updates: &[(usize, Option<u64>)]) {
+        if !updates.is_empty() && self.board.update_sizes(&self.items, updates) {
+            self.compact_titles.take();
+            self.sync_board();
+        }
+    }
+
     pub fn display_name(&self, id: usize) -> &str {
         // Both text measurers preserve the full grapheme stream. Rejoin
         // wrapped runs lazily, never the lowercased LayoutItem search key.
@@ -71,6 +80,9 @@ impl Desktop {
             })
             .collect();
         let before = self.board.change_displays(&monitors);
+        if prior.is_some() {
+            self.board.clear_sizes();
+        }
         self.board.rebind(&self.items);
         if let Some(before) = before {
             self.clear_new_covers(prior, &before);

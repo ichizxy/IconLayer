@@ -97,6 +97,8 @@ impl Workspace {
             tabs: vec![Tab {
                 id: active,
                 name,
+                sort: None,
+                binding: 0,
                 members: Vec::new(),
             }],
             active,
@@ -118,6 +120,8 @@ impl Workspace {
         panel.tabs.push(Tab {
             id,
             name,
+            sort: None,
+            binding: 0,
             members: Vec::new(),
         });
         panel.active = id;

@@ -17,6 +17,7 @@ use windows::{
 };
 
 mod archive;
+pub(crate) mod collection;
 mod drag;
 mod edit;
 mod fonts;
@@ -475,7 +476,7 @@ impl Dialog {
         unsafe {
             let _ = SetWindowTheme(tree, style, None);
         }
-        paint::search_hint(child(self.hwnd, SEARCH), a);
+        paint::edit_hint(child(self.hwnd, SEARCH), a);
         send(tree, TVM_SETBKCOLOR, 0, theme::rgb(a.paper).0 as isize);
         send(tree, TVM_SETTEXTCOLOR, 0, theme::rgb(a.ink).0 as isize);
         // Theme changes repaint in place; no HWND is moved by the switch.

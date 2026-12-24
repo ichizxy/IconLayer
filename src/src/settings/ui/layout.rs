@@ -16,6 +16,11 @@ pub(super) struct Placement {
 
 impl Placement {
     pub fn monitor(suggested: Option<(u32, RECT)>) -> AppResult<Self> {
+        let (dpi, work) = Self::work_area(suggested)?;
+        Self::on(dpi, work, suggested.map(|(_, r)| r))
+    }
+
+    pub(super) fn work_area(suggested: Option<(u32, RECT)>) -> AppResult<(u32, RECT)> {
         unsafe {
             let (dpi, monitor) = if let Some((dpi, r)) = suggested {
                 (dpi, MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST))
@@ -32,7 +37,7 @@ impl Placement {
                 ..Default::default()
             };
             GetMonitorInfoW(monitor, &mut info).ok().map_err(error)?;
-            Self::on(dpi, info.rcWork, suggested.map(|(_, r)| r))
+            Ok((dpi, info.rcWork))
         }
     }
 

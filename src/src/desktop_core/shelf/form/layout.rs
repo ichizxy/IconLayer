@@ -365,12 +365,14 @@ impl Row {
                         first: id,
                         last,
                     };
-                    // On narrow screens the two short box names share one
-                    // third so neither Dock direction runs into its neighbour.
-                    let area = if id == MODE && control.right - control.left < 336 {
-                        match n {
-                            0 | 1 => control.segment(0, 3, 0).segment(n, 2, 0),
-                            _ => control.segment(n - 1, 3, 0),
+                    // Keep the original layout IDs. Both Dock labels
+                    // need about twice the width of a short view name.
+                    let area = if id == MODE {
+                        let cuts = [0, 1, 2, 4, 6, 7, 8];
+                        let a = control.segment(cuts[n], 8, 0);
+                        Dip {
+                            right: control.segment(cuts[n + 1] - 1, 8, 0).right,
+                            ..a
                         }
                     } else {
                         control.segment(n, options.len(), 0)

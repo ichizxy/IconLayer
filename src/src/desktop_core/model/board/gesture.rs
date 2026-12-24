@@ -288,8 +288,21 @@ impl Board {
         });
         self.pointer = Some(p);
         self.dropping = false;
+        if hit.part == Part::Pan {
+            self.drag_pan(p);
+        }
         self.feedback();
         true
+    }
+
+    fn drag_pan(&mut self, p: Point) {
+        if let Some(press) = &self.press
+            && let Some(table) = press.start.details()
+        {
+            self.pans
+                .insert(press.start.active, table.drag(press.origin, p));
+            self.refresh(false);
+        }
     }
 
     pub fn move_to(&mut self, p: Point) {
@@ -308,6 +321,14 @@ impl Board {
         let starts_drag = self.starts_drag(p);
         self.edge_origin = None;
         let previous = self.pointer.replace(p);
+        if self
+            .press
+            .as_ref()
+            .is_some_and(|press| press.part == Part::Pan)
+        {
+            self.drag_pan(p);
+            return;
+        }
         if let Some(press) = &mut self.press {
             if let Some(old) = previous {
                 press.velocity.track(old, p, time());
@@ -369,6 +390,22 @@ impl Board {
             })
         {
             match press.part {
+                Part::Column(column) => {
+                    let sort = if press.start.sort == Some(column) {
+                        match column {
+                            Sort::Name => Sort::NameDescending,
+                            Sort::Type => Sort::TypeDescending,
+                            Sort::Modified => Sort::ModifiedAscending,
+                            Sort::Size => Sort::SizeDescending,
+                            Sort::Extension => Sort::ExtensionDescending,
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        column
+                    };
+                    self.refresh(false);
+                    return Ok(Some(Intent::Sort(press.start.active, sort)));
+                }
                 Part::More => {
                     self.refresh(false);
                     return Ok(Some(Intent::More(id)));
@@ -442,7 +479,8 @@ impl PanelFrame {
         if to.at == usize::MAX {
             return;
         }
-        let horizontal = self.horizontal() || self.style.layout == Layout::Grid;
+        let horizontal =
+            (self.horizontal() && !self.style.layout.list()) || self.style.layout == Layout::Grid;
         let d = px(self.dpi, 4).min((px(self.dpi, self.style.gap) / 2).max(1));
         for slot in &mut self.slots {
             let shift_by = if slot.index == to.at {
@@ -462,7 +500,7 @@ impl PanelFrame {
                 continue;
             }
             slot.icon = icon;
-            if self.style.layout == Layout::List {
+            if self.style.layout.list() {
                 slot.label = slot.label.map(|r| shift(r, dx, dy));
             }
         }
@@ -483,10 +521,11 @@ impl PanelFrame {
             // never imply an insertion between the non-actionable miniatures.
             return (to, None);
         }
-        if self.grip.contains(p) || self.collapsed {
+        if self.sort.is_some() || self.grip.contains(p) || self.collapsed {
             return (to, Some(self.grip));
         }
-        let horizontal = self.horizontal() || self.style.layout == Layout::Grid;
+        let horizontal =
+            (self.horizontal() && !self.style.layout.list()) || self.style.layout == Layout::Grid;
         let Some(slot) = self
             .slots
             .iter()

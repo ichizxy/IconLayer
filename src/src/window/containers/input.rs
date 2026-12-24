@@ -67,7 +67,7 @@ impl Surface {
             Part::Resize { y: 0, .. } => IDC_SIZEWE,
             Part::Resize { x, y } if x == y => IDC_SIZENWSE,
             Part::Resize { .. } => IDC_SIZENESW,
-            Part::Fold | Part::More | Part::Tab(_) => IDC_HAND,
+            Part::Fold | Part::More | Part::Tab(_) | Part::Column(_) | Part::Pan => IDC_HAND,
             Part::Grip | Part::Body
                 if d.board
                     .workspace()
@@ -112,7 +112,17 @@ impl Surface {
             });
             // Also clears the original capture if saving the candidate failed.
             self.cancel();
-            if let Some(Intent::More(id)) = result? {
+            let intent = result?;
+            if let Some(Intent::Sort(tab, sort)) = intent {
+                self.state.borrow_mut().apply_shelf_command(
+                    Command::SortPage(tab, Some(sort)),
+                    &[],
+                    point,
+                )?;
+                self.redraw();
+                self.sync_access();
+            }
+            if let Some(Intent::More(id)) = intent {
                 let mut at = POINT {
                     x: client.x,
                     y: client.y,
@@ -168,7 +178,13 @@ impl Surface {
         true
     }
 
-    pub(in crate::window) fn shelf_wheel(&self, screen: Point, delta: i32) -> bool {
+    pub(in crate::window) fn shelf_wheel(
+        &self,
+        screen: Point,
+        delta: i32,
+        horizontal: bool,
+        zoom: bool,
+    ) -> bool {
         if !self.state.borrow().desktop.board.enabled() {
             return false;
         }
@@ -183,33 +199,18 @@ impl Surface {
             if !s.desktop.view().visible {
                 return false;
             }
-            let Some(hit) = s.desktop.board.hit(point) else {
+            let State { desktop, shelf, .. } = &mut *s;
+            let Ok(session) = session(shelf) else {
+                return desktop.board.hit(point).is_some();
+            };
+            let Some(delta) = session.wheel.filter(&desktop.board, point, zoom, delta) else {
                 return false;
             };
+            self.wheel.set(0);
             if s.mouse().held() {
                 return true;
             }
-            let strip = s
-                .desktop
-                .board
-                .frames()
-                .iter()
-                .any(|f| f.id == hit.panel && f.page_strip(point));
-            let Ok(session) = session(&mut s.shelf) else {
-                return true;
-            };
-            if strip {
-                let total = session
-                    .wheel
-                    .filter(|(id, _)| *id == hit.panel)
-                    .map_or(0, |(_, n)| n)
-                    + delta;
-                session.wheel = Some((hit.panel, total % 120));
-                total / 120 * 120
-            } else {
-                session.wheel = None;
-                delta
-            }
+            delta
         };
         if delta != 0 {
             let ctx = self.shelf_context();
@@ -218,7 +219,11 @@ impl Surface {
                 self.state
                     .borrow_mut()
                     .board_action(|board| {
-                        board.wheel_delta(point, delta);
+                        if zoom {
+                            board.step_view(point, delta / 120);
+                        } else if !horizontal || !board.pan_details(point, delta) {
+                            board.wheel_delta(point, delta);
+                        }
                         Ok(())
                     })
                     .map_err(Into::into)

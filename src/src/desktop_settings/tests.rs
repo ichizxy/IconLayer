@@ -36,6 +36,7 @@ fn bounded_storage_roundtrips_every_option_but_rejects_private_strings() -> AppR
             Some(IconSize::Large),
         ] {
             let prefs = Preferences {
+                collection: Default::default(),
                 mode,
                 menu_renderer: MenuRenderer::Native,
                 menu_organization: false,

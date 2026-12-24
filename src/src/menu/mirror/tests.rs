@@ -117,7 +117,7 @@ fn native_tree_borrows_bitmaps_and_maps_only_enabled_leaves() -> AppResult<()> {
         assert_eq!(name, "复制(&C)\tCtrl+C");
         assert_eq!(item.hbmpItem, bitmap);
         assert!(item.fState.contains(MFS_CHECKED));
-        tree.active.extend([popup.0, child]);
+        tree.pages.active.extend([popup.0, child]);
         tree.receipt = Some(tree.witness(child, item.wID)?);
         assert_eq!(tree.selected(item.wID)?, Some(0));
         assert!(read(child, 1)?.1.fType.contains(MFT_SEPARATOR));
@@ -386,13 +386,13 @@ fn stamped_skin_survives_dead_sibling_but_not_a_live_conflict() -> AppResult<()>
             SetMenuItemInfoW(copy.0, 0, true, &item).map_err(error)?;
             DestroyMenu(dead).map_err(error)?;
         }
-        tree.active.push(copy.0);
+        tree.pages.active.push(copy.0);
         tree.receipt = Some(tree.witness(copy.0, 1)?);
         assert_eq!(tree.selected(1)?, Some(90));
         unsafe { AppendMenuW(live, MF_OWNERDRAW, 1, None) }.map_err(error)?;
         assert!(tree.selected(1).is_err());
         assert!(tree.witness(copy.0, 1).is_err());
-        tree.active.push(dead);
+        tree.pages.active.push(dead);
         assert!(tree.witness(dead, 1).is_err());
         Ok(())
     })
@@ -414,7 +414,7 @@ fn owner_draw_replacement_cannot_substitute_a_pair_of_matching_ids() -> AppResul
         };
         unsafe { SetMenuItemInfoW(copy.0, 0, true, &item) }.map_err(error)?;
         assert!(tree.witness(copy.0, 1).is_err());
-        tree.active.push(copy.0);
+        tree.pages.active.push(copy.0);
         assert!(tree.witness(copy.0, 1).is_err());
         Ok(())
     })
@@ -524,7 +524,7 @@ fn recursive_leaf_requires_current_highlight_identity_and_availability() {
         fState: MFS_HILITE,
         ..Default::default()
     };
-    assert!(Tree::confirm_leaf(leaf, 3, 97, true).is_ok());
+    assert!(Pages::confirm_leaf(leaf, 3, 97, true).is_ok());
     for invalid in [
         MENUITEMINFOW { wID: 4, ..leaf },
         MENUITEMINFOW {
@@ -548,7 +548,7 @@ fn recursive_leaf_requires_current_highlight_identity_and_availability() {
             ..leaf
         },
     ] {
-        assert!(Tree::confirm_leaf(invalid, 3, 97, true).is_err());
+        assert!(Pages::confirm_leaf(invalid, 3, 97, true).is_err());
     }
 }
 

@@ -7,6 +7,9 @@ use std::collections::HashSet;
 const V1: &[u8] = b"IconLayer shelf 1\n";
 const V2: &[u8] = b"IconLayer shelf 2\n";
 const V3: &[u8] = b"IconLayer shelf 3\n";
+const V7: &[u8] = b"IconLayer shelf 7\n";
+const V6: &[u8] = b"IconLayer shelf 6\n";
+const V5: &[u8] = b"IconLayer shelf 5\n";
 const MAGIC: &[u8] = b"IconLayer shelf 4\n";
 // Extend the old label byte without reducing the snapshot capacity.
 const INLINE: u8 = 1;
@@ -15,6 +18,8 @@ const FIT: u8 = 4;
 const TUNING: u8 = 8;
 const AREA: u8 = 16;
 const OVERRIDE: u8 = 32;
+const HIDE_HEADING: u8 = 64;
+const COLUMNS: u8 = 128;
 pub const INVALID: &str = "收纳配置损坏或版本不兼容，未覆盖原文件";
 pub const LIMIT: usize = 16 << 20;
 const MAX_KEYS: usize = 100_000;
@@ -35,6 +40,15 @@ fn validate(ws: &Workspace) -> AppResult<()> {
     if !ws.has_room(0, 0) {
         return Err(INVALID.into());
     }
+    let mut bindings = HashSet::new();
+    if ws.exempt.len() > MAX_KEYS
+        || ws
+            .exempt
+            .iter()
+            .any(|id| id.is_empty() || id.len() > u16::MAX as usize)
+    {
+        return Err(INVALID.into());
+    }
     let mut ids = HashSet::new();
     let mut fresh = |id| (1..=ws.last_id).contains(&id) && ids.insert(id);
     for p in &ws.panels {
@@ -51,7 +65,10 @@ fn validate(ws: &Workspace) -> AppResult<()> {
             return Err(INVALID.into());
         }
         for t in &p.tabs {
-            if !fresh(t.id) || commands::title(&t.name).ok() != Some(t.name.as_str()) {
+            if !fresh(t.id)
+                || (t.binding != 0 && !bindings.insert(t.binding))
+                || commands::title(&t.name).ok() != Some(t.name.as_str())
+            {
                 return Err(INVALID.into());
             }
         }
@@ -122,6 +139,8 @@ fn presentation(
         (s.labels as u8 * INLINE)
             | (s.hover_labels as u8 * HOVER)
             | (s.fit_content as u8 * FIT)
+            | (s.hide_heading as u8 * HIDE_HEADING)
+            | ((s.columns != DetailColumns::ALL) as u8 * COLUMNS)
             | (custom as u8 * TUNING)
             | (area.is_some() as u8 * AREA)
             | (basis.is_some() as u8 * OVERRIDE),
@@ -157,6 +176,9 @@ fn presentation(
             out.extend(i.to_le_bytes());
         }
     }
+    if s.columns != DetailColumns::ALL {
+        out.push(s.columns.0);
+    }
     if custom {
         for i in tuning(s) {
             out.extend(i.to_le_bytes());
@@ -190,6 +212,51 @@ pub fn encode(ws: &Workspace) -> AppResult<Vec<u8>> {
         }
     }
     keys(&mut out, ws.peers.iter())?;
+    // Keep writing v3/v4 until the user actually uses a new feature.
+    let needs_details = |s: Style| s.layout == Layout::Details || s.hide_heading;
+    let v7 = ws.panels.iter().any(|p| {
+        p.style.columns != DetailColumns::ALL
+            || p.alternate
+                .as_ref()
+                .is_some_and(|(_, s, _)| s.columns != DetailColumns::ALL)
+    });
+    let v6 = v7
+        || ws.panels.iter().any(|p| {
+            needs_details(p.style)
+                || p.alternate
+                    .as_ref()
+                    .is_some_and(|(_, s, _)| needs_details(*s))
+                || p.tabs.iter().any(|t| {
+                    t.sort
+                        .is_some_and(|sort| sort.default_order() == crate::model::Sort::Extension)
+                })
+        });
+    if v6
+        || !ws.exempt.is_empty()
+        || ws.panels.iter().any(|p| {
+            p.style.layout == Layout::Columns
+                || p.alternate
+                    .as_ref()
+                    .is_some_and(|(_, s, _)| s.layout == Layout::Columns)
+                || p.tabs.iter().any(|t| t.sort.is_some() || t.binding != 0)
+        })
+    {
+        out[..V5.len()].copy_from_slice(if v7 {
+            V7
+        } else if v6 {
+            V6
+        } else {
+            V5
+        });
+        for tab in ws.panels.iter().flat_map(|p| &p.tabs) {
+            out.push(crate::model::codec::sort_code(tab.sort));
+            out.extend(tab.binding.to_le_bytes());
+        }
+        out.extend((ws.exempt.len() as u32).to_le_bytes());
+        for id in &ws.exempt {
+            field(&mut out, id)?;
+        }
+    }
     if out.len() > LIMIT - 4 {
         return Err("收纳配置过大".into());
     }
@@ -250,6 +317,7 @@ impl Reader<'_> {
 
     fn presentation(
         &mut self,
+        v5: bool,
         allowed: u8,
         ws: &mut Workspace,
     ) -> AppResult<(Placement, Style, Anchor)> {
@@ -260,7 +328,22 @@ impl Reader<'_> {
             width: self.i32()?,
             height: self.i32()?,
         };
-        let layout = self.one_of(&[Layout::Grid, Layout::List, Layout::Dock])?;
+        let layouts = [
+            Layout::Grid,
+            Layout::List,
+            Layout::Dock,
+            Layout::Columns,
+            Layout::Details,
+        ];
+        let layout = self.one_of(
+            &layouts[..if allowed & HIDE_HEADING != 0 {
+                5
+            } else if v5 {
+                4
+            } else {
+                3
+            }],
+        )?;
         let edge = self.one_of(&[Edge::Free, Edge::Top, Edge::Bottom, Edge::Left, Edge::Right])?;
         let material = self.one_of(&[Material::Glass, Material::Mist, Material::Solid])?;
         let header =
@@ -309,6 +392,7 @@ impl Reader<'_> {
             dark,
             labels: flags & INLINE != 0,
             hover_labels: flags & HOVER != 0,
+            hide_heading: flags & HIDE_HEADING != 0,
             fit_content: flags & FIT != 0,
             auto_collapse,
             tint,
@@ -325,6 +409,13 @@ impl Reader<'_> {
             delay_ms: number()?,
             ..Style::new(layout)
         };
+        if flags & COLUMNS != 0 {
+            let [bits] = self.bytes()?;
+            if bits == 0 || bits & !DetailColumns::ALL.0 != 0 {
+                return Err(INVALID.into());
+            }
+            s.columns = DetailColumns(bits);
+        }
         if flags & TUNING != 0 {
             s.lens_radius = self.i32()?;
             s.lens_lift = self.i32()?;
@@ -349,10 +440,25 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
     if bytes.len() > LIMIT || crc32fast::hash(body) != u32::from_le_bytes(*checksum) {
         return Err(INVALID.into());
     }
-    let (mut r, allowed) = if let Some(data) = body.strip_prefix(MAGIC) {
+    let v7 = body.starts_with(V7);
+    let v6 = v7 || body.starts_with(V6);
+    let v5 = v6 || body.starts_with(V5);
+    let (mut r, allowed) = if let Some(data) = body
+        .strip_prefix(MAGIC)
+        .or_else(|| body.strip_prefix(V5))
+        .or_else(|| body.strip_prefix(V6))
+        .or_else(|| body.strip_prefix(V7))
+    {
         (
             Reader(data),
-            INLINE | HOVER | FIT | TUNING | AREA | OVERRIDE,
+            INLINE
+                | HOVER
+                | FIT
+                | TUNING
+                | AREA
+                | OVERRIDE
+                | if v6 { HIDE_HEADING } else { 0 }
+                | if v7 { COLUMNS } else { 0 },
         )
     } else if let Some(data) = body.strip_prefix(V3) {
         (Reader(data), INLINE | HOVER | FIT | TUNING)
@@ -372,15 +478,17 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
         let locked = r.flag()?;
         let collapsed = r.flag()?;
         let has_alternate = r.flag()?;
-        let (placement, style, anchor) = r.presentation(allowed, &mut ws)?;
+        let (placement, style, anchor) = r.presentation(v5, allowed, &mut ws)?;
         let alternate = has_alternate
-            .then(|| r.presentation(allowed, &mut ws))
+            .then(|| r.presentation(v5, allowed, &mut ws))
             .transpose()?;
         let mut tabs = Vec::new();
         for _ in 0..r.count(&mut tabs_left)? {
             tabs.push(Tab {
                 id: r.id()?,
                 name: r.text()?,
+                sort: None,
+                binding: 0,
                 members: r.keys(&mut keys_left)?,
             });
         }
@@ -401,8 +509,28 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
             return Err(INVALID.into());
         }
     }
+    if v5 {
+        for tab in ws.panels.iter_mut().flat_map(|p| &mut p.tabs) {
+            tab.sort = crate::model::codec::decode_sort(r.bytes::<1>()?[0]).ok_or(INVALID)?;
+            if !v6
+                && tab
+                    .sort
+                    .is_some_and(|s| s.default_order() == crate::model::Sort::Extension)
+            {
+                return Err(INVALID.into());
+            }
+            tab.binding = u128::from_le_bytes(r.bytes()?);
+        }
+        let mut remaining = MAX_KEYS;
+        for _ in 0..r.count(&mut remaining)? {
+            if !ws.exempt.insert(r.field()?) {
+                return Err(INVALID.into());
+            }
+        }
+    }
     if !r.0.is_empty()
-        || allowed & AREA != 0
+        || !v5
+            && allowed & AREA != 0
             && !ws.panels.iter().any(|p| {
                 ws.basis(p).is_some()
                     || p.alternate.as_ref().is_some_and(|(pos, _, a)| {

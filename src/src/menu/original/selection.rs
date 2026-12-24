@@ -19,7 +19,10 @@ enum Binding {
         delayed_data: Option<usize>,
     },
     Empty(Bin),
-    Desktop(Choice),
+    Desktop {
+        choice: Choice,
+        stamp: usize,
+    },
 }
 
 impl Binding {
@@ -40,7 +43,7 @@ impl Binding {
         let changed = match self {
             Self::Shell { offset, verb, .. } => catalog::canonical(context, *offset) != *verb,
             Self::Empty(bin) => !bin.bound(context),
-            Self::Desktop(_) => false,
+            Self::Desktop { .. } => false,
         };
         if changed {
             return Err("菜单命令绑定已改变".into());
@@ -61,6 +64,8 @@ pub(in crate::menu) struct Selection {
     context: IContextMenu,
     count: u32,
     menus: RefCell<HashSet<usize>>,
+    pages: Option<RefCell<mirror::Pages>>,
+    popup_owner: Cell<HWND>,
     commands: RefCell<Commands>,
     pending: RefCell<Pending>,
     init_revision: Cell<u64>,
@@ -98,7 +103,13 @@ impl Selection {
                 } else if let Ok(offset) = native.offset(id) {
                     Binding::shell(&native.context, offset)?
                 } else {
-                    Binding::Desktop(desktop_submenu::resolve(submenu, root, id).ok()??)
+                    Binding::Desktop {
+                        choice: desktop_submenu::resolve(submenu, root, id).ok()??,
+                        stamp: *snapshot
+                            .enabled_data
+                            .get(&id)
+                            .filter(|&&stamp| stamp != 0)?,
+                    }
                 };
                 Some((path, binding))
             });
@@ -113,6 +124,8 @@ impl Selection {
             context: native.context.clone(),
             count: native.count,
             menus: RefCell::new(snapshot.menus),
+            pages: submenu.map(|_| RefCell::default()),
+            popup_owner: Cell::default(),
             commands: RefCell::new(commands),
             pending: RefCell::new(pending),
             init_revision: Cell::default(),
@@ -123,6 +136,10 @@ impl Selection {
             finished: Cell::default(),
             trace: std::env::var_os("ICON_LAYER_MENU_TRACE").as_deref() == Some("1".as_ref()),
         })
+    }
+
+    pub(super) fn popup_owner(&self, owner: HWND) {
+        self.popup_owner.set(owner);
     }
 
     // Opt-in diagnostics: no captions, verbs, handles, paths or clipboard data.
@@ -147,6 +164,9 @@ impl Selection {
         dispatch: impl FnOnce() -> Option<LRESULT>,
     ) -> Option<LRESULT> {
         self.trace("init", menu, 0);
+        if let Some(pages) = &self.pages {
+            pages.borrow_mut().init(menu);
+        }
         if self.retired.borrow_mut().remove(&(menu.0 as usize)) {
             // A reopened popup (or a reused handle) needs a fresh witness.
             if self
@@ -320,6 +340,32 @@ impl Selection {
             None
         } else if disabled {
             Some(Err("菜单命令已禁用".into()))
+        } else if !unsafe { IsMenu(menu) }.as_bool()
+            && let Some(pages) = &self.pages
+            && pages.borrow().candidate(menu, flags)
+        {
+            // GetMenuBarInfo can dispatch notifications, so do not hold a
+            // borrow or overwrite a more recent selection after it returns.
+            let revision = self.revision.get();
+            let init = self.init_revision.get();
+            let result = self.reopened(pages, menu, id);
+            if self.revision.get() != revision
+                || self.init_revision.get() != init
+                || self.retired.borrow().contains(&(menu.0 as usize))
+            {
+                self.highlight.replace(Some(Err("菜单选中项已改变".into())));
+                return;
+            }
+            self.trace(
+                if result.is_ok() {
+                    "reopened"
+                } else {
+                    "reject-reopened"
+                },
+                menu,
+                id,
+            );
+            Some(result)
         } else {
             Some(
                 self.witness(menu, id)
@@ -327,6 +373,20 @@ impl Selection {
             )
         };
         self.highlight.replace(selection);
+    }
+
+    // Only the five stamped management rows can use this route. A Shell
+    // offset, a label or the ID returned by TrackPopupMenuEx is not proof.
+    fn reopened(&self, pages: &RefCell<mirror::Pages>, menu: HMENU, id: u32) -> AppResult<Receipt> {
+        let (path, stamp) = match self.commands.borrow().get(&id).and_then(Option::as_ref) {
+            Some((path, Binding::Desktop { stamp, .. })) => (path.clone(), *stamp),
+            _ => return Err("菜单命令绑定已改变".into()),
+        };
+        let parent = mirror::visible_parent(self.popup_owner.get()).ok_or("无法核验菜单父项")?;
+        let mut receipt = self.witness(path.parent, id)?;
+        receipt.via = Some(pages.borrow().witness(parent, menu, &path, stamp)?);
+        receipt.display.parent = menu;
+        Ok(receipt)
     }
 
     // The presenter supplies a session token, never an offset or caption.
@@ -357,18 +417,17 @@ impl Selection {
         if let Some(data) = delayed_data {
             path.verify_enabled_slot(self.root, data)?;
         }
-        // Desktop commands stay on their actual management branch. The
-        // confirmation slot has separate proof for a skin-owned popup.
+        // A desktop command must stay on its original branch. A detached
+        // display also has to carry that exact row's stamp (check_slot).
         if let Binding::Empty(bin) = &mut binding {
             bin.witness(self.root, shown.parent, parent, &self.commands.borrow())?;
-        } else if (shown != path && !binding.named())
-            || (parent != path.parent && !matches!(binding, Binding::Shell { .. }))
-        {
+        } else if shown != path && !named {
             return Err("菜单命令绑定已改变".into());
         }
         let checked_radio = view::checked_radio(shown.parent, id);
         let withdrawable = path == shown && binding.named() && shown.parent != self.root;
         let receipt = Receipt {
+            via: None,
             path,
             binding,
             display: Display {
@@ -389,6 +448,15 @@ impl Selection {
     pub(in crate::menu) fn closing(&self, menu: HMENU) {
         self.trace("closing", menu, 0);
         self.check_close(menu, true);
+        if let Some(pages) = &self.pages {
+            let commands = self.commands.borrow();
+            pages
+                .borrow_mut()
+                .close(self.root, menu, |id| match commands.get(&id)?.as_ref()? {
+                    (_, Binding::Desktop { stamp, .. }) => Some(*stamp),
+                    _ => None,
+                });
+        }
     }
 
     // Re-check revocation after the callback but before a skin can destroy
@@ -414,6 +482,23 @@ impl Selection {
                 }
                 if bin {
                     Bin::check_aliases(&self.context, self.count, &receipt.display)?;
+                }
+                if let Some(edge) = receipt.via
+                    && !receipt.display.closed
+                {
+                    let Binding::Desktop { stamp, .. } = receipt.binding else {
+                        return Err("菜单命令绑定已改变".into());
+                    };
+                    if !before || menu != receipt.display.parent {
+                        return Err("菜单选中项已改变".into());
+                    }
+                    receipt.path.verify_enabled_slot(self.root, stamp)?;
+                    return self
+                        .pages
+                        .as_ref()
+                        .ok_or("菜单会话已失效")?
+                        .borrow()
+                        .verify_close(edge, &receipt.path, stamp);
                 }
                 receipt.verify(self.root)
             };
@@ -509,12 +594,13 @@ impl Selection {
                 }
                 Ok(Pick::Host(Choice::EmptyBin))
             }
-            Binding::Desktop(choice) => Ok(Pick::Host(choice)),
+            Binding::Desktop { choice, .. } => Ok(Pick::Host(choice)),
         }
     }
 }
 
 struct Receipt {
+    via: Option<mirror::Edge>,
     path: Lineage,
     binding: Binding,
     display: Display,
@@ -559,13 +645,32 @@ impl Receipt {
     }
 
     fn check_slot(&self, root: HMENU) -> AppResult<()> {
-        if let Binding::Empty(bin) = &self.binding {
-            bin.check(root, &self.display)?;
+        match &self.binding {
+            Binding::Empty(bin) => bin.check(root, &self.display)?,
+            Binding::Desktop { stamp, .. } => {
+                if unsafe { IsMenu(root) }.as_bool() {
+                    desktop_submenu::verify_stamp(self.path.parent, self.path.id, *stamp)?;
+                }
+                let display = self.display.parent;
+                if display != self.path.parent && unsafe { IsMenu(display) }.as_bool() {
+                    desktop_submenu::verify_stamp(display, self.path.id, *stamp)?;
+                }
+            }
+            Binding::Shell { .. } => {}
         }
         Ok(())
     }
 
     fn verify(&self, root: HMENU) -> AppResult<()> {
+        if self.via.is_some() {
+            if !self.display.closed || unsafe { IsMenu(self.display.parent) }.as_bool() {
+                return Err("菜单选中项已改变".into());
+            }
+            let Binding::Desktop { stamp, .. } = self.binding else {
+                return Err("菜单命令绑定已改变".into());
+            };
+            return self.path.verify_enabled_slot(root, stamp);
+        }
         self.display.verify()?;
         self.check_slot(root)
     }

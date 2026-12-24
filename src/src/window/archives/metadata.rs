@@ -108,7 +108,88 @@ pub(super) fn summary(mut bytes: &[u8]) -> AppResult<ArchiveDisplay> {
     Ok(ArchiveDisplay { screens, loose })
 }
 
+// FSIZ references LAYO identities, never paths. In particular an archive
+// cannot direct the background worker to a directory outside the live list.
+const SIZE_ROW: usize = 20;
+pub(super) const SIZES_MAX: usize = 100_000 * SIZE_ROW;
+
+pub(super) fn sizes(d: &Desktop, record: &LayoutRecord) -> Vec<u8> {
+    let by_key: HashMap<_, _> = d
+        .layout_items()
+        .iter()
+        .enumerate()
+        .filter_map(|(id, item)| {
+            Some((
+                item.key.as_ref()?,
+                (item.modified?, d.board.folder_size(id)?),
+            ))
+        })
+        .collect();
+    let mut bytes = Vec::new();
+    for (index, key) in record.keys().enumerate() {
+        if let Some(&(time, total)) = by_key.get(key) {
+            bytes.extend((index as u32).to_le_bytes());
+            bytes.extend(time.to_le_bytes());
+            bytes.extend(total.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+fn size_rows(data: &Snapshot) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
+    data.sizes.chunks_exact(SIZE_ROW).map(|row| {
+        (
+            u32::from_le_bytes(row[..4].try_into().unwrap()) as usize,
+            u64::from_le_bytes(row[4..12].try_into().unwrap()),
+            u64::from_le_bytes(row[12..].try_into().unwrap()),
+        )
+    })
+}
+
+pub(super) fn restore_sizes(
+    data: &Snapshot,
+    record: &LayoutRecord,
+    live: &Desktop,
+    d: &mut Desktop,
+) {
+    let keys: Vec<_> = record.keys().collect();
+    let saved: HashMap<_, _> = size_rows(data)
+        .filter_map(|(i, t, n)| Some((*keys.get(i)?, (t, n))))
+        .collect();
+    let mut hints = HashMap::new();
+    let updates: Vec<_> = d
+        .layout_items()
+        .iter()
+        .enumerate()
+        .filter_map(|(id, item)| {
+            if item.kind != "1" {
+                return None;
+            }
+            if let Some(n) = live.board.folder_size(id) {
+                return Some((id, Some(n)));
+            }
+            let &(time, total) = saved.get(item.key.as_ref()?)?;
+            if item.modified == Some(time) {
+                hints.insert(id, total);
+            }
+            None
+        })
+        .collect();
+    d.board.restore_size_hints(hints);
+    d.update_folder_sizes(&updates);
+}
+
 pub(super) fn validate(data: &Snapshot) -> AppResult<()> {
+    let mut last = None;
+    if !data.sizes.len().is_multiple_of(SIZE_ROW) {
+        return Err(BAD.into());
+    }
+    for (index, _, total) in size_rows(data) {
+        if index >= data.icons || last.is_some_and(|i| i >= index) || total >= u64::MAX - 1 {
+            return Err(BAD.into());
+        }
+        last = Some(index);
+    }
     if data.display.is_empty() && data.loose.is_empty() {
         return Ok(()); // Four-part legacy archive.
     }

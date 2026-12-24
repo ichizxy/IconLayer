@@ -25,6 +25,7 @@ pub(crate) enum Slot {
     SettingsV2,
     Shelf,
     Displays,
+    FolderSizes,
     Icons,
 }
 
@@ -32,7 +33,7 @@ impl Slot {
     fn directory(&self, root: &Path) -> AppResult<std::path::PathBuf> {
         let folder = match self {
             Self::Settings | Self::SettingsV1 | Self::SettingsV2 => "config",
-            Self::Shelf | Self::Icons | Self::Displays => "data",
+            Self::Shelf | Self::Icons | Self::Displays | Self::FolderSizes => "data",
         };
         Ok(root.join(crate::fixture::app_folder(root, folder)?))
     }
@@ -44,6 +45,7 @@ impl Slot {
             Self::SettingsV2 => "settings-v2.txt",
             Self::Shelf => "shelf.bin",
             Self::Displays => "displays.bin",
+            Self::FolderSizes => "folder-sizes.bin",
             Self::Icons => "icons.bin",
         }
     }

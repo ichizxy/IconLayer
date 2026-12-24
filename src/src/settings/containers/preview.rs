@@ -84,7 +84,7 @@ impl Dialog {
 
     /// WM_MOUSEWHEEL can be addressed to a focused trackbar, not the HWND
     /// under the pointer. Route before IsDialogMessage can adjust its value.
-    pub(super) fn sample_wheel(&self, w: WPARAM, l: LPARAM) -> bool {
+    pub(super) fn sample_wheel(&self, msg: u32, w: WPARAM, l: LPARAM) -> bool {
         let Some(area) = self.sample_area() else {
             return false;
         };
@@ -97,7 +97,11 @@ impl Dialog {
         {
             return false;
         }
-        let dirty = self.live.borrow_mut().wheel((w.0 >> 16) as i16 as i32);
+        let delta = (w.0 >> 16) as i16 as i32;
+        let dirty = self.live.borrow_mut().wheel(
+            if msg == WM_MOUSEHWHEEL { -delta } else { delta },
+            msg == WM_MOUSEHWHEEL || w.0 & 4 != 0,
+        );
         self.present_sample(area, dirty);
         true
     }

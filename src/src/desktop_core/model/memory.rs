@@ -339,22 +339,7 @@ impl Desktop {
             return order;
         }
         let sort = self.view.sort.unwrap_or(Sort::Name);
-        order.sort_by(|&l, &r| {
-            let (a, b) = (&self.items[l], &self.items[r]);
-            match sort {
-                Sort::Name | Sort::NameDescending => std::cmp::Ordering::Equal,
-                Sort::Type | Sort::TypeDescending => a.kind.cmp(&b.kind),
-                Sort::Size | Sort::SizeDescending => {
-                    (a.size.is_none(), a.size).cmp(&(b.size.is_none(), b.size))
-                }
-                Sort::Modified | Sort::ModifiedAscending => b.modified.cmp(&a.modified),
-            }
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.key.cmp(&b.key))
-        });
-        if sort != sort.default_order() {
-            order.reverse();
-        }
+        sort_indices(&mut order, &self.items, sort, false);
         order
     }
 
@@ -727,5 +712,81 @@ impl Desktop {
         }
         self.sync_board();
         Ok(self.changed(prior))
+    }
+}
+
+/// Compare digit runs by magnitude without allocating or parsing bounded integers.
+fn natural_name(mut a: &str, mut b: &str) -> std::cmp::Ordering {
+    while !a.is_empty() && !b.is_empty() {
+        let (i, j) = (
+            a.bytes().take_while(u8::is_ascii_digit).count(),
+            b.bytes().take_while(u8::is_ascii_digit).count(),
+        );
+        let cmp = if i > 0 && j > 0 {
+            let x = a[..i].trim_start_matches('0');
+            let y = b[..j].trim_start_matches('0');
+            let order = x.len().cmp(&y.len()).then_with(|| x.cmp(y)).then(i.cmp(&j));
+            a = &a[i..];
+            b = &b[j..];
+            order
+        } else {
+            let x = a.chars().next().unwrap();
+            let y = b.chars().next().unwrap();
+            a = &a[x.len_utf8()..];
+            b = &b[y.len_utf8()..];
+            x.cmp(&y)
+        };
+        if !cmp.is_eq() {
+            return cmp;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+impl LayoutItem {
+    pub fn extension(&self) -> &str {
+        self.kind.strip_prefix('2').unwrap_or_default()
+    }
+}
+
+pub(crate) fn sort_indices(order: &mut [usize], items: &[LayoutItem], sort: Sort, natural: bool) {
+    sort_with_sizes(order, items, sort, natural, |id| items[id].size)
+}
+
+pub(crate) fn sort_with_sizes(
+    order: &mut [usize],
+    items: &[LayoutItem],
+    sort: Sort,
+    natural: bool,
+    size: impl Fn(usize) -> Option<u64>,
+) {
+    order.sort_by(|&l, &r| {
+        let (a, b) = (&items[l], &items[r]);
+        match sort {
+            Sort::Name | Sort::NameDescending => std::cmp::Ordering::Equal,
+            Sort::Type | Sort::TypeDescending => a.kind.cmp(&b.kind),
+            Sort::Extension | Sort::ExtensionDescending => a.extension().cmp(b.extension()),
+            Sort::Size | Sort::SizeDescending => {
+                let (x, y) = (size(l), size(r));
+                // Unknown directory totals stay last as measurements arrive.
+                if natural && sort == Sort::SizeDescending {
+                    (x.is_some(), x).cmp(&(y.is_some(), y))
+                } else {
+                    (x.is_none(), x).cmp(&(y.is_none(), y))
+                }
+            }
+            Sort::Modified | Sort::ModifiedAscending => b.modified.cmp(&a.modified),
+        }
+        .then_with(|| {
+            if natural {
+                natural_name(&a.name, &b.name)
+            } else {
+                a.name.cmp(&b.name)
+            }
+        })
+        .then_with(|| a.key.cmp(&b.key))
+    });
+    if sort != sort.default_order() {
+        order.reverse();
     }
 }

@@ -110,6 +110,7 @@ impl<'a> Host<'a> {
             styles: desktop_settings::codec::encode(&styles)?.into_bytes(),
             display,
             loose,
+            sizes: metadata::sizes(&state.desktop, &record),
         })
     }
 
@@ -135,7 +136,8 @@ impl<'a> Host<'a> {
             grid_spacing: style.grid_spacing,
             ..current
         };
-        let desktop = restore(&s.desktop, &s.layout, &record, &next, workspace, animate)?;
+        let mut desktop = restore(&s.desktop, &s.layout, &record, &next, workspace, animate)?;
+        metadata::restore_sizes(data, &record, &s.desktop, &mut desktop);
         Ok(Staged {
             desktop,
             next,
@@ -177,6 +179,7 @@ impl<'a> Host<'a> {
             return Err(error);
         }
         session.reset_history();
+        session.reset_arrivals();
         *live = desktop;
         s.set_appearance(&next);
         s.invalidate_profile();

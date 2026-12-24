@@ -8,7 +8,7 @@ fn center(r: Rect) -> (i32, i32) {
 
 // Rounded strokes for small glyphs. Work in physical pixel centres; taking a
 // smaller dirty patch never changes the line endpoints.
-fn stroke(out: &mut Paint<'_>, a: (f32, f32), b: (f32, f32), width: f32, color: u32) {
+pub(super) fn stroke(out: &mut Paint<'_>, a: (f32, f32), b: (f32, f32), width: f32, color: u32) {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let length = (dx * dx + dy * dy).max(0.01);
     let radius = width * 0.5 + 0.5;

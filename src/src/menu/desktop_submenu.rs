@@ -59,13 +59,16 @@ impl Submenu {
                 if choice == Choice::ExitDesktop {
                     AppendMenuW(child.0, MF_SEPARATOR, 0, None).map_err(error)?;
                 }
-                AppendMenuW(
-                    child.0,
-                    MF_STRING,
-                    BASE as usize + index,
-                    &HSTRING::from(label),
-                )
-                .map_err(error)?;
+                let mut text: Vec<_> = label.encode_utf16().chain([0]).collect();
+                let item = MENUITEMINFOW {
+                    cbSize: size_of::<MENUITEMINFOW>() as _,
+                    fMask: MIIM_ID | MIIM_STRING | MIIM_DATA,
+                    wID: BASE + index as u32,
+                    dwTypeData: windows::core::PWSTR(text.as_mut_ptr()),
+                    dwItemData: next_menu_stamp(),
+                    ..Default::default()
+                };
+                InsertMenuItemW(child.0, u32::MAX, true, &item).map_err(error)?;
             }
             let count = GetMenuItemCount(Some(root));
             if count > 0 && !layout::plain_separator(root, count - 1) {
@@ -78,6 +81,20 @@ impl Submenu {
         std::mem::forget(child);
         Ok(menu)
     }
+}
+
+// Lineage has already proved this ID is a unique enabled direct leaf.
+pub(super) fn verify_stamp(menu: HMENU, id: u32, stamp: usize) -> AppResult<()> {
+    let mut item = MENUITEMINFOW {
+        cbSize: size_of::<MENUITEMINFOW>() as _,
+        fMask: MIIM_DATA,
+        ..Default::default()
+    };
+    unsafe { GetMenuItemInfoW(menu, id, false, &mut item) }.map_err(error)?;
+    if item.dwItemData != stamp {
+        return Err("菜单命令绑定已改变".into());
+    }
+    Ok(())
 }
 
 pub(super) fn resolve(branch: Option<Submenu>, root: HMENU, id: u32) -> AppResult<Option<Choice>> {

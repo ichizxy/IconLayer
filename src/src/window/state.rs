@@ -12,6 +12,7 @@ pub struct State {
     source: Source,
     generation: u64,
     pub desktop: Desktop,
+    folder_sizes: folders::Service,
     pub canvas: Canvas,
     pub images: Images,
     pub(super) hwnd: HWND,
@@ -102,6 +103,7 @@ impl State {
             layered,
             listing: list,
             generation: 1,
+            folder_sizes: Default::default(),
             refresh_epoch: Instant::now(),
             refresh: Default::default(),
             hwnd,
@@ -131,6 +133,11 @@ impl State {
             suspended: false,
             revision: 0,
         })
+    }
+
+    pub(super) fn poll_folder_sizes(&mut self, active: bool, now: Instant) -> bool {
+        self.folder_sizes
+            .poll(&mut self.desktop, &self.listing, active, now)
     }
 
     pub(crate) fn items(&self) -> &[Item] {
@@ -319,7 +326,12 @@ impl Surface {
             s.refresh_visuals(false, thumbnails)?;
         }
         s.images.rescan_bin(force);
+        let baseline = changed || source.incomplete() || s.source.incomplete();
         let generation = s.install_listing(list, Some(source));
+        s.queue_arrivals(
+            plan.layout(),
+            !baseline && self.settings.automatic_collection(),
+        );
         drop(s);
         self.publish(Event::CatalogInstalled {
             generation,

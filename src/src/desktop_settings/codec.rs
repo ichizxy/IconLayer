@@ -94,6 +94,7 @@ fn read_nodes<'a>(
 // Check the same invariants both ways, including keys for commands not
 // encountered in this session. A hidden folder must exist in that scope.
 fn validate(prefs: &Preferences) -> AppResult<()> {
+    prefs.collection.validate().map_err(|_| INVALID)?;
     prefs.label_font.validate().map_err(|_| INVALID)?;
     if let Some((width, height)) = prefs.grid_spacing
         && (!GRID_RANGE.contains(&width) || !GRID_RANGE.contains(&height))
@@ -183,11 +184,12 @@ pub fn encode(prefs: &Preferences) -> AppResult<String> {
 /// A file already migrated to v3 stays there, even after resetting the last scope.
 pub fn encode_version(prefs: &Preferences, keep_v3: bool) -> AppResult<String> {
     validate(prefs)?;
-    let version = if keep_v3 || !prefs.organization.rules.is_empty() {
-        3
-    } else {
-        2
-    };
+    let version =
+        if keep_v3 || !prefs.organization.rules.is_empty() || !prefs.collection.rows.is_empty() {
+            3
+        } else {
+            2
+        };
     let mode = prefs.mode.id();
     let size = match prefs.size {
         None => "system",
@@ -211,6 +213,7 @@ pub fn encode_version(prefs: &Preferences, keep_v3: bool) -> AppResult<String> {
         text.push_str(SUBMENU);
         text.push('\n');
     }
+    prefs.collection.write(&mut text);
     prefs.icons.write(&mut text)?;
     match prefs.label_style {
         LabelStyle::Native => {}
@@ -333,6 +336,11 @@ pub fn decode(text: &str) -> AppResult<Preferences> {
         None
     };
     let desktop_submenu = !legacy && lines.next_if_eq(&SUBMENU).is_some();
+    let collection = if v3 {
+        collection::Rules::read(&mut lines).ok_or(INVALID)?
+    } else {
+        Default::default()
+    };
     let mut icons = icons::Styles::default();
     let mut seen = BTreeSet::new();
     if !legacy {
@@ -468,6 +476,7 @@ pub fn decode(text: &str) -> AppResult<Preferences> {
         return Err(INVALID.into());
     }
     let prefs = Preferences {
+        collection,
         mode,
         menu_renderer,
         menu_organization: organize.unwrap_or(!hidden.is_empty() || !organization.trees.is_empty()),

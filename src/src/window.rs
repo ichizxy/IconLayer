@@ -6,6 +6,7 @@ mod archives;
 mod commands;
 mod containers;
 mod event;
+mod folders;
 mod heartbeat;
 mod native;
 mod preferences;

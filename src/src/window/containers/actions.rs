@@ -5,7 +5,12 @@ use crate::command::ShelfAction;
 use std::collections::HashMap;
 
 impl State {
-    fn apply_shelf_command(&mut self, command: Command, ids: &[usize], p: Point) -> AppResult<()> {
+    pub(super) fn apply_shelf_command(
+        &mut self,
+        command: Command,
+        ids: &[usize],
+        p: Point,
+    ) -> AppResult<()> {
         let session = session(&mut self.shelf)?;
         session.journal.apply(
             &mut self.desktop,
@@ -155,6 +160,9 @@ impl Surface {
         at: POINT,
     ) -> HostResult<()> {
         let ids = self.shelf_ids(ctx, items)?;
+        if let Command::Organize(tab) = command {
+            return self.organize(ctx, tab);
+        }
         if let Command::Edit(panel) = command {
             return self.edit_shelf(ctx, panel, at).map_err(Into::into);
         }

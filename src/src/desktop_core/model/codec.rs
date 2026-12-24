@@ -41,17 +41,7 @@ pub fn encode(record: &LayoutRecord, generation: u64) -> Result<Vec<u8>> {
         IconSize::Large => 2,
     });
     bytes.push((view.visible as u8) | ((view.auto as u8) << 1) | ((view.grid as u8) << 2));
-    bytes.push(match view.sort {
-        None => 0,
-        Some(Sort::Name) => 1,
-        Some(Sort::Type) => 2,
-        Some(Sort::Size) => 3,
-        Some(Sort::Modified) => 4,
-        Some(Sort::NameDescending) => 5,
-        Some(Sort::TypeDescending) => 6,
-        Some(Sort::SizeDescending) => 7,
-        Some(Sort::ModifiedAscending) => 8,
-    });
+    bytes.push(sort_code(view.sort));
     let count = record.rows.len() as u32;
     let focus = record
         .rows
@@ -149,18 +139,7 @@ fn read_layout(bytes: &[u8], native: bool) -> Result<(u64, LayoutRecord)> {
         view.visible = flags & 1 != 0;
         view.auto = flags & 2 != 0;
         view.grid = flags & 4 != 0;
-        view.sort = match r.byte()? {
-            0 => None,
-            1 => Some(Sort::Name),
-            2 => Some(Sort::Type),
-            3 => Some(Sort::Size),
-            4 => Some(Sort::Modified),
-            5 => Some(Sort::NameDescending),
-            6 => Some(Sort::TypeDescending),
-            7 => Some(Sort::SizeDescending),
-            8 => Some(Sort::ModifiedAscending),
-            _ => return Err(INVALID.into()),
-        };
+        view.sort = decode_sort(r.byte()?).ok_or(INVALID)?;
         if flags > 7 || view.auto && !native && (!view.grid || view.sort.is_none()) {
             return Err(INVALID.into());
         }
@@ -312,4 +291,28 @@ mod tests {
         state.rows[0].1.dy = 12;
         assert_eq!(decode(&encode(&state, 2).unwrap()).unwrap(), (2, state));
     }
+}
+
+const SORTS: [Option<Sort>; 11] = [
+    None,
+    Some(Sort::Name),
+    Some(Sort::Type),
+    Some(Sort::Size),
+    Some(Sort::Modified),
+    Some(Sort::NameDescending),
+    Some(Sort::TypeDescending),
+    Some(Sort::SizeDescending),
+    Some(Sort::ModifiedAscending),
+    Some(Sort::Extension),
+    Some(Sort::ExtensionDescending),
+];
+
+pub(crate) fn sort_code(sort: Option<Sort>) -> u8 {
+    SORTS
+        .iter()
+        .position(|&s| s == sort)
+        .expect("supported sort order") as u8
+}
+pub(crate) fn decode_sort(code: u8) -> Option<Option<Sort>> {
+    SORTS.get(code as usize).copied()
 }

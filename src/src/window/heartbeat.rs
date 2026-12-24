@@ -130,6 +130,8 @@ impl Ports for Surface {
         self.finish_external_drop();
         self.save_layout()?;
         self.confirm_pending_rename();
+        self.collect_arrivals();
+        self.refresh_folder_sizes();
         Ok(())
     }
 

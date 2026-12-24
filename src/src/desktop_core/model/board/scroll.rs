@@ -6,6 +6,29 @@ use geometry::{h, px, w};
 const UNIT: i64 = 120; // fixed-point units per pixel; one per wheel tick at unit gain
 const QUIET: Duration = Duration::from_millis(130);
 
+/// A partial detent belongs to one panel and one gesture. Never quantize
+/// content scrolling, which supports subpixel movement.
+#[derive(Clone, Copy, Default)]
+pub struct WheelSteps {
+    pending: Option<(PanelId, bool, i32)>,
+}
+
+impl WheelSteps {
+    pub fn filter(&mut self, board: &Board, p: Point, zoom: bool, delta: i32) -> Option<i32> {
+        let pending = self.pending.take();
+        let frame = board.frames.iter().rev().find(|f| f.hit(p).is_some())?;
+        if !zoom && !frame.page_strip(p) {
+            return Some(delta);
+        }
+        let total = delta
+            + pending
+                .filter(|&(id, view, _)| id == frame.id && view == zoom)
+                .map_or(0, |(_, _, rest)| rest);
+        self.pending = Some((frame.id, zoom, total % 120));
+        Some(total / 120 * 120)
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct Offset {
     pub index: usize,
@@ -94,12 +117,83 @@ impl Glide {
 }
 
 impl Board {
+    /// Follow the same down-first order as projection. Scroll synchronously
+    /// before changing keyboard focus so an invisible item is never selected.
+    pub(in crate::model) fn column_neighbor(
+        &mut self,
+        current: usize,
+        key: super::super::Key,
+    ) -> Option<usize> {
+        use super::super::Key;
+        let (frame, slot, _) = self.live_slot(current)?;
+        if frame.style.layout != Layout::Columns || frame.track.columns == 0 || self.capturing() {
+            return None;
+        }
+        let tab = frame.active;
+        let rows = frame.track.columns;
+        let order = self.bindings.indices(tab);
+        let index = order.iter().position(|&i| i == current)?;
+        let last = order.len() - 1;
+        let next = match key {
+            Key::Home => 0,
+            Key::End => last,
+            Key::Up => index.checked_sub(1)?,
+            Key::Down if index < last => index + 1,
+            Key::Left => index.checked_sub(rows)?,
+            Key::Right if index / rows < last / rows => (index + rows).min(last),
+            _ => return None,
+        };
+        let id = order[next];
+        if !frame
+            .slots
+            .iter()
+            .any(|s| s.id == id && frame.content.intersection(s.bounds) == Some(s.bounds))
+        {
+            let stride = i64::from(frame.track.step) * UNIT;
+            let left = (next / rows) as i64 * stride;
+            let right = left + i64::from(w(slot.bounds).min(w(frame.content))) * UNIT;
+            let scroll = frame
+                .track
+                .position
+                .clamp(right - i64::from(w(frame.content)) * UNIT, left);
+            self.offsets.insert(tab, frame.track.offset(scroll));
+            self.glide = None;
+            self.refresh(true);
+        }
+        self.visible(id).then_some(id)
+    }
+
     pub fn wheel(&mut self, p: Point, steps: i32) -> bool {
         self.wheel_delta(p, steps.saturating_mul(120))
     }
 
+    pub fn step_view(&mut self, p: Point, steps: i32) -> bool {
+        let Some(hit) = self.hit(p) else { return false };
+        if self.capturing() || steps == 0 {
+            return false;
+        }
+        // During a transition the painted frame can lag behind the last
+        // detent. Always advance from the committed style.
+        let mut workspace = self.workspace.clone();
+        let Some(panel) = workspace.panel_mut(hit.panel) else {
+            return false;
+        };
+        let old = panel.style;
+        panel.style.step_view(steps);
+        if panel.style == old {
+            return false;
+        }
+        self.edge_origin = None;
+        self.pointer = Some(p);
+        self.publish(workspace, None);
+        if let Part::Item(id) = hit.part {
+            self.reveal(hit.panel, Some(id));
+        }
+        true
+    }
+
     /// Content uses raw signed Win32 deltas. Hosts accumulate complete
-    /// detents only for a tab strip, where the action really is discrete.
+    /// detents for discrete tab and view changes only.
     pub fn wheel_delta(&mut self, p: Point, delta: i32) -> bool {
         let Some(hit) = self.hit(p) else { return false };
         if self.capturing() || delta == 0 {

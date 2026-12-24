@@ -34,6 +34,7 @@ impl Workspace {
     /// actual titles, styling, lock and fold choices belong only to shelf.bin.
     pub fn display_layout(&self) -> Self {
         let mut layout = self.clone();
+        layout.exempt.clear();
         for panel in &mut layout.panels {
             panel.alternate = None;
             panel.locked = false;
@@ -44,6 +45,8 @@ impl Workspace {
             };
             for tab in &mut panel.tabs {
                 tab.name = "-".into();
+                tab.sort = None;
+                tab.binding = 0;
             }
         }
         layout

@@ -4,6 +4,7 @@
 
 pub mod catalog;
 pub mod codec;
+pub mod collection;
 mod grouping;
 mod rules;
 pub use rules::{MenuIcon, UserAction};
@@ -92,6 +93,7 @@ pub enum MenuOrigin {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preferences {
+    pub collection: collection::Rules,
     pub mode: Mode,
     pub menu_renderer: MenuRenderer,
     pub menu_organization: bool,
@@ -113,6 +115,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            collection: Default::default(),
             mode: Mode::Builtin,
             menu_renderer: MenuRenderer::Native,
             menu_organization: false,

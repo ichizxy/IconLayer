@@ -143,6 +143,12 @@ fn archive_daily_ring_reuses_oldest_then_empty_and_never_overwrites_manual_or_re
     crate::session::isolate();
     let root = fixture::fresh_dir("archive-rotation")?;
     let mut data = described();
+    data.sizes = [
+        0u32.to_le_bytes().as_slice(),
+        &930u64.to_le_bytes(),
+        &420u64.to_le_bytes(),
+    ]
+    .concat();
     save(&root, &data)?;
     save(&root, &data)?;
     prepare(&root, &data)?.commit();
@@ -169,6 +175,7 @@ fn archive_daily_ring_reuses_oldest_then_empty_and_never_overwrites_manual_or_re
                 let restored = load(&root, id)?;
                 assert_eq!(restored.panels, i + 1);
                 assert_eq!(restored.loose, data.loose);
+                assert_eq!(restored.sizes, data.sizes);
                 assert_eq!(restored.artwork, data.artwork);
             }
         }

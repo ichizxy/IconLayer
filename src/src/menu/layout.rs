@@ -329,7 +329,33 @@ impl Lineage {
     // Keep disabled, duplicate and popup IDs reserved. A later call to
     // WM_INITMENUPOPUP must not turn them into fresh provider commands.
     pub fn snapshot(root: HMENU) -> AppResult<Snapshot> {
-        let tree = Tree::read(root)?;
+        Self::from_tree(root, Tree::read(root)?)
+    }
+
+    // A closed display child still reserves every ID it contained. It can
+    // never supply an executable path. The source tree always uses snapshot.
+    pub fn display_paths<'a>(
+        root: HMENU,
+        closed: impl Fn(HMENU, u32, HMENU) -> Option<&'a [u32]>,
+    ) -> AppResult<HashMap<u32, Option<Lineage>>> {
+        let tree = Tree::read_display(root, true)?;
+        let mut reserved = Vec::new();
+        for item in &tree.items {
+            if !item.leaf() && !unsafe { IsMenu(item.child) }.as_bool() {
+                let ids =
+                    closed(item.parent, item.pos, item.child).ok_or("无法复核已关闭的子菜单")?;
+                require(tree.items.len() + reserved.len() + ids.len() <= 8192)?;
+                reserved.extend_from_slice(ids);
+            }
+        }
+        let mut paths = Self::from_tree(root, tree)?.paths;
+        for id in reserved {
+            paths.insert(id, None);
+        }
+        Ok(paths)
+    }
+
+    fn from_tree(root: HMENU, tree: Tree) -> AppResult<Snapshot> {
         let mut paths = HashMap::new();
         let mut disabled = HashMap::new();
         let mut enabled_data = HashMap::new();

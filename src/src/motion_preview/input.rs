@@ -6,6 +6,7 @@ use crate::{
     },
     settings::containers,
 };
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
 
 pub(super) fn point(l: LPARAM) -> Point {
     Point {
@@ -307,7 +308,7 @@ impl Preview {
             self.rail.switch_light(true)?;
             self.panel.set(stage.desktop.board.frames()[0].id);
             self.stage.replace(stage);
-            self.wheel.set(0);
+            self.wheel.set(WheelSteps::default());
             return Ok(true);
         }
         let mut stage = self.stage.borrow_mut();
@@ -410,7 +411,9 @@ impl Preview {
                     redraw = d.move_to(p);
                 }
                 let cursor = match d.board.hit(p).map(|h| h.part) {
-                    Some(Part::Fold | Part::More | Part::Tab(_)) => IDC_HAND,
+                    Some(Part::Fold | Part::More | Part::Tab(_) | Part::Column(_) | Part::Pan) => {
+                        IDC_HAND
+                    }
                     Some(Part::Grip) => IDC_SIZEALL,
                     Some(Part::Resize { x: 0, .. }) => IDC_SIZENS,
                     Some(Part::Resize { y: 0, .. }) => IDC_SIZEWE,
@@ -464,8 +467,22 @@ impl Preview {
                 unsafe {
                     let _ = ReleaseCapture();
                 }
-                if let Some(Intent::More(panel)) = intent {
-                    self.edit(panel)?;
+                match intent {
+                    Some(Intent::More(panel)) => self.edit(panel)?,
+                    Some(Intent::Sort(tab, order)) => {
+                        let d = &mut self.stage.borrow_mut().desktop;
+                        let mut ws = d.board.workspace().clone();
+                        if let Some(page) = ws
+                            .panels
+                            .iter_mut()
+                            .flat_map(|p| &mut p.tabs)
+                            .find(|t| t.id == tab)
+                        {
+                            page.sort = Some(order);
+                            d.set_workspace(ws);
+                        }
+                    }
+                    None => {}
                 }
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -475,20 +492,17 @@ impl Preview {
                 if msg == WM_MOUSEHWHEEL {
                     delta = -delta;
                 }
-                if d.board
-                    .frames()
-                    .iter()
-                    .rev()
-                    .find(|f| f.hit(p).is_some())
-                    .is_some_and(|f| f.page_strip(p))
-                {
-                    delta += self.wheel.get();
-                    self.wheel.set(delta % WHEEL_DELTA as i32);
-                    delta -= self.wheel.get();
+                let zoom = msg == WM_MOUSEWHEEL && w.0 & MK_CONTROL.0 as usize != 0;
+                let mut wheel = self.wheel.get();
+                let delta = wheel.filter(&d.board, p, zoom, delta).unwrap_or_default();
+                self.wheel.set(wheel);
+                redraw = if zoom {
+                    !self.captured.get() && d.board.step_view(p, delta / 120)
                 } else {
-                    self.wheel.set(0);
-                }
-                redraw = d.board.wheel_delta(p, delta);
+                    ((msg == WM_MOUSEHWHEEL || w.0 & MK_SHIFT.0 as usize != 0)
+                        && d.board.pan_details(p, delta))
+                        || d.board.wheel_delta(p, delta)
+                };
                 d.sync_board();
             }
             WM_CONTEXTMENU => {

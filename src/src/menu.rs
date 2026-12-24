@@ -44,6 +44,14 @@ use windows::{
 const FIRST: u32 = 1;
 const LAST: u32 = 0x7fff;
 
+// A skin may copy an application row into another HMENU. Unlike command
+// IDs, these item-data stamps are not reused when a new popup opens.
+fn next_menu_stamp() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0x4d00_0001);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 struct Popup(HMENU);
 impl Drop for Popup {
     fn drop(&mut self) {

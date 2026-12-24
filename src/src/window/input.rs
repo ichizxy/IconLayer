@@ -399,9 +399,16 @@ impl Surface {
                     // these inputs, not dispatch them to the native desktop.
                     return Ok(control_input.then_some(LRESULT(0)));
                 }
+                WM_MOUSEWHEEL
+                    if self.shelf_wheel(
+                        client,
+                        (w.0 >> 16) as i16 as i32,
+                        w.0 & MK_SHIFT.0 as usize != 0,
+                        mouse_mods(w.0).ctrl,
+                    ) => {}
                 WM_MOUSEWHEEL if mouse_mods(w.0).ctrl => self.zoom((w.0 >> 16) as i16 as i32),
-                WM_MOUSEWHEEL if self.shelf_wheel(client, (w.0 >> 16) as i16 as i32) => {}
-                WM_MOUSEHWHEEL if self.shelf_wheel(client, -((w.0 >> 16) as i16 as i32)) => {}
+                WM_MOUSEHWHEEL
+                    if self.shelf_wheel(client, -((w.0 >> 16) as i16 as i32), true, false) => {}
                 WM_SETCURSOR if l.0 as u16 == HTCLIENT as u16 && self.shelf_cursor() => {
                     return Ok(Some(LRESULT(1)));
                 }

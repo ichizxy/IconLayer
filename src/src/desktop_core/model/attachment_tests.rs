@@ -845,3 +845,40 @@ fn guard_scroll_selection_and_accessibility_indices_track_paint() -> AppResult<(
     assert_eq!(target.bounds.bottom, d.icon_frame(3).bounds.bottom);
     Ok(())
 }
+
+#[test]
+fn keyboard_scrolls_columns_and_follows_sorted_identity() -> AppResult<()> {
+    let mut d = desktop(28, true, false)?;
+    let mut ws = Workspace::default();
+    let p = ws.create(
+        Layout::Columns,
+        "列表",
+        Placement {
+            screen: "main".into(),
+            x: 50,
+            y: 60,
+            width: 368,
+            height: 240,
+        },
+    )?;
+    let tab = ws.panel(p).unwrap().active;
+    ws.move_items(
+        d.layout_items(),
+        &(0..28).rev().collect::<Vec<_>>(),
+        Some(tab),
+        0,
+    )?;
+    ws.panels[0].tabs[0].sort = Some(Sort::Name);
+    d.install_board(ws, &monitors(), true);
+    d.select_item(0);
+    d.key(Key::Down, PLAIN);
+    assert_eq!(d.focus, Some(1));
+    d.key(Key::Right, PLAIN);
+    assert!(d.focus.unwrap() > 1);
+    d.key(Key::End, PLAIN);
+    assert_eq!(d.focus, Some(27));
+    assert!(d.board.target(27).is_some());
+    d.key(Key::Home, PLAIN);
+    assert_eq!(d.focus, Some(0));
+    Ok(())
+}

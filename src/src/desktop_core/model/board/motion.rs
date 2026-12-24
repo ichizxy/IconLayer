@@ -67,7 +67,7 @@ fn fold_slot(slot: &mut Slot, natural: &Slot, style: Style) {
     // the breathing room around it may shrink; never raster half a line.
     let mut zone = slot.bounds;
     if let (Some(label), Some(line)) = (&mut slot.label, natural.label) {
-        let list = style.layout == Layout::List;
+        let list = style.layout.list();
         let line_height = if list {
             geometry::px(slot.dpi, geometry::label_height(style))
         } else {
@@ -822,6 +822,12 @@ impl Board {
                 let bounds = self.projected.get(&id).map(|p| p.bounds(collapsed));
                 geometry::project(panel, monitor, items, first, pointer, collapsed, bounds)
             };
+            if let Some(&offset) = self.pans.get(&target.active)
+                && let Some(table) = target.details()
+            {
+                target.pan = offset.min(table.limit);
+                self.pans.insert(target.active, target.pan);
+            }
             target.design = self.design();
             target.paint.scrolling = scrolling;
             target.track.wheel_point = wheel_point;
@@ -865,7 +871,8 @@ impl Board {
                 self.offsets
                     .insert(target.active, target.track.offset(target.track.position));
             }
-            let tracking = scrolling
+            let tracking = old.as_ref().is_some_and(|f| f.pan != target.pan)
+                || scrolling
                 || old.as_ref().is_some_and(|f| {
                     (f.paint.scrolling || self.dropping)
                         && f.active == target.active

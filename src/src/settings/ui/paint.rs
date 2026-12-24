@@ -15,7 +15,7 @@ pub(super) const SEARCH_HINT: PCWSTR = w!("搜索菜单项");
 
 // Windows draws EM_SETCUEBANNER in fixed gray even on a dark edit field.
 // Only replace the idle hint, never the edit text, caret, selection or IME.
-pub(super) fn search_hint(edit: HWND, palette: Palette) {
+pub(super) fn edit_hint(edit: HWND, palette: Palette) {
     unsafe {
         if !palette.contrast && palette.design.dark(theme::system_dark()) {
             let _ = SetWindowSubclass(edit, Some(hint_proc), 1, rgb(palette.muted).0 as usize);
@@ -41,6 +41,13 @@ unsafe extern "system" fn hint_proc(
             && GetFocus() != h
             && GetWindowTextLengthW(h) == 0
         {
+            let mut hint = [0u16; 128];
+            if send(h, EM_GETCUEBANNER, hint.as_mut_ptr() as _, hint.len() as _) == 0
+                || hint[0] == 0
+            {
+                return DefSubclassProc(h, msg, w, l);
+            }
+            let n = hint.iter().position(|v| *v == 0).unwrap_or(hint.len());
             let mut ps = PAINTSTRUCT::default();
             let dc = if msg == WM_PAINT {
                 BeginPaint(h, &mut ps)
@@ -62,7 +69,7 @@ unsafe extern "system" fn hint_proc(
             SetBkMode(dc, TRANSPARENT);
             DrawTextW(
                 dc,
-                &mut SEARCH_HINT.as_wide().to_vec(),
+                &mut hint[..n],
                 &mut r,
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT,
             );

@@ -71,7 +71,7 @@ fn desktop(layout: &Layout, changed: bool) -> AppResult<Desktop> {
             name: name.to_lowercase(),
             kind: if id == 0 { "2txt" } else { "1" }.into(),
             size: None,
-            modified: None,
+            modified: (id == 1).then_some(930),
         })
         .collect();
     let mut points = vec![
@@ -247,5 +247,61 @@ fn archive_loose_icons_tabs_and_dock_survive_manual_save_and_recovery() -> AppRe
     assert!(panel.bounds.contains(live.icon_frame(0).icon.middle()));
     assert!(!panel.bounds.overlaps(restored.icon_frame(0).icon));
     assert_eq!(restored.icon_frame(0).icon.left, 332);
+    Ok(())
+}
+
+#[test]
+fn archive_size_rows_are_compact_keyed_and_never_replace_fresher_totals() -> AppResult<()> {
+    crate::session::isolate();
+    let root = crate::fixture::fresh_dir("archive-sizes")?;
+    let (layout, _) = displays(96);
+    let mut saved = desktop(&layout, false)?;
+    let mut ws = Workspace::default();
+    let p = ws.create(
+        Form::Details,
+        "详情",
+        Placement {
+            screen: "main".into(),
+            x: 12,
+            y: 14,
+            width: 470,
+            height: 305,
+        },
+    )?;
+    let tab = ws.panel(p).unwrap().active;
+    ws.move_items(saved.layout_items(), &[1], Some(tab), 0)?;
+    let style = &mut ws.panel_mut(p).unwrap().style;
+    style.columns = style
+        .columns
+        .toggled(crate::model::Sort::Extension)
+        .unwrap();
+    style.hide_heading = true;
+    saved.install_board(ws, &layout.monitors, false);
+    let mut live = saved.clone();
+    saved.update_folder_sizes(&[(1, Some(124))]);
+    let record = saved.archive_layout()?;
+    let data = Snapshot {
+        icons: record.count(),
+        panels: 1,
+        layout: layout::encode(&record, 1)?,
+        shelf: shelf::encode(saved.board.workspace())?,
+        sizes: metadata::sizes(&saved, &record),
+        ..Default::default()
+    };
+    assert_eq!(data.sizes.len(), 20);
+    store::save(&root, &data)?;
+    let entry = store::list(&root)?.remove(0);
+    let mut loaded = store::load(&root, &entry.id)?;
+    assert_eq!(shelf::decode(&loaded.shelf)?, *saved.board.workspace());
+    let mut restored = live.clone();
+    metadata::restore_sizes(&loaded, &record, &live, &mut restored);
+    assert_eq!(restored.board.size_hint(1), Some(124));
+    assert_eq!(restored.board.folder_size(1), None);
+    live.update_folder_sizes(&[(1, Some(200))]);
+    metadata::restore_sizes(&loaded, &record, &live, &mut restored);
+    assert_eq!(restored.board.folder_size(1), Some(200));
+    assert_eq!(restored.board.size_hint(1), None);
+    loaded.sizes.push(0);
+    assert!(metadata::validate(&loaded).is_err());
     Ok(())
 }

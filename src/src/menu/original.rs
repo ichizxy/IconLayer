@@ -133,7 +133,10 @@ impl Native {
         report.rows = unsafe { GetMenuItemCount(Some(root)) }.max(0) as usize;
         let id = self.popup_host(req, validate).track(
             owner::Binding::Original(Rc::as_ptr(&route) as usize),
-            |hwnd| route.track_at(root, req.at, hwnd),
+            |hwnd| {
+                route.original.as_ref().unwrap().popup_owner(hwnd);
+                route.track_at(root, req.at, hwnd)
+            },
         )?;
         if id == 0 {
             return Ok(None);

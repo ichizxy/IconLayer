@@ -89,7 +89,18 @@ fn exercise(owner: HWND) -> AppResult<()> {
         };
         for (scope, name, path, want) in [
             (panel, "panel", [6, 1], Convert(id, Layout::List)),
-            (panel, "vertical", [6, 3], Dock { id, vertical: true }),
+            (panel, "columns", [6, 2], Convert(id, Layout::Columns)),
+            (panel, "details", [6, 3], Convert(id, Layout::Details)),
+            (panel, "vertical", [6, 5], Dock { id, vertical: true }),
+            (
+                panel,
+                "sort",
+                [7, 2],
+                SortPage(
+                    ws.panel(id).unwrap().active,
+                    Some(icon_kernel::command::Sort::Name),
+                ),
+            ),
             (Scope::Manage, "manage", [1, 0], Activate(target)),
             (collect, "collect", [0, 0], Collect(first)),
         ] {

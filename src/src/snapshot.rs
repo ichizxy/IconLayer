@@ -70,8 +70,23 @@ impl Stamp {
     pub fn is_directory(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
     }
+    /// Only the 64-bit file references used by the NTFS journal are
+    /// reusable across sessions. Other volumes use a live-only scan.
+    pub(crate) fn directory_key(self) -> Option<[u64; 3]> {
+        let (volume, index) = match self.id {
+            Identity::File(volume, id) => (volume, u64::try_from(u128::from_le_bytes(id)).ok()?),
+            Identity::Legacy(volume, hi, lo) => {
+                (u64::from(volume), (u64::from(hi) << 32) | u64::from(lo))
+            }
+        };
+        Some([volume, index, ticks(self.created)])
+    }
+
+    pub(crate) fn local_attributes(attributes: u32) -> bool {
+        !source::deferred(attributes)
+    }
     pub fn local(&self) -> bool {
-        !source::deferred(self.attributes)
+        Self::local_attributes(self.attributes)
     }
 }
 

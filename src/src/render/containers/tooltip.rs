@@ -37,7 +37,12 @@ impl Tooltip {
             let Some(Part::Item(id)) = f.hot else {
                 continue;
             };
-            if !f.style.hover_labels || f.style.labels {
+            let show = if f.style.layout == Layout::Details {
+                !f.style.columns.shows(crate::model::Sort::Name)
+            } else {
+                f.style.hover_labels && !f.style.labels
+            };
+            if !show {
                 return Ok(None);
             }
             let Some(slot) = f.slots.iter().find(|s| s.id == id && s.interactive()) else {

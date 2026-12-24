@@ -7,7 +7,7 @@ mod motion;
 mod store;
 pub(crate) mod theme;
 mod ui;
-pub(crate) use ui::IconTargets;
+pub(crate) use ui::{IconTargets, collection};
 
 use crate::{AppResult, model::IconSize};
 use desktop_settings::{MenuRenderer, Mode, catalog::identity::history_keys};
@@ -141,6 +141,10 @@ impl Session {
 
     pub(crate) fn needs_migration(&self) -> bool {
         matches!(&*self.store.borrow(), Some(Ok(store)) if store.needs_migration())
+    }
+
+    pub(crate) fn automatic_collection(&self) -> bool {
+        self.catalog.borrow().current().collection.automatic
     }
 
     pub(crate) fn current(&self) -> Preferences {

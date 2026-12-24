@@ -160,6 +160,63 @@ fn native_host_commands_require_the_real_management_branch() -> AppResult<()> {
 }
 
 #[test]
+fn desktop_mirror_requires_the_current_stamp_through_close() -> AppResult<()> {
+    use original::{Pick, Selection};
+    let (native, _) = popup("open");
+    let root = native.popup.0;
+    let submenu = desktop_submenu::Submenu::attach(root)?;
+    let branch = unsafe { GetSubMenu(root, GetMenuItemCount(Some(root)) - 1) };
+    let id = unsafe { GetMenuItemID(branch, 0) };
+    let stamp = layout::Lineage::snapshot(root)?.enabled_data[&id];
+    let other = Popup(unsafe { CreatePopupMenu() }.map_err(error)?);
+    desktop_submenu::Submenu::attach(other.0)?;
+    let stale = layout::Lineage::snapshot(other.0)?.enabled_data[&id];
+    assert_ne!(stamp, stale);
+
+    let set = |menu, data| {
+        let item = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as _,
+            fMask: MIIM_DATA,
+            dwItemData: data,
+            ..Default::default()
+        };
+        unsafe { SetMenuItemInfoW(menu, id, false, &item) }.map_err(error)
+    };
+    for case in ["valid", "stale", "display_changed", "source_changed"] {
+        let mirror = Popup(unsafe { CreatePopupMenu() }.map_err(error)?);
+        unsafe { AppendMenuW(mirror.0, MF_OWNERDRAW, id as _, None) }.map_err(error)?;
+        set(mirror.0, if case == "stale" { stale } else { stamp })?;
+        let selection = Selection::new(&native, Some(submenu))?;
+        selection.selected(
+            WPARAM(((MF_MOUSESELECT | MF_HILITE).0 << 16 | id) as _),
+            LPARAM(mirror.0.0 as _),
+        );
+        selection.closing(mirror.0);
+        if case == "display_changed" {
+            set(mirror.0, stale)?;
+        }
+        selection.closed(mirror.0);
+        drop(mirror);
+        if case == "source_changed" {
+            set(branch, stale)?;
+        }
+        let result = selection.resolve(&native, id);
+        if case == "source_changed" {
+            set(branch, stamp)?;
+        }
+        if case == "valid" {
+            assert!(matches!(
+                result?,
+                Pick::Host(Choice::Application(Action::Settings))
+            ));
+        } else {
+            assert!(result.is_err(), "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn native_initialization_cannot_promote_an_untrusted_command() -> AppResult<()> {
     use original::Selection;
     let (native, verb) = popup("paste");

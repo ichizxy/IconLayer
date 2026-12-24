@@ -18,6 +18,7 @@ use windows::{
 
 mod receipt;
 use receipt::Receipt;
+pub(super) use receipt::{Edge, Pages, visible_parent};
 
 // USER32 sends UNINIT even for the selected page before returning its
 // command. Retire the page only once navigation continues or the result
@@ -44,11 +45,8 @@ struct Tree {
     root: HMENU,
     popup_owner: HWND,
     receipt: Option<Receipt>,
-    active: Vec<HMENU>,
+    pages: Pages,
     trace: bool,
-    visits: Vec<receipt::Visit>,
-    hovered: Option<receipt::Edge>,
-    reopened: Option<receipt::Edge>,
     event: u64,
     open: Vec<Page>,
     pending: Vec<(HMENU, usize)>,
@@ -113,10 +111,8 @@ impl Tree {
                 Some(popup)
             } else {
                 if enabled && let Some(key) = row.command {
-                    use std::sync::atomic::{AtomicUsize, Ordering};
-                    static NEXT: AtomicUsize = AtomicUsize::new(0x4d00_0001);
                     item.fMask |= MIIM_DATA;
-                    item.dwItemData = NEXT.fetch_add(1, Ordering::Relaxed);
+                    item.dwItemData = super::next_menu_stamp();
                     self.commands.push(Some(Binding {
                         stamp: item.dwItemData,
                         menu,
@@ -191,11 +187,9 @@ impl Session<'_> {
         }
         {
             let mut tree = self.tree.borrow_mut();
-            tree.visits.clear();
-            tree.hovered = None;
-            tree.reopened = None;
+            tree.pages = Pages::default();
+            tree.pages.trace = tree.trace;
             tree.receipt = None;
-            tree.active.clear();
         }
         struct Reset;
         impl Drop for Reset {
@@ -250,12 +244,7 @@ impl Session<'_> {
             let mut tree = self.tree.borrow_mut();
             tree.event += 1;
             tree.receipt = None;
-            tree.reopened = tree.hovered.take().filter(|edge| {
-                edge.2 == menu && !tree.active.contains(&menu) && !unsafe { IsMenu(menu) }.as_bool()
-            });
-            if !tree.active.contains(&menu) {
-                tree.active.push(menu);
-            }
+            tree.pages.init(menu);
             tree.log("init-root", 0, menu == tree.root);
         }
         self.retire(None)?;
@@ -320,13 +309,7 @@ pub(super) fn selected(owner: HWND, w: WPARAM, l: LPARAM) {
     let mut tree = session.tree.borrow_mut();
     tree.event += 1;
     tree.receipt = None;
-    tree.hovered = None;
     if flags & (MF_POPUP | MF_SEPARATOR | MF_DISABLED | MF_GRAYED).0 as usize != 0 {
-        tree.reopened = None;
-        if flags & MF_POPUP.0 as usize != 0 && tree.active.contains(&menu) {
-            let child = unsafe { GetSubMenu(menu, id as i32) };
-            tree.hovered = Some(receipt::Edge(menu, id as i32, child));
-        }
         return;
     }
     if tree
@@ -338,9 +321,7 @@ pub(super) fn selected(owner: HWND, w: WPARAM, l: LPARAM) {
     }
     if unsafe { IsMenu(menu) }.as_bool() {
         tree.receipt = tree.witness(menu, id).ok();
-    } else if tree.reopened.is_some_and(|edge| edge.2 == menu)
-        && flags & (MF_OWNERDRAW | MF_HILITE).0 as usize == (MF_OWNERDRAW | MF_HILITE).0 as usize
-    {
+    } else if tree.pages.candidate(menu, flags as u32) {
         let event = tree.event;
         let popup_owner = tree.popup_owner;
         drop(tree);
@@ -376,14 +357,6 @@ pub(super) fn uninit(owner: HWND, menu: HMENU) {
     let mut tree = session.tree.borrow_mut();
     tree.event += 1;
     tree.remember(menu);
-    tree.reopened = None;
-    if tree
-        .hovered
-        .is_some_and(|edge| edge.0 == menu || edge.2 == menu)
-    {
-        tree.hovered = None;
-    }
-    tree.active.retain(|&h| h != menu);
     if let Some(mut receipt) = tree.receipt.take()
         && receipt.valid(&tree)
     {
