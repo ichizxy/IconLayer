@@ -63,7 +63,9 @@ impl Workspace {
                     } else if let Some((panel, tab, token)) = choose(item) {
                         if token != 0
                             && self.panel(panel).is_some_and(|p| {
-                                p.tabs.iter().any(|t| t.id == tab && t.binding == token)
+                                p.tabs.iter().any(|t| {
+                                    t.id == tab && t.binding == token && t.browse.root.is_none()
+                                })
                             })
                         {
                             if let Some(g) = plan.groups.iter_mut().find(|g| g.tab == tab) {

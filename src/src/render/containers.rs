@@ -20,6 +20,7 @@ use ui_core::material::{Foreground, Surface};
 mod chrome;
 mod design;
 mod details;
+pub(super) mod directory;
 mod frost;
 mod liquid;
 mod palette;
@@ -40,6 +41,7 @@ struct Panel {
     surface: Surface,
     items: Range<usize>,
     rows: Vec<details::Row>,
+    navigation: Option<directory::Navigation>,
     /// Live slot indices in back-to-front order. Never reorder the tab,
     /// image serials, or the outgoing/incoming pairs of a rolling transfer.
     lifted: Vec<usize>,
@@ -123,7 +125,20 @@ impl Projection {
         let mut layers = Vec::with_capacity(board.frames().len());
         for panel in board.frames() {
             let from = frames.len();
+            let view = canvas
+                .directories
+                .get(&panel.active)
+                .filter(|v| v.frame.id == panel.id && !panel.collapsed);
+            let panel = view.map_or(panel, |v| &v.frame);
             for s in panel.artwork() {
+                if let Some(v) = view {
+                    let mut file = v.cells[&s.id].frame.clone();
+                    if editing == Some(super::Editing::Directory(panel.active, s.id)) {
+                        file.lines.clear();
+                    }
+                    frames.push(file);
+                    continue;
+                }
                 let f = items.remove(&s.id).unwrap_or_else(|| Frame {
                     id: s.id,
                     dpi: s.dpi,
@@ -132,7 +147,7 @@ impl Projection {
                     bounds: s.bounds,
                     icon: s.icon,
                     label: s.label.unwrap_or_default(),
-                    lines: if s.label.is_some() && editing != Some(s.id) {
+                    lines: if s.label.is_some() && editing != Some(super::Editing::Desktop(s.id)) {
                         vec![desktop.display_name(s.id).to_owned()]
                     } else {
                         Vec::new()
@@ -157,6 +172,7 @@ impl Projection {
             lifted.sort_unstable_by_key(|&i| panel.slots[i].priority());
             layers.push(Panel {
                 frame: panel.clone(),
+                navigation: view.map(|v| v.navigation.clone()),
                 colors,
                 surface: colors.surface(panel),
                 items: from..frames.len(),
@@ -164,6 +180,10 @@ impl Projection {
                     panel
                         .artwork()
                         .map(|slot| {
+                            if let Some(view) = view {
+                                let file = &view.cells[&slot.id];
+                                return details::Row::new(&file.item, file.size, None);
+                            }
                             details::Row::new(
                                 &desktop.layout_items()[slot.id],
                                 board.folder_size(slot.id),
@@ -261,6 +281,7 @@ pub(super) fn damage(old: &Scene, new: &Scene, include: &mut impl FnMut(Rect)) {
     let unchanged = |x: &Panel, y: &Panel| {
         let same = x.frame == y.frame
             && x.rows == y.rows
+            && x.navigation == y.navigation
             && (a.dragging == b.dragging
                 || !old.frames[x.items.clone()].iter().any(|f| f.selected))
             && (a.pressed == b.pressed
@@ -328,6 +349,102 @@ pub(super) struct Cache {
 }
 
 impl Canvas {
+    pub(crate) fn shelf_part(
+        &mut self,
+        desktop: &Desktop,
+        target: super::Editing,
+        point: crate::model::Point,
+    ) -> Option<crate::command::input::pointer::ShelfPart> {
+        use crate::command::input::pointer::ShelfPart::*;
+        let (panel, id, name) = match target {
+            super::Editing::Desktop(id) => {
+                let tab = desktop.board.owner(id)?;
+                let panel = desktop
+                    .board
+                    .frames()
+                    .iter()
+                    .find(|p| p.active == tab && !p.collapsed)?;
+                (panel, id, desktop.display_name(id))
+            }
+            super::Editing::Directory(tab, id) => {
+                let view = self.directories.get(&tab)?;
+                let name = view
+                    .cells
+                    .get(&id)?
+                    .frame
+                    .lines
+                    .first()
+                    .map_or("", String::as_str);
+                (&view.frame, id, name)
+            }
+        };
+        let slot = panel.slots.iter().find(|s| s.id == id)?;
+        if slot.icon.contains(point) {
+            return Some(Icon);
+        }
+        let Some(r) = slot.label.filter(|r| r.contains(point)) else {
+            return Some(Space);
+        };
+        let colors = Palette::for_panel(panel, self.contrast);
+        let text = &mut self.containers.text;
+        text.select(
+            desktop.label_font(),
+            panel.design.definition().typography.family,
+        );
+        let ty = name_type(panel, slot, colors.text(colors.ink));
+        let bounds = text.run(None, r, name, ty).ok()??;
+        Some(if bounds.contains(point) { Name } else { Space })
+    }
+
+    /// Row editors follow the same physical name cell and typography as
+    /// the painted label, whether its source is a shelf member or a directory.
+    pub(crate) fn row_editor(
+        &self,
+        desktop: &Desktop,
+        target: super::Editing,
+    ) -> AppResult<Option<(Rect, text::Font)>> {
+        let (panel, id) = match target {
+            super::Editing::Desktop(id) => (
+                desktop.board.owner(id).and_then(|tab| {
+                    desktop
+                        .board
+                        .frames()
+                        .iter()
+                        .find(|p| p.active == tab && !p.collapsed)
+                }),
+                id,
+            ),
+            super::Editing::Directory(tab, id) => {
+                let view = self
+                    .directories
+                    .get(&tab)
+                    .filter(|v| v.cells.contains_key(&id))
+                    .ok_or("请先滚动到所选项目")?;
+                (Some(&view.frame), id)
+            }
+        };
+        let Some(panel) = panel.filter(|p| p.style.layout.list()) else {
+            return Ok(None);
+        };
+        let Some(slot) = panel.slots.iter().find(|s| s.id == id) else {
+            return Ok(None);
+        };
+        let Some(label) = slot.label else {
+            return Ok(None);
+        };
+        let viewport = panel.viewport().ok_or("请先滚动到所选项目")?;
+        let mut cell = viewport.intersection(label).ok_or("请先滚动到所选名称")?;
+        let px = dp(slot.dpi, panel.style.font_size);
+        // Keep a caret visible at a partially scrolled column edge.
+        cell.left = cell.left.min((cell.right - 2 * px).max(viewport.left));
+        let family = desktop
+            .label_font()
+            .family
+            .as_deref()
+            .unwrap_or(panel.design.definition().typography.family);
+        Ok(Some((cell, typography::make_font(family, px, false)?)))
+    }
+
     // A settings change can arrive before WM_PAINT. Require an eligible
     // pane in the current projection as well as the retained raster.
     pub(crate) fn wallpaper_bounds_for(&self, desktop: &Desktop) -> Option<Rect> {
@@ -448,6 +565,9 @@ impl Cache {
         let f = &panel.frame;
         let colors = panel.colors;
         chrome::header(layer, &mut self.text, f, colors)?;
+        if let Some(nav) = &panel.navigation {
+            nav.paint(layer, &mut self.text, f, colors)?;
+        }
         let table = f.details();
         if let Some(table) = &table {
             details::chrome(layer, &mut self.text, f, colors, table)?;
@@ -521,6 +641,10 @@ impl Cache {
                     )?;
                 }
             }
+        }
+        if let Some(r) = panel.navigation.as_ref().and_then(|n| n.band) {
+            round(layer, r, dp(f.dpi, 2), fade(colors.accent, 110));
+            round(layer, inset(r, 1), dp(f.dpi, 2), fade(colors.accent, 35));
         }
         if let Some(r) = f.scroll {
             design::thumb(layer, f, colors, r);
@@ -660,7 +784,7 @@ impl Content<'_> {
                 Some(c) if list && f.selected => Some(c.active_text),
                 _ => colors.text(colors.ink),
             };
-            let ty = Type::new(dp(slot.dpi, panel.style.font_size), ink);
+            let ty = name_type(panel, slot, ink);
             // Keep captions on their baselines and never superimpose two names.
             let alpha = if panel.paint.closed != 0 || !panel.paint.slots.is_empty() {
                 (alpha * 2).saturating_sub(255)
@@ -670,18 +794,16 @@ impl Content<'_> {
             if alpha == 0 {
                 return Ok(());
             }
-            text.draw(
-                out,
-                r,
-                name,
-                Type {
-                    center: if list { 0 } else { 255 },
-                    tail: true,
-                    alpha,
-                    ..ty
-                },
-            )?;
+            text.draw(out, r, name, Type { alpha, ..ty })?;
         }
         Ok(())
+    }
+}
+
+fn name_type(panel: &PanelFrame, slot: &Slot, ink: Option<u32>) -> Type {
+    Type {
+        center: if panel.style.layout.list() { 0 } else { 255 },
+        tail: true,
+        ..Type::new(dp(slot.dpi, panel.style.font_size), ink)
     }
 }

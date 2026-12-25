@@ -148,6 +148,7 @@ pub struct Images {
     bytes: usize,
     serial: u64,
     sources: Vec<Bound>,
+    pub(crate) directory_rows: HashMap<usize, Bound>,
     generation: Arc<AtomicU64>,
     thumbnails: Arc<AtomicBool>,
     bin: Option<recycle::Watch>,
@@ -245,6 +246,7 @@ impl Images {
             custom: None,
             badges: true,
             sources: vec![],
+            directory_rows: HashMap::new(),
             bin: None,
             generation: Arc::new(AtomicU64::new(0)),
             thumbnails: Arc::new(AtomicBool::new(false)),
@@ -448,8 +450,15 @@ impl Images {
             } else {
                 None
             };
-            let target = &self.sources[key.0];
-            let request = if let Some(Ok(store)) = &self.custom
+            let Some(target) = self
+                .sources
+                .get(key.0)
+                .or_else(|| self.directory_rows.get(&key.0))
+            else {
+                return;
+            };
+            let request = if key.0 < self.sources.len()
+                && let Some(Ok(store)) = &self.custom
                 && let Some(art) = store.artwork(key.0, target, full)
             {
                 Request::Custom(key, target.clone(), full, art.clone())
@@ -676,6 +685,7 @@ fn a_late_thumbnail_cannot_clear_a_new_request_or_overwrite_new_pixels() {
         fallback: pixel(0),
         custom: None,
         badges: true,
+        directory_rows: HashMap::new(),
         sources: vec![Bound::item("old".into(), None)],
         bin: None,
         schedule: Schedule::default(),

@@ -753,7 +753,7 @@ pub(crate) fn sort_indices(order: &mut [usize], items: &[LayoutItem], sort: Sort
     sort_with_sizes(order, items, sort, natural, |id| items[id].size)
 }
 
-pub(crate) fn sort_with_sizes(
+pub fn sort_with_sizes(
     order: &mut [usize],
     items: &[LayoutItem],
     sort: Sort,

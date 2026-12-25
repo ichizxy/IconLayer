@@ -166,17 +166,20 @@ pub(super) fn chrome(
         let Some(mut out) = out.clipped(clip) else {
             continue;
         };
-        if f.hot == Some(Part::Column(col)) {
+        if f.resizing_column.is_none() && f.hot == Some(Part::Column(col)) {
             round(&mut out, inset(r, d(2)), d(5), fade(c.ink, 22));
         }
-        if col != Sort::Name {
-            round(
-                &mut out,
-                rect(r.left, r.top + h(r) / 4, 1, h(r) / 2),
-                0,
-                rule,
-            );
-        }
+        let resizing = f
+            .resizing_column
+            .map_or(f.hot == Some(Part::Divider(col)), |field| field == col);
+        let line = if resizing { d(2).max(2) } else { 1 };
+        let pad = if resizing { d(3) } else { h(r) / 4 };
+        round(
+            &mut out,
+            rect(r.right - line, r.top + pad, line, h(r) - pad * 2),
+            0,
+            if resizing { c.accent } else { rule },
+        );
         let active = f.sort.map(Sort::default_order) == Some(col);
         let right = col == Sort::Size;
         let color = if active { c.ink } else { c.secondary };
@@ -194,7 +197,7 @@ pub(super) fn chrome(
                 || f.sort == Some(Sort::ModifiedAscending);
             let len = em * label.chars().count() as i32;
             let x = if right {
-                area.right - len - d(10)
+                (area.right - len - d(10)).max(area.left + d(3))
             } else {
                 (area.left + len + d(10)).min(area.right - d(3))
             };
@@ -211,7 +214,9 @@ pub(super) fn chrome(
                     color,
                 );
             }
-            if !right {
+            if right {
+                area.left = (x as i32) + d(4);
+            } else {
                 area.right = (x as i32) - d(4);
             }
         }

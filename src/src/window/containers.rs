@@ -33,7 +33,7 @@ pub(super) struct Session {
     wheel: WheelSteps,
 }
 
-fn session(value: &mut Option<AppResult<Session>>) -> AppResult<&mut Session> {
+pub(super) fn session(value: &mut Option<AppResult<Session>>) -> AppResult<&mut Session> {
     value
         .as_mut()
         .ok_or("当前桌面未启用收纳")?
@@ -81,7 +81,7 @@ impl Session {
         self.journal.history()
     }
 
-    fn commit(&mut self, before: &Workspace, next: &Workspace) -> AppResult<()> {
+    pub(super) fn commit(&mut self, before: &Workspace, next: &Workspace) -> AppResult<()> {
         self.journal
             .commit(before, next, |ws| self.store.save(ws))
             .map(|_| ())

@@ -87,7 +87,12 @@ impl Builder {
                 if manage {
                     branch(label, self.panel(panel, true))
                 } else if panel.tabs.len() == 1 {
-                    self.item(label, "", Collect(panel.active), true)
+                    self.item(
+                        label,
+                        "",
+                        Collect(panel.active),
+                        panel.active_tab().browse.root.is_none(),
+                    )
                 } else {
                     branch(label, self.tabs(panel, true))
                 }
@@ -167,6 +172,32 @@ impl Builder {
                 }
             })
             .collect();
+        let opts = &panel.active_tab().browse;
+        let mut mapping = vec![self.item(
+            if opts.root.is_some() {
+                "更换映射文件夹…"
+            } else {
+                "映射文件夹…"
+            },
+            "",
+            Map(active),
+            true,
+        )];
+        if opts.root.is_some() {
+            mapping.push(self.item("解除映射", "", Unmap(active), true));
+        }
+        mapping.push(Row::default());
+        for (name, command, checked) in [
+            ("在盒内打开文件夹", External(active), !opts.external),
+            ("允许浏览上级目录", Confine(active), !opts.confined),
+            ("允许修改文件", ReadOnly(active), !opts.read_only),
+        ] {
+            mapping.push(Row {
+                checked,
+                ..self.item(name, "", command, true)
+            });
+        }
+        rows.push(branch("当前页文件夹", mapping));
         rows.push(branch("布局", layouts));
         rows.push(self.sorting(panel.active_tab()));
         if panel.style.layout == Layout::Details {
@@ -189,7 +220,7 @@ impl Builder {
                 ..self.item("显示表头", "", Heading(id, panel.style.hide_heading), true)
             });
         }
-        rows.push(self.item("自动收纳…", "", Organize(active), true));
+        rows.push(self.item("自动收纳…", "", Organize(active), opts.root.is_none()));
         let (title, glyph) = if locked {
             ("解锁位置", "\u{e785}")
         } else {
@@ -219,7 +250,17 @@ impl Builder {
                 ..self.item(name, "", Command::SortPage(tab.id, order), !checked)
             }
         };
-        let mut rows = vec![radio("手动排序", None), Row::default()];
+        let mut rows = vec![
+            radio(
+                if tab.browse.root.is_some() {
+                    "默认排序"
+                } else {
+                    "手动排序"
+                },
+                None,
+            ),
+            Row::default(),
+        ];
         let mut direction = None;
         for (name, asc, desc, default) in [
             ("名称", Name, NameDescending, Name),
@@ -255,7 +296,12 @@ impl Builder {
             let checked = !collect && tab == panel.active;
             Row {
                 checked,
-                ..self.item(label, "", command, !checked)
+                ..self.item(
+                    label,
+                    "",
+                    command,
+                    !checked && (!collect || panel.tabs[i].browse.root.is_none()),
+                )
             }
         })
     }

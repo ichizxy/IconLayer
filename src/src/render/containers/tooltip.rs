@@ -48,7 +48,11 @@ impl Tooltip {
             let Some(slot) = f.slots.iter().find(|s| s.id == id && s.interactive()) else {
                 return Ok(None);
             };
-            let name = desktop.display_name(id);
+            let name = if panel.navigation.is_some() {
+                &panel.navigation.as_ref().unwrap().hover
+            } else {
+                desktop.display_name(id)
+            };
             let d = |n| dp(f.dpi, n);
             let work = inset(desktop.screen(id).work, d(4));
             let limit = (w(work) - 2 * d(10) - 4).min(d(420));

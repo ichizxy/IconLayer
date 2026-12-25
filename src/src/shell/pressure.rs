@@ -27,6 +27,7 @@ fn cache(n: usize) -> (Images, Requests, Replies) {
         fallback: image(0xff90cced),
         custom: None,
         badges: true,
+        directory_rows: Default::default(),
         sources: vec![Bound::item("fixture".into(), None); n],
         bin: None,
         schedule: Schedule::default(),

@@ -125,6 +125,20 @@ fn expanding_peek_does_not_double_click_a_new_file() -> AppResult<()> {
             assert_eq!(intent(&app, WM_LBUTTONDBLCLK, 1, AT), Some("open"));
             let label = center(app.state.borrow().desktop.icon_frame(1).label);
             assert_eq!(intent(&app, WM_LBUTTONDOWN, 1, label), Some("rename"));
+            app.state
+                .borrow_mut()
+                .desktop
+                .key(Key::Escape, Mods::default());
+            assert_eq!(intent(&app, WM_LBUTTONDOWN, 1, label), Some("press"));
+            // A cancelled first press cannot arm a later double click.
+            assert_eq!(intent(&app, WM_LBUTTONDBLCLK, 1, label), Some("press"));
+            app.state
+                .borrow_mut()
+                .desktop
+                .key(Key::Escape, Mods::default());
+            send(app.hwnd, WM_LBUTTONDOWN, 1, label);
+            send(app.hwnd, WM_LBUTTONUP, 0, label);
+            assert_eq!(intent(&app, WM_LBUTTONDBLCLK, 1, label), Some("rename"));
             for flags in [5, 9] {
                 assert_eq!(intent(&app, WM_LBUTTONDOWN, flags, label), Some("press"));
             }

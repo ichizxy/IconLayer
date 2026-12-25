@@ -5,7 +5,7 @@ use crate::command::ShelfAction;
 use std::collections::HashMap;
 
 impl State {
-    pub(super) fn apply_shelf_command(
+    pub(in crate::window) fn apply_shelf_command(
         &mut self,
         command: Command,
         ids: &[usize],
@@ -34,7 +34,7 @@ impl Surface {
         }
     }
 
-    pub(super) fn check_shelf(&self, ctx: Context) -> AppResult<()> {
+    pub(in crate::window) fn check_shelf(&self, ctx: Context) -> AppResult<()> {
         self.check_operation(ctx.revision)?;
         let s = self.state.borrow();
         if let Some(Err(e)) = &s.shelf {
@@ -127,7 +127,7 @@ impl Surface {
         });
     }
 
-    fn choose_shelf(
+    pub(in crate::window) fn choose_shelf(
         &self,
         ctx: Context,
         scope: Scope,
@@ -160,6 +160,14 @@ impl Surface {
         at: POINT,
     ) -> HostResult<()> {
         let ids = self.shelf_ids(ctx, items)?;
+        if let Command::Map(tab)
+        | Command::Unmap(tab)
+        | Command::External(tab)
+        | Command::Confine(tab)
+        | Command::ReadOnly(tab) = command
+        {
+            return self.configure_directory(ctx, command, tab);
+        }
         if let Command::Organize(tab) = command {
             return self.organize(ctx, tab);
         }

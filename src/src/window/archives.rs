@@ -181,6 +181,8 @@ impl<'a> Host<'a> {
         session.reset_history();
         session.reset_arrivals();
         *live = desktop;
+        s.browser = Default::default();
+        s.canvas.directories.clear();
         s.set_appearance(&next);
         s.invalidate_profile();
         drop(s);
@@ -237,6 +239,54 @@ impl Archives for Host<'_> {
         let root = self.root.as_ref().map_err(Clone::clone)?;
         let data = store::load(root, id)?;
         let staged = self.stage(&data)?;
+        // An archive is data, not permission to start watching another
+        // directory or to lift the current page's restrictions.
+        let extra = {
+            let state = self.surface.state.borrow();
+            let current = state.desktop.board.workspace();
+            staged
+                .desktop
+                .board
+                .workspace()
+                .panels
+                .iter()
+                .flat_map(|p| &p.tabs)
+                .filter_map(|t| {
+                    let f = t.browse.root.as_ref()?;
+                    let known = current.panels.iter().flat_map(|p| &p.tabs).any(|old| {
+                        old.browse.root.as_ref() == Some(f)
+                            && (!old.browse.read_only || t.browse.read_only)
+                            && (!old.browse.confined || t.browse.confined)
+                    });
+                    (!known).then_some(f.path.as_str())
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        if !extra.is_empty() {
+            if crate::session::isolated() {
+                return Err("隔离检查不能授权新的文件夹映射".into());
+            }
+            let mut message = String::from("存档将新增文件夹映射或放宽访问限制。是否继续？");
+            for path in extra.iter().take(8) {
+                message.push('\n');
+                message.push_str(path);
+            }
+            if extra.len() > 8 {
+                message.push_str(&format!("\n… 共 {} 个目录", extra.len()));
+            }
+            if unsafe {
+                MessageBoxW(
+                    Some(self.surface.dialog_owner()),
+                    &HSTRING::from(message),
+                    w!("恢复文件夹映射"),
+                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                )
+            } != IDYES
+            {
+                return Err("已取消加载存档".into());
+            }
+            self.check()?;
+        }
         let recovery = store::prepare(root, &self.capture()?)?;
         self.publish(staged, recovery)
     }

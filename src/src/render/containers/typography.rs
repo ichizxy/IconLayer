@@ -76,6 +76,24 @@ pub(super) struct Cache {
     bytes: usize,
 }
 
+pub(super) fn make_font(family: &str, px: i32, strong: bool) -> AppResult<text::Font> {
+    let mut lf = LOGFONTW {
+        lfHeight: -px,
+        lfWeight: if strong { 600 } else { 400 },
+        lfCharSet: DEFAULT_CHARSET,
+        lfQuality: ANTIALIASED_QUALITY,
+        ..Default::default()
+    };
+    for (slot, ch) in lf.lfFaceName.iter_mut().take(31).zip(family.encode_utf16()) {
+        *slot = ch;
+    }
+    let font = unsafe { CreateFontIndirectW(&lf) };
+    if font.is_invalid() {
+        return Err("无法创建收纳盒字体".into());
+    }
+    Ok(text::Font(font))
+}
+
 impl Cache {
     pub fn select(&mut self, font: &text::LabelFont, fallback: &str) {
         let family = font.family.as_deref().unwrap_or(fallback);
@@ -90,28 +108,7 @@ impl Cache {
     fn font(&mut self, px: i32, strong: bool) -> AppResult<&text::Font> {
         Ok(match self.fonts.entry((px, strong)) {
             Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                let mut lf = LOGFONTW {
-                    lfHeight: -px,
-                    lfWeight: if strong { 600 } else { 400 },
-                    lfCharSet: DEFAULT_CHARSET,
-                    lfQuality: ANTIALIASED_QUALITY,
-                    ..Default::default()
-                };
-                for (slot, ch) in lf
-                    .lfFaceName
-                    .iter_mut()
-                    .take(31)
-                    .zip(self.family.encode_utf16())
-                {
-                    *slot = ch;
-                }
-                let font = unsafe { CreateFontIndirectW(&lf) };
-                if font.is_invalid() {
-                    return Err("无法创建收纳盒字体".into());
-                }
-                e.insert(text::Font(font))
-            }
+            Entry::Vacant(e) => e.insert(make_font(&self.family, px, strong)?),
         })
     }
 
@@ -155,8 +152,19 @@ impl Cache {
         let Some(mut out) = out.clipped(r) else {
             return Ok(());
         };
+        self.run(Some(&mut out), r, name, ty).map(|_| ())
+    }
+
+    /// Measurement and paint share glyph caching, fitting, scale and origin.
+    pub(super) fn run(
+        &mut self,
+        out: Option<&mut Paint<'_>>,
+        r: Rect,
+        name: &str,
+        ty: Type,
+    ) -> AppResult<Option<Rect>> {
         if w(r) < 6 || h(r) < 5 || name.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         // The full run is independent of motion and available width. Only
         // clipped names need an additional (cluster-aware) fitted version.
@@ -208,7 +216,9 @@ impl Cache {
         };
         let x = r.left + (w(r) - mask.w) * ty.center as i32 / 510;
         let y = r.top + (h(r) - mask.h) / 2 + i32::from(scale == 1);
-        out.image(mask.view(), x, y, mask.w, mask.h, ty.alpha);
-        Ok(())
+        if let Some(out) = out {
+            out.image(mask.view(), x, y, mask.w, mask.h, ty.alpha);
+        }
+        Ok(r.intersection(rect(x, y, mask.w, mask.h)))
     }
 }

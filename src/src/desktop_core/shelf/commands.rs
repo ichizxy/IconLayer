@@ -99,6 +99,8 @@ impl Workspace {
                 name,
                 sort: None,
                 binding: 0,
+                browse: Default::default(),
+                widths: [0; 5],
                 members: Vec::new(),
             }],
             active,
@@ -122,6 +124,8 @@ impl Workspace {
             name,
             sort: None,
             binding: 0,
+            browse: Default::default(),
+            widths: [0; 5],
             members: Vec::new(),
         });
         panel.active = id;

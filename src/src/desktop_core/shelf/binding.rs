@@ -321,6 +321,9 @@ impl Workspace {
         manual: bool,
     ) -> AppResult<()> {
         let target = to.map(|tab| self.location(tab)).transpose()?;
+        if target.is_some_and(|(p, t)| self.panels[p].tabs[t].browse.root.is_some()) {
+            return Err("映射页不能接收逻辑收纳项目".into());
+        }
         if ids.is_empty() {
             return Ok(());
         }

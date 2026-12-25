@@ -106,7 +106,7 @@ fn night_keeps_caption_in_its_slot_and_art_full_bleed_through_zoom() -> AppResul
             let mut canvas = Canvas::new(area, Background::Transparent)?;
             // Compare to the edit state to locate the actual rasterized glyphs
             // without relying on the installed font's baseline or ink colour.
-            canvas.editing = Some(0);
+            canvas.editing = Some(crate::render::Editing::Desktop(0));
             canvas.draw(&d, &mut images, true)?;
             let bare = canvas.dib.image();
             canvas.editing = None;
@@ -507,7 +507,7 @@ fn animation_reorder_drop_and_reload_match_full_redraw() -> AppResult<()> {
         d.select_item(0);
         compare(&d, &mut canvas, &mut images, true)?;
         compare(&d, &mut canvas, &mut images, false)?;
-        canvas.editing = Some(0);
+        canvas.editing = Some(crate::render::Editing::Desktop(0));
         compare(&d, &mut canvas, &mut images, true)?;
         let edited = canvas.dib.image();
         canvas.editing = None;

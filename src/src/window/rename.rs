@@ -4,7 +4,10 @@ use super::*;
 use crate::{model::Frame, pixels::Dib, text::Font};
 use file_policy::names::{self, Edit, MAX_UTF16};
 use std::path::Path;
-use windows::Win32::UI::Controls::{EM_GETLINECOUNT, EM_GETRECT, EM_LIMITTEXT, EM_SETSEL};
+use windows::Win32::UI::Controls::{
+    EM_GETLINECOUNT, EM_GETRECT, EM_GETSEL, EM_LIMITTEXT, EM_POSFROMCHAR, EM_SCROLLCARET,
+    EM_SETMARGINS, EM_SETSEL,
+};
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -57,9 +60,16 @@ fn read_name(hwnd: HWND, name: &Edit<'_>) -> AppResult<Option<String>> {
     name.finish(&buf[..n]).map_err(|_| "无效文件名".into())
 }
 
+#[derive(Clone, Copy)]
+enum Align {
+    AboveIcon,
+    BelowIcon,
+    Row,
+}
+
 struct Placement {
     anchor: POINT,
-    above: bool,
+    align: Align,
     work: RECT,
     width: i32,
     line: i32,
@@ -72,15 +82,33 @@ impl Placement {
         bounds: crate::model::Rect,
         width: i32,
         line: i32,
+        row: Option<crate::model::Rect>,
     ) -> AppResult<Self> {
-        let above = frame.label.top < frame.icon.top;
+        let (align, x, y, width) = if let Some(cell) = row {
+            (
+                Align::Row,
+                cell.left,
+                cell.middle().y,
+                cell.right - cell.left,
+            )
+        } else if frame.label.top < frame.icon.top {
+            (
+                Align::AboveIcon,
+                frame.label.middle().x,
+                frame.label.bottom,
+                width,
+            )
+        } else {
+            (
+                Align::BelowIcon,
+                frame.label.middle().x,
+                frame.label.top,
+                width,
+            )
+        };
         let mut anchor = POINT {
-            x: (frame.label.left + frame.label.right) / 2 - bounds.left,
-            y: if above {
-                frame.label.bottom
-            } else {
-                frame.label.top
-            } - bounds.top,
+            x: x - bounds.left,
+            y: y - bounds.top,
         };
         let mut monitor = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -97,7 +125,7 @@ impl Placement {
         }
         Ok(Self {
             anchor,
-            above,
+            align,
             work: monitor.rcWork,
             width,
             line,
@@ -108,11 +136,11 @@ impl Placement {
         let work = self.work;
         let w = width.min(work.right - work.left);
         let h = (self.line * lines.max(1) + 4).min(work.bottom - work.top);
-        let x = self.anchor.x - w / 2 + 1;
-        let y = if self.above {
-            self.anchor.y - h + 2
-        } else {
-            self.anchor.y - 1
+        let center = self.anchor.x - w / 2 + 1;
+        let (x, y) = match self.align {
+            Align::Row => (self.anchor.x, self.anchor.y - h / 2),
+            Align::AboveIcon => (center, self.anchor.y - h + 2),
+            Align::BelowIcon => (center, self.anchor.y - 1),
         };
         let left = x.clamp(work.left, work.right - w);
         let top = y.clamp(work.top, work.bottom - h);
@@ -130,6 +158,7 @@ struct Sizing {
     measure: Dib,
     padding: i32,
     last: Vec<u16>,
+    row_width: i32,
 }
 
 impl Sizing {
@@ -149,6 +178,7 @@ impl Sizing {
             measure,
             padding,
             last: Vec::new(),
+            row_width: window.right - window.left,
         };
         sizing.update(hwnd)?;
         Ok(sizing)
@@ -163,9 +193,15 @@ impl Sizing {
         self.last.clear();
         self.last.extend_from_slice(&buf[..n]);
         let p = &self.placement;
+        let row = matches!(p.align, Align::Row);
         let mut r = RECT {
-            right: p.width,
+            right: if n == 0 && row { 0 } else { p.width },
             ..Default::default()
+        };
+        let layout = if row {
+            DT_SINGLELINE
+        } else {
+            DT_WORDBREAK | DT_EDITCONTROL
         };
         unsafe {
             if n > 0
@@ -173,13 +209,21 @@ impl Sizing {
                     self.measure.dc,
                     &mut buf[..n],
                     &mut r,
-                    DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_CALCRECT,
+                    layout | DT_NOPREFIX | DT_CALCRECT,
                 ) == 0
             {
                 return Err("无法测量重命名文字".into());
             }
-            // Match the icon view's short-name floor and word wrapping.
-            let width = r.right.clamp((p.width + 4) / 4, p.width) + self.padding;
+            let width = if row {
+                // Leave roughly one ideograph ahead of the caret. Stop
+                // resizing at the column edge; EDIT then scrolls in place.
+                (r.right + self.padding + p.line)
+                    .clamp(4 * p.line, 22 * p.line)
+                    .min(p.width)
+            } else {
+                // Keep the desktop's short-name floor and word wrapping.
+                r.right.clamp((p.width + 4) / 4, p.width) + self.padding
+            };
             let fit = |lines| {
                 let rect = p.rect(width, lines);
                 SetWindowPos(
@@ -193,6 +237,33 @@ impl Sizing {
                 )
                 .map_err(error)
             };
+            if row {
+                if width != self.row_width {
+                    fit(1)?;
+                    self.row_width = width;
+                }
+                // EDIT can retain a fractional first glyph after backspacing
+                // a scrolled name. Reveal the start once it fits again,
+                // without resetting the text, undo history or caret.
+                if n > 0
+                    && r.right + self.padding < width
+                    && (SendMessageW(hwnd, EM_POSFROMCHAR, None, None).0 as i16) < 0
+                {
+                    let sel = SendMessageW(hwnd, EM_GETSEL, None, None).0;
+                    let caret = sel & 0xffff;
+                    if caret == sel >> 16 {
+                        SendMessageW(hwnd, EM_SETSEL, None, None);
+                        SendMessageW(hwnd, EM_SCROLLCARET, None, None);
+                        SendMessageW(
+                            hwnd,
+                            EM_SETSEL,
+                            Some(WPARAM(caret as usize)),
+                            Some(LPARAM(caret)),
+                        );
+                    }
+                }
+                return Ok(());
+            }
             let lines = (r.bottom / p.line).max(1);
             fit(lines)?;
             // EDIT can wrap fallback glyphs differently from DrawText.
@@ -209,32 +280,51 @@ impl Surface {
     pub(super) fn edit(
         &self,
         frame: &Frame,
+        tab: Option<crate::shelf::TabId>,
         leaf: &str,
         directory: bool,
         revision: u64,
     ) -> AppResult<Option<String>> {
-        let (bounds, dpi, native_width, label_font, name) = {
+        use crate::render::Editing;
+        let target = tab.map_or(Editing::Desktop(frame.id), |t| {
+            Editing::Directory(t, frame.id)
+        });
+        let (bounds, dpi, native_width, label_font, name, row) = {
             let s = self.state.borrow();
             (
                 s.canvas.bounds,
-                s.desktop.screen(frame.id).physical_dpi.max(96),
+                if tab.is_none() {
+                    s.desktop.screen(frame.id).physical_dpi.max(96)
+                } else {
+                    frame.dpi
+                },
                 s.desktop.native_title_width(),
                 s.desktop.label_font().clone(),
-                edit_name(leaf, &s.items()[frame.id].name, directory),
+                edit_name(
+                    leaf,
+                    s.items().get(frame.id).map_or(leaf, |i| i.name.as_str()),
+                    directory,
+                ),
+                s.canvas.row_editor(&s.desktop, target)?,
             )
         };
-        let font = Font::for_label(&label_font, dpi, native_width.is_some())?;
+        let (cell, font, style) = match row {
+            Some((cell, font)) => (Some(cell), font, ES_LEFT | ES_AUTOHSCROLL),
+            None => (
+                None,
+                Font::for_label(&label_font, dpi, native_width.is_some())?,
+                ES_CENTER | ES_MULTILINE | ES_AUTOVSCROLL,
+            ),
+        };
         let width = native_width.unwrap_or_else(|| crate::model::metrics(dpi).text_width);
-        let placement = Placement::at(self.hwnd, frame, bounds, width, font.line_px()?)?;
-        let r = placement.rect(width, 1);
+        let placement = Placement::at(self.hwnd, frame, bounds, width, font.line_px()?, cell)?;
+        let r = placement.rect(placement.width, 1);
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 w!("EDIT"),
                 &HSTRING::from(name.visible),
-                WS_POPUP
-                    | WS_BORDER
-                    | WINDOW_STYLE((ES_CENTER | ES_MULTILINE | ES_AUTOVSCROLL) as u32),
+                WS_POPUP | WS_BORDER | WINDOW_STYLE(style as u32),
                 r.left,
                 r.top,
                 r.right - r.left,
@@ -256,8 +346,18 @@ impl Surface {
                 Some(LPARAM(1)),
             );
             SendMessageW(hwnd, EM_LIMITTEXT, Some(WPARAM(name.limit())), None);
+            if cell.is_some() {
+                // A one-pixel border + one-pixel inset matches the name mask.
+                // Let EDIT scroll long names without moving the left edge.
+                SendMessageW(
+                    hwnd,
+                    EM_SETMARGINS,
+                    Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)),
+                    Some(LPARAM(1 | (1 << 16))),
+                );
+            }
             let mut sizing = Sizing::new(hwnd, placement, &font)?;
-            self.state.borrow_mut().canvas.editing = Some(frame.id);
+            self.state.borrow_mut().canvas.editing = Some(target);
             self.redraw();
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetFocus(Some(hwnd));

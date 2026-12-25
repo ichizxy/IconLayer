@@ -3,6 +3,7 @@
 mod access;
 mod appearance;
 mod archives;
+mod browser;
 mod commands;
 mod containers;
 mod event;
@@ -246,6 +247,7 @@ impl Surface {
             }
             let sample = (state.layered && !state.source().layer && target.is_none())
                 .then(|| (Instant::now(), state.generation()));
+            state.project_directories();
             let State {
                 canvas,
                 desktop,

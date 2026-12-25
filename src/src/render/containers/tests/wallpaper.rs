@@ -297,7 +297,7 @@ fn live_foreground_survives_only_unchanged_ui_and_never_contains_light() -> AppR
             check(&mut c, &d, &mut images, true)?;
             match i {
                 0 => c.cut.push(0),
-                1 => c.editing = Some(0),
+                1 => c.editing = Some(crate::render::Editing::Desktop(0)),
                 2 => d.set_labels(
                     &text::LabelFont {
                         family: Some("Segoe UI".into()),

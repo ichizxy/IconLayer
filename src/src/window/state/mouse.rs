@@ -2,7 +2,12 @@
 //! Only the button's double-click history survives cancellation or handoff.
 use super::*;
 use crate::{
-    command::input::pointer::{Click, Hit, Pointer, Release},
+    command::{
+        Action,
+        input::pointer::{Click, Hit, Pointer, Release, Scope, ShelfIntent, ShelfPart},
+    },
+    model::board::Part,
+    render::Editing,
     shelf::PanelId,
 };
 
@@ -11,6 +16,17 @@ pub(in crate::window) struct Mouse {
     active: Option<Press>,
     serial: u64,
     panel_down: [bool; 2],
+    last_name: Option<(Editing, u64)>,
+    shelf: Option<ShelfClick>,
+    blank: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::window) struct ShelfClick {
+    target: Editing,
+    part: ShelfPart,
+    intent: ShelfIntent,
+    generation: u64,
 }
 
 struct Press {
@@ -173,6 +189,8 @@ impl Mouse {
     }
 
     fn cancel(&mut self) -> bool {
+        self.shelf = None;
+        self.blank = false;
         self.active.take().is_some()
     }
 
@@ -206,6 +224,72 @@ impl State {
         self.mouse.begin(right, double)
     }
 
+    // CS_DBLCLKS pairs clicks on the HWND. The first completed click
+    // must also belong to this exact visible name, not its cell or a peer.
+    pub(in crate::window) fn shelf_click(
+        &mut self,
+        target: Option<Editing>,
+        point: Point,
+        pointer: Pointer,
+        double: bool,
+        sole: bool,
+    ) -> Option<ShelfClick> {
+        let previous = self.mouse.last_name.take();
+        let target = target?;
+        let part = self.canvas.shelf_part(&self.desktop, target, point)?;
+        // A directory row ID already identifies a unique snapshot. An
+        // unrelated desktop rescan must not interrupt a mapped double click.
+        let generation = match target {
+            Editing::Desktop(_) => self.generation,
+            Editing::Directory(..) => 0,
+        };
+        let intent =
+            pointer.shelf_down(part, double, sole, previous == Some((target, generation)))?;
+        Some(ShelfClick {
+            target,
+            part,
+            intent,
+            generation,
+        })
+    }
+
+    pub(in crate::window) fn finish_shelf_click(
+        &mut self,
+        click: ShelfClick,
+        point: Point,
+        pointer: Pointer,
+    ) -> Option<Action> {
+        if pointer.scope != Scope::Interactive
+            || pointer.right
+            || pointer.keys != Mods::default()
+            || (matches!(click.target, Editing::Desktop(_)) && self.generation != click.generation)
+            || self.canvas.shelf_part(&self.desktop, click.target, point) != Some(click.part)
+        {
+            return None;
+        }
+        match click.intent {
+            ShelfIntent::FirstName => {
+                if !pointer.alt {
+                    self.mouse.last_name = Some((click.target, click.generation));
+                }
+                None
+            }
+            ShelfIntent::Rename if !pointer.alt => {
+                Some(Action::File(crate::operations::Command::Rename))
+            }
+            ShelfIntent::Rename => None,
+            ShelfIntent::Open => Some(Action::Open),
+        }
+    }
+
+    pub(in crate::window) fn blank_click(&self, point: Point) -> bool {
+        let board = &self.desktop.board;
+        self.mouse.blank
+            && !board.dragging()
+            && !board.starts_drag(point)
+            && board.hit(point).is_some_and(|h| h.part == Part::Body)
+    }
+
     pub(in crate::window) fn capture_press(
         &mut self,
         down: Down,
@@ -213,22 +297,59 @@ impl State {
         pointer: Pointer,
         captured: bool,
     ) -> bool {
-        let panel = self.panel_at(point);
+        if !self.mouse.awaiting_capture(&down) {
+            return self.mouse.capture(down, None, captured, || None) == AfterDown::ReleaseCapture;
+        }
         let double = down.double;
+        let prior = {
+            let mut ids = self.desktop.selection();
+            ids.next().filter(|_| ids.next().is_none())
+        };
+        let hit = self
+            .desktop
+            .view()
+            .visible
+            .then(|| self.desktop.board.hit(point))
+            .flatten();
+        let (panel, item) = match hit {
+            Some(h) => match h.part {
+                Part::Item(id) => (None, Some(id)),
+                _ => (Some(h.panel), None),
+            },
+            None => (None, None),
+        };
+        let shelf = self.shelf_click(
+            item.map(Editing::Desktop),
+            point,
+            pointer,
+            double,
+            prior == item,
+        );
+        self.mouse.shelf = shelf;
+        self.mouse.blank = !pointer.right
+            && pointer.keys == Mods::default()
+            && hit.is_some_and(|h| h.part == Part::Body);
         let desktop = &mut self.desktop;
         let next = self.mouse.capture(down, panel, captured, || {
-            // Selection changes in down(). Only a previously sole selection
-            // can be the second click on an editable title.
-            let prior = {
-                let mut ids = desktop.selection();
-                ids.next().filter(|_| ids.next().is_none())
-            };
             if pointer.right {
                 context_down(desktop, point);
             } else {
                 desktop.down(point, pointer.keys);
             }
             desktop.pressed().and_then(|id| {
+                if item == Some(id) {
+                    let bind = || self.listing.bind(&self.source, id);
+                    return match shelf?.intent {
+                        ShelfIntent::Open => Some(Click::Open(bind())),
+                        ShelfIntent::Rename
+                            if self.listing.version(id).is_some_and(|v| v.local())
+                                && !self.source.disconnected(&self.listing.items()[id].source) =>
+                        {
+                            Some(Click::Rename(bind()))
+                        }
+                        _ => None,
+                    };
+                }
                 pointer.down(
                     double,
                     prior == Some(id),
@@ -242,7 +363,11 @@ impl State {
             })
         });
         if next == AfterDown::StartPanel {
-            desktop.board.down_at(point, Instant::now());
+            let view = panel
+                .and_then(|id| desktop.board.workspace().panel(id))
+                .and_then(|panel| self.canvas.directories.get(&panel.active))
+                .map(|v| &v.frame);
+            desktop.board.down_projected(point, Instant::now(), view);
             desktop.sync_board();
         }
         next == AfterDown::ReleaseCapture
@@ -266,9 +391,20 @@ impl State {
     ) -> Option<Release<Bound>> {
         let click = self.mouse.take_desktop(pointer.right)?;
         // ReleaseCapture can unpin a bottom title or dismiss a caption.
-        let release = pointer.up(click, self.desktop.dragging(), |hit| {
-            self.release_hit(point, hit)
-        });
+        let dragging = self.desktop.dragging();
+        let release = if let Some(shelf) = self.mouse.shelf.take() {
+            if !dragging
+                && self.release_hit(point, Hit::PressedItem)
+                && let Some(action) = self.finish_shelf_click(shelf, point, pointer)
+                && let Some(Click::Open(item) | Click::Rename(item)) = click
+            {
+                Release::Run(action, item)
+            } else {
+                Release::Layout
+            }
+        } else {
+            pointer.up(click, dragging, |hit| self.release_hit(point, hit))
+        };
         if release.commits_layout() {
             self.layout_up(point);
         } else {

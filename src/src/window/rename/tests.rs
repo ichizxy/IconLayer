@@ -77,7 +77,11 @@ fn screen_edges_and_above_icon_expansion() {
             },
             width: 110,
             line: 24,
-            above,
+            align: if above {
+                Align::AboveIcon
+            } else {
+                Align::BelowIcon
+            },
         };
         let tall = placement.rect(124, 100);
         assert_eq!(
@@ -98,6 +102,7 @@ struct Input {
 thread_local! {
     static INPUT: Cell<Option<Input>> = const { Cell::new(None) };
     static CAPTURE: Cell<Option<PathBuf>> = const { Cell::new(None) };
+    static ROW: Cell<Option<(Rect, i32)>> = const { Cell::new(None) };
     static REPLACE_ALL: Cell<bool> = const { Cell::new(false) };
     static LOSE_FOCUS: Cell<bool> = const { Cell::new(false) };
     static PROMPT: Cell<Option<Answer>> = const { Cell::new(None) };
@@ -233,6 +238,28 @@ pub(super) fn drive(owner: HWND, hwnd: HWND) -> AppResult<bool> {
     Ok(true)
 }
 
+pub(in crate::window) fn check_row_edit(
+    app: &Surface,
+    root: &Path,
+    label: Rect,
+    em: i32,
+) -> AppResult<()> {
+    ROW.set(Some((label, em)));
+    CAPTURE.set(Some(root.join("row-edit.png")));
+    menu::probe::drive(root, "row", None, None, || {
+        check::send_owned(app.hwnd, WM_KEYDOWN, VK_F2.0 as usize, 0);
+        Ok(())
+    })?;
+    assert!(
+        ROW.take().is_none() && CAPTURE.take().is_none(),
+        "F2 did not open a row editor"
+    );
+    if let Some(e) = app.last_error.take() {
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 // Print only the two owned HWNDs, so the image includes the real EDIT's
 // default background, border and selection without reading desktop pixels.
 pub(super) fn before_close(surface: &Surface, hwnd: HWND) -> AppResult<()> {
@@ -244,11 +271,12 @@ pub(super) fn before_close(surface: &Surface, hwnd: HWND) -> AppResult<()> {
     let mut origin = POINT::default();
     let (frame, canvas) = {
         let s = surface.state.borrow();
-        (
-            s.desktop
-                .icon_frame(s.canvas.editing.ok_or("missing editor")?),
-            s.canvas.bounds,
-        )
+        use crate::render::Editing;
+        let frame = match s.canvas.editing.ok_or("missing editor")? {
+            Editing::Desktop(id) => s.desktop.icon_frame(id),
+            Editing::Directory(tab, id) => s.canvas.directories[&tab].cells[&id].frame.clone(),
+        };
+        (frame, s.canvas.bounds)
     };
     unsafe {
         GetWindowRect(hwnd, &mut rect).map_err(error)?;
@@ -287,7 +315,15 @@ pub(super) fn before_close(surface: &Surface, hwnd: HWND) -> AppResult<()> {
             Some(LPARAM((PRF_CLIENT | PRF_NONCLIENT | PRF_ERASEBKGND) as _)),
         );
         BitBlt(scene.dc, left, top, w, h, Some(edit.dc), 0, 0, SRCCOPY).map_err(error)?;
-        let mut crop = Dib::new(336, 245)?;
+        let row = ROW.take();
+        // A wide row's text starts next to its icon, not at the midpoint.
+        let (x, width) = if row.is_some() {
+            let x = (frame.icon.left - canvas.left - 12).max(0);
+            (x, (left + w + 16 - x).min(scene.w - x))
+        } else {
+            ((mid - 168).clamp(0, (scene.w - 336).max(0)), 336)
+        };
+        let mut crop = Dib::new(width, 245)?;
         BitBlt(
             crop.dc,
             0,
@@ -295,12 +331,56 @@ pub(super) fn before_close(surface: &Surface, hwnd: HWND) -> AppResult<()> {
             crop.w,
             crop.h,
             Some(scene.dc),
-            (mid - crop.w / 2).clamp(0, (scene.w - crop.w).max(0)),
+            x,
             ((frame.icon.top - canvas.top).min(top) - 32).clamp(0, (scene.h - crop.h).max(0)),
             SRCCOPY,
         )
         .map_err(error)?;
         crop.image().save(&path)?;
+        if let Some((cell, em)) = row {
+            let font = HFONT(SendMessageW(hwnd, WM_GETFONT, None, None).0 as _);
+            let mut face = LOGFONTW::default();
+            let size = size_of::<LOGFONTW>() as i32;
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            if GetObjectW(font.into(), size, Some((&raw mut face).cast())) != size
+                || face.lfHeight != -em
+                || style & (ES_CENTER | ES_MULTILINE | ES_AUTOHSCROLL) != ES_AUTOHSCROLL
+                || lines != 1
+                || left + canvas.left != cell.left
+                || left + canvas.left + w > cell.right
+                || w < (4 * em).min(cell.right - cell.left)
+                || (top + canvas.top + h / 2 - cell.middle().y).abs() > 1
+            {
+                return Err(format!(
+                    "row editor detached from {cell:?}: {left},{top} {w}x{h}, font={}",
+                    face.lfHeight
+                ));
+            }
+            if path.ends_with("row-long.png") {
+                // EM_GETFIRSTVISIBLELINE counts lines on this EDIT. Verify
+                // the last glyph is in the viewport, not just the row count.
+                let last = GetWindowTextLengthW(hwnd) - 1;
+                let at = SendMessageW(
+                    hwnd,
+                    windows::Win32::UI::Controls::EM_POSFROMCHAR,
+                    Some(WPARAM(last as usize)),
+                    None,
+                );
+                let x = at.0 as i16 as i32;
+                if w != cell.right - cell.left || !(0..w).contains(&x) {
+                    return Err(format!("suffix not visible: {x} in {w}"));
+                }
+            } else if w >= cell.right - cell.left {
+                return Err("short name consumed the whole column".into());
+            } else if path.ends_with("row-short.png") {
+                let x = SendMessageW(hwnd, EM_POSFROMCHAR, None, None).0 as i16;
+                let sel = SendMessageW(hwnd, EM_GETSEL, None, None).0;
+                if x < 0 || sel != 2 | (2 << 16) {
+                    return Err(format!("shortened name still scrolled: {x}, caret={sel:x}"));
+                }
+            }
+            return Ok(());
+        }
         if let Some(family) = &surface.state.borrow().desktop.label_font().family {
             let font = HFONT(SendMessageW(hwnd, WM_GETFONT, None, None).0 as _);
             let mut face = LOGFONTW::default();
@@ -1200,4 +1280,90 @@ fn label_actions_do_not_steal_open_or_selection_gestures() -> AppResult<()> {
         "PASS image double-click and single-click policy retain open intent; modifiers, checkbox, group, read-only, drag do not rename"
     );
     app.check_error()
+}
+
+#[test]
+fn ordinary_list_and_columns_edit_the_visible_name_in_place() -> AppResult<()> {
+    use crate::{
+        screens::Monitor,
+        shelf::{Layout as Shape, Workspace},
+    };
+    check::menus::process::private_test(|| {
+        for shape in [Shape::List, Shape::Columns] {
+            let root = fixture::fresh_dir("shelf-row")?;
+            let path = root.join("cellgui");
+            fs::create_dir(&path).unwrap();
+            let app = Window::new(
+                vec![Item {
+                    name: "cellgui".into(),
+                    source: path.clone().into(),
+                }],
+                false,
+            )?;
+            let (p, label) = {
+                let mut s = app.state.borrow_mut();
+                let bounds = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 960,
+                    bottom: 600,
+                };
+                s.resize(Layout {
+                    bounds,
+                    monitors: vec![Monitor {
+                        id: "test".into(),
+                        work: bounds,
+                        dpi: 144,
+                    }],
+                })?;
+                let mut ws = Workspace::default();
+                let panel = ws.create(
+                    shape,
+                    "资料",
+                    crate::shelf::Placement {
+                        screen: "test".into(),
+                        x: 30,
+                        y: 36,
+                        width: 372,
+                        height: 288,
+                    },
+                )?;
+                let target = ws.panel_mut(panel).unwrap();
+                target.style.font_size = 16;
+                let tab = target.active;
+                ws.move_items(s.desktop.layout_items(), &[0], Some(tab), 0)?;
+                s.install_test_shelf(&root, ws, false)?;
+                let slot = s.desktop.board.slot(0).unwrap();
+                (slot.icon.middle(), slot.label.unwrap())
+            };
+            click(&app, WM_LBUTTONDOWN, p)?;
+            check_row_edit(&app, &root, label, 24)?;
+            for (file, typed) in [
+                (
+                    "row-long.png",
+                    "这是一份超长的项目名称包含中文与空格 2026 年度项目资料整理归档版本-最终稿",
+                ),
+                (
+                    "row-short.png",
+                    "临时文件名称很长\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}",
+                ),
+            ] {
+                INPUT.set(Some(Input {
+                    initial: "cellgui",
+                    selected: 7,
+                    typed,
+                    key: Some(VK_ESCAPE),
+                }));
+                CAPTURE.set(Some(root.join(file)));
+                ROW.set(Some((label, 24)));
+                check::send_owned(app.hwnd, WM_KEYDOWN, VK_F2.0 as usize, 0);
+                if let Some(e) = app.last_error.take() {
+                    return Err(e.into());
+                }
+                assert!(ROW.take().is_none() && INPUT.take().is_none());
+            }
+            assert!(path.is_dir());
+        }
+        Ok(())
+    })
 }

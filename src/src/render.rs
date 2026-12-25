@@ -2,6 +2,7 @@
 mod backdrop;
 mod backend;
 mod containers;
+pub(crate) use containers::directory::{Button, DirectoryView, FileCell, Link, Navigation};
 pub(crate) mod icon_style;
 #[cfg(test)]
 mod label_tests;
@@ -192,11 +193,20 @@ fn wallpaper(w: i32, h: i32) -> Vec<u32> {
     result
 }
 
+/// File IDs belong to a shared listing. Only the initiating view should
+/// hide its name while the native rename window is visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Editing {
+    Desktop(usize),
+    Directory(crate::shelf::TabId, usize),
+}
+
 pub struct Canvas {
     pub bounds: Rect,
     pub dib: Dib,
     pub(crate) cut: Vec<usize>,
-    pub(crate) editing: Option<usize>,
+    pub(crate) editing: Option<Editing>,
+    pub(crate) directories: HashMap<u64, DirectoryView>,
     backdrop: Base,
     wallpaper: Option<Arc<Wallpaper>>,
     desktop_theme: Option<HashMap<u32, selection::Theme>>,
@@ -381,7 +391,7 @@ impl Scene {
         let mut frames = desktop.frames();
         // The native EDIT replaces the label. Do not leave the old text,
         // plate or expanded selection behind it when the name shrinks.
-        if let Some(id) = canvas.editing
+        if let Some(Editing::Desktop(id)) = canvas.editing
             && let Some(frame) = frames.iter_mut().find(|f| f.id == id && !f.ghost)
         {
             frame.lines.clear();
@@ -637,6 +647,7 @@ impl Canvas {
             desktop_theme: matches!(background, Background::Transparent).then(HashMap::new),
             cut: Vec::new(),
             editing: None,
+            directories: HashMap::new(),
             labels: Labels::default(),
             containers: containers::Cache::default(),
             surfaces: SurfaceDriver::desktop(),

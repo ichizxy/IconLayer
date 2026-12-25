@@ -57,6 +57,14 @@ impl Stamp {
         )
     }
 
+    pub(crate) fn folder_identity(self) -> String {
+        let file = match self.id {
+            Identity::File(volume, id) => format!("f{volume:016x}{:032x}", u128::from_le_bytes(id)),
+            Identity::Legacy(volume, hi, lo) => format!("l{volume:08x}{hi:08x}{lo:08x}"),
+        };
+        format!("{file}.{:016x}", ticks(self.created))
+    }
+
     fn file_key(&self) -> reconcile::File<&Identity> {
         reconcile::File {
             id: &self.id,
@@ -166,6 +174,15 @@ impl Bound {
                 None
             },
             key,
+            ..self.file_facts(display)
+        }
+    }
+
+    pub(crate) fn file_facts(&self, display: &str) -> crate::model::LayoutItem {
+        let path = Path::new(&self.source);
+        crate::model::LayoutItem {
+            key: None,
+            unresolved_leaf: None,
             name: display.to_lowercase(),
             kind: match self.version {
                 None => String::new(),
@@ -260,6 +277,65 @@ impl Bound {
         dir.validate()?;
         self.validate()?;
         Ok(dir)
+    }
+
+    /// Batch metadata is for a view only. File commands still validate both
+    /// the exact row and its parent by handle before dispatch.
+    pub(crate) fn visit_children(
+        &self,
+        mut visit: impl FnMut(Bound, String) -> bool,
+    ) -> AppResult<()> {
+        use std::os::windows::fs::MetadataExt;
+        let parent = std::sync::Arc::new(self.clone());
+        let visibility = Visibility {
+            hidden: false,
+            protected: false,
+            extensions: true,
+        };
+        let mut row = |path, version, name| {
+            visit(
+                Self {
+                    parent: Some(parent.clone()),
+                    ..Self::item(path, version)
+                },
+                name,
+            )
+        };
+        if let Some(mut batch) = source::inventory::read(self) {
+            batch.remove(OsStr::new("."));
+            batch.remove(OsStr::new(".."));
+            for (name, stamp) in batch {
+                if visibility.visible(stamp.attributes)
+                    && !row(
+                        Path::new(&self.source).join(&name).into_os_string(),
+                        Some(stamp),
+                        name.to_string_lossy().into_owned(),
+                    )
+                {
+                    break;
+                }
+            }
+        } else {
+            for entry in fs::read_dir(&self.source).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                if !entry
+                    .metadata()
+                    .is_ok_and(|m| visibility.visible(m.file_attributes()))
+                {
+                    continue;
+                }
+                let path = entry.path().into_os_string();
+                let version = stamp(&path);
+                if !row(
+                    path,
+                    version,
+                    entry.file_name().to_string_lossy().into_owned(),
+                ) {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn item(source: OsString, version: Option<Stamp>) -> Self {
@@ -496,6 +572,23 @@ impl PreparedWatch {
 }
 
 impl Watch {
+    pub(crate) fn folder(root: &Bound) -> Self {
+        let mut watch = PreparedWatch {
+            files: Vec::new(),
+            shell: Vec::new(),
+        };
+        let path = HSTRING::from(&root.source);
+        watch.directory(PCWSTR(path.as_ptr()));
+        Self {
+            files: watch.files,
+            shell: Vec::new(),
+        }
+    }
+
+    pub(crate) fn watching(&self) -> bool {
+        !self.files.is_empty()
+    }
+
     pub fn new(hwnd: HWND, source: &Source) -> Self {
         PreparedWatch::prepare(source).attach(hwnd)
     }

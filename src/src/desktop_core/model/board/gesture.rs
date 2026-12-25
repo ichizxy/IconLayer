@@ -28,6 +28,13 @@ enum Landing {
 }
 
 impl Press {
+    pub(super) fn widths(&self, p: Point) -> Option<[u16; 5]> {
+        let Part::Divider(field) = self.part else {
+            return None;
+        };
+        Some(self.start.resized_columns(field, p.x - self.origin.x))
+    }
+
     fn resizing(&self, p: Point, panel: &Panel) -> Rect {
         let mut r = self.start.bounds;
         let (width, height) = geometry::minimum(panel, self.start.dpi, panel.style.edge);
@@ -67,6 +74,7 @@ impl Press {
                 None,
                 false,
                 Some(self.resizing(p, panel)),
+                panel.active_tab().widths,
             );
         }
         // Preserve the exact physical grip while the cursor crosses a DPI
@@ -232,6 +240,14 @@ impl Press {
 }
 
 impl Board {
+    pub fn column_drag(&self) -> Option<(PanelId, Sort)> {
+        let press = self.press.as_ref()?;
+        let Part::Divider(field) = press.part else {
+            return None;
+        };
+        Some((press.start.id, field))
+    }
+
     pub fn capturing(&self) -> bool {
         self.press.is_some()
     }
@@ -269,15 +285,37 @@ impl Board {
     /// Use the same monotonic timeline for the whole capture, including
     /// a button-up that supplies the final pointer sample.
     pub fn down_at(&mut self, p: Point, now: Instant) -> bool {
-        let Some(hit) = self.hit(p) else {
+        self.down_projected(p, now, None)
+    }
+
+    /// Mapped tabs add a navigation bar and have their own horizontal pan.
+    /// Take their visible divider, then share normal board capture and commit.
+    pub fn down_projected(&mut self, p: Point, now: Instant, view: Option<&PanelFrame>) -> bool {
+        let Some(mut hit) = self.hit(p) else {
             return false;
+        };
+        let Some(frame) = self.frames.iter().find(|f| f.id == hit.panel) else {
+            return false;
+        };
+        let frame = if let Some(v) = view
+            && v.id == frame.id
+            && v.active == frame.active
+            && v.bounds == frame.bounds
+            && let Some(
+                edge @ Hit {
+                    part: Part::Divider(_),
+                    ..
+                },
+            ) = v.hit(p)
+        {
+            hit = edge;
+            v
+        } else {
+            frame
         };
         if matches!(hit.part, Part::Item(_)) {
             return false;
         }
-        let Some(frame) = self.frames.iter().find(|f| f.id == hit.panel) else {
-            return false;
-        };
         self.glide = None;
         self.press = Some(Press {
             start: frame.clone(),
@@ -364,7 +402,15 @@ impl Board {
         let mut workspace = self.workspace.clone();
         let id = press.start.id;
         let mut release = None;
-        if press.dragging {
+        if let Some(widths) = press.widths(p) {
+            if let Some(tab) = workspace
+                .panel_mut(id)
+                .filter(|panel| panel.active == press.start.active)
+                .and_then(|panel| panel.tabs.iter_mut().find(|t| t.id == press.start.active))
+            {
+                tab.widths = widths;
+            }
+        } else if press.dragging {
             let landing = press.landing(p, self);
             if self.animate && press.start.style.duration_ms != 0 {
                 release = match landing {
@@ -594,6 +640,9 @@ impl Board {
             return Ok(());
         }
         let to = self.drop_target(p);
+        if to.is_some_and(|dest| self.visits.contains(&dest.tab)) {
+            return Err("请先返回收纳页".into());
+        }
         let mut workspace = self.workspace.clone();
         self.dropping = false;
         self.hint = None;
@@ -622,7 +671,9 @@ impl Board {
 
     pub(super) fn feedback(&mut self) {
         let hot = self.pointer.and_then(|p| self.hit(p));
+        let drag = self.column_drag();
         for f in &mut self.frames {
+            f.resizing_column = drag.filter(|(id, _)| *id == f.id).map(|(_, field)| field);
             f.hot = hot
                 .filter(|hit| {
                     hit.panel == f.id

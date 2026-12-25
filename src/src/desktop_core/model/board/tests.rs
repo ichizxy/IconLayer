@@ -1320,3 +1320,86 @@ fn view_wheel_respects_custom_sizes_and_isolates_partial_detents() {
     assert!(!board.step_view(p, -1));
     assert!(board.capturing());
 }
+
+#[test]
+fn resize_each_heading_keeps_sort_and_saves_only_the_active_tab() -> AppResult<()> {
+    let mut ws = Workspace::default();
+    let panel = ws.create(
+        Layout::Details,
+        "文件",
+        Placement {
+            width: 830,
+            ..placement(20, 20)
+        },
+    )?;
+    let tab = ws.add_tab(panel, "项目")?;
+    ws.panels[0].tabs[1].sort = Some(Sort::ModifiedAscending);
+    let mut board = Board::new(ws, &[], &screens(), true);
+    let table = |b: &Board| frame(b, panel).details().unwrap();
+    for index in (0..5).rev() {
+        let (field, cell) = table(&board).columns[index];
+        let start = Point {
+            x: cell.right - 2,
+            y: cell.middle().y,
+        };
+        let end = Point {
+            x: start.x - 30,
+            ..start
+        };
+        let before = board.revision();
+        assert_eq!(board.hit(start).unwrap().part, Part::Divider(field));
+        assert!(board.down(start));
+        board.move_to(end);
+        let preview = w(table(&board).columns[index].1);
+        assert!((preview - w(cell) + 30).abs() <= 1);
+        assert_eq!(board.revision(), before);
+        board.cancel();
+        assert_eq!(w(table(&board).columns[index].1), w(cell));
+        assert!(board.down(start));
+        assert_eq!(board.up(end)?, None);
+        assert_eq!(w(table(&board).columns[index].1), preview);
+        assert_eq!(board.revision(), before + 1);
+    }
+    let ws = board.workspace();
+    assert_eq!(ws.panels[0].tabs[0].widths, [0; 5]);
+    assert_eq!(ws.panels[0].active, tab);
+    assert_eq!(
+        ws.panels[0].active_tab().sort,
+        Some(Sort::ModifiedAscending)
+    );
+    let bytes = crate::shelf::codec::encode(ws)?;
+    assert!(bytes.starts_with(b"IconLayer shelf 9\n"));
+    assert_eq!(crate::shelf::codec::decode(&bytes)?, *ws);
+    Ok(())
+}
+
+#[test]
+fn scrolled_last_divider_tracks_pointer_and_cancel_restores_pan() -> AppResult<()> {
+    let mut ws = Workspace::default();
+    let id = ws.create(Layout::Details, "文件", placement(40, 30))?;
+    let mut board = Board::new(ws, &[], &screens(), false);
+    let table = |b: &Board| frame(b, id).details().unwrap();
+    let row = frame(&board, id).content.middle();
+    assert!(board.pan_details(row, -12000));
+    let start = table(&board);
+    assert!(start.offset > 0);
+    let r = start.columns[4].1;
+    let p = Point {
+        x: r.right - 2,
+        y: r.middle().y,
+    };
+    let q = Point { x: p.x - 30, ..p };
+    assert!(board.down(p));
+    board.move_to(q);
+    assert_eq!(table(&board).columns[4].1.right, r.right - 30);
+    board.cancel();
+    assert_eq!(table(&board).offset, start.offset);
+    assert!(board.down(p));
+    board.move_to(q);
+    board.up(q)?;
+    let result = table(&board);
+    assert_eq!(result.limit, start.limit - 30);
+    assert_eq!(result.offset, result.limit);
+    assert_eq!(result.split(), start.split());
+    Ok(())
+}

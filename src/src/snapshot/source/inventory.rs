@@ -1,5 +1,5 @@
 //! Read-only fast comparison for automatic reconciliation.
-//! A directory row never creates a binding or authorizes an operation. Only
+//! A directory row is a display hint, never authority for a file operation. Only
 //! a complete match with a previously handle-verified stamp can be reused.
 use super::*;
 use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
@@ -202,7 +202,7 @@ impl ShellRoot {
     }
 }
 
-pub(super) fn read(root: &Bound) -> Option<HashMap<OsString, Stamp>> {
+pub(in crate::snapshot) fn read(root: &Bound) -> Option<HashMap<OsString, Stamp>> {
     read_keys(root, 0, |wide| OsString::from_wide(&wide))
 }
 

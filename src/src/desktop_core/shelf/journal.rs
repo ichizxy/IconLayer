@@ -17,6 +17,11 @@ pub struct History {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
+    Map(TabId),
+    Unmap(TabId),
+    External(TabId),
+    Confine(TabId),
+    ReadOnly(TabId),
     /// Only Collect supplies items for the new container.
     Create(Layout),
     Collect(TabId),
@@ -228,7 +233,9 @@ impl Journal {
                 next.panels[p].tabs[t].sort = sort;
                 None
             }
-            Organize(_) | Edit(_) => return Err("请通过收纳盒设置编辑".into()),
+            Map(_) | Unmap(_) | External(_) | Confine(_) | ReadOnly(_) | Organize(_) | Edit(_) => {
+                return Err("请通过收纳盒设置编辑".into());
+            }
         };
         // Stage visibility with its own layout history. A failed shelf save
         // must not unhide the desktop or add a layout undo step.

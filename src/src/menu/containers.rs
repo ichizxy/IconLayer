@@ -32,9 +32,21 @@ pub(crate) fn choose(
 ) -> AppResult<Option<Command>> {
     valid()?;
     let menu = rows::Menu::build(workspace, scope, history)?;
+    choose_rows(owner, at, mode, &menu.rows, valid)?
+        .map(|i| menu.resolve(i))
+        .transpose()
+}
+
+pub(crate) fn choose_rows(
+    owner: HWND,
+    at: POINT,
+    mode: Mode,
+    rows: &[presenter::Row],
+    valid: &dyn Fn() -> AppResult<()>,
+) -> AppResult<Option<usize>> {
     let selected = match presenter::Style::for_mode(mode) {
         None => {
-            let popup = manager::local(&menu.rows)?;
+            let popup = manager::local(rows)?;
             valid()?;
             let id = unsafe {
                 TrackPopupMenuEx(
@@ -52,7 +64,7 @@ pub(crate) fn choose(
             // The presenter stops on invalidation via a boolean. Keep the
             // original error distinct from an ordinary Escape dismissal.
             let failure = std::cell::OnceCell::new();
-            let selected = presenter::show(owner, at, &menu.rows, style, &|| match valid() {
+            let selected = presenter::show(owner, at, rows, style, &|| match valid() {
                 Ok(()) => true,
                 Err(e) => {
                     let _ = failure.set(e);
@@ -66,5 +78,5 @@ pub(crate) fn choose(
         }
     };
     valid()?;
-    selected.map(|i| menu.resolve(i)).transpose()
+    Ok(selected)
 }

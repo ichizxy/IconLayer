@@ -135,21 +135,38 @@ impl Service {
         Some(ticket)
     }
 
+    pub(super) fn measure(
+        &mut self,
+        path: &Path,
+        stamp: Stamp,
+        now: Instant,
+    ) -> Option<Option<u64>> {
+        match self.queue(path, stamp, now)?.value.bytes.load(Relaxed) {
+            PENDING => None,
+            UNKNOWN => Some(None),
+            n => Some(Some(n)),
+        }
+    }
+
     pub(super) fn poll(
         &mut self,
         d: &mut Desktop,
         listing: &Listing,
         active: bool,
         now: Instant,
+        browser: &mut super::browser::Browser,
+        canvas: &crate::render::Canvas,
     ) -> bool {
         if self.next.is_some_and(|next| next > now) {
             return false;
         }
         self.next = Some(now + PERIOD);
         self.full = false;
+        let measured = active && browser.measure(canvas, self, now);
         let mut updates = Vec::new();
         for f in d.board.frames().iter().filter(|f| {
             active
+                && !canvas.directories.contains_key(&f.active)
                 && !f.collapsed
                 && ((f.style.layout == Layout::Details && f.style.columns.shows(Sort::Size))
                     || matches!(f.sort, Some(Sort::Size | Sort::SizeDescending)))
@@ -196,7 +213,7 @@ impl Service {
             self.sender = None;
         }
         d.update_folder_sizes(&updates);
-        !updates.is_empty()
+        measured || !updates.is_empty()
     }
 }
 

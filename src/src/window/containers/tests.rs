@@ -1010,6 +1010,26 @@ fn details_header_sort_and_both_horizontal_inputs_use_the_installed_board() -> A
         assert!(offset > 0);
         send(app.hwnd, WM_MOUSEWHEEL, (120 << 16) | 4, at);
         assert_eq!(frame().details().unwrap().offset, 0);
+        let split = start.details().unwrap().split();
+        let from = Point { x: split, ..p };
+        let to = Point { x: split + 32, ..p };
+        send(app.hwnd, WM_LBUTTONDOWN, 1, from);
+        send(app.hwnd, WM_MOUSEMOVE, 1, to);
+        assert_eq!(frame().details().unwrap().split(), to.x);
+        send(app.hwnd, WM_KEYDOWN, VK_ESCAPE.0 as usize, Point::default());
+        assert_eq!(frame().details().unwrap().split(), split);
+        send(app.hwnd, WM_LBUTTONDOWN, 1, from);
+        send(app.hwnd, WM_LBUTTONUP, 0, to);
+        assert_eq!(frame().details().unwrap().split(), to.x);
+        assert_eq!(frame().sort, Some(Sort::NameDescending));
+        let saved = Store::isolated(&root)?
+            .record()
+            .unwrap()
+            .panel(panel)
+            .unwrap()
+            .active_tab()
+            .widths;
+        assert_eq!(saved, frame().widths);
         let mut s = app.state.borrow_mut();
         s.apply_shelf_command(Command::Heading(panel, false), &[], p)?;
         assert_eq!(s.desktop.board.frames()[0].content.top, start.grip.bottom);

@@ -38,7 +38,7 @@ pub(super) struct Offset {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct Track {
     pub step: i32,
-    columns: usize,
+    pub(super) columns: usize,
     pub position: i64,
     pub limit: i64,
     pub wheel_point: Option<Point>,

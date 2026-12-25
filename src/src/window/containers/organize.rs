@@ -41,6 +41,9 @@ fn pages(ws: &mut Workspace) -> AppResult<Vec<(Target, String)>> {
         let many = p.tabs.len() > 1;
         let title = p.tabs[0].name.clone();
         for t in &mut p.tabs {
+            if t.browse.root.is_some() {
+                continue;
+            }
             if t.binding == 0 {
                 t.binding = unsafe { CoCreateGuid() }.map_err(error)?.to_u128();
             }
@@ -169,9 +172,11 @@ impl Surface {
         if rules.rows.iter().any(|r| {
             r.enabled
                 && !proposed.panel(r.target.panel).is_some_and(|p| {
-                    p.tabs
-                        .iter()
-                        .any(|t| t.id == r.target.tab && t.binding == r.target.binding)
+                    p.tabs.iter().any(|t| {
+                        t.id == r.target.tab
+                            && t.binding == r.target.binding
+                            && t.browse.root.is_none()
+                    })
                 })
         }) {
             return Err(STALE.into());

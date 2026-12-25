@@ -25,6 +25,9 @@ impl Surface {
                 let s = self.state.borrow();
                 (s.root(), s.revision)
             };
+            if action == Action::Open && self.enter_shelf_folder(&item)? {
+                return Ok(());
+            }
             self.dispatch(Request::bind(action, &dir, &[item], revision), None)
         });
     }
@@ -47,6 +50,9 @@ impl Surface {
         } else {
             Vec::new()
         };
+        if action == Action::Open && items.len() == 1 && self.enter_shelf_folder(&items[0])? {
+            return Ok(());
+        }
         let request = Request::bind(action, root, &items, revision);
         // Only fresh key commands can take this route. A popup, drag or
         // explicit app operation has already chosen its command owner.
@@ -140,7 +146,7 @@ impl Surface {
             .ok_or("无效文件名")?;
         let directory = item.version.is_some_and(|v| v.is_directory());
         self.check_operation(revision)?;
-        let Some(next) = self.edit(frame, name, directory, revision)? else {
+        let Some(next) = self.edit(frame, None, name, directory, revision)? else {
             return Ok(());
         };
         if next == name {

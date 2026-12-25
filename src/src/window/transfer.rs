@@ -99,12 +99,14 @@ impl Host for RefCell<State> {
         }
         let (lease, layout, sources) = {
             let s = self.borrow();
-            let sources = s.desktop.dragging().then(|| {
-                s.desktop
-                    .selection()
-                    .filter(|&id| !s.placeholder(id))
-                    .map(|id| s.bind(id))
-                    .collect::<Vec<_>>()
+            let sources = s.browser.outgoing.clone().or_else(|| {
+                s.desktop.dragging().then(|| {
+                    s.desktop
+                        .selection()
+                        .filter(|&id| !s.placeholder(id))
+                        .map(|id| s.bind(id))
+                        .collect::<Vec<_>>()
+                })
             });
             let Ok(lease) = s.session() else { return false };
             (lease, s.source().layer.then(|| s.layout.clone()), sources)
@@ -125,11 +127,23 @@ impl Host for RefCell<State> {
             return Hit::Reject;
         };
         let point = s.point(client);
-        if !s.desktop.in_work_area(point) || (internal && !s.desktop.dragging()) {
+        if !s.desktop.in_work_area(point)
+            || (internal && !s.desktop.dragging() && s.browser.outgoing.is_none())
+        {
             return Hit::Reject;
         }
         let board = &s.desktop.board;
         if board.enabled() && s.desktop.view().visible {
+            if let Some(hit) = s.directory_drop(point) {
+                return if s.source().layer && s.files.live() {
+                    hit
+                } else {
+                    Hit::Reject
+                };
+            }
+            if s.browser.outgoing.is_some() && board.hit(point).is_some() {
+                return Hit::Reject;
+            }
             // The entire panel is a logical target, including occupied slots.
             // Never fall through to a folder, the bin or the desktop root.
             if internal && s.desktop.shelf_drag(point) {
@@ -158,7 +172,13 @@ impl Host for RefCell<State> {
             }
         }
         match hit {
-            Some(id) if internal && s.desktop.selection().any(|i| i == id) => Hit::Layout,
+            Some(id)
+                if internal
+                    && s.browser.outgoing.is_none()
+                    && s.desktop.selection().any(|i| i == id) =>
+            {
+                Hit::Layout
+            }
             Some(id) => {
                 let item = s.bind(id);
                 drop(s);
@@ -168,7 +188,7 @@ impl Host for RefCell<State> {
                     Hit::Reject
                 }
             }
-            None if internal => Hit::Layout,
+            None if internal && s.browser.outgoing.is_none() => Hit::Layout,
             None => {
                 let root = s.root();
                 let matches =
@@ -278,6 +298,7 @@ impl Host for RefCell<State> {
                 {
                     items.to_vec()
                 }
+                None if s.browser.outgoing.is_some() => s.browser.outgoing.clone().unwrap(),
                 None if s.desktop.dragging() => s.targets(),
                 _ => return false,
             };
@@ -358,8 +379,11 @@ fn controlled_drop(
     };
     let (files, items, dir, revision, lease, layout) = {
         let s = host.borrow();
-        let items = external.map_or_else(|| s.targets(), |items| items.to_vec());
-        if s.desktop.dragging() != external.is_none()
+        let items = external.map_or_else(
+            || s.browser.outgoing.clone().unwrap_or_else(|| s.targets()),
+            |items| items.to_vec(),
+        );
+        if (s.desktop.dragging() || s.browser.outgoing.is_some()) != external.is_none()
             || !items.iter().map(|item| &item.source).eq(names)
             || s.drop_result.is_some()
         {

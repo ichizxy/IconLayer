@@ -17,6 +17,7 @@ pub struct Details {
     pub thumb: Rect,
     pub limit: i32,
     pub offset: i32,
+    tolerance: i32,
 }
 
 impl Details {
@@ -28,13 +29,25 @@ impl Details {
         if self.limit > 0 && self.track.contains(p) {
             return Some(Part::Pan);
         }
+        // Test the visible part of each right edge before the sort target.
+        // Panned metadata must never steal the frozen name divider.
+        for &(field, r) in &self.columns {
+            if w(r) > 0
+                && (r.top..r.bottom).contains(&p.y)
+                && r.right <= self.track.right
+                && (field == Sort::Name || (r.right > self.split() && p.x >= self.split()))
+                && (p.x - r.right).abs() <= self.tolerance
+            {
+                return Some(Part::Divider(field));
+            }
+        }
         self.columns
             .iter()
             .find(|(_, r)| r.contains(p))
             .map(|&(sort, _)| Part::Column(sort))
     }
 
-    pub(super) fn drag(&self, origin: Point, p: Point) -> i32 {
+    pub fn drag(&self, origin: Point, p: Point) -> i32 {
         let travel = (w(self.track) - w(self.thumb)).max(1);
         let x = if self.thumb.contains(origin) {
             self.thumb.left + p.x - origin.x
@@ -47,6 +60,40 @@ impl Details {
 }
 
 impl PanelFrame {
+    // Use the DOWN projection, not the preceding mouse sample. Freeze the
+    // other visible widths so a growing field doesn't move its own origin.
+    pub(super) fn resized_columns(&self, field: Sort, delta: i32) -> [u16; 5] {
+        let mut result = self.widths;
+        let Some(table) = self.details() else {
+            return result;
+        };
+        if delta.abs() < px(self.dpi, 2) {
+            return result;
+        }
+        for (i, (col, r)) in table.columns.into_iter().enumerate() {
+            if w(r) == 0 {
+                continue;
+            }
+            if col == field {
+                let min = if i == 0 { 72 } else { 48 };
+                let max = if i == 0 {
+                    let reserve = if table.columns[1..].iter().any(|c| w(c.1) > 0) {
+                        px(self.dpi, 64).min(w(self.content) / 2)
+                    } else {
+                        0
+                    };
+                    geometry::dip(self.dpi, w(self.content) - reserve).clamp(min, 4096)
+                } else {
+                    4096
+                };
+                result[i] = geometry::dip(self.dpi, w(r) + delta).clamp(min, max) as u16;
+            } else if result[i] == 0 {
+                result[i] = geometry::dip(self.dpi, w(r)).clamp(1, 4096) as u16;
+            }
+        }
+        result
+    }
+
     pub fn details(&self) -> Option<Details> {
         if self.style.layout != Layout::Details || self.collapsed {
             return None;
@@ -66,7 +113,13 @@ impl PanelFrame {
                 *width = 0;
             }
         }
-        let total: i32 = widths.iter().sum();
+        let manual = self.widths != [0; 5];
+        for (width, &saved) in widths.iter_mut().zip(&self.widths[1..]) {
+            if *width > 0 && saved != 0 {
+                *width = dp(i32::from(saved).max(48));
+            }
+        }
+        let mut total: i32 = widths.iter().sum();
         let width = w(r).max(0);
         let mut name = (width - total).max((width * 2 / 5).min(dp(11 * em + 30)));
         // Do not leave a sliver of the preceding field at the right stop.
@@ -82,7 +135,11 @@ impl PanelFrame {
         let show_name = fields.shows(Sort::Name);
         if !show_name {
             name = dp((self.style.icon_size / 2).max(16) + 12).min(width / 2);
-            let spare = (width - name - total).max(0);
+            let spare = if manual {
+                0
+            } else {
+                (width - name - total).max(0)
+            };
             let count = widths.iter().filter(|&&w| w > 0).count() as i32;
             let mut i = 0;
             for field in &mut widths {
@@ -91,14 +148,25 @@ impl PanelFrame {
                     i += 1;
                 }
             }
+        } else if self.widths[0] != 0 {
+            // A frozen name cannot squeeze all scrollable columns out.
+            let reserve = if total > 0 { dp(64).min(width / 2) } else { 0 };
+            name = dp(i32::from(self.widths[0]).max(72)).min(width - reserve);
         }
+        total = widths.iter().sum();
         let room = width - name;
-        let limit = (total - room).max(0);
+        // Keep the origin stationary when shrinking the rightmost column
+        // from a scrolled view. Clamp the pan on release, not on each move.
+        let limit = (total - room).max(if self.resizing_column.is_some() {
+            self.pan
+        } else {
+            0
+        });
         let offset = self.pan.clamp(0, limit);
         let top = if self.style.hide_heading {
             r.top
         } else {
-            self.grip.bottom.min(r.top)
+            (self.grip.bottom + self.nav_height).min(r.top)
         };
         let mut x = r.left;
         let mut col = |sort, width| {
@@ -132,6 +200,7 @@ impl PanelFrame {
             thumb,
             limit,
             offset,
+            tolerance: dp(4).max(2),
         })
     }
 }

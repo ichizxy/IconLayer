@@ -238,7 +238,24 @@ impl Placement {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder {
+    pub path: String,
+    pub identity: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Browse {
+    pub root: Option<Folder>,
+    pub external: bool,
+    pub confined: bool,
+    pub read_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tab {
+    pub browse: Browse,
+    /// DIPs in DETAIL_FIELDS order. Zero keeps the automatic width.
+    pub widths: [u16; 5],
     pub id: TabId,
     pub name: String,
     pub sort: Option<crate::model::Sort>,

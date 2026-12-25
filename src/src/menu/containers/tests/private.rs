@@ -88,14 +88,15 @@ fn exercise(owner: HWND) -> AppResult<()> {
             choose(owner, at, mode, &ws, scope, history, valid)
         };
         for (scope, name, path, want) in [
-            (panel, "panel", [6, 1], Convert(id, Layout::List)),
-            (panel, "columns", [6, 2], Convert(id, Layout::Columns)),
-            (panel, "details", [6, 3], Convert(id, Layout::Details)),
-            (panel, "vertical", [6, 5], Dock { id, vertical: true }),
+            (panel, "map", [6, 0], Map(ws.panel(id).unwrap().active)),
+            (panel, "panel", [7, 1], Convert(id, Layout::List)),
+            (panel, "columns", [7, 2], Convert(id, Layout::Columns)),
+            (panel, "details", [7, 3], Convert(id, Layout::Details)),
+            (panel, "vertical", [7, 5], Dock { id, vertical: true }),
             (
                 panel,
                 "sort",
-                [7, 2],
+                [8, 2],
                 SortPage(
                     ws.panel(id).unwrap().active,
                     Some(icon_kernel::command::Sort::Name),

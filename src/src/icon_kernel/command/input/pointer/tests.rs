@@ -155,3 +155,38 @@ fn drag_wins_on_both_buttons_even_on_coalesced_release() {
         }
     }
 }
+
+#[test]
+fn selected_shelf_names_edit_on_reclick_or_double_click_but_row_space_opens() {
+    use ShelfIntent::*;
+    use ShelfPart::*;
+    for single_click in [false, true] {
+        let p = Pointer {
+            single_click,
+            ..PLAIN
+        };
+        assert_eq!(p.shelf_down(Name, false, false, false), Some(FirstName));
+        assert_eq!(p.shelf_down(Name, false, true, true), Some(Rename));
+        assert_eq!(p.shelf_down(Name, false, true, false), Some(Rename));
+        assert_eq!(p.shelf_down(Name, true, true, false), None);
+        assert_eq!(p.shelf_down(Name, true, false, true), None);
+        assert_eq!(p.shelf_down(Name, true, true, true), Some(Rename));
+        assert_eq!(p.shelf_down(Space, false, true, false), Some(Open));
+        assert_eq!(p.shelf_down(Icon, !single_click, true, false), Some(Open));
+        assert_eq!(p.shelf_down(Icon, single_click, true, false), None);
+        for part in [Name, Space, Icon] {
+            for ctrl in [false, true] {
+                let modified = Pointer {
+                    keys: Mods { ctrl, shift: !ctrl },
+                    ..p
+                };
+                assert_eq!(modified.shelf_down(part, true, true, true), None);
+            }
+            assert_eq!(
+                Pointer { right: true, ..p }.shelf_down(part, true, true, true),
+                None
+            );
+        }
+    }
+    assert_eq!(PLAIN.shelf_down(Space, false, false, false), None);
+}

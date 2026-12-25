@@ -790,7 +790,13 @@ impl Board {
                 .filter(|g| g.tab == panel.active)
                 .map(|g| g.point);
             let scrolling = wheel_point.is_some();
-            let items = self.bindings.indices(panel.active);
+            let items = if panel.active_tab().browse.root.is_some()
+                || self.visits.contains(&panel.active)
+            {
+                &[][..]
+            } else {
+                self.bindings.indices(panel.active)
+            };
             let pointer = self
                 .pointer
                 .filter(|_| active && dragging.is_none() && !self.dropping && !scrolling);
@@ -820,13 +826,25 @@ impl Board {
                 press.preview(p, panel, monitor, items, first)
             } else {
                 let bounds = self.projected.get(&id).map(|p| p.bounds(collapsed));
-                geometry::project(panel, monitor, items, first, pointer, collapsed, bounds)
+                let widths = self
+                    .press
+                    .as_ref()
+                    .filter(|press| press.start.id == id && press.start.active == panel.active)
+                    .and_then(|press| press.widths(self.pointer?))
+                    .unwrap_or(panel.active_tab().widths);
+                geometry::project(
+                    panel, monitor, items, first, pointer, collapsed, bounds, widths,
+                )
             };
             if let Some(&offset) = self.pans.get(&target.active)
                 && let Some(table) = target.details()
             {
                 target.pan = offset.min(table.limit);
-                self.pans.insert(target.active, target.pan);
+                if self.column_drag().is_some_and(|(panel, _)| panel == id) {
+                    target.pan = offset;
+                } else {
+                    self.pans.insert(target.active, target.pan);
+                }
             }
             target.design = self.design();
             target.paint.scrolling = scrolling;
@@ -867,11 +885,17 @@ impl Board {
             {
                 target.peek(monitor, panel, items, first.index);
             }
-            if dragging != Some(id) && !target.collapsed {
+            if dragging != Some(id)
+                && !target.collapsed
+                && !self.visits.contains(&target.active)
+                && panel.active_tab().browse.root.is_none()
+            {
                 self.offsets
                     .insert(target.active, target.track.offset(target.track.position));
             }
-            let tracking = old.as_ref().is_some_and(|f| f.pan != target.pan)
+            let tracking = old
+                .as_ref()
+                .is_some_and(|f| f.pan != target.pan || f.widths != target.widths)
                 || scrolling
                 || old.as_ref().is_some_and(|f| {
                     (f.paint.scrolling || self.dropping)

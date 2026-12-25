@@ -50,7 +50,44 @@ impl<T> Release<T> {
     }
 }
 
+/// The text run is narrower than its cell. A selected item's name edits
+/// on a second click, independently of Explorer's icon activation setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShelfPart {
+    Name,
+    Icon,
+    Space,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShelfIntent {
+    FirstName,
+    Rename,
+    Open,
+}
+
 impl Pointer {
+    pub fn shelf_down(
+        self,
+        part: ShelfPart,
+        double: bool,
+        sole: bool,
+        same_name: bool,
+    ) -> Option<ShelfIntent> {
+        if !self.plain_left() {
+            return None;
+        }
+        match part {
+            ShelfPart::Name if self.alt => None,
+            ShelfPart::Name if sole && (!double || same_name) => Some(ShelfIntent::Rename),
+            ShelfPart::Name if !double => Some(ShelfIntent::FirstName),
+            ShelfPart::Name => None,
+            ShelfPart::Space if sole && !self.alt && !double => Some(ShelfIntent::Open),
+            _ if self.single_click != double => Some(ShelfIntent::Open),
+            _ => None,
+        }
+    }
+
     fn plain_left(self) -> bool {
         self.scope == Scope::Interactive && !self.right && self.keys == Mods::default()
     }

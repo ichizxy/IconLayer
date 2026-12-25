@@ -376,7 +376,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     }
 }
 
-fn browse(h: HWND, folder: bool) -> windows::core::Result<Option<String>> {
+pub(crate) fn browse(h: HWND, folder: bool) -> windows::core::Result<Option<String>> {
     use windows::Win32::{
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
         UI::Shell::{Common::COMDLG_FILTERSPEC, *},

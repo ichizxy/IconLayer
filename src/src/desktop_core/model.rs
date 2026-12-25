@@ -25,9 +25,10 @@ pub use icon_kernel::command::{IconSize, LayoutAction, Sort};
 pub(crate) use layout::IconMetrics;
 pub use layout::ReflowError;
 use layout::{Cell, Grid, NativeGrid};
+pub(crate) use memory::sort_indices;
+pub use memory::sort_with_sizes;
 use memory::{History, Home, Pending};
 pub use memory::{LayoutItem, LayoutRecord, ObjectKey, UnresolvedLeaf, View};
-pub(crate) use memory::{sort_indices, sort_with_sizes};
 pub use scenarios::check_scenarios;
 
 pub use ui_core::{Point, Rect};

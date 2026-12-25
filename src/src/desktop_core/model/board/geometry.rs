@@ -204,7 +204,7 @@ pub(super) fn projected_size(
     let (min_w, min_h) = minimum(panel, dpi, edge);
     let mut width = px(dpi, p.width).max(min_w);
     let mut height = px(dpi, p.height).max(min_h);
-    if panel.style.fit_content && !folded {
+    if panel.style.fit_content && !folded && panel.active_tab().browse.root.is_none() {
         let s = Style {
             edge,
             ..panel.style
@@ -666,6 +666,7 @@ pub(super) fn project(
     pointer: Option<Point>,
     collapsed: bool,
     bounds_override: Option<Rect>,
+    widths: [u16; 5],
 ) -> PanelFrame {
     let s = panel.style;
     let dpi = m.dpi;
@@ -687,7 +688,10 @@ pub(super) fn project(
         design: Design::default(),
         active: panel.active,
         sort: panel.active_tab().sort,
+        widths,
+        resizing_column: None,
         pan: 0,
+        nav_height: 0,
         name: panel.active_tab().name.clone(),
         dpi,
         style: s,
@@ -1129,4 +1133,68 @@ fn lifted_icon(
         size,
         size,
     )
+}
+
+/// An independent directory viewport; indices are local to its listing,
+/// never passed through desktop selection or the membership journal.
+impl PanelFrame {
+    pub fn files(&self, order: &[usize], offset: i64, pan: i32, pointer: Option<Point>) -> Self {
+        let mut f = self.clone();
+        f.total = order.len();
+        f.slots.clear();
+        f.paint.slots.clear();
+        f.paint.peek.clear();
+        f.paint.empty = 0;
+        f.paint.lens = None;
+        f.paint.turn_left = None;
+        f.scroll = None;
+        f.pan = pan;
+        f.track = Track::default();
+        if f.collapsed {
+            return f;
+        }
+        f.nav_height = px(f.dpi, 30).min((h(f.content) - px(f.dpi, 18)).max(0));
+        f.content.top += f.nav_height;
+        if !order.is_empty() && h(f.content) > 0 && w(f.content) > 0 {
+            let first = Offset {
+                index: 0,
+                remainder: offset.max(0),
+            };
+            if f.style.layout == Layout::Dock {
+                f.dock_items(order, first);
+            } else {
+                f.box_items(order, first, pointer, BoxCell::new(f.style, f.dpi));
+            }
+        }
+        f.hot = pointer.and_then(|p| f.hit(p)).map(|h| h.part);
+        f
+    }
+
+    pub fn file_bar(&self) -> Rect {
+        rect(
+            self.content.left,
+            self.grip.bottom,
+            w(self.content),
+            self.nav_height,
+        )
+    }
+
+    pub fn file_offset(&self) -> (i64, i64) {
+        (self.track.position, self.track.limit)
+    }
+
+    pub fn file_scroll_to(&self, index: usize) -> i64 {
+        let track = self.track;
+        if track.columns == 0 {
+            return 0;
+        }
+        let length = if self.horizontal() {
+            w(self.content)
+        } else {
+            h(self.content)
+        };
+        let start = index as i64 / track.columns as i64 * i64::from(track.step) * 120;
+        let end = start + i64::from(track.step - length) * 120;
+        track.position.clamp(end.min(start), start).min(track.limit)
+    }
 }

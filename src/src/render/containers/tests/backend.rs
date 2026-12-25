@@ -101,7 +101,7 @@ fn partial_loss_during_a_clipped_update_replays_all_layers_in_the_same_frame() -
         let (d, area) = scene()?;
         let mut images = Images::stock()?;
         let mut c = Canvas::new(area, Background::Transparent)?;
-        c.editing = Some(1);
+        c.editing = Some(crate::render::Editing::Desktop(1));
         let hit = center(d.board.slot(0).unwrap().icon);
         assert_eq!(d.hit(hit), Some(0));
         let frames = d.frames();
@@ -138,11 +138,11 @@ fn partial_loss_during_a_clipped_update_replays_all_layers_in_the_same_frame() -
         assert_eq!(Rc::strong_count(&calls), 1);
         assert_eq!(c.layer_frame().dirty, Some(area));
         let mut cpu = Canvas::new(area, Background::Transparent)?;
-        cpu.editing = Some(1);
+        cpu.editing = Some(crate::render::Editing::Desktop(1));
         assert!(cpu.set_wallpaper(Some(latest)));
         cpu.draw(&d, &mut images, true)?;
         assert!(c.dib.pixels() == cpu.dib.pixels());
-        assert_eq!(c.editing, Some(1));
+        assert_eq!(c.editing, Some(crate::render::Editing::Desktop(1)));
         assert_eq!(d.hit(hit), Some(0));
         assert!(d.frames() == frames);
         assert!(c.submitted(c.layer_frame()));

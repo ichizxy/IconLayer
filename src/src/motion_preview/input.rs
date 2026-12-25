@@ -416,7 +416,7 @@ impl Preview {
                     }
                     Some(Part::Grip) => IDC_SIZEALL,
                     Some(Part::Resize { x: 0, .. }) => IDC_SIZENS,
-                    Some(Part::Resize { y: 0, .. }) => IDC_SIZEWE,
+                    Some(Part::Resize { y: 0, .. } | Part::Divider(_)) => IDC_SIZEWE,
                     Some(Part::Resize { x, y }) if x == y => IDC_SIZENWSE,
                     Some(Part::Resize { .. }) => IDC_SIZENESW,
                     _ => IDC_ARROW,

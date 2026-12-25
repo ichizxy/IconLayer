@@ -62,21 +62,25 @@ impl Surface {
         let Some(hit) = d.board.hit(at) else {
             return false;
         };
-        let cursor = match hit.part {
-            Part::Resize { x: 0, .. } => IDC_SIZENS,
-            Part::Resize { y: 0, .. } => IDC_SIZEWE,
-            Part::Resize { x, y } if x == y => IDC_SIZENWSE,
-            Part::Resize { .. } => IDC_SIZENESW,
-            Part::Fold | Part::More | Part::Tab(_) | Part::Column(_) | Part::Pan => IDC_HAND,
-            Part::Grip | Part::Body
-                if d.board
-                    .workspace()
-                    .panel(hit.panel)
-                    .is_some_and(|p| !p.locked) =>
-            {
-                IDC_SIZEALL
+        let cursor = if let Some(cursor) = s.directory_cursor(at) {
+            cursor
+        } else {
+            match hit.part {
+                Part::Resize { x: 0, .. } => IDC_SIZENS,
+                Part::Resize { y: 0, .. } | Part::Divider(_) => IDC_SIZEWE,
+                Part::Resize { x, y } if x == y => IDC_SIZENWSE,
+                Part::Resize { .. } => IDC_SIZENESW,
+                Part::Fold | Part::More | Part::Tab(_) | Part::Column(_) | Part::Pan => IDC_HAND,
+                Part::Grip | Part::Body
+                    if d.board
+                        .workspace()
+                        .panel(hit.panel)
+                        .is_some_and(|p| !p.locked) =>
+                {
+                    IDC_SIZEALL
+                }
+                _ => return false,
             }
-            _ => return false,
         };
         drop(s);
         unsafe {
@@ -108,7 +112,12 @@ impl Surface {
                 if right {
                     return Ok((s.panel_at(point) == Some(id)).then_some(Intent::More(id)));
                 }
-                s.board_action(|board| board.up_at(point, released))
+                let clear = s.blank_click(point);
+                let intent = s.board_action(|board| board.up_at(point, released))?;
+                if clear {
+                    s.desktop.key(crate::model::Key::Escape, Mods::default());
+                }
+                Ok(intent)
             });
             // Also clears the original capture if saving the candidate failed.
             self.cancel();

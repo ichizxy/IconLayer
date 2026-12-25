@@ -27,7 +27,7 @@ fn popup_mode(mode: menu::Mode, daily: bool, alt_click: bool, organized: bool) -
     }
 }
 
-fn mods() -> Mods {
+pub(super) fn mods() -> Mods {
     unsafe {
         Mods {
             ctrl: GetKeyState(VK_CONTROL.0 as i32) < 0,
@@ -36,7 +36,7 @@ fn mods() -> Mods {
     }
 }
 
-fn mouse_mods(flags: usize) -> Mods {
+pub(super) fn mouse_mods(flags: usize) -> Mods {
     Mods {
         ctrl: flags & MK_CONTROL.0 as usize != 0,
         shift: flags & MK_SHIFT.0 as usize != 0,
@@ -68,7 +68,7 @@ impl Popup {
 }
 
 impl Surface {
-    fn pointer(&self, right: bool, keys: Mods, single_click: bool) -> Pointer {
+    pub(super) fn pointer(&self, right: bool, keys: Mods, single_click: bool) -> Pointer {
         Pointer {
             scope: self.controls.pointer_scope(),
             right,
@@ -368,6 +368,7 @@ impl Surface {
                         && GetFocus() == self.hwnd
                         && self.state.borrow().mouse().acquiring() => {}
                 WM_KILLFOCUS | WM_CANCELMODE | WM_CAPTURECHANGED => {
+                    self.state.borrow_mut().browser.lost_capture();
                     if msg == WM_CANCELMODE && self.activity.running(Mode::Menu) {
                         self.invalidate_operation();
                     }
@@ -399,6 +400,13 @@ impl Surface {
                     // these inputs, not dispatch them to the native desktop.
                     return Ok(control_input.then_some(LRESULT(0)));
                 }
+                WM_KEYDOWN
+                    if w.0 == VK_ESCAPE.0 as usize
+                        && self.state.borrow().desktop.board.capturing() =>
+                {
+                    self.cancel()
+                }
+                _ if self.directory_input(msg, w, l, point, client) => {}
                 WM_MOUSEWHEEL
                     if self.shelf_wheel(
                         client,
@@ -432,7 +440,9 @@ impl Surface {
                         let mut s = self.state.borrow_mut();
                         s.desktop.board.move_to_at(point, Instant::now());
                         s.desktop.sync_board();
-                        let overdue = s.desktop.board.dragging() && s.mouse().drag_paint_due();
+                        let overdue = (s.desktop.board.dragging()
+                            || s.desktop.board.column_drag().is_some())
+                            && s.mouse().drag_paint_due();
                         drop(s);
                         self.redraw();
                         if overdue {

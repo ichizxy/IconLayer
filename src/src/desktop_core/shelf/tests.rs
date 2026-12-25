@@ -346,3 +346,36 @@ fn dissolving_last_member_releases_hard_link_peers() -> AppResult<()> {
     assert!(ws.peers.is_empty());
     Ok(())
 }
+
+#[test]
+fn folder_policy_is_per_tab_and_old_records_stay_compatible() -> AppResult<()> {
+    let (mut ws, p, first) = start();
+    let old = codec::encode(&ws)?;
+    let second = ws.add_tab(p, "代码")?;
+    ws.panel_mut(p).unwrap().tabs[1].browse = Browse {
+        root: Some(Folder {
+            path: r"D:\目录\code".into(),
+            identity: "device.file.created".into(),
+        }),
+        external: true,
+        confined: true,
+        read_only: true,
+    };
+    let encoded = codec::encode(&ws)?;
+    assert!(encoded.starts_with(b"IconLayer shelf 8\n"));
+    assert_eq!(codec::decode(&encoded)?, ws);
+    let restored = codec::decode(&old)?;
+    assert_eq!(
+        restored.panel(p).unwrap().active_tab().browse,
+        Browse::default()
+    );
+    assert_eq!(codec::encode(&restored)?, old);
+    let panel = ws.panel(p).unwrap();
+    assert_eq!(panel.tabs[0].id, first);
+    assert_eq!(panel.tabs[0].browse, Browse::default());
+    assert_eq!(panel.active, second);
+    let mut invalid = encoded.clone();
+    invalid[15] ^= 8;
+    assert!(codec::decode(&invalid).is_err());
+    Ok(())
+}

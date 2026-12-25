@@ -13,6 +13,7 @@ pub struct State {
     generation: u64,
     pub desktop: Desktop,
     folder_sizes: folders::Service,
+    pub(super) browser: browser::Browser,
     pub canvas: Canvas,
     pub images: Images,
     pub(super) hwnd: HWND,
@@ -104,6 +105,7 @@ impl State {
             listing: list,
             generation: 1,
             folder_sizes: Default::default(),
+            browser: Default::default(),
             refresh_epoch: Instant::now(),
             refresh: Default::default(),
             hwnd,
@@ -136,8 +138,14 @@ impl State {
     }
 
     pub(super) fn poll_folder_sizes(&mut self, active: bool, now: Instant) -> bool {
-        self.folder_sizes
-            .poll(&mut self.desktop, &self.listing, active, now)
+        self.folder_sizes.poll(
+            &mut self.desktop,
+            &self.listing,
+            active,
+            now,
+            &mut self.browser,
+            &self.canvas,
+        )
     }
 
     pub(crate) fn items(&self) -> &[Item] {

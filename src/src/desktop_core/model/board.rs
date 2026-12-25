@@ -33,7 +33,10 @@ pub struct PanelFrame {
     pub design: Design,
     pub active: TabId,
     pub sort: Option<Sort>,
+    pub widths: [u16; 5],
+    pub resizing_column: Option<Sort>,
     pan: i32,
+    nav_height: i32,
     pub name: String,
     pub dpi: u32,
     pub style: Style,
@@ -184,6 +187,7 @@ pub enum Part {
     Item(usize),
     Tab(TabId),
     Column(Sort),
+    Divider(Sort),
     Pan,
     Fold,
     More,
@@ -245,6 +249,7 @@ pub struct Board {
     away: HashMap<PanelId, motion::FoldTimer>,
     offsets: HashMap<TabId, Offset>,
     pans: HashMap<TabId, i32>,
+    visits: std::collections::BTreeSet<TabId>,
     glide: Option<scroll::Glide>,
     pointer: Option<Point>,
     press: Option<Press>,
@@ -382,6 +387,15 @@ impl Board {
 
     pub fn visible(&self, id: usize) -> bool {
         self.owner(id).is_none() || self.target(id).is_some()
+    }
+
+    /// A directory view owns a separate listing. Never expose the covered
+    /// desktop members to hit tests, selection, or drag targets.
+    pub fn visits(&mut self, tabs: std::collections::BTreeSet<TabId>) {
+        if self.visits != tabs {
+            self.visits = tabs;
+            self.refresh(true);
+        }
     }
 
     pub fn hit(&self, p: Point) -> Option<Hit> {

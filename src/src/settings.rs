@@ -7,6 +7,7 @@ mod motion;
 mod store;
 pub(crate) mod theme;
 mod ui;
+pub(crate) use ui::browse as choose_path;
 pub(crate) use ui::{IconTargets, collection};
 
 use crate::{AppResult, model::IconSize};

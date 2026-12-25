@@ -7,6 +7,8 @@ use std::collections::HashSet;
 const V1: &[u8] = b"IconLayer shelf 1\n";
 const V2: &[u8] = b"IconLayer shelf 2\n";
 const V3: &[u8] = b"IconLayer shelf 3\n";
+const V9: &[u8] = b"IconLayer shelf 9\n";
+const V8: &[u8] = b"IconLayer shelf 8\n";
 const V7: &[u8] = b"IconLayer shelf 7\n";
 const V6: &[u8] = b"IconLayer shelf 6\n";
 const V5: &[u8] = b"IconLayer shelf 5\n";
@@ -65,7 +67,13 @@ fn validate(ws: &Workspace) -> AppResult<()> {
             return Err(INVALID.into());
         }
         for t in &p.tabs {
-            if !fresh(t.id)
+            if t.browse.root.as_ref().is_some_and(|f| {
+                f.path.is_empty()
+                    || f.path.contains('\0')
+                    || f.identity.is_empty()
+                    || f.identity.len() > 96
+            }) || t.widths.iter().any(|&w| w > 4096)
+                || !fresh(t.id)
                 || (t.binding != 0 && !bindings.insert(t.binding))
                 || commands::title(&t.name).ok() != Some(t.name.as_str())
             {
@@ -214,12 +222,24 @@ pub fn encode(ws: &Workspace) -> AppResult<Vec<u8>> {
     keys(&mut out, ws.peers.iter())?;
     // Keep writing v3/v4 until the user actually uses a new feature.
     let needs_details = |s: Style| s.layout == Layout::Details || s.hide_heading;
-    let v7 = ws.panels.iter().any(|p| {
-        p.style.columns != DetailColumns::ALL
-            || p.alternate
-                .as_ref()
-                .is_some_and(|(_, s, _)| s.columns != DetailColumns::ALL)
-    });
+    let v9 = ws
+        .panels
+        .iter()
+        .flat_map(|p| &p.tabs)
+        .any(|t| t.widths != [0; 5]);
+    let v8 = v9
+        || ws
+            .panels
+            .iter()
+            .flat_map(|p| &p.tabs)
+            .any(|t| t.browse != Browse::default());
+    let v7 = v8
+        || ws.panels.iter().any(|p| {
+            p.style.columns != DetailColumns::ALL
+                || p.alternate
+                    .as_ref()
+                    .is_some_and(|(_, s, _)| s.columns != DetailColumns::ALL)
+        });
     let v6 = v7
         || ws.panels.iter().any(|p| {
             needs_details(p.style)
@@ -241,7 +261,11 @@ pub fn encode(ws: &Workspace) -> AppResult<Vec<u8>> {
                 || p.tabs.iter().any(|t| t.sort.is_some() || t.binding != 0)
         })
     {
-        out[..V5.len()].copy_from_slice(if v7 {
+        out[..V5.len()].copy_from_slice(if v9 {
+            V9
+        } else if v8 {
+            V8
+        } else if v7 {
             V7
         } else if v6 {
             V6
@@ -251,6 +275,24 @@ pub fn encode(ws: &Workspace) -> AppResult<Vec<u8>> {
         for tab in ws.panels.iter().flat_map(|p| &p.tabs) {
             out.push(crate::model::codec::sort_code(tab.sort));
             out.extend(tab.binding.to_le_bytes());
+            if v8 {
+                let opts = &tab.browse;
+                out.push(
+                    opts.external as u8
+                        | (opts.confined as u8) << 1
+                        | (opts.read_only as u8) << 2
+                        | (opts.root.is_some() as u8) << 3,
+                );
+                if let Some(root) = &opts.root {
+                    field(&mut out, root.path.as_bytes())?;
+                    field(&mut out, root.identity.as_bytes())?;
+                }
+            }
+            if v9 {
+                for width in tab.widths {
+                    out.extend(width.to_le_bytes());
+                }
+            }
         }
         out.extend((ws.exempt.len() as u32).to_le_bytes());
         for id in &ws.exempt {
@@ -440,7 +482,9 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
     if bytes.len() > LIMIT || crc32fast::hash(body) != u32::from_le_bytes(*checksum) {
         return Err(INVALID.into());
     }
-    let v7 = body.starts_with(V7);
+    let v9 = body.starts_with(V9);
+    let v8 = v9 || body.starts_with(V8);
+    let v7 = v8 || body.starts_with(V7);
     let v6 = v7 || body.starts_with(V6);
     let v5 = v6 || body.starts_with(V5);
     let (mut r, allowed) = if let Some(data) = body
@@ -448,6 +492,8 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
         .or_else(|| body.strip_prefix(V5))
         .or_else(|| body.strip_prefix(V6))
         .or_else(|| body.strip_prefix(V7))
+        .or_else(|| body.strip_prefix(V8))
+        .or_else(|| body.strip_prefix(V9))
     {
         (
             Reader(data),
@@ -489,6 +535,8 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
                 name: r.text()?,
                 sort: None,
                 binding: 0,
+                browse: Default::default(),
+                widths: [0; 5],
                 members: r.keys(&mut keys_left)?,
             });
         }
@@ -520,6 +568,30 @@ pub fn decode(bytes: &[u8]) -> AppResult<Workspace> {
                 return Err(INVALID.into());
             }
             tab.binding = u128::from_le_bytes(r.bytes()?);
+            if v8 {
+                let flags = r.bytes::<1>()?[0];
+                if flags > 15 {
+                    return Err(INVALID.into());
+                }
+                tab.browse = Browse {
+                    external: flags & 1 != 0,
+                    confined: flags & 2 != 0,
+                    read_only: flags & 4 != 0,
+                    root: if flags & 8 != 0 {
+                        Some(Folder {
+                            path: r.text()?,
+                            identity: r.text()?,
+                        })
+                    } else {
+                        None
+                    },
+                };
+            }
+            if v9 {
+                for width in &mut tab.widths {
+                    *width = u16::from_le_bytes(r.bytes()?);
+                }
+            }
         }
         let mut remaining = MAX_KEYS;
         for _ in 0..r.count(&mut remaining)? {

@@ -131,6 +131,7 @@ impl Ports for Surface {
         self.save_layout()?;
         self.confirm_pending_rename();
         self.collect_arrivals();
+        self.refresh_directories();
         self.refresh_folder_sizes();
         Ok(())
     }

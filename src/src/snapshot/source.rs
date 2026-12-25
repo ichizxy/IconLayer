@@ -2,7 +2,7 @@
 //! failed origin or follow a directory link to discover more icons.
 use super::*;
 use crate::live;
-mod inventory;
+pub(super) mod inventory;
 use std::{
     collections::{HashMap, HashSet},
     os::windows::fs::MetadataExt,

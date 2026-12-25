@@ -25,6 +25,7 @@ mod grid;
 mod icons;
 mod item;
 pub(crate) use icons::IconTargets;
+pub(crate) use item::browse;
 mod layout;
 mod paint;
 #[cfg(test)]
